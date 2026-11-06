@@ -402,9 +402,17 @@ final class ClaudeAgentModeCoordinator {
         await hostCapabilities.cleanupProviderRun(session, runID)
     }
 
-    /// Records what a runtime init reports, for a run's events and for events no run reads.
-    func observeRuntimeInit(_ status: NativeAgentRuntimeRuntimeInitStatus, session: AgentTabSession) {
+    /// Records what a runtime init reports, for a run's events and for events no run reads: the
+    /// provider session ID and the auto-compact window. Every init recomputes the effective window,
+    /// including one repeating the last cap: a reset conversation or replaced process must not keep
+    /// a stale or missing window. Returns `true` when the window changed, so the caller can refresh
+    /// its presentation.
+    @discardableResult
+    func observeRuntimeInit(_ status: NativeAgentRuntimeRuntimeInitStatus, session: AgentTabSession) -> Bool {
         updateProviderSessionIDIfNeeded(status.sessionID, for: session)
+        session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
+        guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
+        return ClaudeContextUsageEstimator.reconcileContextWindow(session: session, createsUsage: true)
     }
 
     /// The session's listener, replacing one that is no longer current. A listener is current while
@@ -484,7 +492,9 @@ final class ClaudeAgentModeCoordinator {
             guard let self, let session, let listener, listener.isCurrent() else { return }
             switch event {
             case let .runtimeInit(status):
-                observeRuntimeInit(status, session: session)
+                if observeRuntimeInit(status, session: session) {
+                    hostCapabilities.requestUIRefresh(session, false)
+                }
                 if status.isRepoPromptServerFailed {
                     scheduleIdleFailure(
                         session,
