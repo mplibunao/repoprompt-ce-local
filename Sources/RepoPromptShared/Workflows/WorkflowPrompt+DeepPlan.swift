@@ -356,11 +356,11 @@ The Phase 6 critique checks correctness, completeness, and preservation against 
 
 ### Walking the User Through a Draft
 
-Phase 4.5, Phase 5, and the final hand-off in Phase 7.5 use this list. Write in plain language for a reader new to this codebase and to the plan, and check each claim against the code before you state it. If you loaded the user's chat rules, reread their visual rules before you write the walkthrough, and follow them. Cover, in this order:
+Phase 4.5, Phase 5, and the final hand-off in Phase 7.5 use this list. Write in plain language for a reader new to this codebase and to the plan, and check each claim against the code before you state it. Put the walkthrough in the final message of a turn, and ask the checkpoint's questions after the user replies. Never shorten it to fit a tool that limits how long a message can be. If you loaded the user's chat rules, reread their visual rules before you write the walkthrough, and follow them. Cover, in this order:
 
 1. The problem, opening with the **Problem:** line: what goes wrong today and for whom, and the background needed to follow the rest: the parts of the system involved and the terms you will use.
 2. The proposed approach, in a paragraph.
-3. The decisions the draft already makes, labelled as decided rather than offered as options. For each one: what it means in practice, its tradeoff, and the alternative it passes over.
+3. The choices the draft already makes, given as the plan's answers rather than offered as options, and each marked as the user's decision or as a proposal the user has not confirmed. For each one: what it means in practice, its tradeoff, and the alternative it passes over.
 4. The over-engineering check: for every piece of machinery the draft proposes (abstractions, packages, harnesses, tests, process steps), what it does, what breaks without it, and whether to keep, simplify, or defer it, with the simplest design that meets the need. Name anything overbuilt or unnecessary.
 
 ### Phase 4.5: Walk the User Through the Draft (route 4B; interactive modes only)
