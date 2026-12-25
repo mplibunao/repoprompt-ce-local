@@ -98,9 +98,9 @@ Work is tracked as issues and pull requests there.
    [port check](docs/porting.md#port-check). GitHub doesn't let an
    author approve a pull request opened from their own account, so its review
    state doesn't record the approval. Confirming an ordered landing list
-   approves the pull requests on it the same way. An approval stays valid when
-   more commits are pushed to the pull request afterwards, such as fixes for
-   review findings. From here the pull request waits for a release candidate
+   approves the pull requests on it the same way. MP's approval stays valid
+   when more commits are pushed to the pull request afterwards, such as fixes
+   for review findings. From here the pull request waits for a release candidate
    ([Landing](#landing)), which merges the head of every approved pull request
    onto `origin/main`, validates that candidate once, and pushes it to `main`.
    The pull request needs nothing more unless its head no longer merges

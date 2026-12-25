@@ -34,20 +34,19 @@ Use the read-only reference clone at:
    Upstream-Ref: upstream commit <sha>
    ```
 
-   Once it passes the [port check](#port-check), the pull request waits for a release candidate ([Landing](../CONTRIBUTING.md#landing)). Promotion is a separate step that [`releasing.md`](releasing.md) owns.
+   Once the [port check](#port-check) or MP approves it, the pull request waits for a release candidate ([Landing](../CONTRIBUTING.md#landing)). Promotion is a separate step that [`releasing.md`](releasing.md) owns.
 
 ## Port check
 
-A port that passes this check counts as approved, and MP doesn't read it. Upstream already reviewed the original change. This check covers the rest: the places where the port differs from upstream, and how it behaves in this distribution. Record each result in the pull request description.
+An upstream port that passes this check counts as approved without MP. A pull request is an upstream port only when each behavior change in it re-implements the upstream change it names or is needed to make that change work here, such as a fix for a defect the port would otherwise bring in. The `port` label and a `port/` branch don't decide it. Put any other change in its own pull request.
 
-1. **Differences.** An agent that didn't write the port compares it with the upstream diff and reviews every place where the two differ. It also reviews how the port fits code that `main` gained since the port was written. Its blocker and should-fix findings are fixed.
-2. **Tests.** `pr-ready` passes on the branch.
-3. **Debug app.** An agent exercises the changed behavior in a debug app whose build includes the port. When the change shows on screen, the agent also looks at the screen.
+A port that changes the built-in workflow prompts can't pass this check. MP approves it, and [`AGENTS.md`](../AGENTS.md#changes-to-skills-and-workflow-prompts) says he approves the exact wording before implementation starts.
 
-MP still approves a port that does either of these:
+Upstream already reviewed the original change. The check covers where the port differs from upstream and how it behaves here. Record each result in the pull request description with the commit it ran on. Repeat a check when a later commit or a conflict fix changes what it covered.
 
-- It changes the built-in workflow prompts. [`AGENTS.md`](../AGENTS.md#changes-to-skills-and-workflow-prompts) reserves their exact wording for him.
-- It saves data in a form the previous promoted build can't read. Going back to that build would then lose the data.
+1. **Differences.** Give the independent reviewer from [`CONTRIBUTING.md`](../CONTRIBUTING.md#flow) step 4, who didn't write the port, the upstream diff too. The reviewer checks every place where the port differs from it, and how the port fits what `main` gained since the author date of the port's first commit. Each blocker and should-fix finding is fixed, or the reviewer withdraws it. Record the differences and each finding's outcome.
+2. **Tests.** `pr-ready` passes on the whole branch. On a pushed branch it can pass without validating anything, so follow [Comparison base](../.agents/skills/rpce-contribution-check/SKILL.md#comparison-base) and record the range it printed.
+3. **Debug app.** Record the debug-app run from [`CONTRIBUTING.md`](../CONTRIBUTING.md#flow) step 4. The build may also contain other open pull requests. Look at the change on screen when it shows there, and record what it showed. When step 4 doesn't require a run, record that instead.
 
 ## Workflow prompts and `skillsVersion`
 
