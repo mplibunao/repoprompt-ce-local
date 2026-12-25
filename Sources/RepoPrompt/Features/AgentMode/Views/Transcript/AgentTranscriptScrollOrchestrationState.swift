@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 // These types split AgentModeChatDetailView's transcript scroll state into
@@ -55,6 +56,8 @@ final class AgentTranscriptScrollEngine: ObservableObject {
     var programmaticScrollGate = ProgrammaticScrollGate()
     var pendingProgrammaticRestoreTargetID: AgentTranscriptViewportTargetID?
     var pendingProgrammaticRestoreAnchor: AgentTranscriptAnchor?
+    /// Reports from the transcript's rows, which receive it through the environment.
+    let revealedMarkdownInstalls = PassthroughSubject<Void, Never>()
     #if DEBUG
         var stressTelemetryState = AgentChatStressTelemetryState()
         var lastTelemetryDistanceToBottom: CGFloat?

@@ -1,8 +1,17 @@
 import AppKit
+import Combine
 import Markdown
 import SwiftUI
 
 // MARK: - Markdown Text View
+
+extension EnvironmentValues {
+    /// Receives a value each time Markdown that a hidden window deferred has been compiled and installed
+    /// after the window is shown. A container that keeps a scroll position learns of the new height here,
+    /// because nothing else reports it. A subject is a reference, so passing it down doesn't invalidate
+    /// the views that read it.
+    @Entry var revealedMarkdownInstalls: PassthroughSubject<Void, Never>?
+}
 
 enum MarkdownRenderCadence: Equatable {
     case immediate
@@ -451,7 +460,13 @@ struct MarkdownTextView: View, Equatable {
     let suppressBareLinksTouchingEndBoundary: Bool
     let renderCadence: MarkdownRenderCadence
     private let allowsStreamingSegmentation: Bool
+    @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
+    @Environment(\.revealedMarkdownInstalls) private var revealedMarkdownInstalls
     @Environment(\.markdownFileLinkOpener) private var markdownFileLinkOpener
+    #if DEBUG
+        @Environment(\.agentTranscriptProbeRowID) private var probeRowID
+        @Environment(\.agentTranscriptProbeWindowID) private var probeWindowID
+    #endif
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
         fontScale.preset
@@ -463,6 +478,9 @@ struct MarkdownTextView: View, Equatable {
     @State private var lastPublishedSignature: MarkdownRenderSignature?
     @State private var lastPublishedAt: Date?
     @State private var latestRequestID: Int = 0
+    /// Whether showing the window scheduled a compile that hasn't published yet.
+    @State private var isRevealCompilePending = false
+    @State private var publishedRevealCompileCount = 0
 
     init(
         text: String,
@@ -507,6 +525,19 @@ struct MarkdownTextView: View, Equatable {
                 }
                 .onChange(of: renderRequestContext) { _, _ in
                     updateMarkdownRenderingLifecycle()
+                }
+                // A hidden window compiles nothing and keeps the last compiled output. Hiding
+                // cancels the pending compile here because the compile task holds this view's
+                // value from when it was scheduled and can't see the change. Revealing schedules
+                // the latest request under the usual cadence.
+                .onChange(of: windowIsPresentationVisible) { _, _ in
+                    updateMarkdownRenderingLifecycle()
+                    isRevealCompilePending = compileTask != nil
+                }
+                // Sent from a change handler instead of the compile, so that SwiftUI has applied the
+                // published text by the time a receiver acts on it.
+                .onChange(of: publishedRevealCompileCount) { _, _ in
+                    revealedMarkdownInstalls?.send()
                 }
                 .onDisappear {
                     cancelPendingCompile()
@@ -589,7 +620,7 @@ struct MarkdownTextView: View, Equatable {
     }
 
     private func updateMarkdownRenderingLifecycle(now: Date = Date()) {
-        guard isMarkdown else {
+        guard isMarkdown, windowIsPresentationVisible else {
             cancelPendingCompile()
             return
         }
@@ -601,7 +632,7 @@ struct MarkdownTextView: View, Equatable {
     }
 
     private func scheduleMarkdownCompile(for context: MarkdownRenderRequestContext, now: Date = Date()) {
-        guard isMarkdown else {
+        guard isMarkdown, windowIsPresentationVisible else {
             cancelPendingCompile()
             return
         }
@@ -666,6 +697,13 @@ struct MarkdownTextView: View, Equatable {
     }
 
     private func compileMarkdown(for signature: MarkdownRenderSignature, requestID: Int) {
+        #if DEBUG
+            AgentTranscriptTailRenderProbe.record(
+                .markdownCompile(probeRowID),
+                counting: .markdownCompile,
+                windowID: probeWindowID
+            )
+        #endif
         let document = Document(parsing: signature.text)
         var compiler = EnhancedMarkdownCompiler()
         compiler.fontSize = signature.fontSize
@@ -688,6 +726,10 @@ struct MarkdownTextView: View, Equatable {
         lastPublishedSignature = signature
         lastPublishedAt = Date()
         compileTask = nil
+        if isRevealCompilePending {
+            isRevealCompilePending = false
+            publishedRevealCompileCount += 1
+        }
     }
 
     private func applyTextColor(
