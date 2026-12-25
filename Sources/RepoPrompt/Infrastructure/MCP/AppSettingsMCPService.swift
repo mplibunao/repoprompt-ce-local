@@ -1120,7 +1120,19 @@ private enum AppSettingsMCPRegistry {
             allowedValues: nil,
             read: read,
             validate: { value in try validateOptionalTrimmedString(value, key: key, maxLength: modelRawMaxLength) },
-            write: write,
+            write: { store, value in
+                // Without `defaultOptionsAgent` the setting holds a Built-in Chat raw, whose
+                // `codex_custom_` prefix already names Codex.
+                if case let .string(raw) = value,
+                   (defaultOptionsAgent?(store) ?? .codexExec) == .codexExec,
+                   CodexModelSpecifier.isScopedToOneChat(modelRaw: raw)
+                {
+                    throw MCPError.invalidParams(
+                        "Setting '\(key)' can't save '\(raw)': its effort is chosen for one chat, so it can't be a saved default. Name it in an agent run instead."
+                    )
+                }
+                try write(store, value)
+            },
             afterWrite: afterWrite,
             candidateProvider: candidateProvider,
             defaultOptionsAgent: defaultOptionsAgent
@@ -1577,7 +1589,7 @@ private enum AppSettingsMCPRegistry {
                     // Only surface available runtime candidates, skip anything that would fail
                     // the shared `set` validator, and belt-and-braces exclude reserved task
                     // labels even if a future catalog entry happens to match one.
-                    guard target.available else { continue }
+                    guard target.available, target.reasoningEffort?.isScopedToOneChat != true else { continue }
                     let trimmedRaw = target.modelRaw.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmedRaw.isEmpty,
                           trimmedRaw.count <= modelRawMaxLength,

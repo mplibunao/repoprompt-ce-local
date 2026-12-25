@@ -423,6 +423,10 @@ final class AutoRecommendationEngine {
         {
             return true
         }
+        // An older or imported setting can hold an effort scoped to one chat.
+        if agent == .codexExec, CodexModelSpecifier.isScopedToOneChat(modelRaw: rawModel) {
+            return false
+        }
         return AgentModelCatalog.isValid(rawModel: rawModel, for: agent, availability: availability)
     }
 

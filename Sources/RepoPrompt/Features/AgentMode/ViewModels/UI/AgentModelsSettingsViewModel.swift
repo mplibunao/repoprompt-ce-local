@@ -581,7 +581,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         var items = AgentModelCatalog.selectableAgents(availability: availability).map { agent in
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
-                options: AgentModelCatalog.options(for: agent, availability: availability),
+                options: AgentModelCatalog.savedDefaultOptions(for: agent, availability: availability),
                 selectedAgent: selection.agent,
                 selectedModelRaw: selection.modelRaw
             ) { [weak self] selectedAgent, selectedOption in
@@ -602,7 +602,7 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         AgentModelCatalog.selectableAgents(availability: availability).map { agent in
             AgentModelStableMenuItems.agentSubmenu(
                 agentKind: agent,
-                options: AgentModelCatalog.options(for: agent, availability: availability),
+                options: AgentModelCatalog.savedDefaultOptions(for: agent, availability: availability),
                 selectedAgent: resolution.effective.agent,
                 selectedModelRaw: resolution.effective.modelRaw,
                 includePlaceholderDefault: false,

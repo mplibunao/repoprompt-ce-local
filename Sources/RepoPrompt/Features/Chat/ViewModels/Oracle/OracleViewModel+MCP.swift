@@ -302,9 +302,11 @@ extension OracleViewModel {
 
         // B.2: Model presets exist → use compatible preset, then fallback if needed
         let supporting: [ModelPreset] = effectivePresets.filteredForMode(mode)
+        // The automatic pick below skips a preset whose effort is scoped to one chat. A caller can
+        // still name it.
         var available: [ModelPreset] = []
         for p in supporting {
-            if promptVM.isModelAvailable(p.model) {
+            if promptVM.isModelAvailable(p.model), !CodexModelSpecifier.isScopedToOneChat(modelRaw: p.model.rawValue) {
                 available.append(p)
             }
         }

@@ -317,6 +317,8 @@ final class AgentModelCatalogModelRefreshTests: XCTestCase {
             // Ultra is never backfilled for GPT-6, so it stays an unresolved raw identity.
             XCTAssertNil(AgentModel.resolvedModel(forRaw: "\(family)-ultra", agentKind: .codexExec))
         }
+        // An unadvertised Persistent suffix stays unresolved instead of binding to GPT-5.6 Sol Medium.
+        XCTAssertNil(AgentModel.resolvedModel(forRaw: "gpt-5.5-persistent", agentKind: .codexExec))
 
         // A saved selection keeps its exact raw, never the approximate UI binding, with or without discovery.
         func assertPersistedRawsAreKept(_ discoveryState: String) {

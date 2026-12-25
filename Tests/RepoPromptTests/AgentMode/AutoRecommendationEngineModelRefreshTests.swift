@@ -192,6 +192,58 @@ final class AutoRecommendationEngineModelRefreshTests: XCTestCase {
 
     // MARK: - Saved selections
 
+    /// A saved default that already holds Persistent, from an earlier build or an import, is left out:
+    /// a run without a model takes the role's recommendation, and Context Builder does the same. A
+    /// run that names Persistent keeps it, a real model with such a name stays pinned, and the
+    /// settings don't change.
+    func testSavedPersistentDefaultsAreLeftOutOfRunsThatNameNoModel() throws {
+        let fixture = try makeFixture()
+        let availability = AgentModelCatalog.AvailabilityContext()
+        let codexRaw = AgentProviderKind.codexExec.rawValue
+        let persistentID = AgentModelSelectionID(agentRaw: codexRaw, modelRaw: "gpt-6.3-astra-persistent").rawValue
+        fixture.store.setGlobalAgentModelsProfile(
+            AgentModelsSettingsProfile(
+                contextBuilderAgentRaw: codexRaw,
+                contextBuilderModelsByAgent: [codexRaw: "gpt-6.3-astra-fast-persistent"],
+                mcpAgentRoleOverrides: [AgentModelCatalog.TaskLabelKind.pair.rawValue: persistentID]
+            ),
+            contextBuilderWriteIntent: .userInitiated
+        )
+        let saved = fixture.store.globalAgentModelsProfile()
+        AgentMCPSelectionResolver.testRoleDefaultsStore = fixture.store
+        defer { AgentMCPSelectionResolver.testRoleDefaultsStore = nil }
+        func runWithoutModel() throws -> String? {
+            try AgentMCPSelectionResolver.resolve(modelID: nil, defaultTaskLabel: .pair, availability: availability).modelRaw
+        }
+        func contextBuilderModel() -> String? {
+            AutoRecommendationEngine.resolveContextBuilderSelection(
+                persistedAgentRaw: saved.contextBuilderAgentRaw,
+                persistedModelRaw: saved.contextBuilderModelsByAgent?[codexRaw],
+                availability: availability
+            )?.modelRaw
+        }
+
+        let astra = CodexDiscoveryTestState.remoteModel("gpt-6.3-astra", efforts: ["low", "high", "persistent"], defaultEffort: "low")
+        CodexDiscoveryTestState.setDiscoveredModels([astra])
+        let resolution = try XCTUnwrap(MCPAgentRoleDefaultsService.effectiveSelection(
+            for: .pair,
+            availability: availability,
+            settingsStore: fixture.store
+        ))
+        XCTAssertEqual(resolution.pinState, .unavailable)
+        XCTAssertEqual(try runWithoutModel(), resolution.recommended.modelRaw)
+        XCTAssertNotEqual(try runWithoutModel(), "gpt-6.3-astra-persistent")
+        XCTAssertEqual(contextBuilderModel(), "gpt-5.6-sol-low")
+        XCTAssertEqual(
+            try AgentMCPSelectionResolver.resolve(modelID: persistentID, availability: availability).modelRaw,
+            "gpt-6.3-astra-persistent"
+        )
+
+        CodexDiscoveryTestState.setDiscoveredModels([CodexDiscoveryTestState.remoteModel("gpt-6.3-astra-persistent", efforts: [])])
+        XCTAssertEqual(try runWithoutModel(), "gpt-6.3-astra-persistent")
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), saved)
+    }
+
     func testSavedRoleOverridesAndContextBuilderSelectionSurviveDiscoveryChanges() throws {
         let fixture = try makeFixture()
         let availability = AgentModelCatalog.AvailabilityContext()

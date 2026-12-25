@@ -2303,6 +2303,7 @@ class OracleViewModel: ObservableObject {
                 workspaceManager.setActiveChatSessionID(existingID, forTabID: resolvedTabID)
             }
             if activateInUI {
+                showNewChatModel()
                 currentSessionID = existingID
                 setDisplayedSession(existingID)
                 promptViewModel.selectedPromptIDsForChat.removeAll()
@@ -2321,6 +2322,8 @@ class OracleViewModel: ObservableObject {
         }
 
         if activateInUI {
+            // After the autosave above, which records the outgoing chat's visible model.
+            showNewChatModel()
             promptViewModel.selectedPromptIDsForChat.removeAll()
             promptViewModel.updateSelectedInstructions()
         }
@@ -2337,7 +2340,7 @@ class OracleViewModel: ObservableObject {
             currentSelectedPaths = promptViewModel.fileManager.selectedFiles.map(\.fullPath)
             currentSelectedPrompts = Array(promptViewModel.selectedPromptIDs)
         }
-        let preferredModelName = promptViewModel.preferredModel
+        let preferredModelName = promptViewModel.newChatModelRaw
         let selectedChatPresetId = promptViewModel.selectedChatPresetID
 
         let newSession = ChatSession(
@@ -2366,6 +2369,15 @@ class OracleViewModel: ObservableObject {
             unloadNonCurrentSessions()
         }
         return newSession.id
+    }
+
+    /// A model scoped to one chat stays with the restored chat it came from, so a new visible chat
+    /// shows the model it starts with.
+    @MainActor
+    private func showNewChatModel() {
+        if promptViewModel.newChatModelRaw != promptViewModel.preferredModel {
+            promptViewModel.restorePreferredModelForSession(nil)
+        }
     }
 
     // MARK: - Clone Sessions for Agent Fork
@@ -2419,7 +2431,7 @@ class OracleViewModel: ObservableObject {
                 messages: fullSession.messages,
                 selectedFilePaths: fullSession.selectedFilePaths,
                 selectedPromptIDs: fullSession.selectedPromptIDs,
-                preferredAIModel: fullSession.preferredAIModel,
+                preferredAIModel: fullSession.preferredAIModel.map(promptViewModel.newChatModelRaw(copying:)),
                 selectedChatPresetID: fullSession.selectedChatPresetID
             )
 
@@ -2537,7 +2549,7 @@ class OracleViewModel: ObservableObject {
             messages: messagesToCopy,
             selectedFilePaths: originalSession.selectedFilePaths, // Or maybe capture current selection? Decide based on desired UX
             selectedPromptIDs: originalSession.selectedPromptIDs, // Same as above
-            preferredAIModel: originalSession.preferredAIModel,
+            preferredAIModel: originalSession.preferredAIModel.map(promptViewModel.newChatModelRaw(copying:)),
             selectedChatPresetID: originalSession.selectedChatPresetID
         )
 

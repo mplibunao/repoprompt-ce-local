@@ -966,7 +966,7 @@ private struct ChatPresetEditView: View {
                                     .foregroundColor(.secondary)
 
                                     Button("Select Model") {
-                                        modelPresetName = promptViewModel.preferredModel
+                                        modelPresetName = promptViewModel.newChatModelRaw
                                     }
                                     .buttonStyle(CustomButtonStyle())
                                     .controlSize(.small)

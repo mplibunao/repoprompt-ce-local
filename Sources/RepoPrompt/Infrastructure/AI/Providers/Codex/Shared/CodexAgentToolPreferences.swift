@@ -493,6 +493,9 @@ enum CodexAgentToolPreferences {
         forModelRaw modelRaw: String?,
         defaults: UserDefaults = .standard
     ) {
+        // Runs started without an effort, such as an MCP `agent_run` naming only the model, read
+        // this value, so an effort scoped to one chat leaves the earlier value in place.
+        guard effort?.isScopedToOneChat != true else { return }
         let slug = reasoningEffortPreferenceSlug(forModelRaw: modelRaw)
         var stored = rawLastUsedReasoningEffortsByModelSlug(defaults: defaults)
         guard let effort else {

@@ -178,7 +178,7 @@ struct ContextBuilderAgentView: View {
 
     /// The model that will be used for plan generation
     private var planModelName: String {
-        oracleViewModel.promptViewModel.preferredAIModel.displayName
+        oracleViewModel.promptViewModel.newChatAIModel.displayName
     }
 
     /// Text describing what MCP will do after Context Builder completes
@@ -437,7 +437,10 @@ struct ContextBuilderAgentView: View {
     /// Inline model picker for plan generation
     private var planModelPicker: some View {
         OptimizedModelPicker(
-            selection: $oracleViewModel.promptViewModel.preferredModel,
+            selection: Binding(
+                get: { oracleViewModel.promptViewModel.newChatModelRaw },
+                set: { oracleViewModel.promptViewModel.preferredModel = $0 }
+            ),
             availableModels: oracleViewModel.promptViewModel.availableModels,
             font: .callout,
             widthStyle: .flexible()

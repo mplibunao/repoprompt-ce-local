@@ -124,7 +124,13 @@ final class AgentCodexModelRegistry {
                 isPlaceholderDefault: false,
                 isProviderDefault: false,
                 supportedReasoningEfforts: specifier.reasoningEffort == nil ? option.supportedReasoningEfforts : [],
-                defaultReasoningEffort: specifier.reasoningEffort == nil ? option.defaultReasoningEffort : nil
+                defaultReasoningEffort: specifier.reasoningEffort == nil ? option.defaultReasoningEffort : nil,
+                effortVariant: option.effortVariant.map {
+                    AgentModelEffortVariant(
+                        baseModelRaw: "\(baseModel)-\(CodexServiceTierVariantCatalog.fastServiceTier)",
+                        reasoningEffort: $0.reasoningEffort
+                    )
+                }
             ))
         }
 
@@ -167,7 +173,10 @@ final class AgentCodexModelRegistry {
                 displayName: model.displayName,
                 description: model.description,
                 isPlaceholderDefault: false,
-                isProviderDefault: model.isDefault
+                isProviderDefault: model.isDefault,
+                effortVariant: model.reasoningEffort.map {
+                    AgentModelEffortVariant(baseModelRaw: model.baseID, reasoningEffort: $0)
+                }
             )
         }
         options.append(contentsOf: mapped)

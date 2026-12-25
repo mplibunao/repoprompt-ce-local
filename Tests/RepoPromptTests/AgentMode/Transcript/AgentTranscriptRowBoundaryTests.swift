@@ -274,7 +274,8 @@
         }
 
         /// The row's handoff copies the transcript up to its own item and starts from the compared agent
-        /// settings. Performing it hands off with the agent, model, and effort the user submits.
+        /// settings, except an effort scoped to one chat. Performing it hands off with the agent, model,
+        /// and effort the user submits, Persistent included.
         func testHandoffPreservesCutoffDefaultsAndSubmittedSelection() async throws {
             let fixture = try await makeFixture(hosted: false)
             let cutoff = fixture.item(Row.conclusion1)
@@ -298,6 +299,11 @@
             XCTAssertEqual(changedConfig.defaultModelRaw, "changed-model")
             XCTAssertEqual(changedConfig.defaultReasoningEffortRaw, "low")
 
+            var persistent = run
+            persistent.selectedReasoningEffortRaw = "persistent"
+            let persistentConfig = try XCTUnwrap(fixture.row(for: cutoff, runInteraction: persistent).handoffConfig)
+            XCTAssertNil(persistentConfig.defaultReasoningEffortRaw, "the popover doesn't start at Persistent")
+
             var unforkable = run
             unforkable.canForkCurrentSession = false
             XCTAssertNil(fixture.row(for: cutoff, runInteraction: unforkable).handoffConfig)
@@ -316,6 +322,16 @@
             XCTAssertEqual(destination.selectedReasoningEffortRaw, "high")
             XCTAssertTrue(destination.items.contains { $0.text.contains("Run the tests") })
             XCTAssertFalse(destination.items.contains { $0.text.contains("LATERMARK") })
+
+            try await persistentConfig.performHandoff(AgentHandoffSelection(
+                agent: .codexExec,
+                modelRaw: "default-model",
+                reasoningEffortRaw: "persistent"
+            ))
+            let persistentDestination = try XCTUnwrap(fixture.vm.sessions.values.first {
+                $0.pendingHandoff.sourceItemID == Row.conclusion1 && $0.selectedAgent == .codexExec
+            })
+            XCTAssertEqual(persistentDestination.selectedReasoningEffortRaw, "persistent")
         }
 
         /// Login callbacks take part in row equality only through their owner and revision: re-created
