@@ -2773,6 +2773,11 @@ struct AgentModeChatDetailView: View {
         runInteraction: AgentRunInteractionUISnapshot
     ) -> some View {
         let showCancel = showRunScopedToolCancel(for: item, in: block, runInteraction: runInteraction)
+        // Tool rows never show a handoff button, so a new default agent, model, or effort has nothing
+        // to tell them.
+        let handoffDefaults = item.kind == .toolCall || item.kind == .toolResult
+            ? nil
+            : AgentRowHandoffDefaults(from: runInteraction)
         let ownerTabID = transcript.presentation.tabID ?? transcript.currentTabID ?? currentTabID
         let ownerWorkspaceID = oracleViewModel.workspaceManager.activeWorkspaceID
         return AgentTranscriptRow(
@@ -2789,7 +2794,7 @@ struct AgentModeChatDetailView: View {
                 rawToolResultPayloadRenderRevision: transcript.presentation
                     .rawToolResultPayloadRenderRevisionByItemID[item.id] ?? 0,
                 cancelRunID: showCancel ? runInteraction.activeRunID : nil,
-                runInteraction: runInteraction,
+                handoffDefaults: handoffDefaults,
                 runtimeFooter: transcript.runtimeFooterByItemID[item.id],
                 autoExpandEnabled: autoExpandEnabled,
                 liveBashExecution: transcript.activeBashLiveExecutionByItemID[item.id],
