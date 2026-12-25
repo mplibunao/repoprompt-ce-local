@@ -403,12 +403,13 @@ final class ClaudeAgentModeCoordinator {
     }
 
     /// Records what a runtime init reports, for a run's events and for events no run reads: the
-    /// provider session ID and the auto-compact window. Every init recomputes the effective window,
-    /// including one repeating the last cap: a reset conversation or replaced process must not keep
-    /// a stale or missing window. Returns `true` when the window changed, so the caller can refresh
-    /// its presentation.
+    /// model list, the provider session ID, and the auto-compact window. Every init recomputes the
+    /// effective window, including one repeating the last cap: a reset conversation or replaced
+    /// process must not keep a stale or missing window. Returns `true` when the window changed, so
+    /// the caller can refresh its presentation.
     @discardableResult
     func observeRuntimeInit(_ status: NativeAgentRuntimeRuntimeInitStatus, session: AgentTabSession) -> Bool {
+        ClaudeDiscoveredModelStore.current.accept(status.initializeResponse, for: session.selectedAgent)
         updateProviderSessionIDIfNeeded(status.sessionID, for: session)
         session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }

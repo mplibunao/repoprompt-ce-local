@@ -46,6 +46,9 @@ extension AgentModeViewModel {
             selectedModelDisplayName: selectedModelDisplayName,
             selectedReasoningEffortRaw: selectedReasoningEffortRaw,
             selectedReasoningEffortDisplayName: selectedReasoningEffortDisplayName,
+            claudeEfforts: selectedAgent.usesClaudeTooling
+                ? AgentModelCatalog.supportedClaudeEfforts(forSelectedModelRaw: selectedModelRaw, agentKind: selectedAgent)
+                : [],
             acpModelParameterControls: acpControls,
             availableAgents: availableAgents,
             isProviderPickerLockedForCurrentTab: isProviderPickerLocked(tabID: tabID),

@@ -47,14 +47,25 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         return defaults
     }
 
-    /// Runs `body` with its own store bound as the current one, holding `json` when one is given.
-    private func withStore<T>(_ json: String?, _ body: () throws -> T) throws -> T {
+    /// A store on its own defaults, holding `json` when one is given.
+    private func makeStore(_ json: String?) throws -> ClaudeDiscoveredModelStore {
         let store = try ClaudeDiscoveredModelStore(defaults: makeDefaults())
         if let json {
             store.accept(modelsJSON: json, reportedAt: .now)
             XCTAssertFalse(store.models.entries.isEmpty, "The fixture must add models")
         }
-        return try ClaudeDiscoveredModelStore.$current.withValue(store, operation: body)
+        return store
+    }
+
+    /// Runs `body` with its own store bound as the current one, holding `json` when one is given.
+    private func withStore<T>(_ json: String?, _ body: () throws -> T) throws -> T {
+        try ClaudeDiscoveredModelStore.$current.withValue(makeStore(json), operation: body)
+    }
+
+    private func makeAgentModeViewModel() -> AgentModeViewModel {
+        AgentModeViewModel(codexControllerFactory: { _, _, _, _, _, _ in
+            preconditionFailure("No Codex session starts in these tests")
+        })
     }
 
     func testAliasOnlyReportAddsOnlyUnshippedModels() throws {
@@ -262,6 +273,137 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             )
             defer { AgentMCPSelectionResolver.testRoleDefaultsStore = nil }
             XCTAssertEqual(try resolve("engineer"), "claude-opus-9-9:high")
+        }
+    }
+
+    func testLaunchSendsOnlyListedEfforts() async throws {
+        // In `discoveryJSON`, Opus 9.1 lists low and high, and Fable 9.2 lists none.
+        let cases: [(raw: String, model: String, sent: ClaudeCodeEffortLevel?)] = [
+            ("claude-opus-9-1:high", "claude-opus-9-1", .high),
+            ("claude-opus-9-1:xhigh", "claude-opus-9-1", nil),
+            ("claude-fable-9-2:high", "claude-fable-9-2", nil)
+        ]
+        try await ClaudeDiscoveredModelStore.$current.withValue(makeStore(Self.discoveryJSON)) {
+            let controller = ClaudeNativeProcessSessionController(
+                runID: UUID(),
+                tabID: UUID(),
+                windowID: 1,
+                workspacePath: nil,
+                config: .discovery(commandName: "/usr/bin/false"),
+                environmentResolver: ClaudeCodeLaunchEnvironmentResolver(zaiKeyProvider: { nil })
+            )
+            func agentModeSettings(_ model: String, _ effort: ClaudeCodeEffortLevel? = nil) async throws -> [String: String]? {
+                let request = try await controller.test_resolveApplyFlagSettingsRequest(model: model, effortLevel: effort)
+                return request?["settings"] as? [String: String]
+            }
+
+            // Dropping an effort keeps the model it came with.
+            for (raw, model, sent) in cases {
+                let config = ClaudeCodeAgentConfig.discovery(modelString: raw)
+                XCTAssertEqual(config.modelString, model, "Context Builder, \(raw)")
+                XCTAssertEqual(config.effortLevel, sent, "Context Builder, \(raw)")
+                XCTAssertEqual(
+                    try ClaudeCodeProvider.resolveCLIModelSelection(for: .claudeCodeModel(specifier: raw)),
+                    ClaudeCodeCLIModelSelection(modelArgument: model, effortLevel: sent),
+                    "Oracle, \(raw)"
+                )
+                let agentModeSent = try await agentModeSettings(raw)
+                XCTAssertEqual(
+                    agentModeSent,
+                    sent.map { ["model": model, "effortLevel": $0.rawValue] } ?? ["model": model],
+                    "Agent Mode, \(raw)"
+                )
+            }
+            // A live change supplies the effort apart from the model.
+            let suppliedSent = try await agentModeSettings("claude-fable-9-2", .high)
+            XCTAssertEqual(suppliedSent, ["model": "claude-fable-9-2"])
+        }
+    }
+
+    func testChangedListRefreshesOracleListAndAliasLabels() async throws {
+        let store = try makeStore(nil)
+        await ClaudeDiscoveredModelStore.$current.withValue(store) {
+            // Both view models subscribe to the store bound while they are created.
+            let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let settings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                keyManager: keyManager,
+                loadStoredDataOnInit: false
+            )
+            defer { settings.prepareForWindowClose() }
+            settings.isClaudeCodeConnected = true
+            await settings.updateAvailableModels()
+            let agentMode = makeAgentModeViewModel()
+            agentMode.selectedModelRaw = "opus"
+            XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus Latest")
+
+            // The Oracle list is rebuilt one hop after the store sends.
+            @MainActor
+            func awaitPublication(where isExpected: @escaping ([AIModel]) -> Bool, after change: () -> Void) async {
+                let published = expectation(description: "The Oracle list is published again")
+                published.assertForOverFulfill = false
+                let subscription = settings.$availableModels.dropFirst().filter(isExpected).sink { _ in published.fulfill() }
+                change()
+                await fulfillment(of: [published], timeout: 5)
+                subscription.cancel()
+            }
+
+            let discovered = "claude_code__claude-opus-9-1:high"
+            let start = ContinuousClock.now
+            await awaitPublication(where: { $0.contains { $0.rawValue == discovered } }) {
+                store.accept(modelsJSON: Self.discoveryJSON, reportedAt: start)
+            }
+            XCTAssertEqual(AIModel.claudeCodeOpus.displayName, "Claude Code Opus Latest (5.6)")
+            XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus Latest (5.6)")
+
+            // Only the alias version changes, so every model keeps its identity, and the list must
+            // still be published for the views to read the new labels.
+            let identities = settings.availableModels
+            let olderOpus = Self.discoveryJSON.replacingOccurrences(of: "claude-opus-5-6", with: "claude-opus-5-5")
+            await awaitPublication(where: { _ in true }) {
+                store.accept(modelsJSON: olderOpus, reportedAt: start.advanced(by: .seconds(1)))
+            }
+            XCTAssertEqual(settings.availableModels, identities)
+            XCTAssertEqual(AIModel.claudeCodeOpus.displayName, "Claude Code Opus Latest (5.5)")
+            XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus Latest (5.5)")
+
+            // Only the selected model's efforts change, so its name stays the same.
+            agentMode.selectedModelRaw = "claude-opus-9-1"
+            XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.low, .high])
+            let fewerEfforts = olderOpus.replacingOccurrences(of: #"["low", "high"]"#, with: #"["high"]"#)
+            store.accept(modelsJSON: fewerEfforts, reportedAt: start.advanced(by: .seconds(2)))
+            XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus 9.1")
+            XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.high])
+        }
+    }
+
+    func testOnlyNativeClaudeSessionsFeedTheStore() throws {
+        let response: [String: Any] = try [
+            "models": JSONSerialization.jsonObject(with: Data(Self.discoveryJSON.utf8)),
+            "pid": 42
+        ]
+        for variant in [ClaudeCodeRuntimeVariant.glm, .kimi, .customCompatible] {
+            let snapshot = ClaudeNativeProcessSessionController.parseInitializeResponseSnapshot(from: response, variant: variant)
+            XCTAssertNil(snapshot.modelsJSON, variant.rawValue)
+            XCTAssertNil(snapshot.modelsReportedAt, variant.rawValue)
+            XCTAssertEqual(snapshot.pid, 42, "Only the model list is withheld")
+        }
+
+        // A native report reaching a session whose agent is a compatible backend still adds nothing.
+        let native = ClaudeNativeProcessSessionController.parseInitializeResponseSnapshot(from: response)
+        let status = NativeAgentRuntimeRuntimeInitStatus(sessionID: nil, tools: [], mcpServerStatuses: [:], initializeResponse: native)
+        try withStore(nil) {
+            let viewModel = makeAgentModeViewModel()
+            let coordinator = viewModel.claudeCoordinator
+            let session = AgentModeViewModel.TabSession(tabID: UUID())
+            for agent in [AgentProviderKind.claudeCodeGLM, .kimiCode, .customClaudeCompatible] {
+                session.selectedAgent = agent
+                coordinator.observeRuntimeInit(status, session: session)
+                XCTAssertEqual(ClaudeDiscoveredModelStore.current.models, ClaudeDiscoveredModels(), agent.rawValue)
+            }
+            session.selectedAgent = .claudeCode
+            coordinator.observeRuntimeInit(status, session: session)
+            XCTAssertEqual(ClaudeDiscoveredModelStore.current.models.entries.map(\.id), ["claude-opus-9-1", "claude-fable-9-2"])
         }
     }
 }

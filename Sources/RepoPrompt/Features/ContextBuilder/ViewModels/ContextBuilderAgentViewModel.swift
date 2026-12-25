@@ -1281,6 +1281,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             .store(in: &cancellables)
         }
 
+        // The model labels are computed on demand, but the view redraws only when this view model
+        // changes, which a new Claude Code model list or alias version doesn't do.
+        ClaudeDiscoveredModelStore.current.changes
+            .sink { [weak self] in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         // Observe tab changes from promptManager (single source of truth)
         promptManager.$activeComposeTabID
             .removeDuplicates()

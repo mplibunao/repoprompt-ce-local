@@ -113,6 +113,7 @@ The remote-by-default policy avoids breaking checkouts that do not have a siblin
 | Provider-neutral RepoPrompt workflow prompt catalog and renderers (`RepoPromptShared/Workflows`) | core |
 | Headless wrapper (`ClaudeCodeAgentProvider`) | core (delegates pure rules to package) |
 | `AgentModel` raw values, option DTOs, defaults | core (adapter forwards plugin DTOs back to these) |
+| `ClaudeDiscoveredModelStore`, which keeps the last usable model list that native Claude Code reported and announces changes to it | core |
 | Plugin IDs (`ClaudeCompatibleProviderPluginID`), runtime variants, backend IDs | package DTOs |
 | Claude SDK protocol codec and NDJSON translator | package |
 | Prompt delivery rules (XML wrapping, system-prompt overrides) | package |
@@ -120,6 +121,7 @@ The remote-by-default policy avoids breaking checkouts that do not have a siblin
 | Launch-environment resolver (slot mapping, model normalization, GLM legacy aliases) | package |
 | Headless CLI argument construction | package |
 | Model catalog snapshot (string options, default raws, supported effort levels) | package |
+| Parser for the model list that native Claude Code reports (`ClaudeNativeModelList`), including the sanitized JSON that core saves | package |
 | Stream-result DTO (`ClaudeProviderStreamResult`, `ClaudeProviderJSONValue`) | package |
 
 The package never touches `UserDefaults`, `Keychain`, or `AgentPermissionSecureStore`. Secrets and persisted backend configs are read in core, sanitized into plugin DTOs (`ClaudeCompatibleBackendConfig`, `ClaudeCompatibleLaunchEnvironment`), and handed to the package at launch/catalog time through bridge functions and provider closures.
@@ -180,6 +182,7 @@ The Agent Mode side of the bridge ships three small adapters under `Sources/Repo
 - Asks the package for a `ClaudeCompatibleModelCatalogSnapshot`, then canonicalizes raw values back onto `AgentModel.resolvedModel(...)` and existing GLM legacy aliases.
 - Owns the public Agent-Mode-facing helpers `AgentModelCatalog` forwards to for Claude-compatible branches: `defaultModelRaw(for:)`, `options(for:)`, `isValid(rawModel:for:availability:)`, `claudeEffort(...)`, plus compatible-backend display/description lookups.
 - Keeps `AgentModel` raw values and validation semantics stable so persisted user selections survive the seam.
+- For native Claude Code only, adds the models in `ClaudeDiscoveredModelStore` after the built-in rows, each with only the efforts it advertises. `isValid` accepts a saved `claude-*` model ID that the reported list doesn't include, so the selection isn't replaced.
 
 ## Provider-neutral native runtime contract
 

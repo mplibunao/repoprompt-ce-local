@@ -46,6 +46,9 @@ final actor ClaudeNativeProcessSessionController {
             let account: Account?
             let pid: Int?
             let modelsJSON: String?
+            /// Taken when the snapshot is built: later tool and MCP status updates send the same
+            /// snapshot again, and a later time would let an older process replace a newer list.
+            let modelsReportedAt: ContinuousClock.Instant?
             let fastModeStateJSON: String?
         }
 
@@ -729,7 +732,7 @@ final actor ClaudeNativeProcessSessionController {
             recordObservedSessionID(returnedSessionID)
         }
 
-        let snapshot = Self.parseInitializeResponseSnapshot(from: initializeResult)
+        let snapshot = Self.parseInitializeResponseSnapshot(from: initializeResult, variant: config.runtimeVariant)
         initializeResponseSnapshot = snapshot
 
         if config.enableDebugLogging {
@@ -761,9 +764,15 @@ final actor ClaudeNativeProcessSessionController {
             variant: config.runtimeVariant,
             requestedModel: requestedModel
         )
-        let requestEffortLevel = Self.shouldSuppressEffortSettings(for: launchEnvironment)
-            ? nil
-            : effectiveEffortLevel
+        // Claude Code tolerates an effort the model doesn't list, but the app's own controls show it
+        // as unavailable, so a native model the reported list describes gets only what it advertises.
+        let requestEffortLevel: ClaudeCodeEffortLevel? = if Self.shouldSuppressEffortSettings(for: launchEnvironment) {
+            nil
+        } else if config.runtimeVariant == .standard {
+            ClaudeDiscoveredModelStore.current.models.supportedEffort(effectiveEffortLevel, for: launchEnvironment.effectiveModel)
+        } else {
+            effectiveEffortLevel
+        }
         let request = Self.buildApplyFlagSettingsRequest(
             model: launchEnvironment.effectiveModel,
             effortLevel: requestEffortLevel
@@ -1718,9 +1727,12 @@ final actor ClaudeNativeProcessSessionController {
     }
 
     /// Best-effort parser for the initialize control response.
-    /// Malformed entries are skipped; missing fields become nil/empty.
+    /// Malformed entries are skipped; missing fields become nil/empty. A compatible backend runs the
+    /// same CLI against another service, so its model list doesn't describe native Claude Code and
+    /// is dropped.
     static func parseInitializeResponseSnapshot(
-        from response: [String: Any]
+        from response: [String: Any],
+        variant: ClaudeCodeRuntimeVariant = .standard
     ) -> RuntimeInitStatus.InitializeResponseSnapshot {
         let commands: [RuntimeInitStatus.InitializeResponseSnapshot.Command] = if let rawCommands = response["commands"] as? [[String: Any]] {
             rawCommands.compactMap { cmd in
@@ -1761,6 +1773,7 @@ final actor ClaudeNativeProcessSessionController {
             nil
         }
 
+        let modelsJSON = variant == .standard ? Self.canonicalJSONString(from: response["models"]) : nil
         return .init(
             commands: commands,
             agents: agents,
@@ -1768,7 +1781,8 @@ final actor ClaudeNativeProcessSessionController {
             availableOutputStyles: (response["available_output_styles"] as? [String]) ?? [],
             account: account,
             pid: response["pid"] as? Int,
-            modelsJSON: Self.canonicalJSONString(from: response["models"]),
+            modelsJSON: modelsJSON,
+            modelsReportedAt: modelsJSON == nil ? nil : .now,
             fastModeStateJSON: Self.canonicalJSONString(from: response["fast_mode_state"])
         )
     }

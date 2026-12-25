@@ -2525,6 +2525,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         restoreLastUsedAgentSelectionIfNeeded()
 
         setupObservers()
+        observeClaudeDiscoveredModels()
         updateDynamicModelPolling(startCursorPolling: false)
         syncAllActiveUIState()
         scheduleInitialSkillCatalogRefresh()
@@ -2741,6 +2742,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 restoreLastUsedAgentSelectionIfNeeded()
                 updateDynamicModelPolling(startCursorPolling: false)
             }
+            observeClaudeDiscoveredModels()
             syncAllActiveUIState()
             scheduleInitialSkillCatalogRefresh()
             sessionIndexStore.delegate = self
@@ -3540,6 +3542,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.revalidateSelectedCustomWorkflows()
+            }
+            .store(in: &cancellables)
+    }
+
+    /// The composer's model label is built ahead of time, so a new Claude Code model list or alias
+    /// version reaches it only through a sync.
+    private func observeClaudeDiscoveredModels() {
+        ClaudeDiscoveredModelStore.current.changes
+            .sink { [weak self] in
+                self?.syncComposerUIState()
             }
             .store(in: &cancellables)
     }

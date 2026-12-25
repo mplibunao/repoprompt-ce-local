@@ -271,7 +271,10 @@ final class ClaudeCodeProvider: AIProvider {
         }
         return ClaudeCodeCLIModelSelection(
             modelArgument: runtimeModel,
-            effortLevel: specifier.explicitEffortLevel
+            effortLevel: ClaudeDiscoveredModelStore.current.models.supportedEffort(
+                specifier.explicitEffortLevel,
+                for: runtimeModel
+            )
         )
     }
 

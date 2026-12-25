@@ -123,9 +123,20 @@ final class ClaudeDiscoveredModelStore: @unchecked Sendable {
     }
 
     /// Sends on the main actor after `models` holds the new value, and only when the models or
-    /// alias versions changed.
+    /// alias versions changed. Subscribers act on it without a queue hop, which would run outside a
+    /// store bound as `current` for the sender's task.
     var changes: AnyPublisher<Void, Never> {
         changeSubject.eraseToAnyPublisher()
+    }
+
+    /// Only native Claude Code's list describes the user's own subscription; a compatible backend
+    /// runs the same CLI against another service.
+    @MainActor
+    func accept(_ response: NativeAgentRuntimeRuntimeInitStatus.InitializeResponseSnapshot?, for agent: AgentProviderKind) {
+        guard agent == .claudeCode, let response,
+              let modelsJSON = response.modelsJSON, let reportedAt = response.modelsReportedAt
+        else { return }
+        accept(modelsJSON: modelsJSON, reportedAt: reportedAt)
     }
 
     /// A session replays its original initialize snapshot on later tool and status updates, so a
