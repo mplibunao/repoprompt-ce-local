@@ -1042,6 +1042,12 @@ import XCTest
         /// How many thread snapshots were read, as the stall watchdog's probe reads them.
         private(set) var snapshotReadCount = 0
         var snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus?
+        /// The turn that `snapshotLatestTurnStatus` belongs to.
+        var snapshotLatestTerminalTurnID: String?
+        /// The turn that a thread snapshot reports as running; nil reports an idle thread.
+        var snapshotActiveTurnID: String?
+        /// Fails every later thread snapshot.
+        var snapshotError: Error?
         /// How many times the test requested thread compaction.
         private(set) var compactCallCount = 0
         /// The resume target of each start, `nil` for a fresh thread.
@@ -1195,14 +1201,18 @@ import XCTest
             timeout _: TimeInterval?
         ) async throws -> CodexNativeSessionController.ThreadSnapshot {
             snapshotReadCount += 1
+            if let snapshotError {
+                throw snapshotError
+            }
             return CodexNativeSessionController.ThreadSnapshot(
                 conversationID: "startup-ticket-test",
                 rolloutPath: nil,
                 model: nil,
                 reasoningEffort: nil,
-                runtimeStatus: .idle,
-                currentTurnID: nil,
-                activeTurnIDs: [],
+                runtimeStatus: snapshotActiveTurnID == nil ? .idle : .active(activeFlags: []),
+                currentTurnID: snapshotActiveTurnID,
+                activeTurnIDs: snapshotActiveTurnID.map { [$0] } ?? [],
+                latestTerminalTurnID: snapshotLatestTerminalTurnID,
                 latestTurnStatus: snapshotLatestTurnStatus
             )
         }

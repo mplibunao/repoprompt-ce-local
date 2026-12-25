@@ -2630,6 +2630,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         "Wait for Codex routing confirmation before using a native command."
 
     static let compactDuringTurnMessage = "Wait for the current Codex turn to finish before using /compact."
+    private static let compactionRequestedMessage = "Requested Codex context compaction."
+    private static let compactionUnconfirmedMessage =
+        "Codex didn't confirm the context compaction, and it may still be running. Use Stop to end it."
 
     /// Runs a control-plane command. `compactionID` names the `/compact` the session accepted; the
     /// compaction begins only while that record is still pending for the same chat. Returns nil when
@@ -2703,7 +2706,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         let compactionOwnership = beginCodexCompaction(session)
         do {
             try await controller.compactThread()
-            return .succeeded("Requested Codex context compaction.")
+            return .succeeded(Self.compactionRequestedMessage)
         } catch {
             let message = "Codex context compaction failed: \(error.localizedDescription)"
             // The request can fail after the compaction was cancelled or replaced; the attempt that
@@ -2711,16 +2714,37 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             guard session.isCurrentRunAttemptForCurrentBinding(compactionOwnership) else {
                 return .failed(message)
             }
-            // A replacement controller that already reports a turn finishes the compaction: no
-            // message is admitted under this attempt, so the turn is the compaction's, also when the
-            // replacement couldn't tell its kind. A replacement without a turn, or no controller at
-            // all, leaves nothing to end the attempt, and it would refuse every message until Stop.
-            if let currentController = session.codexController,
-               !Self.sameCodexControllerInstance(currentController, controller),
-               session.codexAuthoritativeActiveTurn != nil || session.codexAnonymousActiveTurn != nil
+            // Codex can start the compaction without answering its request, so after a timeout its
+            // thread is read.
+            var threadIsUnreadable = false
+            if !hasCurrentCodexTurn(session),
+               CodexAppServerClient.isTimeoutError(error),
+               let currentController = session.codexController,
+               Self.sameCodexControllerInstance(currentController, controller)
             {
-                return .failed(message)
+                let snapshot = try? await controller.readWatchdogProbeSnapshot(timeout: codexRecoveryProbeTimeout)
+                guard session.isCurrentRunAttemptForCurrentBinding(compactionOwnership) else {
+                    return .failed(message)
+                }
+                threadIsUnreadable = snapshot == nil
+                if let snapshot, snapshot.hasActiveTurn {
+                    _ = installAuthoritativeCodexTurnForStart(
+                        turnID: snapshot.currentTurnID ?? snapshot.activeTurnIDs.last,
+                        session: session,
+                        sourceController: controller
+                    )
+                }
             }
+            // No message is admitted under this attempt, so a turn that Codex reports is the
+            // compaction's, also when a replacement controller reports it and couldn't tell its kind.
+            if hasCurrentCodexTurn(session) {
+                return .succeeded(Self.compactionRequestedMessage)
+            }
+            // The stall watchdog or Stop ends a compaction that can't be confirmed either way.
+            if threadIsUnreadable {
+                return .failed(Self.compactionUnconfirmedMessage)
+            }
+            // Nothing else would end the attempt, and it would refuse every message until Stop.
             resetTrackedCodexTurns(session)
             _ = session.endRunAttempt(ifCurrent: compactionOwnership, source: "codex.compaction.startFailed")
             viewModel?.setAgentRunActive(session.tabID, isActive: false)
@@ -3189,6 +3213,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             && identity.controllerGeneration == session.codexControllerGeneration
             && identity.runID == session.runID
             && identity.runAttemptID == session.activeRunAttemptID
+    }
+
+    /// Whether Codex reported a turn, with or without an ID, that the current run still tracks.
+    private func hasCurrentCodexTurn(_ session: AgentTabSession) -> Bool {
+        if let identity = session.codexAuthoritativeActiveTurn {
+            return authoritativeCodexTurnIsCurrent(identity, session: session)
+        }
+        if let anonymous = session.codexAnonymousActiveTurn {
+            return anonymousCodexTurnIsCurrent(anonymous, session: session)
+        }
+        return false
     }
 
     private func recordRejectedCodexTurnStart(
@@ -5601,7 +5636,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         session.codexLastEventAt = recoveredAt
         recordCodexWatchdogProgress(for: session, at: recoveredAt)
 
-        if trigger == .stallWatchdog {
+        // A compaction can end with the process that ran it, and the new process never reports that
+        // end, so its thread is read at once instead of refusing messages until the watchdog looks.
+        if trigger == .stallWatchdog || session.isCodexCompactionInFlight {
             let recoveredSnapshot: CodexNativeSessionController.ThreadSnapshot
             do {
                 recoveredSnapshot = try await recoveredController.readThreadSnapshot(
@@ -5674,6 +5711,13 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     for: session.tabID,
                     token: reattachReconciliationToken
                 )
+            }
+            // The latest finished turn can be the one before the compaction, which proves nothing
+            // about a compaction whose process ended.
+            if trigger == .unexpectedStreamEnd,
+               recoveryTurnID == nil || recoveredSnapshot.latestTerminalTurnID != recoveryTurnID
+            {
+                return .unrecoverable(recoveryFailureMessage(for: trigger))
             }
             return await settleCodexIdleRecovery(
                 session: session,
