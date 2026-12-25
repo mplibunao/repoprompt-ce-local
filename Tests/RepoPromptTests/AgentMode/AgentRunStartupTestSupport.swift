@@ -814,6 +814,7 @@ import XCTest
                 throw failure
             }
             sessionStarted = true
+            processExited = false
             let sessionID = existingSessionID ?? "startup-test-claude"
             startedSessionID = sessionID
             return NativeAgentRuntimeSessionRef(sessionID: sessionID)

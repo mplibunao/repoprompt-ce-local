@@ -835,6 +835,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterClaudeProviderEpochPreparation: (@MainActor () async -> Void)?
         /// Runs in an MCP dispatch once its submission is made, before its delivery bookkeeping.
         var test_afterMCPDispatchSubmission: (@MainActor () async -> Void)?
+        /// Runs while an MCP dispatch wakes the waiters of an active run, so a test can hold the wake.
+        var test_duringMCPDispatchWake: (@MainActor () async -> Void)?
         var test_beforeMCPSelectionCommit: (@MainActor () async -> Void)?
         /// Holds deactivation at its restore of the approval store's auto-edit override.
         var test_beforeMCPDeactivationAutoEditRestore: (@MainActor () async -> Void)?
@@ -3233,6 +3235,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         itemID: itemID,
                         reason: "its queued follow-up was returned to the composer"
                     )
+                },
+                isCurrentSessionBinding: { [weak self] session, binding in
+                    self?.sessions[session.tabID] === session
+                        && session.persistentSessionBindingIdentity == binding
                 }
             ),
             persistence: .init(
@@ -7180,7 +7186,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             session.transcriptProjectionCounts.canonicalVisibleRowCount,
             session.items.count
         )
-        let resolvedStatusText: String? = {
+        let runStatusText: String? = {
             if let diagnostic = resolution.evidence.diagnosticStatusText {
                 return diagnostic
             }
@@ -7197,15 +7203,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             switch status {
             case .failed:
-                return AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: true)
-                    ?? AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: false)
-                    ?? "Run failed without additional error details."
+                return session.latestRunFailureText() ?? "Run failed without additional error details."
             case .cancelled:
                 return "Run cancelled."
             default:
                 return nil
             }
         }()
+        // A message `agent_run` sent to this run that was accepted and then not delivered.
+        let resolvedStatusText = session.claudeUndeliveredAgentRunSteerNote.map { note in
+            runStatusText.map { "\($0) \(note)" } ?? note
+        } ?? runStatusText
         let resolvedSessionID = context.sessionID
         let resolvedSessionName: String? = {
             if let name = workspaceManager?.composeTabName(with: session.tabID) {
@@ -7243,7 +7251,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             {
                 return stampedReason
             }
-            return AgentRunMCPSnapshot.FailureReason.classify(status: status, statusText: resolvedStatusText)
+            return AgentRunMCPSnapshot.FailureReason.classify(status: status, statusText: runStatusText)
         }()
         return AgentRunMCPSnapshot(
             sessionID: resolvedSessionID,
@@ -11449,6 +11457,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             steeringMessage: steeringMessage,
             steeringOriginRunID: expectedIdentity?.runID
         )
+        #if DEBUG
+            await test_duringMCPDispatchWake?()
+        #endif
         await Task.yield()
         Self.steeringDebugLog("[AgentRunSteeringWake] mcpDispatch yielded after steering wake sessionID=\(sessionID)")
         return true
@@ -11495,7 +11506,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async throws {
         switch delivery {
         case .queuedClaudeInterrupt:
-            let queueStarted = await runService.submitQueuedClaudeSteeringIfSupported(session: session)
+            // The refusal thrown below tells the caller, so the steer carries no undelivered note.
+            let queueStarted = await runService.submitQueuedClaudeSteeringIfSupported(
+                session: session,
+                callerReportsRefusal: true
+            )
             guard queueStarted else {
                 throw MCPError.internalError(
                     "Claude steer could not be queued because the run is no longer active."
@@ -11641,17 +11656,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         )
                     }
                 } else {
-                    if delivery == .queuedClaudeInterrupt {
-                        _ = await wakeMCPWaitersForActiveDispatch(
-                            delivery: delivery,
-                            session: session,
-                            sessionID: sessionID,
-                            steeringMessage: trimmedText,
-                            expectedIdentity: activeDispatchWakeIdentity
-                        )
-                    }
+                    // Acceptance is settled before the wake: a flush already running can send the
+                    // steer while the wake suspends, and a start after that would find the queue
+                    // empty and refuse a message that was delivered.
                     try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session)
-                    if delivery.isActiveRunDispatch, delivery != .queuedClaudeInterrupt {
+                    if delivery.isActiveRunDispatch {
                         _ = await wakeMCPWaitersForActiveDispatch(
                             delivery: delivery,
                             session: session,
@@ -18189,6 +18198,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 attachmentsToSend: attachmentsToSend,
                 taggedFilesToSend: taggedFilesToSend,
                 trimmedText: trimmedText,
+                restorationDraftText: restorationDraftText,
                 userItem: userItem,
                 userInputTokenEstimate: userInputTokenEstimate
             )
@@ -18267,6 +18277,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         attachmentsToSend: [AgentImageAttachment],
         taggedFilesToSend: [AgentTaggedFileAttachment],
         trimmedText: String,
+        restorationDraftText: String,
         userItem: AgentChatItem,
         userInputTokenEstimate: Int
     ) {
@@ -18325,8 +18336,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         case .claudeNativeInterrupt:
-            // Claude Code preserves draft text and wakes current MCP waiters as soon
-            // as the local steering request is accepted, then sends after MCP tools idle.
+            // The run service's flush sends the steer, during the reply or after an interrupt, and
+            // returns it when it can't be sent.
             let steering = TabSession.ClaudeSteeringInstruction(
                 id: UUID(),
                 targetRunID: session.runID,
@@ -18334,9 +18345,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 providerText: wrappedText,
                 attachments: attachmentsToSend,
                 taggedFileAttachments: taggedFilesToSend,
-                draftText: trimmedText,
+                draftText: restorationDraftText,
                 optimisticUserItemID: userItem.id,
                 createdAt: Date(),
+                isFromAgentRun: origin.isMCPDispatch,
+                binding: session.persistentSessionBindingIdentity,
                 supersedingProtectedTurnIDs: []
             )
             session.pendingClaudeSteeringInstructions.append(steering)
@@ -21671,10 +21684,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return AgentTranscriptIO.latestAssistantPreviewText(in: lastTurn)
         case .completed, .failed, .cancelled:
             // Each Claude row is a whole message, and one run can hold two answers. Other providers
-            // can split one reply into fragments, so their rows are joined as they are.
-            let rows: AgentTranscriptIO.TerminalAssistantRows = session.selectedAgent.usesClaudeNativeRuntime
-                ? .wholeMessages
-                : .fragmentsOfOneReply
+            // can split one reply into fragments, so their rows are joined as they are. A Claude run
+            // that completed ends on its answers, even when an error row came between or after them.
+            let rows: AgentTranscriptIO.TerminalAssistantRows = if !session.selectedAgent.usesClaudeNativeRuntime {
+                .fragmentsOfOneReply
+            } else if status == .completed {
+                .wholeMessagesOfACompletedRun
+            } else {
+                .wholeMessages
+            }
             let transcriptPreview = session.transcript.turns.last.flatMap {
                 AgentTranscriptIO.terminalAssistantResponseText(in: $0, rows: rows)
             }

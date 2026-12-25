@@ -696,7 +696,9 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             taggedFileAttachments: [],
             draftText: "steer",
             optimisticUserItemID: nil,
-            createdAt: Date()
+            createdAt: Date(),
+            isFromAgentRun: false,
+            binding: nil
         )
     }
 

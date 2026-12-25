@@ -83,6 +83,12 @@ extension AgentModeRunService {
         ) -> Void
         /// Removes the transcript item of a submission that was queued but never sent.
         let removeUnsentUserItem: (_ session: AgentTabSession, _ itemID: UUID) -> Void
+        /// Whether `session` is still its tab's live session and still shows the conversation
+        /// `binding` names, so work returned to it lands where it was sent from.
+        let isCurrentSessionBinding: (
+            _ session: AgentTabSession,
+            _ binding: AgentPersistentSessionBindingIdentity?
+        ) -> Bool
     }
 
     /// Host persistence scheduling for session/tab state.
@@ -313,13 +319,7 @@ extension AgentModeRunService.Hooks {
                 session.assistantDeltaFlushGeneration
             },
             latestFailureText: {
-                AgentTranscriptIO.latestErrorText(
-                    from: session.transcript,
-                    latestTurnOnly: true
-                ) ?? AgentTranscriptIO.latestErrorText(
-                    from: session.transcript,
-                    latestTurnOnly: false
-                )
+                session.latestRunFailureText()
             }
         )
     }

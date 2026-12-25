@@ -9,7 +9,7 @@ Port upstream PR 2128, with its prerequisite upstream PR 2093 (grouped results),
 | 1. Grouped results, and direct delivery in the runtime layer, unused | done | pair (Claude Code Opus) · Orchestrate 1/4: 2128 runtime layer, then engineer (Claude Code Sonnet) · Refactor 1/4: 2128 runtime layer | `fix(claude): accept a grouped result that names any of its messages`, `feat(claude): let the Claude Code runtime take a message during a reply` |
 | 2. Safe early steer and settlement on the interrupt path | done | pair (Claude Code Opus) · Orchestrate 2/4: 2128 safe early steer, then engineer (Claude Code Sonnet) · Refactor 2/4: 2128 early steer | `fix(claude): keep a steer sent right after a start from failing the run` |
 | 3. Direct delivery turned on | done | pair (Claude Code Opus) · Orchestrate 3/4: 2128 direct delivery, then engineer (Claude Code Sonnet) · 2128 item 3: review fixes | `fix(claude): match a hook's notice and a late interrupt reply to the right message`, `feat(claude): send a message during a reply without interrupting it` |
-| 4. An unsent steer comes back whole, once, and to the right place | pending | | |
+| 4. An unsent steer comes back whole, once, and to the right place | done | pair (Claude Code Opus) · Orchestrate 4/4: 2128 unsent steer comes back whole | `fix(claude): return an unsent message whole and tell agent_run callers` |
 | 5. Contract document, review, validation, and live checks | pending | | |
 
 Terms: the **coordinator** is the agent that assigned this port and decides for the owner. **A** is the run's current message and **B** the steer. **Direct delivery** writes B with `"priority": "next"` and doesn't interrupt. The **interrupt path** is the older way: interrupt A, then write B.
@@ -69,6 +69,44 @@ Terms: the **coordinator** is the agent that assigned this port and decides for 
 - Evidence: 19 related suites passed (254 tests), among them `ClaudeProviderStartedTurnTests` (33) and `ClaudeNativeTurnCorrelationTests` (18). `make dev-provider-test`, `make dev-format`, `make dev-lint`, `make guardrails`, and the builds of `RepoPrompt` and `repoprompt-mcp` passed. The agents broke the code thirteen ways, and each break failed its test. The tests for the code review's fixes each failed before their fix: two ended `Failed` instead of `Completed`, two left the run `Running`, one started a second process, and one added an error row to a finished run.
 - Evidence: the code review ran three rounds and ended without findings.
 - Not tested: a new controller that gets the memory address of the old one, because a test can't force it. The code keeps the old controller until it has compared them.
+
+## 4. An unsent steer comes back whole, once, and to the right place
+
+- Decision: one function, `returnUnsentClaudeSteers`, returns every Claude steer that wasn't sent. A steer goes back only while its tab still holds the same session and shows the conversation the steer was sent in. If the tab shows another conversation, nothing is written to it. A change of execution location keeps the conversation, so the steer comes back. Source: design reviews, from the condition in upstream PR 2111.
+- Decision: a steer typed in the app returns its text above anything typed since, with its images and tagged files. The text comes back as it was typed. Several steers come back in the order they were sent. The steer's transcript row and token estimate go, so sending the text again shows one row. Source: design reviews, coordinator.
+- Decision: a steer sent through `agent_run` never goes to the message box. If it can't be accepted, the call fails with an error. If it was accepted and then not sent, the run's status text says so and why, and the run keeps its own outcome and answer. No output field was added. Source: design reviews, coordinator.
+- Decision: `agent_run` starts the flush before it wakes waiting callers. In the old order, a flush that was already running could send the steer during the wake, and the call then reported a refusal for a delivered message. Source: design review.
+- Decision: when a Claude run ends, one step runs before its result is published: `settleClaudeSteeringBeforeTerminalCommit`. It returns the queued steers, puts back a handoff that the flush was about to send, and retires the flush. So the published result has the answer and the note, and the next run's steers don't wait for the old flush. Source: code review.
+- Decision: a steer whose text was prepared but not sent leaves the pending handoff for the next message. A handoff is the earlier conversation's text that a new process needs. After a write that may have failed, the next message carries it again, as on `main` and upstream, because its delivery ID makes a repeat safe. Source: design review, orchestrator judgment.
+- Decision: queued steers typed in the app also come back when `agent_run` control is shut down. The tab and its message box can outlive that control. Source: design review.
+- Decision: the text that `agent_run` returns for a completed Claude run skips error rows between and after the answers. Without this, the row about an unsent steer hid an answer. Source: agent judgment, code review.
+- Decision: only the flush writes error rows about steers. A row about an unsent steer is never the reason a run gives for failing, unless that failure ended the run. Source: code review.
+- Decision (code review): declined waiting for the wake before the two-second limit for child runs starts on the interrupt path. The wake only signals the waiting callers, which takes milliseconds. If it ever took longer, the steer would come back with its note. Source: orchestrator judgment.
+- Decision (refactor gate): the send reports a lost process as its own case instead of a message to compare, and two test helpers hold the repeated setup. Declined moving the deduplication of returned files into the shared restore function, because the plan for upstream PR 2111 does that. Declined making `submitQueuedClaudeSteeringIfSupported` synchronous, because upstream and its ACP twin have the same signature. Source: refactor review, orchestrator judgment.
+- Evidence: after a rebase onto `main` with build 76, the related suites passed (315 tests), among them `ClaudeProviderStartedTurnTests` (44). Both product builds, `make dev-provider-test`, `make dev-format`, `make dev-lint`, and `make guardrails` passed too. The code was broken ten ways, and each break failed its test. With the old way of returning a steer to a background tab, the text typed since was lost. Each test for a review finding failed before its fix.
+- Evidence: the code review ran three rounds. The third found two defects that are older than this port, and no others. `agent_run` returns earlier answers too after a turn that Claude Code started by itself, and a run that fails without an error of its own can report an earlier run's error. Both need a boundary that says where a run started, which this port doesn't add.
+- Known gap: when a run ends while an `agent_run` steer is already being sent, the published result doesn't mention the steer. If the process exits in that moment, the result can also miss the answer. The next `agent_run` result has both. The send takes milliseconds, except while it waits for an interrupt. Source: agent report, code review.
+- Known gap: two returns in a row can show the typed text twice if the message box hasn't shown the first one yet. Nothing is lost. The message box's own update rule causes this, and the planned port of upstream PR 2111 changes it. Source: agent report.
+- Known gap, older than this port: queued messages for other providers replace newer typing when they return to a background tab. The planned port of upstream PR 2111 covers it. Source: design reviews.
+
+### Where an undelivered steer ends up
+
+`returnQueuedClaudeSteers` takes steers from the queue and passes them to `returnUnsentClaudeSteers`. "The end of the run" is `settleClaudeSteeringBeforeTerminalCommit`. "Comes back" means the text goes above newer typing, with images and tagged files, and the transcript row goes. A visible tab shows it in the message box. A background tab stores it in the tab's draft, and the message box shows it when the tab opens.
+
+| What happened | What returns it | Typed in the app | Sent through `agent_run` |
+| --- | --- | --- | --- |
+| Stop while the steer is queued | The end of the run | Comes back | "Run cancelled.", and a note that the steer wasn't delivered |
+| Stop while the steer is being sent, before the write | The flush | Comes back above the steers that were queued behind it | The same note, in the next result |
+| The run ends on its answer because the process exits first | The end of the run | Comes back | The run completes, with the note |
+| The process stops or changes, or its launch settings change after the choice | The flush, or the refused send | Comes back, with an error row | An error row, and the note |
+| Claude Code refuses the send before the write | The flush | Comes back, with an error row | The note, with the send's error |
+| Claude Code isn't ready within 60 seconds | The flush | Comes back, with an error row | An error row, and the note |
+| The run is no longer active when the steer is queued | `submitQueuedClaudeSteeringIfSupported` | Comes back | The call fails with an error. If the run ended during the call, its result has the note too |
+| A Claude Code version without the lifecycle | The interrupt path, in each case above | As above | As above |
+| The execution location changes | The end of the run | Comes back | The note |
+| `agent_run` control is shut down | The end of the run | Comes back | The note |
+| The tab shows another conversation | Nothing | Nothing is written to that conversation | Nothing is written to that conversation |
+| The write started and then failed | Nothing, because Claude Code may have the message | The row stays, and the run ends `Failed` | The run ends `Failed` |
 
 ## Differences from upstream
 

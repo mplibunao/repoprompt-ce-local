@@ -76,6 +76,8 @@ final class ClaudeAgentModeCoordinator {
     enum NativeSendOutcome: Equatable {
         case sent
         case failed(message: String)
+        /// The process a steer was meant for stopped or changed, and nothing was written.
+        case targetLost
         case superseded
     }
 
@@ -1682,8 +1684,9 @@ final class ClaudeAgentModeCoordinator {
 
     /// `isSteerForRunningAttempt` marks a steer for an attempt whose turn already runs in the
     /// attached process. The send then needs that process attached and able to take a message, and
-    /// fails without a write, with `steerTargetLostMessage`, when it isn't. It never starts a
-    /// process; a restart for changed launch settings is the only way it gets another.
+    /// reports `targetLost` without a write when it isn't. It never starts a process; a restart for
+    /// changed launch settings is the only way it gets another. A steer's failure adds no error
+    /// row, because the flush that sent the steer adds one worded for its sender.
     ///
     /// `inputAttemptChanged` receives `true` right before the input is written. A failure reported
     /// after that is uncertain: Claude Code may have received the input.
@@ -1710,7 +1713,7 @@ final class ClaudeAgentModeCoordinator {
                 guard let runningController, let support, support != .unavailable,
                       sessionOwnsClaudeController(runningController, for: session)
                 else {
-                    return recordSendFailure(Self.steerTargetLostMessage, session: session, intent: intent)
+                    return .targetLost
                 }
                 joinedController = runningController
             }
@@ -1721,7 +1724,7 @@ final class ClaudeAgentModeCoordinator {
                 case .ready:
                     break
                 case let .failed(message):
-                    return recordSendFailure(message, session: session, intent: intent)
+                    return recordSendFailure(message, session: session, intent: intent, isSteer: isSteerForRunningAttempt)
                 case .superseded:
                     return .superseded
                 }
@@ -1746,7 +1749,8 @@ final class ClaudeAgentModeCoordinator {
                     return recordSendFailure(
                         "Claude native send failed because the active turn could not be interrupted safely.",
                         session: session,
-                        intent: intent
+                        intent: intent,
+                        isSteer: isSteerForRunningAttempt
                     )
                 }
                 guard intentIsCurrent(intent, for: session),
@@ -1775,7 +1779,8 @@ final class ClaudeAgentModeCoordinator {
                 return recordSendFailure(
                     "Claude native send failed because the provider session is not active.",
                     session: session,
-                    intent: intent
+                    intent: intent,
+                    isSteer: isSteerForRunningAttempt
                 )
             }
 
@@ -1792,7 +1797,8 @@ final class ClaudeAgentModeCoordinator {
                 return recordSendFailure(
                     "Claude native send failed because the active turn could not be interrupted safely.",
                     session: session,
-                    intent: intent
+                    intent: intent,
+                    isSteer: isSteerForRunningAttempt
                 )
             }
             guard intentIsCurrent(intent, for: session),
@@ -1848,6 +1854,7 @@ final class ClaudeAgentModeCoordinator {
                 controller: controller,
                 session: session,
                 intent: intent,
+                isSteer: isSteerForRunningAttempt,
                 inputAttemptChanged: inputAttemptChanged
             )
         }
@@ -1855,7 +1862,8 @@ final class ClaudeAgentModeCoordinator {
         return recordSendFailure(
             "Claude native send failed because launch settings changed repeatedly before dispatch.",
             session: session,
-            intent: intent
+            intent: intent,
+            isSteer: isSteerForRunningAttempt
         )
     }
 
@@ -1864,10 +1872,11 @@ final class ClaudeAgentModeCoordinator {
     /// was written.
     ///
     /// The steer goes to `target` or nowhere. When another controller is attached, the stream it
-    /// was chosen for ended, or the launch settings changed, it fails without a write, so its text
-    /// can come back. It never starts, replaces, or interrupts a process, never answers an open
-    /// approval, and leaves tool tracking and running provider turns as they are, because the steer
-    /// joins that work instead of stopping it.
+    /// was chosen for ended, or the launch settings changed, it reports `targetLost` without a
+    /// write, so it can come back. A failure adds no error row, because the flush that sent the
+    /// steer adds one worded for its sender. It never starts, replaces, or interrupts a process,
+    /// never answers an open approval, and leaves tool tracking and running provider turns as they
+    /// are, because the steer joins that work instead of stopping it.
     func deliverSteerDuringReply(
         session: AgentTabSession,
         text: String,
@@ -1882,7 +1891,7 @@ final class ClaudeAgentModeCoordinator {
               controllerListeners[session.tabID]?.readsLiveStream(target.installation) == true,
               !hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session)
         else {
-            return recordSendFailure(Self.steerTargetLostMessage, session: session, intent: intent)
+            return .targetLost
         }
         return await writeClaudeInput(
             text,
@@ -1890,6 +1899,7 @@ final class ClaudeAgentModeCoordinator {
             controller: controller,
             session: session,
             intent: intent,
+            isSteer: true,
             inputAttemptChanged: inputAttemptChanged
         )
     }
@@ -1904,6 +1914,7 @@ final class ClaudeAgentModeCoordinator {
         controller: any NativeAgentRuntimeControlling,
         session: AgentTabSession,
         intent: NativeSessionIntent,
+        isSteer: Bool,
         inputAttemptChanged: (@MainActor (Bool) -> Void)?
     ) async -> NativeSendOutcome {
         do {
@@ -1945,7 +1956,8 @@ final class ClaudeAgentModeCoordinator {
             return recordSendFailure(
                 "Claude native send failed: \(error.localizedDescription)",
                 session: session,
-                intent: intent
+                intent: intent,
+                isSteer: isSteer
             )
         }
     }
@@ -1977,12 +1989,16 @@ final class ClaudeAgentModeCoordinator {
         session.pendingSupersedingTurnCompletions += predecessorTurnIDs.count
     }
 
+    /// Ends a send that failed with `message`. A steer's failure adds no error row, because the
+    /// flush that sent the steer adds one worded for its sender.
     private func recordSendFailure(
         _ message: String,
         session: AgentTabSession,
-        intent: NativeSessionIntent
+        intent: NativeSessionIntent,
+        isSteer: Bool
     ) -> NativeSendOutcome {
         guard intentIsCurrent(intent, for: session) else { return .superseded }
+        guard !isSteer else { return .failed(message: message) }
         if session.items.last?.kind != .error || session.items.last?.text != message {
             session.appendItem(
                 AgentChatItem.error(

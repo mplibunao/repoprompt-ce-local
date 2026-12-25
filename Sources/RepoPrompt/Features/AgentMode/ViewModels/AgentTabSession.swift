@@ -249,6 +249,12 @@ final class AgentTabSession: ObservableObject {
         /// The optimistic user bubble we appended (for potential removal on failure).
         let optimisticUserItemID: UUID?
         let createdAt: Date
+        /// Sent through `agent_run` rather than typed in the app. Its text never goes to the message
+        /// box; its caller is told when it isn't delivered.
+        let isFromAgentRun: Bool
+        /// The conversation the steer was sent in. An unsent steer goes back only while the tab still
+        /// shows it.
+        let binding: AgentPersistentSessionBindingIdentity?
         /// Claude turn completions protected by this accepted steering instruction.
         var supersedingProtectedTurnIDs: Set<UUID> = []
     }
@@ -267,6 +273,28 @@ final class AgentTabSession: ObservableObject {
     }
 
     var claudeSteeringFlush: ClaudeSteeringFlush?
+
+    /// What `agent_run` reports about a message it sent to the current or last Claude attempt that
+    /// was accepted and then not delivered. The next attempt clears it.
+    var claudeUndeliveredAgentRunSteerNote: String?
+
+    /// Error rows that say a Claude steer couldn't be sent while its attempt went on. They don't
+    /// explain why a run failed, and a later run's lookup can still reach them.
+    var claudeUnsentSteerErrorItemIDs: Set<UUID> = []
+
+    /// The text of the latest error row that can explain why the run failed, from the latest turn
+    /// first. Rows that only say a steer couldn't be sent are passed over.
+    func latestRunFailureText() -> String? {
+        AgentTranscriptIO.latestErrorText(
+            from: transcript,
+            latestTurnOnly: true,
+            excluding: claudeUnsentSteerErrorItemIDs
+        ) ?? AgentTranscriptIO.latestErrorText(
+            from: transcript,
+            latestTurnOnly: false,
+            excluding: claudeUnsentSteerErrorItemIDs
+        )
+    }
 
     /// Whether a steer queued for `attemptID` waits to be sent, or a flush for that attempt is
     /// running. Either keeps the attempt from ending on an answer.
@@ -1463,6 +1491,7 @@ final class AgentTabSession: ObservableObject {
 
     @discardableResult
     func beginRunAttempt(source: String, attemptID: UUID = UUID()) -> AgentRunOwnership {
+        claudeUndeliveredAgentRunSteerNote = nil
         claudeProviderOutputBoundary = nil
         claudeLiveSuccessorTurnIDs.removeAll()
         claudeSupersedingHostTurnIDs.removeAll()
@@ -1526,16 +1555,10 @@ final class AgentTabSession: ObservableObject {
         expectedRunID: UUID? = nil
     ) -> Bool {
         guard isCurrentRunAttempt(ownership, expectedRunID: expectedRunID) else { return false }
-        return isBound(as: ownership.binding)
-    }
-
-    /// Whether the session still has the binding `binding` was taken under, with no binding
-    /// transition under way. The attempt-specific generation isn't compared.
-    func isBound(as binding: AgentRunBindingIdentity) -> Bool {
-        binding.tabID == tabID
-            && binding.persistentSessionID == activeAgentSessionID
-            && binding.persistentBindingGeneration == persistentSessionBindingIdentity?.generation
-            && binding.bindingTransitionGeneration == bindingTransitionGeneration
+        return ownership.binding.tabID == tabID
+            && ownership.binding.persistentSessionID == activeAgentSessionID
+            && ownership.binding.persistentBindingGeneration == persistentSessionBindingIdentity?.generation
+            && ownership.binding.bindingTransitionGeneration == bindingTransitionGeneration
             && !bindingTransitionInProgress
     }
 

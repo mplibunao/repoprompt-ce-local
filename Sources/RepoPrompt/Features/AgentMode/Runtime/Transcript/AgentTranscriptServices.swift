@@ -3088,6 +3088,9 @@ enum AgentTranscriptIO {
         /// Whole messages: each is trimmed, an empty one is dropped, and they're joined with a
         /// blank line.
         case wholeMessages
+        /// Whole messages of a run that completed. Error rows between or after them didn't end the
+        /// run, such as one about a steer that went back unsent, so they're passed over.
+        case wholeMessagesOfACompletedRun
     }
 
     /// Assemble the terminal MCP response from the contiguous trailing assistant run.
@@ -3121,6 +3124,9 @@ enum AgentTranscriptIO {
     ) -> String? {
         var trailingFragments: [String] = []
         for fragment in fragments.reversed() {
+            if rows == .wholeMessagesOfACompletedRun, fragment.kind == .error {
+                continue
+            }
             guard fragment.kind == .assistant || fragment.kind == .assistantInline else {
                 break
             }
@@ -3131,7 +3137,7 @@ enum AgentTranscriptIO {
         let joined = switch rows {
         case .fragmentsOfOneReply:
             orderedFragments.joined()
-        case .wholeMessages:
+        case .wholeMessages, .wholeMessagesOfACompletedRun:
             orderedFragments
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
                 .filter { !$0.isEmpty }
@@ -3141,11 +3147,18 @@ enum AgentTranscriptIO {
         return AgentDisplayableText.hasDisplayableBody(text) ? text : nil
     }
 
-    /// Extract the latest error text from the transcript.
-    static func latestErrorText(from transcript: AgentTranscript, latestTurnOnly: Bool) -> String? {
+    /// Extract the latest error text from the transcript, passing over the rows in
+    /// `excludedItemIDs`.
+    static func latestErrorText(
+        from transcript: AgentTranscript,
+        latestTurnOnly: Bool,
+        excluding excludedItemIDs: Set<UUID> = []
+    ) -> String? {
         let turns = latestTurnOnly ? transcript.turns.suffix(1) : transcript.turns[...]
         for turn in turns.reversed() {
-            for activity in turn.allActivities.reversed() where activity.itemKind == .error {
+            for activity in turn.allActivities.reversed()
+                where activity.itemKind == .error && !excludedItemIDs.contains(activity.id)
+            {
                 let trimmed = activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     return trimmed

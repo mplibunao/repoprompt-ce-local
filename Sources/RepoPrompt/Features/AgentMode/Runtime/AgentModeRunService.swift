@@ -71,6 +71,33 @@ final class AgentModeRunService {
     /// `claudeSteeringDeliveryTimeoutSeconds`.
     static let claudeSteeringDeliveryTimeoutMessage = "Your message wasn't sent because Claude Code didn't get ready to take it in time. It's back in the message box. Send it again when the current reply ends, or stop the reply first."
 
+    /// Why Claude steers went back unsent. A steer sent through `agent_run` has no message box to go
+    /// back to, so its caller reads `agentRunNote` in the run's status text, and so does its error
+    /// row when it has one.
+    enum ClaudeUnsentSteerReason: Equatable {
+        /// Stop, a newer attempt, or the end of the run came first.
+        case runEnded
+        /// Claude Code didn't say how it takes a steer within `claudeSteeringDeliveryTimeoutSeconds`.
+        case timedOut
+        /// The process the steer was meant for stopped or changed.
+        case targetLost
+        /// The running reply couldn't be interrupted safely to send it.
+        case notInterrupted
+        /// The send failed before anything was written, with this error row.
+        case sendFailed(String)
+
+        var agentRunNote: String {
+            let why = switch self {
+            case .runEnded: "the run ended before it was sent."
+            case .timedOut: "Claude Code didn't get ready to take it in time."
+            case .targetLost: "the Claude Code process it was meant for stopped or changed."
+            case .notInterrupted: "the running reply couldn't be interrupted safely to send it."
+            case let .sendFailed(message): message
+            }
+            return "A message sent with agent_run wasn't delivered: \(why)"
+        }
+    }
+
     private func steeringDebugLog(_ message: @autoclosure () -> String) {
         #if DEBUG
             guard Self.enableSteeringDebugLogging else { return }
@@ -116,6 +143,9 @@ final class AgentModeRunService {
             controllerFactory: dependencies.acpControllerFactory,
             idleRetirement: dependencies.acpIdleRetirement
         )
+        claudeRunner.settleSteeringBeforeTerminalCommit = { [weak self] session, attemptID in
+            self?.settleClaudeSteeringBeforeTerminalCommit(session: session, attemptID: attemptID)
+        }
     }
 
     @discardableResult
@@ -944,9 +974,10 @@ final class AgentModeRunService {
         }
     }
 
-    /// Tells the user and the log that a steer went back unsent because its delivery wasn't known
+    /// Tells the user and the log that steers went back unsent because their delivery wasn't known
     /// in time. The run goes on with the message it was answering and ends on that outcome.
     private func reportClaudeSteeringDeliveryTimeout(
+        returned: [AgentTabSession.ClaudeSteeringInstruction],
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
@@ -956,35 +987,87 @@ final class AgentModeRunService {
         Self.claudeSteeringLogger.error(
             "Claude steer returned unsent after \(timeoutSeconds)s tab=\(session.tabID.uuidString, privacy: .public) runID=\(runID.uuidString, privacy: .public) attempt=\(runAttemptID.uuidString, privacy: .public) waitingFor=\(missing.rawValue, privacy: .public) runState=\(session.runState.rawValue, privacy: .public)"
         )
-        appendClaudeSteeringError(Self.claudeSteeringDeliveryTimeoutMessage, session: session)
+        appendClaudeSteeringError(
+            Self.claudeSteeringDeliveryTimeoutMessage,
+            reason: .timedOut,
+            returned: returned,
+            session: session
+        )
     }
 
-    /// Shows why steers went back to the message box unsent.
-    private func appendClaudeSteeringError(_ message: String, session: AgentTabSession) {
-        session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
+    /// Adds one error row saying why `returned` went back unsent. `composerMessage` says the text is
+    /// back in the message box, so it's used when one of them was typed in the app. Steers that
+    /// went nowhere, because the tab shows another conversation now, get no row. When the failure
+    /// also ends the attempt (`endsAttempt`), the row is the run's reason, so a failed send gives its
+    /// own message for every sender, and an `agent_run` caller reads the note beside it.
+    private func appendClaudeSteeringError(
+        _ composerMessage: String,
+        reason: ClaudeUnsentSteerReason,
+        returned: [AgentTabSession.ClaudeSteeringInstruction],
+        session: AgentTabSession,
+        endsAttempt: Bool = false
+    ) {
+        guard !returned.isEmpty else { return }
+        let message: String = if endsAttempt, case let .sendFailed(failure) = reason {
+            failure
+        } else {
+            returned.contains { !$0.isFromAgentRun } ? composerMessage : reason.agentRunNote
+        }
+        appendClaudeSteerErrorRow(message, session: session, endsAttempt: endsAttempt)
+    }
+
+    /// Adds an error row about a steer that wasn't sent. When the attempt goes on, the session
+    /// records the row, so the row isn't taken for the reason the run fails later.
+    private func appendClaudeSteerErrorRow(_ message: String, session: AgentTabSession, endsAttempt: Bool) {
+        let item = AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex)
+        session.appendItem(item)
+        if !endsAttempt {
+            session.claudeUnsentSteerErrorItemIDs.insert(item.id)
+        }
         session.isDirty = true
         hooks.bindingObservation.updateBindings(session)
         hooks.persistence.scheduleSave(session)
     }
 
-    /// Returns the queued steers to the composer when no flush is running to send them, because a
-    /// queued steer keeps its attempt from ending.
-    private func restoreClaudeSteeringWithoutFlush(tabID: UUID, session: AgentTabSession) {
+    /// Settles the Claude steering of attempt `attemptID` right before its terminal commit, so the
+    /// result the commit publishes shows no steer that won't be sent. The queued steers return
+    /// unsent. A flush still running for the attempt may have staged the pending handoff for a steer
+    /// it hasn't written, so the next message carries the handoff instead. That flush is cancelled
+    /// and its record cleared, so the next attempt's steers get a flush of their own. Does nothing
+    /// while another attempt is active.
+    func settleClaudeSteeringBeforeTerminalCommit(session: AgentTabSession, attemptID: UUID?) {
+        guard session.activeRunAttemptID == attemptID else { return }
+        if let flush = session.claudeSteeringFlush, flush.attemptID == attemptID {
+            hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+            flush.task.cancel()
+            session.claudeSteeringFlush = nil
+        }
+        returnQueuedClaudeSteers(session: session, reason: .runEnded)
+    }
+
+    /// Returns the queued steers unsent when no flush is running to send them, because a queued
+    /// steer keeps its attempt from ending. `reason` is nil when the caller tells the sender itself.
+    private func returnClaudeSteersWithoutFlush(session: AgentTabSession, reason: ClaudeUnsentSteerReason?) {
         guard session.claudeSteeringFlush == nil, !session.pendingClaudeSteeringInstructions.isEmpty else { return }
-        restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
+        returnQueuedClaudeSteers(session: session, reason: reason)
         dependencies.claudeCoordinator.recheckSteeringSettlement(session: session)
     }
 
     /// Starts the session's one flush for its queued steers. Returns false when steering isn't
-    /// possible now. The queued steers then go back to the composer, because no flush would send
-    /// them.
+    /// possible now. The queued steers then go back unsent, because no flush would send them. When
+    /// `callerReportsRefusal` is set, the caller tells the sender about that refusal, so the steers
+    /// carry no `agent_run` note.
     @discardableResult
-    func submitQueuedClaudeSteeringIfSupported(session: AgentTabSession) async -> Bool {
+    func submitQueuedClaudeSteeringIfSupported(
+        session: AgentTabSession,
+        callerReportsRefusal: Bool = false
+    ) async -> Bool {
         let tabID = session.tabID
+        let refusalReason: ClaudeUnsentSteerReason? = callerReportsRefusal ? nil : .runEnded
         guard session.selectedAgent.usesClaudeNativeRuntime,
               Self.claudeSteeringRunState(session.runState)
         else {
-            restoreClaudeSteeringWithoutFlush(tabID: tabID, session: session)
+            returnClaudeSteersWithoutFlush(session: session, reason: refusalReason)
             return false
         }
 
@@ -999,7 +1082,7 @@ final class AgentModeRunService {
               let runID = session.runID,
               let ownership = session.activeRunOwnership
         else {
-            restoreClaudeSteeringWithoutFlush(tabID: tabID, session: session)
+            returnClaudeSteersWithoutFlush(session: session, reason: refusalReason)
             return false
         }
         let runAttemptID = ownership.attemptID
@@ -1012,13 +1095,11 @@ final class AgentModeRunService {
         let task = Task { [weak self, weak session] in
             guard let self, let session else { return }
             // Steers queued since for a later attempt belong to that attempt's flush.
-            @MainActor func restoreAttemptSteers() {
-                restoreQueuedClaudeSteeringDrafts(
-                    tabID: tabID,
-                    session: session,
-                    strategy: .prependAlways,
-                    matching: matchesAttempt
-                )
+            @MainActor @discardableResult
+            func returnAttemptSteers(
+                _ reason: ClaudeUnsentSteerReason
+            ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+                returnQueuedClaudeSteers(session: session, reason: reason, matching: matchesAttempt)
             }
             defer {
                 // A newer flush owns the record when Stop cleared this one's.
@@ -1046,27 +1127,26 @@ final class AgentModeRunService {
             // The process the attempt's turn ran in is gone: the steers return unsent with one
             // error row, no process is started for them, and the attempt ends on its own outcome.
             @MainActor func refuseAttemptSteers() {
-                restoreAttemptSteers()
-                appendClaudeSteeringError(ClaudeAgentModeCoordinator.steerTargetLostMessage, session: session)
+                appendClaudeSteeringError(
+                    ClaudeAgentModeCoordinator.steerTargetLostMessage,
+                    reason: .targetLost,
+                    returned: returnAttemptSteers(.targetLost),
+                    session: session
+                )
             }
             while true {
                 guard isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID) else {
-                    restoreAttemptSteers()
+                    returnAttemptSteers(.runEnded)
                     return
                 }
                 guard let head = session.pendingClaudeSteeringInstructions.first else { return }
 
                 if !matchesAttempt(head) {
-                    restoreLeadingQueuedClaudeSteeringDrafts(
-                        tabID: tabID,
-                        session: session,
-                        strategy: .prependAlways,
-                        while: { !matchesAttempt($0) }
-                    )
+                    returnLeadingQueuedClaudeSteers(session: session, while: { !matchesAttempt($0) })
                     continue
                 }
                 // After each suspension: the flush wasn't cancelled, its attempt is current, and
-                // the steer is still first. Whoever took the head out of the queue restored it, and
+                // the steer is still first. Whoever took the head out of the queue returned it, and
                 // the loop's next pass returns the rest when the attempt ended or the flush was
                 // cancelled.
                 @MainActor func flushOwnsHead() -> Bool {
@@ -1083,13 +1163,13 @@ final class AgentModeRunService {
                     refuseAttemptSteers()
                     return
                 case .attemptEnded:
-                    restoreAttemptSteers()
+                    returnAttemptSteers(.runEnded)
                     return
                 case let .timedOut(missing):
                     // The flush wrote nothing. The steers behind this one would wait on the same
                     // process, so they return with it in order.
-                    restoreAttemptSteers()
                     reportClaudeSteeringDeliveryTimeout(
+                        returned: returnAttemptSteers(.timedOut),
                         session: session,
                         runID: runID,
                         runAttemptID: runAttemptID,
@@ -1108,7 +1188,12 @@ final class AgentModeRunService {
                         runID: runID,
                         runAttemptID: runAttemptID
                     ) else {
-                        restoreAttemptSteers()
+                        let attemptIsCurrent = isCurrentClaudeSteeringAttempt(
+                            session: session,
+                            runID: runID,
+                            runAttemptID: runAttemptID
+                        )
+                        returnAttemptSteers(attemptIsCurrent ? .notInterrupted : .runEnded)
                         return
                     }
                     guard flushOwnsHead() else { continue }
@@ -1122,14 +1207,24 @@ final class AgentModeRunService {
                     head.taggedFileAttachments,
                     session
                 )
-                guard flushOwnsHead() else { continue }
+                guard flushOwnsHead() else {
+                    // Whoever took the head put back a handoff staged by then. Preparing the text
+                    // may have staged it since, and nothing was sent, so the next message carries
+                    // it. A handoff another message staged meanwhile stays with that message.
+                    if Self.textCarriesStagedHandoff(augmentedSteeringText, session: session) {
+                        hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+                    }
+                    continue
+                }
 
                 // `head` was copied before the protection claim, so the send uses the queued
                 // instruction.
                 let steering = session.pendingClaudeSteeringInstructions.removeFirst()
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush dequeued steering id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) remaining=\(session.pendingClaudeSteeringInstructions.count)")
-                let dequeuedUserInputTokens = steering.optimisticUserItemID
-                    .flatMap(session.takeQueuedUserInputTokenEstimate(forSubmission:))
+                // The steer's estimate leaves the queue with it, whether it's sent or comes back.
+                if let itemID = steering.optimisticUserItemID {
+                    session.removeQueuedUserInputTokenEstimates(forSubmissions: [itemID])
+                }
                 var inputWasAttempted = false
                 // A restart for changed launch settings replaces this process. If the restart fails,
                 // the new one stays attached and nothing runs the attempt's work.
@@ -1158,53 +1253,81 @@ final class AgentModeRunService {
                     )
                 }
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
+                // Why the steer wasn't sent, and the error row's text for a steer typed in the app.
+                let unsent: (reason: ClaudeUnsentSteerReason, composerMessage: String)
                 switch sendOutcome {
                 case .sent:
                     hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
                     await hooks.continuation.signalMCPInstructionDelivered(session)
-                case .failed:
-                    // The attempt ends instead of settling on the protected work when Claude Code
-                    // may have the steer, so an answer can't be told from the work's, or when the
-                    // process the work ran in is no longer the attached one.
-                    let endsAttempt = inputWasAttempted || session.claudeController !== controllerBeforeSend
-                    if endsAttempt, session.activeRunOwnership == ownership {
-                        dependencies.claudeCoordinator.notifySteeringSettlement(
-                            session: session,
-                            protectedIDs: steering.supersedingProtectedTurnIDs,
-                            endsAttempt: true
-                        )
-                    }
-                    hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
-                    // Only a steer that wasn't written comes back with the queue. Claude Code may
-                    // have one whose write failed, and sending it again could deliver it twice.
-                    // The coordinator deliberately leaves the live run state and ownership
-                    // untouched; the owner event loop settles later.
-                    if !inputWasAttempted {
-                        var restoredSteering = steering
-                        if endsAttempt {
-                            // Restoring the draft must not release the protected work as answered.
-                            restoredSteering.supersedingProtectedTurnIDs.removeAll()
-                        }
-                        session.pendingClaudeSteeringInstructions.insert(restoredSteering, at: 0)
-                        if let dequeuedUserInputTokens {
-                            session.pendingNonCodexUserInputTokenQueue.insert(dequeuedUserInputTokens, at: 0)
-                        }
-                    }
-                    restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
-                    return
+                    continue
+                case let .failed(message):
+                    unsent = (.sendFailed(message), message)
+                case .targetLost:
+                    unsent = (.targetLost, ClaudeAgentModeCoordinator.steerTargetLostMessage)
                 case .superseded:
                     // Stop or a newer attempt took the run after the steer left the queue, so no
-                    // queue restore returned its text. A rebound tab shows another conversation.
-                    if !inputWasAttempted, session.isBound(as: ownership.binding) {
-                        restoreClaudeSteeringDrafts([steering], tabID: tabID, strategy: .prependAlways)
+                    // return of the queue included it. Whatever ended the attempt put back the
+                    // handoff, which a newer message may carry by now.
+                    if !inputWasAttempted {
+                        returnUnsentClaudeSteers([steering], session: session, reason: .runEnded)
                     }
                     return
                 }
+
+                // The attempt ends instead of settling on the protected work when Claude Code may
+                // have the steer, so an answer can't be told from the work's, or when the process
+                // the work ran in is no longer the attached one.
+                let endsAttempt = inputWasAttempted || session.claudeController !== controllerBeforeSend
+                if endsAttempt, session.activeRunOwnership == ownership {
+                    dependencies.claudeCoordinator.notifySteeringSettlement(
+                        session: session,
+                        protectedIDs: steering.supersedingProtectedTurnIDs,
+                        endsAttempt: true
+                    )
+                }
+                // The next message carries the handoff again, because its delivery ID makes a
+                // repeat safe.
+                hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+                // Only a steer that wasn't written comes back with the queue. Claude Code may have
+                // one whose write failed, and sending it again could deliver it twice. The
+                // coordinator deliberately leaves the live run state and ownership untouched; the
+                // owner event loop settles later.
+                if !inputWasAttempted {
+                    var restoredSteering = steering
+                    if endsAttempt {
+                        // Returning the steer must not release the protected work as answered.
+                        restoredSteering.supersedingProtectedTurnIDs.removeAll()
+                    }
+                    session.pendingClaudeSteeringInstructions.insert(restoredSteering, at: 0)
+                }
+                let returned = returnQueuedClaudeSteers(session: session, reason: unsent.reason)
+                if inputWasAttempted {
+                    // The attempt fails on this row, whoever sent the steer.
+                    appendClaudeSteerErrorRow(unsent.composerMessage, session: session, endsAttempt: true)
+                } else {
+                    appendClaudeSteeringError(
+                        unsent.composerMessage,
+                        reason: unsent.reason,
+                        returned: returned,
+                        session: session,
+                        endsAttempt: endsAttempt
+                    )
+                }
+                return
             }
         }
         session.claudeSteeringFlush = .init(id: flushID, attemptID: runAttemptID, task: task)
 
         return true
+    }
+
+    /// Whether `text` starts with the staged pending handoff, as preparing a message's text puts it.
+    private static func textCarriesStagedHandoff(_ text: String, session: AgentTabSession) -> Bool {
+        guard session.pendingHandoff.isStagedForSend,
+              let payload = session.pendingHandoff.payload?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !payload.isEmpty
+        else { return false }
+        return text.hasPrefix(payload)
     }
 
     /// Waits, before an interrupt, for RepoPrompt's MCP tools and the run's child `agent_run`
@@ -1252,75 +1375,112 @@ final class AgentModeRunService {
             && session.activeRunAttemptID == runAttemptID
     }
 
-    /// Concatenates queued Claude steering draft texts and restores them to the composer.
-    private func restoreQueuedClaudeSteeringDrafts(
-        tabID: UUID,
+    /// Takes the queued steers `shouldReturn` picks out of the queue, hands the turns they protected
+    /// back to the attempt, and returns them unsent. Returns the steers that went back.
+    @discardableResult
+    private func returnQueuedClaudeSteers(
         session: AgentTabSession,
-        strategy: DraftRestorationStrategy,
-        matching shouldRestore: (AgentTabSession.ClaudeSteeringInstruction) -> Bool
-    ) {
-        let instructions = session.pendingClaudeSteeringInstructions.filter(shouldRestore)
-        releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
-        session.pendingClaudeSteeringInstructions.removeAll(where: shouldRestore)
-        restoreClaudeSteeringDrafts(instructions, tabID: tabID, strategy: strategy)
+        reason: ClaudeUnsentSteerReason?,
+        matching shouldReturn: (AgentTabSession.ClaudeSteeringInstruction) -> Bool = { _ in true }
+    ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+        let steers = session.pendingClaudeSteeringInstructions.filter(shouldReturn)
+        releaseUnconsumedClaudeSupersedingProtection(for: steers, session: session)
+        session.pendingClaudeSteeringInstructions.removeAll(where: shouldReturn)
+        return returnUnsentClaudeSteers(steers, session: session, reason: reason)
     }
 
-    /// Restores only the leading stale instructions so newer queued work remains eligible for a new flush task.
-    private func restoreLeadingQueuedClaudeSteeringDrafts(
-        tabID: UUID,
+    /// Returns only the leading steers of earlier attempts, so newer queued steers stay for a new
+    /// flush.
+    private func returnLeadingQueuedClaudeSteers(
         session: AgentTabSession,
-        strategy: DraftRestorationStrategy,
-        while shouldRestore: (AgentTabSession.ClaudeSteeringInstruction) -> Bool
+        while shouldReturn: (AgentTabSession.ClaudeSteeringInstruction) -> Bool
     ) {
-        let instructions = Array(session.pendingClaudeSteeringInstructions.prefix(while: shouldRestore))
-        guard !instructions.isEmpty else { return }
-        session.pendingClaudeSteeringInstructions.removeFirst(instructions.count)
-        releaseUnconsumedClaudeSupersedingProtection(for: instructions, session: session)
-        restoreClaudeSteeringDrafts(instructions, tabID: tabID, strategy: strategy)
+        let steers = Array(session.pendingClaudeSteeringInstructions.prefix(while: shouldReturn))
+        guard !steers.isEmpty else { return }
+        session.pendingClaudeSteeringInstructions.removeFirst(steers.count)
+        releaseUnconsumedClaudeSupersedingProtection(for: steers, session: session)
+        returnUnsentClaudeSteers(steers, session: session, reason: .runEnded)
     }
 
-    private func restoreClaudeSteeringDrafts(
-        _ instructions: [AgentTabSession.ClaudeSteeringInstruction],
-        tabID: UUID,
-        strategy: DraftRestorationStrategy
-    ) {
-        let drafts = instructions
+    /// Returns Claude steers that weren't sent, given in the order they were sent. The caller leaves
+    /// out a steer whose write was attempted, because Claude Code may have read it, and releases
+    /// protection itself.
+    ///
+    /// A steer goes back only while `session` is its tab's live session and shows the conversation
+    /// the steer was sent in; otherwise nothing is written for it. A steer typed in the app returns
+    /// its text above anything typed since, with its images and tagged files, in one restoration for
+    /// all of them. One sent through `agent_run` stays out of the message box, and `reason` becomes
+    /// the note its caller reads, unless a newer attempt has begun. Either way its transcript row
+    /// and token estimate go, so sending it again shows one row. Returns the steers that went back.
+    @discardableResult
+    private func returnUnsentClaudeSteers(
+        _ steers: [AgentTabSession.ClaudeSteeringInstruction],
+        session: AgentTabSession,
+        reason: ClaudeUnsentSteerReason?
+    ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+        let returned = steers.filter { hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0.binding) }
+        guard !returned.isEmpty else { return [] }
+
+        let typed = returned.filter { !$0.isFromAgentRun }
+        // Each text comes back as it was typed; one that is only whitespace adds nothing.
+        let draftText = typed
             .map(\.draftText)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !drafts.isEmpty else { return }
-        let combined = drafts.joined(separator: "\n")
-        hooks.queuedWorkRecovery.restoreDraftText(tabID, combined, "Restored queued steering messages", strategy)
+            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .joined(separator: "\n")
+        var images: [AgentImageAttachment] = []
+        var taggedFiles: [AgentTaggedFileAttachment] = []
+        for steer in typed {
+            for image in steer.attachments where !images.contains(where: { $0.id == image.id }) {
+                images.append(image)
+            }
+            for file in steer.taggedFileAttachments
+                where !taggedFiles.contains(where: { $0.relativePath == file.relativePath })
+            {
+                taggedFiles.append(file)
+            }
+        }
+        if !draftText.isEmpty || !images.isEmpty || !taggedFiles.isEmpty {
+            hooks.queuedWorkRecovery.restoreUnsentSubmissions(
+                session,
+                draftText,
+                images,
+                taggedFiles,
+                "Restored queued steering messages"
+            )
+        }
+
+        let itemIDs = returned.compactMap(\.optimisticUserItemID)
+        session.removeQueuedUserInputTokenEstimates(forSubmissions: itemIDs)
+        for itemID in itemIDs {
+            hooks.queuedWorkRecovery.removeUnsentUserItem(session, itemID)
+        }
+
+        let latestAttemptID = session.activeRunAttemptID ?? session.lastTerminalCommitRevision?.ownership.attemptID
+        if let reason,
+           returned.contains(where: { $0.isFromAgentRun && $0.targetRunAttemptID == latestAttemptID })
+        {
+            session.claudeUndeliveredAgentRunSteerNote = reason.agentRunNote
+        }
+        hooks.bindingObservation.updateBindings(session)
+        hooks.persistence.scheduleSave(session)
+        return returned
     }
 
-    private func restoreAllQueuedDraftsForExecutionLocationChange(
+    /// Returns the queued ACP steers and follow-ups once, without replaying the prompt already sent.
+    private func restoreQueuedDraftsForExecutionLocationChange(
         tabID: UUID,
         session: AgentTabSession,
         strategy: DraftRestorationStrategy
     ) {
         let drafts = (
-            session.pendingClaudeSteeringInstructions.map(\.draftText)
-                + session.pendingACPSteeringInstructions.map(\.draftText)
+            session.pendingACPSteeringInstructions.map(\.draftText)
                 + session.pendingInstructions.map(\.restorationDraftText)
         )
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
-        guard !drafts.isEmpty else { return }
-        hooks.queuedWorkRecovery.restoreDraftText(tabID, drafts.joined(separator: "\n"), "Restored queued messages after changing execution location", strategy)
-    }
-
-    /// Concatenates all queued Claude steering draft texts and restores them to the composer.
-    private func restoreAllQueuedClaudeSteeringDrafts(
-        tabID: UUID,
-        session: AgentTabSession,
-        strategy: DraftRestorationStrategy
-    ) {
-        restoreQueuedClaudeSteeringDrafts(
-            tabID: tabID,
-            session: session,
-            strategy: strategy,
-            matching: { _ in true }
-        )
+        if !drafts.isEmpty {
+            hooks.queuedWorkRecovery.restoreDraftText(tabID, drafts.joined(separator: "\n"), "Restored queued messages after changing execution location", strategy)
+        }
     }
 
     func cancelRun(
@@ -1384,23 +1544,23 @@ final class AgentModeRunService {
         hooks.interactions.cancelPendingApplyEditsReview(session, "Run cancelled")
         hooks.interactions.cancelPendingWorktreeMergeReview(session, "Run cancelled")
 
-        // Cancel steering flush tasks first so they don't race with cleanup.
+        // A cwd-changing cancellation restores every queued, undelivered draft once without
+        // replaying the already-delivered active prompt. Claude steers come back after it: the
+        // restored draft replaces the stored draft text, and their return composes above whatever
+        // the draft is then, so they end up first.
+        if case .executionLocationChange = intent {
+            restoreQueuedDraftsForExecutionLocationChange(tabID: tabID, session: session, strategy: .prependAlways)
+        }
+        // Every cancellation returns the queued Claude steers and puts back a handoff the attempt's
+        // flush staged.
+        settleClaudeSteeringBeforeTerminalCommit(session: session, attemptID: session.activeRunAttemptID)
+
+        // Cancel steering flush tasks, including one of an earlier attempt, so they don't race with
+        // cleanup.
         session.claudeSteeringFlush?.task.cancel()
         session.claudeSteeringFlush = nil
         session.acpSteeringFlushTask?.cancel()
         session.acpSteeringFlushTask = nil
-
-        // Ordinary stop keeps existing behavior. A cwd-changing cancellation
-        // restores every queued, undelivered draft once without replaying the
-        // already-delivered active prompt.
-        switch intent {
-        case .userStop:
-            restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
-        case .executionLocationChange:
-            restoreAllQueuedDraftsForExecutionLocationChange(tabID: tabID, session: session, strategy: .prependAlways)
-        case .runtimeShutdown:
-            break
-        }
 
         let hadPendingTokenQueue = !session.pendingNonCodexUserInputTokenQueue.isEmpty
         let hadActiveTurnAccumulator = session.activeNonCodexTurnTokenAccumulator != nil

@@ -18,6 +18,10 @@ final class ClaudeIntegratedAgentModeRunner {
     private let claudeCoordinator: ClaudeAgentModeCoordinator
     private let hooks: AgentModeRunService.Hooks
     private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
+    /// Runs right before each terminal commit of an attempt, with the attempt's ID, so the steers
+    /// still queued for it and a handoff staged for one of them are settled before its result is
+    /// published. The run service sets it.
+    var settleSteeringBeforeTerminalCommit: @MainActor (_ session: AgentTabSession, _ attemptID: UUID) -> Void = { _, _ in }
 
     #if DEBUG
         private func reasoningDebug(_ message: @autoclosure () -> String) {
@@ -234,7 +238,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     let providerInitializationOutcome = switch sendOutcome {
                     case .sent:
                         "ready"
-                    case .failed:
+                    case .failed, .targetLost:
                         Task.isCancelled ? "cancelled" : "failed"
                     case .superseded:
                         "superseded"
@@ -248,7 +252,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     case .sent:
                         didSendToProvider = true
                         self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
-                    case .failed:
+                    case .failed, .targetLost:
                         nativeFailureMetadata = (errorText: nil, shouldShutdownSession: false)
                         throw NativeTerminalFailure()
                     case .superseded:
@@ -691,6 +695,7 @@ final class ClaudeIntegratedAgentModeRunner {
         attachmentReservationID: UUID?
     ) async {
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        settleSteeringBeforeTerminalCommit(session, ownership.attemptID)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
@@ -719,7 +724,8 @@ final class ClaudeIntegratedAgentModeRunner {
         notifyTurnComplete: Bool,
         shouldShutdownSession: Bool = false
     ) async -> AgentRunTerminalCommitRevision? {
-        await terminalCommitBarrier.commit(.init(
+        settleSteeringBeforeTerminalCommit(session, ownership.attemptID)
+        return await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,
