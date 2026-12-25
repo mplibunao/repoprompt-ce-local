@@ -5164,6 +5164,14 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     )
                 } else {
                     reconcileCodexReportedWaitingFlags(snapshot.activeFlags, session: session)
+                    if snapshot.hasPaginatedHistory {
+                        // The snapshot can't show whether a tool call or a model response is still
+                        // running, and a reattach would end it. Codex answered that the turn is
+                        // active, so keep waiting.
+                        recordCodexWatchdogProgress(for: session)
+                        recordCodexWatchdogTransition("activeTurnAnswered", session: session)
+                        return .skipped
+                    }
                     guard activeCodexProbeShouldReattach(
                         fingerprint: fingerprint,
                         session: session,

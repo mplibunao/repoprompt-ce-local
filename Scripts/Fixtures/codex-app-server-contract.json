@@ -443,6 +443,11 @@
           "nullable": true
         },
         {
+          "path": "thread.historyMode",
+          "presence": "optional",
+          "nullable": false
+        },
+        {
           "path": "thread.status",
           "presence": "required",
           "nullable": false
@@ -499,6 +504,10 @@
         }
       ],
       "consumedEnumValues": {
+        "thread.historyMode": [
+          "legacy",
+          "paginated"
+        ],
         "thread.turns[].itemsView": [
           "full",
           "notLoaded",
@@ -594,31 +603,6 @@
         "data[].itemsView": ["full", "notLoaded", "summary"],
         "data[].items[].status": ["completed", "declined", "failed", "inProgress", "interrupted"]
       }
-    },
-    {
-      "union": "ClientRequest.json",
-      "method": "thread/backgroundTerminals/list",
-      "alwaysSent": [
-        "threadId"
-      ],
-      "responseSchema": "v2/ThreadBackgroundTerminalsListResponse.json",
-      "consumedResponse": [
-        {
-          "path": "data",
-          "presence": "required",
-          "nullable": false
-        },
-        {
-          "path": "data[].itemId",
-          "presence": "required",
-          "nullable": false
-        },
-        {
-          "path": "data[].processId",
-          "presence": "required",
-          "nullable": false
-        }
-      ]
     },
     {
       "union": "ClientRequest.json",

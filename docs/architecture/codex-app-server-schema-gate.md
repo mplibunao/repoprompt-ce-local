@@ -65,7 +65,7 @@ hook-key → `{trusted_hash}` object shape cannot be expressed by the current ch
 After a trust write, the post-write `hooks/list` result is the semantic success authority;
 `config/batchWrite.status` alone is not.
 
-The current 0.170.0 baseline checks 47 methods, 208 parameter paths, and 115 response paths. A failure names
+The current 0.170.0 baseline checks 46 methods, 207 parameter paths, and 113 response paths. A failure names
 the union, method, and exact missing field, required field, response path, or enum value.
 
 This is intentionally not a complete protocol mirror. New upstream methods do not fail the gate
@@ -79,11 +79,12 @@ Only Stop follows cursors to the end to establish that exactly one turn is activ
 native-tool probe loads the full items of the latest active turn only. Runtimes below 0.164.0
 keep full-history reads.
 
-Codex 0.170.0 starts threads with paginated history, which stores an item only when it completes. A
-full page of the active turn therefore omits a command that is still running, so the probe also
-reads the thread's running commands from `thread/backgroundTerminals/list`.
-
 These fields exist in Codex 0.159.0 and newer. The 0.164.0 gate is a runtime activation choice.
+
+`thread/read` also returns `historyMode`. A `paginated` thread, the default for a new thread in Codex
+0.170.0, stores an item only when it completes, so no history read shows a running command, a tool
+call in flight, or a model response. When a probe of a paginated thread reports an active turn, the
+watchdog counts the answer as progress instead of reattaching.
 
 ## First baseline findings (2026-07-19)
 

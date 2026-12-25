@@ -1,4 +1,4 @@
-@testable import RepoPromptApp
+@_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
 final class CodexNativeSessionControllerInterruptTests: XCTestCase {
@@ -494,54 +494,6 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
             }
         }
 
-        /// The payloads are Codex 0.170.0's for a `sleep` that is still running in a paginated thread.
-        /// The turn's full page leaves the command out until it exits.
-        func testNativeToolProbeReportsRunningCommandThatFullPageOmits() async throws {
-            let log = RequestLog()
-            let controller = makeController(log: log) { method, params, _ in
-                XCTAssertEqual(params?["threadId"] as? String, "thread-fixture")
-                switch method {
-                case "thread/read":
-                    return Self.response(active: true)
-                case "thread/turns/list":
-                    return Self.page(turns: [[
-                        "id": "active-probe", "status": "inProgress", "itemsView": "full",
-                        "items": [["type": "userMessage", "id": "01a2ab88-d24b-7180-ba20-6be1b617de33"]]
-                    ]])
-                case "thread/backgroundTerminals/list":
-                    return [
-                        "data": [[
-                            "itemId": "exec-831601b1-af93-4803-aca1-76f50045dac1", "processId": "29123",
-                            "command": "sleep 50", "cwd": "/tmp", "osPid": NSNull()
-                        ]],
-                        "nextCursor": NSNull()
-                    ]
-                default:
-                    throw CodexAppServerClient.ClientError.invalidResponse
-                }
-            }
-            controller.test_configureSnapshotRuntime(version: .init(major: 0, minor: 170, patch: 0))
-            controller.test_installThreadState(threadID: "thread-fixture")
-            let started = try XCTUnwrap(controller.test_parseToolLifecycleEvent(method: "item/started", params: [
-                "threadId": "thread-fixture", "turnId": "active-probe",
-                "item": [
-                    "type": "commandExecution", "id": "exec-831601b1-af93-4803-aca1-76f50045dac1",
-                    "command": "/bin/zsh -lc 'sleep 50'", "cwd": "/tmp", "processId": "29123",
-                    "source": "unifiedExecStartup", "status": "inProgress"
-                ]
-            ]))
-
-            let snapshot = try await controller.readNativeToolProbeSnapshot(expectedTurnID: "active-probe", timeout: 2)
-
-            XCTAssertTrue(snapshot.hasAuthoritativeActiveTurnItems)
-            let item = try XCTUnwrap(snapshot.activeToolItems.first, "Without this item the watchdog reattaches and kills the command")
-            XCTAssertEqual(item.turnID, "active-probe")
-            XCTAssertEqual(item.kind, .commandExecution)
-            XCTAssertEqual(item.status, .inProgress)
-            XCTAssertEqual(item.invocationID, try XCTUnwrap(started.invocationID), "The watchdog matches the command by this ID")
-            XCTAssertEqual(log.methods, ["thread/read", "thread/turns/list", "thread/backgroundTerminals/list"])
-        }
-
         func testNativeToolProbeRejectsWrongTurnPartialOrMalformedItemAuthority() async throws {
             let variants = [
                 "wrong-turn", "summary", "notLoaded", "missing-view", "missing-items", "malformed-item", "terminal-turn",
@@ -601,6 +553,93 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
                 XCTAssertEqual(log.methods, bounded ? ["thread/read", "thread/turns/list"] : ["thread/read"])
                 XCTAssertFalse(snapshot.hasAuthoritativeActiveTurnItems)
                 XCTAssertFalse(snapshot.hasActiveTurn)
+            }
+        }
+
+        /// Codex sends nothing for longer than the recovery threshold, twice, and answers each
+        /// watchdog probe with an active turn. A paginated thread never lists work in progress, so the
+        /// probe sees the same history in every case.
+        @MainActor
+        func testAnsweredProbeKeepsSilentActiveTurnOnPaginatedThread() async throws {
+            func toolCall(_ name: String) -> CodexNativeSessionController.Event {
+                .toolCall(name: name, invocationID: UUID(), argsJSON: "{}")
+            }
+            let contextBuilder = toolCall("mcp__RepoPromptCE__context_builder")
+            let cases: [(
+                label: String,
+                lastEvent: CodexNativeSessionController.Event?,
+                tracksTool: Bool,
+                tracksWait: Bool,
+                historyMode: String,
+                reattaches: Bool
+            )] = [
+                ("shell command", toolCall("bash"), false, false, "paginated", false),
+                ("tracked RepoPrompt call", contextBuilder, true, false, "paginated", false),
+                ("tracked agent_run wait", toolCall("mcp__RepoPromptCE__agent_run"), false, true, "paginated", false),
+                ("RepoPrompt call the app hasn't registered", contextBuilder, false, false, "paginated", false),
+                ("third-party MCP call", toolCall("mcp__executor__execute"), false, false, "paginated", false),
+                ("silent model response", nil, false, false, "paginated", false),
+                ("silent model response in legacy history", nil, false, false, "legacy", true)
+            ]
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CodexBoundedThreadSnapshotTests-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            for testCase in cases {
+                let historyMode = testCase.historyMode
+                let controller = makeController { method, params, _ in
+                    switch method {
+                    case "thread/read":
+                        return ["thread": [
+                            "id": "thread-fixture", "historyMode": historyMode, "status": ["type": "active"], "turns": []
+                        ]]
+                    case "thread/turns/list":
+                        let itemsView = params?["itemsView"] as? String ?? "summary"
+                        let items: [[String: Any]] = itemsView == "full" ? [["type": "userMessage", "id": "message-1"]] : []
+                        return Self.page(turns: [[
+                            "id": "active-turn", "status": "inProgress", "itemsView": itemsView, "items": items
+                        ]])
+                    default:
+                        throw CodexAppServerClient.ClientError.invalidResponse
+                    }
+                }
+                controller.test_configureSnapshotRuntime(version: .init(major: 0, minor: 170, patch: 0))
+                controller.test_installThreadState(threadID: "thread-fixture", authoritativeTurnID: "active-turn")
+                let viewModel = AgentModeViewModel(
+                    testWorkspacePath: root.path, testWorkspaceDirectory: root,
+                    codexControllerFactory: { _, _, _, _, _, _ in StartupTestCodexController(gatesStartup: false) },
+                    testCodexActiveToolQuery: { _ in testCase.tracksTool },
+                    testCodexActiveAgentRunWaitQuery: { _ in testCase.tracksWait },
+                    testCodexStallWatchdogProbeThreshold: 90,
+                    testCodexStallWatchdogRecoveryThreshold: 300
+                )
+                let session = startupTestCodexSession()
+                session.codexController = controller
+                session.codexConversationID = "thread-fixture"
+                viewModel.test_installLiveSession(session)
+                session.installRunID(UUID())
+                let runAttemptID = session.beginRunAttempt(source: "test").attemptID
+                session.runState = .running
+                session.codexAuthoritativeActiveTurn = .init(
+                    threadID: "thread-fixture", turnID: "active-turn", turnKind: .user,
+                    controllerInstanceID: ObjectIdentifier(controller),
+                    controllerGeneration: session.codexControllerGeneration,
+                    runID: session.runID, runAttemptID: runAttemptID
+                )
+                if let lastEvent = testCase.lastEvent {
+                    await viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                        lastEvent, session: session, sourceController: controller
+                    )
+                }
+
+                for _ in 0 ..< 2 where session.codexController === controller {
+                    session.codexWatchdogState.lastProgressAt = Date().addingTimeInterval(-400)
+                    _ = await viewModel.test_codexCoordinator.test_attemptCodexStallRecovery(session: session)
+                }
+
+                XCTAssertEqual(session.codexController !== controller, testCase.reattaches, testCase.label)
+                session.runState = .idle
+                session.codexController = nil
             }
         }
 
