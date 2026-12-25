@@ -1467,8 +1467,15 @@ actor AgentSessionDataService {
         let filename = "AgentSession-\(id.uuidString).json"
         let fileURL = agentSessionsFolder.appendingPathComponent(filename)
 
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        // Only a missing file means there is no saved chat. A lookup that fails for another reason,
+        // such as a folder that can't be searched, must not read as "no saved chat", or a later save
+        // would replace the file.
+        do {
+            _ = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile || error.code == .fileNoSuchFile {
             return nil
+        } catch {
+            throw AgentSessionDataError.loadFailed(error)
         }
 
         return try await loadAgentSession(from: fileURL)

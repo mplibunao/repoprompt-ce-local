@@ -9,7 +9,7 @@ extension AgentModeViewModel {
         return AgentTranscriptUISnapshot(
             currentTabID: tabID,
             presentation: presentation,
-            panePresentation: transcriptPanePresentation(published: presentation, currentSession: session),
+            panePresentation: transcriptPanePresentation(published: presentation),
             isHydrated: isActiveTranscriptPresentationHydrated(for: tabID),
             presentationRevision: activeTranscriptPresentationRevision(for: tabID),
             followBindingState: activeTranscriptFollowBindingState,
@@ -30,31 +30,22 @@ extension AgentModeViewModel {
     }
 
     /// Decides what the pane shows by checking rules in order and taking the first match. Published
-    /// rows are checked first. Because they belong to the current tab, a streaming update costs two
-    /// emptiness checks and a look at `currentSession`, which the snapshot has already fetched.
+    /// rows are checked first, so a streaming update costs two emptiness checks.
     ///
-    /// A failed load of the tab's saved chat takes precedence over its rows and items. Those were
-    /// never part of the saved chat, a successful Retry replaces them, and showing them would hide
-    /// the explanation and the Retry button. The loading marker and a running binding transition
-    /// take precedence over the failure, because a load or relink that replaces it is under way.
+    /// A failed load of the tab's saved chat takes precedence over its items. An unloaded session's
+    /// rows are never published, so they can't hide the explanation and the Retry button either.
+    /// The loading marker and a running binding transition take precedence over the failure,
+    /// because a load or relink that replaces it is under way.
     ///
     /// `bindingsHydrated` doesn't decide the pane: it's false when a blank chat gets its first link,
     /// which isn't a load. Neither does `persistedLoadTask`. The activation that started a load
     /// clears it, and an activation that joined the load can publish before that one runs. A pane
     /// that waited for the handle could stay on `restoring` with nothing loading.
     private func transcriptPanePresentation(
-        published presentation: AgentTranscriptPresentationSnapshot,
-        currentSession: TabSession?
+        published presentation: AgentTranscriptPresentationSnapshot
     ) -> AgentTranscriptPanePresentation {
         if !presentation.visibleRows.isEmpty || presentation.archivedHistoryState.hasArchivedHistory {
-            guard let currentSession,
-                  currentSession.hasCurrentRestorationFailure,
-                  activeSessionLoadInProgressTabID != currentSession.tabID,
-                  !currentSession.bindingTransitionInProgress
-            else {
-                return .transcript
-            }
-            return .unavailable
+            return .transcript
         }
         guard let tabID = transcriptPaneTabID else { return .welcome }
         let isMarkedLoading = activeSessionLoadInProgressTabID == tabID

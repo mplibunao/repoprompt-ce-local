@@ -1020,6 +1020,9 @@ final class AgentTabSession: ObservableObject {
     private(set) var persistenceMutationGeneration: UInt64 = 0
     var saveRequestGeneration: UInt64 = 0
     var parentSessionID: UUID?
+    /// Whether the session holds its saved chat, or has none to hold: no link, a new chat, or a
+    /// link whose file doesn't exist. Installing a link resets it, and for a link to a saved chat
+    /// only a load sets it. Saves, turns, worktree routing, and the sidebar rely on it.
     var hasLoadedPersistedState: Bool = false
     private(set) var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
     private(set) var authoritativeHydratedBindingTransitionGeneration: UInt64?
@@ -1303,9 +1306,16 @@ final class AgentTabSession: ObservableObject {
         return bindingTransitionGeneration
     }
 
-    func installPersistentSessionBinding(_ binding: AgentPersistentSessionBindingIdentity?) {
+    /// Installs the link, and with it whether the session holds the linked chat. A link to a saved
+    /// chat starts unloaded, so nothing saves over the chat before it's read. No link, or a
+    /// session whose ID was just created (`isNewSession`), has no saved chat to read.
+    func installPersistentSessionBinding(
+        _ binding: AgentPersistentSessionBindingIdentity?,
+        isNewSession: Bool = false
+    ) {
         precondition(binding == nil || binding?.tabID == tabID)
         persistentSessionBindingIdentity = binding
+        hasLoadedPersistedState = binding == nil || isNewSession
         autoEditChoiceWhileUnloaded = nil
         bindingTransitionInProgress = false
         onStartAdmissionReleased?()
@@ -1362,9 +1372,10 @@ final class AgentTabSession: ObservableObject {
         queuedApprovalRequests.removeAll()
     }
 
-    /// Whether the saved chat of the current link was never loaded because its load failed. Only a
-    /// new link or a successful load retires the failure. Items the session gains or loses meanwhile,
-    /// such as an error row or Clear Chat, don't: the saved chat is still on disk and unread.
+    /// Whether the saved chat of the current link failed to load. Only a new link or an applied
+    /// payload retires the failure. Starting another load doesn't, so a Retry that finds the file
+    /// moved aside still reports the failure. Items the session gains or loses meanwhile, such as an
+    /// error row or Clear Chat, don't either: the saved chat is still on disk and unread.
     var hasCurrentRestorationFailure: Bool {
         restorationFailureBinding != nil && restorationFailureBinding == persistentSessionBindingIdentity
     }
@@ -1373,13 +1384,25 @@ final class AgentTabSession: ObservableObject {
         restorationFailureBinding = persistentSessionBindingIdentity
     }
 
-    /// Returns whether a current failure was cleared, which changes what the transcript pane shows.
-    @discardableResult
-    func clearRestorationFailure() -> Bool {
-        let wasCurrent = hasCurrentRestorationFailure
+    func clearRestorationFailure() {
         restorationFailureBinding = nil
-        return wasCurrent
     }
+
+    /// Whether the session holds its saved chat, or has none. Until it does, it holds less than
+    /// the chat's file, so nothing may save it over the file or start a turn in it.
+    var isSavedChatLoaded: Bool {
+        persistentSessionBindingIdentity == nil || hasLoadedPersistedState
+    }
+
+    /// Why an operation that needs the saved chat can't run, or nil when it's loaded. The callers
+    /// decide once a load has ended, so a current failure means the load they waited for failed.
+    var savedChatNotLoadedMessage: String? {
+        guard !isSavedChatLoaded else { return nil }
+        return hasCurrentRestorationFailure ? Self.savedChatLoadFailedMessage : Self.savedChatLoadingMessage
+    }
+
+    static let savedChatLoadFailedMessage = "This saved conversation could not be loaded. Retry loading it or start a new chat. Its saved file has not been changed."
+    static let savedChatLoadingMessage = "Wait for this session to finish loading."
 
     func persistentBindingTransitionToken() -> AgentModeViewModel.PersistentBindingTransitionToken {
         AgentModeViewModel.PersistentBindingTransitionToken(
@@ -1392,10 +1415,13 @@ final class AgentTabSession: ObservableObject {
     }
 
     #if DEBUG
-        func testInstallPersistentSessionBinding(sessionID: UUID?) {
+        /// By default the session counts as holding the linked chat, as a live chat does. Pass
+        /// `isNewSession: false` for a link to a saved chat the session hasn't loaded.
+        func testInstallPersistentSessionBinding(sessionID: UUID?, isNewSession: Bool = true) {
             _ = beginPersistentBindingTransition()
             installPersistentSessionBinding(
-                sessionID.map { AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: $0) }
+                sessionID.map { AgentPersistentSessionBindingIdentity(tabID: tabID, sessionID: $0) },
+                isNewSession: isNewSession
             )
         }
     #endif
