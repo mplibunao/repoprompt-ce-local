@@ -149,6 +149,9 @@ enum CodexDynamicModelMapper {
             }
         }
 
+        // A base model that holds the default option ranks ahead of the others as a whole, so the effort
+        // order inside a base never conflicts with the order between bases.
+        let defaultBases = Set(options.filter(\.isDefault).map { CodexModelIdentity.key($0.baseID) })
         return options.sorted { lhs, rhs in
             let leftBase = CodexModelIdentity.key(lhs.baseID)
             let rightBase = CodexModelIdentity.key(rhs.baseID)
@@ -160,8 +163,10 @@ enum CodexDynamicModelMapper {
                 }
                 return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             }
-            if lhs.isDefault != rhs.isDefault {
-                return lhs.isDefault && !rhs.isDefault
+            let leftHoldsDefault = defaultBases.contains(leftBase)
+            let rightHoldsDefault = defaultBases.contains(rightBase)
+            if leftHoldsDefault != rightHoldsDefault {
+                return leftHoldsDefault
             }
             if AIModel.codexBaseModelPrecedes(leftBase, rightBase, discoveredRecords: records) {
                 return true
