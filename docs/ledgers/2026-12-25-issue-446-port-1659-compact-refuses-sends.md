@@ -9,6 +9,10 @@ The run ports the visible refusal of upstream PR 1659 and upstream PR 1878: a me
 | 1. Refuse sends from acceptance to the end of the compaction | done | implementation sub-agent, with a pair agent for the first version | `fix(agent-mode): refuse messages while a Codex chat compacts` |
 | 2. Refuse `steer` before it changes MCP state, and show the notice | done | implementation sub-agent | `fix(agent-mode): tell a steering agent that the Codex chat is compacting` |
 | 3. Independent review and full check | done | implementation sub-agent, with a review agent | `fix(agent-mode): keep a tab's chat while its /compact waits for Codex` |
+| 4. A refused change of chat leaves both tabs as they were | done | implementation sub-agent | `fix(agent-mode): leave both tabs alone when a chat can't move` |
+| 5. The refusal lasts as long as the compaction | done | implementation sub-agent | `fix(agent-mode): keep refusing messages until a compaction really ends` |
+| 6. A message queued before its turn starts is delivered. Fixes #479 | done | implementation sub-agent | `fix(agent-mode): deliver a message queued before its turn starts` |
+| 7. `/compact` acts only on the chat's own thread | done | implementation sub-agent | `fix(agent-mode): don't compact the thread of the tab's previous chat` |
 
 The sub-agent that ran this port wrote most of the code itself instead of starting one agent for each item, because Claude usage was limited that day.
 
@@ -40,7 +44,7 @@ Two agents that didn't write the plan reviewed it together with the first versio
 - Decision: the app refuses `/compact` while a startup ticket is pending, a message waits for its turn to be sent, or a follow-up is queued or being sent. It checks again when Codex is ready. Source: the design reviews, the code review of this item, and the independent review.
 - Decision: while a `/compact` waits for Codex, its tab doesn't open another saved chat, as it doesn't during a run. A tab that is already opening another chat doesn't accept `/compact`. The command and the Codex thread it resumes belong to the chat that accepted it. Source: the independent review.
 - Decision: a message that was accepted before the `/compact` and is refused after the chat has loaded goes back to its sender. A typed one returns to the composer above newer typing, with its attachments and workflow, and a steered one gets the error. Source: the design reviews.
-- Decision: a compaction request that fails ends the refusal also when the Codex controller was replaced or removed. The exception is a replacement that already reports a turn, which is the compaction's, because no other turn can start. A failed reconnect that leaves the chat without a controller and a run ID fails the compaction, because the composer couldn't offer Stop. Source: the design reviews.
+- Decision: a compaction request that fails ends the refusal also when the Codex controller was replaced or removed. The exception is a turn that Codex already reports, which is the compaction's, because no other turn can start. Item 5 extends that to the original controller. A failed reconnect that leaves the chat without a controller and a run ID fails the compaction, because the composer couldn't offer Stop. Source: the design reviews.
 - Decision: the check after Codex is ready has a test for a waiting message only. A run that begins during that wait already makes the readiness check report that the session changed, and that ends the command. Source: a test run.
 - Evidence: on the sources of `main`, the first new test failed as #446 describes: the message was accepted, its ticket was installed, the attachments and the workflow were taken from the composer, and the chat got a user row.
 - Evidence: a throwaway build had a switch for each fix of items 1 and 2. With every fix on, the seven affected suites passed (141 tests). With the fixes off, in two groups and one separate run, every new test failed at the assertion for its fix.
@@ -74,6 +78,51 @@ An agent with another model, which hadn't seen the work before, compared the who
 - Evidence: each test for these findings failed without its fix. On the final code the seven affected suites and three more that change a tab's chat or start several runs pass, as do `make dev-lint` and `make guardrails`. The reviewer read each fix and has no open finding. The result of the full check is in the pull request description.
 - Pending: the live check on the debug app.
 
+## 4 to 7. Outside reviews
+
+Two more reviewers, each using a different model, read the whole branch separately. Both said to merge after fixes. Their findings:
+
+| Finding | Outcome |
+|---|---|
+| A refused change of chat makes the other tab's running compaction look stale, so neither its end nor Stop reopens the chat. If `/compact` still waits for Codex, it's dropped without a message. | Fixed in item 4 |
+| A refused change of chat releases the worktree roots of the chat that the tab keeps. | Fixed in item 4 |
+| When the compaction request times out although Codex began the turn, the chat takes messages while Codex still compacts. | Fixed in item 5 |
+| When the Codex process ends during a compaction and a new one starts, the chat refuses messages until Stop or until the stall watchdog gives up on the run after about five minutes. | Fixed in item 5 |
+| A message that is never delivered (#479) also blocks `/compact`, and an idle chat doesn't offer Stop. | Fixed in item 6 |
+| After a compaction, another saved chat that opens in the same tab and never reached Codex can compact the first chat's thread. | Fixed in item 7 |
+| Stopping an idle agent doesn't treat a waiting `/compact` as work in progress. | Not changed. The command starts Codex again, so nothing is lost. |
+| The notice can come back when the user opens another chat in the same tab and returns within three seconds, and it can disappear early while a chat loads for the first time. | Not changed. It lasts three seconds at most, and the draft isn't affected. |
+
+The reviewers disagreed on two findings. One accepted the timeout and the undelivered message as they were on `main`. The other didn't, and its view was followed.
+
+### 4. A refused change of chat leaves both tabs as they were
+
+- Decision: the app checks that neither tab has work before it begins the change in either one. Once the change has begun, a run in that tab counts as stale, and it still does after the change is refused. Source: both reviews.
+- Decision: the checks after the waits are now one block instead of two. It runs after the last wait, and nothing waits between it and the new binding. Source: the implementing agent's judgment.
+- Decision: the replaced chat's worktree roots are released after the tab has taken the new chat, and the change doesn't wait for that. Waiting there would leave the tab with the new chat's identity and the old chat's content. Source: the review for the order, and the implementing agent's judgment for not waiting.
+
+### 5. The refusal lasts as long as the compaction
+
+- Decision: when the request fails but Codex already reported a turn, the compaction goes on, and the chat shows the same row as after a request that succeeded. Before, it showed a failure while Codex compacted. Source: the review, and the implementing agent's judgment for the row.
+- Decision: when the request times out and Codex reported no turn, the app reads the thread once. A running turn keeps the compaction, and an idle thread ends it. If the thread can't be read, the compaction stays until the stall watchdog or Stop ends it, and the chat says so. Every other failure still ends it at once. Source: the review.
+- Decision: when a new Codex process takes over during a compaction, the app reads the thread right away, as the stall watchdog does after its own reconnect. A thread without a running turn ends the compaction. The run takes its result from the thread's latest finished turn only when that turn is the compaction's. Otherwise it fails with an error, because the latest finished turn can be an earlier one. Source: the review, and the implementing agent's judgment for the comparison.
+
+### 6. A message queued before its turn starts is delivered
+
+- Fixes #479.
+- Decision: of the two fixes the review offered, a turn that starts now takes over every queued message that has no turn yet, as it already did while the app checked the project's hooks. That was the smaller one, because it only drops a condition, and the message reaches Codex instead of coming back. Source: the review.
+- Decision: a queued message that still has no turn when the run ends returns to the composer with the reason. That happens when the turn's events carry no ID, or when the run ends before Codex reports the start. A follow-up that was already chosen to run next keeps its queue. This part comes from the other fix the review offered. Without it, the message would never leave the queue in those cases, and `/compact` would still be refused. Source: the implementing agent's judgment.
+
+### 7. `/compact` acts only on the chat's own thread
+
+- Decision: a chat has a Codex thread only when the chat itself records one. The tab's Codex process isn't asked anymore, because it can still hold the previous chat's thread. Of the two fixes the review offered, this is the smaller one, because it only removes a check. It also covers `/goal`, except for setting a new goal. Source: the review.
+- Finding, not fixed here: in such a chat, an ordinary message still goes to the first chat's Codex thread. A throwaway test with a simulated Codex showed it. From the code, setting a new goal with `/goal` does the same, and so does `main` in both cases.
+
+### Evidence for items 4 to 7
+
+- Evidence: every new or extended test failed without its fix. One run had all the fixes switched off. A second run switched off only the parts that an earlier failure had hidden in the first. In that second run, the chat refused messages both after its compaction had completed and after Stop.
+- Evidence: on the final code, the thirteen suites that cover these paths pass, as do `make dev-lint` and `make guardrails`. All of them use a simulated Codex, so none of this has been seen with a real one yet.
+
 ## What happens to a refused message
 
 | How it was sent | Where it is refused | Where the text ends up |
@@ -95,10 +144,13 @@ An agent with another model, which hadn't seen the work before, compared the who
 7. A refused `steer` returns `invalidParams` before an acknowledgement exists. Upstream returns `internalError` for the failed dispatch.
 8. The chat shows a notice for a refused `steer`. Upstream shows none.
 9. `/compact` is refused while a start is pending, a message waits to be sent, or a follow-up is queued or being sent. Upstream checks only follow-ups, and only for a compaction that another session requests.
+10. A follow-up that is queued after Codex accepts a turn and before the turn starts is delivered, or it returns to the composer. Upstream leaves it in the queue, except while it checks the project's hooks. Here it would also block `/compact`, because of difference 9.
+11. A timeout of the compaction request doesn't end the refusal while Codex may still compact. Upstream ends it on every failed request.
+12. When the Codex process ends during a compaction, the run ends as soon as the new process shows an idle thread. Upstream reads the thread only after the stall watchdog's own reconnect.
+13. `/compact` asks only the chat whether it has a Codex thread. Upstream also accepts the thread that the tab's Codex process holds.
 
 ## Known limits
 
-- When `thread/compact/start` times out although Codex began the turn, the command ends its attempt, so a message is admitted while Codex may still compact. `main` does the same.
+- After a timeout, an idle thread is taken as proof that Codex isn't compacting. If Codex begins the compaction only after that, a message can still be sent during it.
 - When the compaction begins while a `steer` is taking control of the chat, the `steer` fails with "became active before MCP control activation" instead of the refusal's text. The message isn't sent.
 - An agent doesn't get a signal when the compaction has finished, and `agent_run` `cancel` can answer that the run isn't active. Both are #365. Stop in the composer ends a compaction.
-- Finding, not fixed here: a message queued after Codex accepted a turn and before Codex reports the turn's start is never delivered. `main` does the same. With this change `/compact` is refused in that chat until Stop or the end of the Codex process clears the queue.
