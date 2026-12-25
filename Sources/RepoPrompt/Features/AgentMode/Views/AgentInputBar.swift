@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -87,6 +88,7 @@ struct AgentInputBar: View {
         #endif
         AgentComposerView(
             props: composerUI.props,
+            notices: composerUI.notices,
             placeholderText: composerPlaceholderText,
             actions: composerActions,
             promptManager: promptManager,
@@ -251,7 +253,15 @@ enum AgentFileMentionText {
 }
 
 struct AgentComposerView: View, Equatable {
+    /// A notice and the chat it was raised in. A tab can take another chat while it shows.
+    private struct ShownNotice: Equatable {
+        let tabID: UUID?
+        let agentSessionID: UUID?
+        let message: String
+    }
+
     let props: AgentComposerProps
+    let notices: PassthroughSubject<AgentComposerNotice, Never>
     let placeholderText: String
     let actions: AgentComposerActions
     let promptManager: PromptViewModel
@@ -277,7 +287,7 @@ struct AgentComposerView: View, Equatable {
     @State private var showCodexToolsPopover: Bool = false
     @State private var showPermissionPopover: Bool = false
     @State private var showClaudeToolsPopover: Bool = false
-    @State private var steeringUnsupportedMessage: String? = nil
+    @State private var steeringUnsupportedNotice: ShownNotice? = nil
     @State private var steeringUnsupportedDismissTask: Task<Void, Never>?
     @State private var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State private var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
@@ -401,6 +411,16 @@ struct AgentComposerView: View, Equatable {
         permissionBinding?.externallyManagedReason != nil
     }
 
+    private func noticeForCurrentChat(_ message: String) -> ShownNotice {
+        ShownNotice(tabID: currentTabID, agentSessionID: props.agentSessionID, message: message)
+    }
+
+    /// The message of the notice, unless it was raised in a chat that isn't the one on screen.
+    private var steeringUnsupportedMessage: String? {
+        guard let notice = steeringUnsupportedNotice, notice == noticeForCurrentChat(notice.message) else { return nil }
+        return notice.message
+    }
+
     private var hasSteeringUnsupportedNotice: Bool {
         guard let message = steeringUnsupportedMessage else { return false }
         return !message.isEmpty
@@ -514,11 +534,20 @@ struct AgentComposerView: View, Equatable {
             }
             steeringUnsupportedDismissTask?.cancel()
             steeringUnsupportedDismissTask = nil
+            steeringUnsupportedNotice = nil
             modelMenuSnapshotReleaseTask?.cancel()
             modelMenuSnapshotReleaseTask = nil
             modelMenuSnapshotByAgent = nil
         }
+        .onReceive(notices) { notice in
+            guard notice.tabID == currentTabID else { return }
+            showSteeringUnsupportedNotice(notice.message)
+        }
         .onChange(of: currentTabID) { oldTabID, newTabID in
+            // Coming back to a chat doesn't bring its old notice back.
+            if steeringUnsupportedNotice?.tabID != newTabID {
+                steeringUnsupportedNotice = nil
+            }
             // Switch drafts when tab changes
             if let oldTabID {
                 actions.storeDraft(oldTabID, localInputText)
@@ -1612,19 +1641,22 @@ struct AgentComposerView: View, Equatable {
         guard !message.isEmpty else { return }
         submissionLatch.advanceNoticeRevision()
         let noticeRevision = submissionLatch.noticeRevision
+        // A send that finishes after a tab switch still runs in the view of the chat it came from,
+        // so its notice names that chat.
+        let notice = noticeForCurrentChat(message)
         steeringUnsupportedDismissTask?.cancel()
         withAnimation(.easeInOut(duration: 0.15)) {
-            steeringUnsupportedMessage = message
+            steeringUnsupportedNotice = notice
         }
         steeringUnsupportedDismissTask = Task {
             try? await Task.sleep(nanoseconds: 3_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard submissionLatch.noticeRevision == noticeRevision,
-                      steeringUnsupportedMessage == message
+                      steeringUnsupportedNotice == notice
                 else { return }
                 withAnimation(.easeInOut(duration: 0.2)) {
-                    steeringUnsupportedMessage = nil
+                    steeringUnsupportedNotice = nil
                 }
                 steeringUnsupportedDismissTask = nil
             }

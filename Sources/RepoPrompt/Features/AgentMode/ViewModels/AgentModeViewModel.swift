@@ -841,6 +841,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// Runs in a persisted session load just before the data service prepares its payload, with
         /// the requested session ID, so a test can count and hold the disk loads that start.
         var test_beforePersistedHydrationPrepare: (@MainActor (UUID) async -> Void)?
+        /// Runs after the last wait of a rebind, before the checks that decide it.
+        var test_beforeRebindDecision: (@MainActor () async -> Void)?
+        /// Runs once a rebind has released the replaced chat's worktree roots or decided to keep them.
+        var test_afterReplacedChatRootsDecision: (@MainActor () -> Void)?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every
         /// exit, with the tab ID and that activation's generation.
         var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?
@@ -865,6 +869,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private nonisolated static let pendingToolFinalizationNonToolBoundary = 200
     private nonisolated static let staleComposerSubmitTargetMessage = "This composer changed before the message could be sent. Please try again."
     nonisolated static let manualSubmissionDuringStartupMessage = "The session is still starting, so the message was not sent. Send it again once the run has started."
+    nonisolated static let codexCompactionRefusalMessage = "Codex is compacting this conversation. Your message wasn't sent. Send it again when compaction finishes."
     nonisolated static let mcpDispatchDuringStartupMessage = "Retryable startup_pending: The session is still starting. The message was not accepted. Retry after startup finishes; the existing run is unchanged."
 
     /// Who is submitting a user turn. An MCP dispatch carries the pending-start ownership it holds,
@@ -4801,16 +4806,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func prepareSessionForRunStart(tabID: UUID, session: TabSession) async {
-        if session.activeAgentSessionID == nil,
-           let explicitSessionID = explicitActiveSessionID(for: tabID)
-        {
-            _ = installPersistentSessionBinding(
-                sessionID: explicitSessionID,
-                on: session,
-                mutationTarget: .runtimeOnly,
-                invalidateAsyncWork: false
-            )
-        }
+        installExplicitPersistentSessionBindingIfNeeded(tabID: tabID, session: session)
 
         guard session.activeAgentSessionID != nil else {
             return
@@ -4819,6 +4815,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if !session.hasLoadedPersistedState {
             await loadSessionFromDisk(for: session)
         }
+    }
+
+    /// Binds a session that has no persistent session yet to the one its tab names.
+    private func installExplicitPersistentSessionBindingIfNeeded(tabID: UUID, session: TabSession) {
+        guard session.activeAgentSessionID == nil,
+              let explicitSessionID = explicitActiveSessionID(for: tabID)
+        else { return }
+        _ = installPersistentSessionBinding(
+            sessionID: explicitSessionID,
+            on: session,
+            mutationTarget: .runtimeOnly,
+            invalidateAsyncWork: false
+        )
     }
 
     func session(for tabID: UUID, createIfNeeded: Bool) -> TabSession? {
@@ -5419,19 +5428,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return true
     }
 
+    /// Whether `session` has to keep its chat. An accepted `/compact` keeps it before its run begins,
+    /// because the command and the Codex thread it resumes belong to that chat.
     private func bindingHasSynchronousOwnership(_ session: TabSession) -> Bool {
         session.activeRunOwnership != nil
             || session.runState.isActive
+            || session.isCodexCompactionInFlight
             || session.mcpControlContext != nil
             || session.hasBindingBlockingInteraction
-    }
-
-    private func bindingHasOwnership(_ session: TabSession, sessionID: UUID?) async -> Bool {
-        if bindingHasSynchronousOwnership(session) {
-            return true
-        }
-        guard let sessionID else { return false }
-        return await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
     }
 
     @discardableResult
@@ -5454,6 +5458,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         let sourceSession = existingSourceTabID.flatMap { sessions[$0] }
         let targetCurrentSessionID = targetSession.activeAgentSessionID
+
+        // Checked before either transition begins. Beginning one makes the run that owns the tab's
+        // chat look stale, and refusing the change afterward can't undo that.
+        guard !bindingHasSynchronousOwnership(targetSession),
+              !(sourceSession.map(bindingHasSynchronousOwnership) ?? false)
+        else {
+            throw PersistentBindingMutationError.blockedByOwnership
+        }
 
         let targetToken: PersistentBindingTransitionToken
         if let expectedTransition {
@@ -5486,38 +5498,30 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
 
-        if await bindingHasOwnership(targetSession, sessionID: targetCurrentSessionID) {
-            throw PersistentBindingMutationError.blockedByOwnership
-        }
-        if let sourceSession, sourceSession !== targetSession,
-           await bindingHasOwnership(sourceSession, sessionID: requestedSessionID)
-        {
-            throw PersistentBindingMutationError.blockedByOwnership
-        }
-
-        guard persistentBindingTransitionIsCurrent(targetToken) else {
-            throw PersistentBindingMutationError.staleTransition
-        }
-        if let sourceToken, !persistentBindingTransitionIsCurrent(sourceToken) {
-            throw PersistentBindingMutationError.staleTransition
-        }
         let targetHasRegistration = await AgentRunSessionStore.hasActiveRegistration(
             sessionID: targetCurrentSessionID ?? requestedSessionID
         )
-        guard !bindingHasSynchronousOwnership(targetSession),
-              !targetHasRegistration
+        let sourceHasRegistration = if let sourceSession, sourceSession !== targetSession {
+            await AgentRunSessionStore.hasActiveRegistration(sessionID: requestedSessionID)
+        } else {
+            false
+        }
+        #if DEBUG
+            await test_beforeRebindDecision?()
+        #endif
+        // During the waits, a later change of chat can have replaced this one, or work can have
+        // started in either tab. Nothing waits from here to the new binding.
+        guard persistentBindingTransitionIsCurrent(targetToken),
+              sourceToken.map(persistentBindingTransitionIsCurrent) ?? true
+        else {
+            throw PersistentBindingMutationError.staleTransition
+        }
+        guard !targetHasRegistration,
+              !sourceHasRegistration,
+              !bindingHasSynchronousOwnership(targetSession),
+              !(sourceSession.map(bindingHasSynchronousOwnership) ?? false)
         else {
             throw PersistentBindingMutationError.blockedByOwnership
-        }
-        if let sourceSession, sourceSession !== targetSession {
-            let sourceHasRegistration = await AgentRunSessionStore.hasActiveRegistration(
-                sessionID: requestedSessionID
-            )
-            guard !bindingHasSynchronousOwnership(sourceSession),
-                  !sourceHasRegistration
-            else {
-                throw PersistentBindingMutationError.blockedByOwnership
-            }
         }
 
         if let workspaceManager {
@@ -5541,10 +5545,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 throw PersistentBindingMutationError.staleTransition
             }
         }
-
-        if let targetCurrentSessionID, targetCurrentSessionID != requestedSessionID {
-            await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID)
-        }
         if requiresHydration {
             targetSession.hasLoadedPersistedState = false
         }
@@ -5561,6 +5561,22 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 )
             }
             throw PersistentBindingMutationError.staleTransition
+        }
+        // Released only now that the tab no longer has the replaced chat, because a refused change
+        // keeps it. The caller still has to clear the tab for the new chat, so this doesn't wait, and
+        // another tab can have opened the replaced chat by the time it runs.
+        if let targetCurrentSessionID, targetCurrentSessionID != requestedSessionID {
+            Task {
+                if case .notFound = persistentBindingResolution(
+                    for: targetCurrentSessionID,
+                    includeIndexFallback: false
+                ) {
+                    await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID)
+                }
+                #if DEBUG
+                    test_afterReplacedChatRootsDecision?()
+                #endif
+            }
         }
         return binding
     }
@@ -6064,6 +6080,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
               session.runState.isActive,
               session.activeRunOwnership == ownership
         else { return }
+        if let ownership,
+           await codexCoordinator.failCompactionLeftWithoutController(
+               session,
+               ownership: ownership,
+               errorMessage: failure.message
+           )
+        {
+            return
+        }
         session.appendItem(AgentChatItem.error(failure.message, sequenceIndex: session.nextSequenceIndex))
         requestUIRefresh(tabID: session.tabID, urgent: true)
         scheduleSave(for: session.tabID)
@@ -6111,7 +6136,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return session.activeAgentSessionID == sessionID ? .ready : .sessionNotFound
         }
 
-        if let existing = sessions[tabID], existing.runState.isActive {
+        if let existing = sessions[tabID], existing.runState.isActive || existing.isCodexCompactionInFlight {
             return .blockedByActiveDifferentSession
         }
 
@@ -6340,15 +6365,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     func signalCodexInstructionDelivered(for session: TabSession) async {
         await signalMCPInstructionDelivered(for: session)
-    }
-
-    func restoreCodexFallbackDraft(tabID: UUID, text: String, message: String) {
-        restoreComposerDraft(
-            tabID: tabID,
-            text: text,
-            message: message,
-            strategy: .prependAlways
-        )
     }
 
     func publishRunInteractionStateChange(
@@ -7283,12 +7299,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return !(flagExpired && Self.sessionHoldsNoQueuedRunWork(session))
     }
 
-    /// Why a submission is refused because it would begin a run beside the session's pending
-    /// start, checked before the composer or the transcript changes. A manual message waits for any
-    /// pending start. An MCP dispatch passes only the pending start it owns itself; a Codex dispatch
-    /// instead queues behind the start through its dispatch gate. Once a non-Codex runner owns the
+    /// Why a submission is refused, checked before the composer or the transcript changes. Every
+    /// submission, slash commands included, is refused while a `/compact` owns the session, because
+    /// the compaction never runs what is queued behind it. Otherwise a manual submission is refused
+    /// during any pending start, an MCP dispatch passes only the pending start it owns, and a Codex
+    /// dispatch queues behind the start through its dispatch gate. Once a non-Codex runner owns the
     /// run, submissions steer it.
     private func competingStartRefusal(for session: TabSession, origin: UserTurnSubmissionOrigin) -> String? {
+        if let refusal = refuseSendDuringCodexCompaction(session) {
+            return refusal
+        }
         switch origin {
         case .user:
             return isStartupPendingBeforeProviderOwnership(session)
@@ -7299,6 +7319,22 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                   isStartupPendingBeforeProviderOwnership(session, exemptingPendingStartOwner: pendingStartOwner)
             else { return nil }
             return Self.mcpDispatchDuringStartupMessage
+        }
+    }
+
+    /// The refusal of a send while a `/compact` owns `session`, or nil when none does. The chat shows
+    /// the same text as the sender gets. It isn't a transcript row, because hydration drops a load
+    /// when the items changed meanwhile, and a sender that keeps retrying would fill the chat.
+    private func refuseSendDuringCodexCompaction(_ session: TabSession) -> String? {
+        guard session.isCodexCompactionInFlight else { return nil }
+        ui.composer.notices.send(.init(tabID: session.tabID, message: Self.codexCompactionRefusalMessage))
+        return Self.codexCompactionRefusalMessage
+    }
+
+    /// Throws the refusal of an MCP send while a `/compact` owns `session`.
+    func refuseMCPSendDuringCodexCompaction(_ session: TabSession) throws {
+        if let refusal = refuseSendDuringCodexCompaction(session) {
+            throw MCPError.invalidParams(refusal)
         }
     }
 
@@ -11291,6 +11327,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard !trimmedText.isEmpty else {
             throw MCPError.invalidParams("message is required.")
         }
+        try refuseMCPSendDuringCodexCompaction(session)
         if let interaction = mcpPendingInteraction(for: session),
            interaction.kind != .instruction
         {
@@ -16827,7 +16864,26 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     session: session,
                     workflow: activeWorkflow
                 )
+                // The command acts only on the chat that accepts it, which the binding names. A tab
+                // that names a session this object isn't bound to yet is bound now, as a run start
+                // binds it, so that binding it later doesn't look like a change of chat.
+                installExplicitPersistentSessionBindingIfNeeded(tabID: tabID, session: session)
+                let binding = session.persistentSessionBindingIdentity
+                // Sends are refused from acceptance, not from the start of the compaction, because
+                // hydration and a cold resume come first, and a message sent meanwhile would begin
+                // a run beside the command.
+                let acceptedCompactionID = nativeSlashCommand.command == .compact
+                    ? session.acceptCodexCompaction()
+                    : nil
                 Task { [weak self] in
+                    // The task returns only after the compaction request returned or threw, so this
+                    // releases a command that never began its compaction and changes nothing once
+                    // the record ends with the compaction's attempt.
+                    defer {
+                        if let acceptedCompactionID {
+                            session.releaseUnstartedCodexCompaction(acceptedCompactionID)
+                        }
+                    }
                     guard let self else {
                         if let codexAttemptID {
                             session.codexSteerAckTracker.markStale(
@@ -16843,8 +16899,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         ) else { return }
                     }
                     let result = await submitNativeSlashCommandAfterHydration(
-                        tabID: tabID,
+                        session: session,
+                        binding: binding,
                         invocation: nativeSlashCommand,
+                        compactionID: acceptedCompactionID,
                         selectedWorkflowForGoal: activeWorkflow,
                         progressRestoreState: progressRestoreState
                     )
@@ -17005,14 +17063,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     state: .failed(message: CodexManagedSessionFence.blockedMessage)
                 )
             }
-            restoreRejectedManualSubmissionComposerState(
+            restoreDeferredSubmission(
+                deferredSubmission,
                 tabID: tabID,
                 session: session,
-                draftText: rawDraftText ?? trimmedText,
-                images: attachmentsToSend,
-                taggedFiles: taggedFilesToSend,
-                selectedWorkflow: restorationSelectedWorkflow,
-                selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
                 message: CodexManagedSessionFence.blockedMessage
             )
             return
@@ -17035,19 +17089,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
            session.selectedAgent != .codexExec,
            let refusal = competingStartRefusal(for: session, origin: origin)
         {
-            restoreRejectedManualSubmissionComposerState(
-                tabID: tabID,
-                session: session,
-                draftText: rawDraftText ?? trimmedText,
-                images: attachmentsToSend,
-                taggedFiles: taggedFilesToSend,
-                selectedWorkflow: restorationSelectedWorkflow,
-                selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
-                message: refusal
-            )
+            restoreDeferredSubmission(deferredSubmission, tabID: tabID, session: session, message: refusal)
             return
         }
-        _ = submitPreparedUserTurn(
+        let result = submitPreparedUserTurn(
             tabID: tabID,
             session: session,
             origin: origin,
@@ -17062,6 +17107,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             restorationSelectedWorkflow: restorationSelectedWorkflow,
             restorationSelectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration
         )
+        // The composer and the attachments were cleared when the submission was accepted, so a
+        // refusal here hands the message back: a manual one to the composer, above anything typed
+        // since, and an MCP one to its sender.
+        guard case let .blocked(message) = result else { return }
+        if let codexAttemptID {
+            session.codexSteerAckTracker.resolve(attemptID: codexAttemptID, state: .failed(message: message))
+        } else if !origin.isMCPDispatch {
+            restoreDeferredSubmission(deferredSubmission, tabID: tabID, session: session, message: message)
+        }
     }
 
     private struct DeferredSubmissionRestoration {
@@ -17147,6 +17201,23 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             return true
         }
+        restoreDeferredSubmission(
+            submission,
+            tabID: tabID,
+            session: session,
+            message: wasCancelled
+                ? "The message was not sent because the run was cancelled before it started."
+                : "The message was not sent because the session changed before the run started."
+        )
+        return true
+    }
+
+    private func restoreDeferredSubmission(
+        _ submission: DeferredSubmissionRestoration,
+        tabID: UUID,
+        session: TabSession,
+        message: String
+    ) {
         restoreRejectedManualSubmissionComposerState(
             tabID: tabID,
             session: session,
@@ -17155,11 +17226,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             taggedFiles: submission.taggedFiles,
             selectedWorkflow: submission.selectedWorkflow,
             selectedWorkflowMutationGeneration: submission.selectedWorkflowMutationGeneration,
-            message: wasCancelled
-                ? "The message was not sent because the run was cancelled before it started."
-                : "The message was not sent because the session changed before the run started."
+            message: message
         )
-        return true
     }
 
     private static func validatedSteeringOriginRunID(
@@ -17170,13 +17238,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return capturedRunID
     }
 
-    private static func shouldWakeParentAgentRunWaitersForActiveSubmit(
-        selectedAgent: AgentProviderKind,
-        codexCompactionInFlight: Bool
-    ) -> Bool {
-        selectedAgent != .codexExec || codexCompactionInFlight
-    }
-
     #if DEBUG
         static func test_validatedSteeringOriginRunID(
             capturedRunID: UUID?,
@@ -17185,16 +17246,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             validatedSteeringOriginRunID(
                 capturedRunID: capturedRunID,
                 currentRunID: currentRunID
-            )
-        }
-
-        static func test_shouldWakeParentAgentRunWaitersForActiveSubmit(
-            selectedAgent: AgentProviderKind,
-            codexCompactionInFlight: Bool
-        ) -> Bool {
-            shouldWakeParentAgentRunWaitersForActiveSubmit(
-                selectedAgent: selectedAgent,
-                codexCompactionInFlight: codexCompactionInFlight
             )
         }
     #endif
@@ -17415,8 +17466,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             effectiveUserText,
             includeBuiltInSessionCleanupGuidance: includeBuiltInCleanupGuidance
         ) ?? effectiveUserText
-        let codexCompactionInFlight = session.selectedAgent == .codexExec
-            && codexCoordinator.isCodexCompactionInFlight(session: session)
 
         autoSelectTaggedFilesForTurn(
             tabID: tabID,
@@ -17452,10 +17501,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             Self.steeringDebugLog("[AgentRunSteeringWake] manual active submit accepted tab=\(tabID) runState=\(session.runState.rawValue) agent=\(session.selectedAgent.displayName) runID=\(String(describing: session.runID)) hasMCPContext=\(session.mcpControlContext != nil)")
             if let steeringOriginIdentity = activeRunSteeringOriginIdentity(for: session),
-               Self.shouldWakeParentAgentRunWaitersForActiveSubmit(
-                   selectedAgent: session.selectedAgent,
-                   codexCompactionInFlight: codexCompactionInFlight
-               )
+               session.selectedAgent != .codexExec
             {
                 Task { @MainActor [weak self, weak session] in
                     guard let self, let session, let mcpServer else { return }
@@ -18039,39 +18085,47 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         requestUIRefresh(tabID: restoreState.tabID, urgent: true)
     }
 
+    /// Runs a control-plane command on the session object and chat that accepted it, after
+    /// hydration. Returns nil, with no row and no save, when the tab's session object or its chat
+    /// changed before the command ran or before it could report.
     private func submitNativeSlashCommandAfterHydration(
-        tabID: UUID,
+        session: TabSession,
+        binding: AgentPersistentSessionBindingIdentity?,
         invocation: ResolvedNativeSlashCommand,
+        compactionID: UUID?,
         selectedWorkflowForGoal: AgentWorkflowDefinition?,
         progressRestoreState: NativeControlProgressRestoreState?
     ) async -> CodexAgentModeCoordinator.NativeSlashCommandExecutionResult? {
-        guard let session = sessions[tabID] else { return nil }
+        let tabID = session.tabID
+        defer { finishNativeSlashControlProgress(progressRestoreState, session: sessions[tabID]) }
+        // Hydration doesn't change the binding of the chat it loads; only another chat put on this
+        // session object does.
+        func isAcceptingChat() -> Bool {
+            sessions[tabID] === session && session.persistentSessionBindingIdentity == binding
+        }
+        guard isAcceptingChat() else { return nil }
         let semanticRunState = progressRestoreState?.previousRunState ?? session.runState
         if !semanticRunState.isActive || (session.activeAgentSessionID != nil && !session.hasLoadedPersistedState) {
             await prepareSessionForRunStart(tabID: tabID, session: session)
         }
-        guard let hydratedSession = sessions[tabID] else {
-            finishNativeSlashControlProgress(progressRestoreState, session: sessions[tabID])
-            return nil
-        }
-        let result = await codexCoordinator.executeNativeSlashCommand(
+        guard isAcceptingChat(), let result = await codexCoordinator.executeNativeSlashCommand(
             invocation.command,
             argumentsText: invocation.argumentsText,
-            session: hydratedSession,
+            session: session,
+            compactionID: compactionID,
             selectedWorkflowForGoal: selectedWorkflowForGoal,
             semanticRunStateForControlCommand: progressRestoreState?.previousRunState
-        )
+        ), isAcceptingChat() else { return nil }
         switch result {
         case let .succeeded(message):
-            let item = AgentChatItem.system(message, sequenceIndex: hydratedSession.nextSequenceIndex)
-            hydratedSession.appendItem(item)
+            let item = AgentChatItem.system(message, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(item)
         case let .failed(message):
-            let item = AgentChatItem.error(message, sequenceIndex: hydratedSession.nextSequenceIndex)
-            hydratedSession.appendItem(item)
+            let item = AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(item)
         }
-        updateBindingsFromSession(hydratedSession)
+        updateBindingsFromSession(session)
         scheduleSave(for: tabID)
-        finishNativeSlashControlProgress(progressRestoreState, session: hydratedSession)
         return result
     }
 
@@ -18181,6 +18235,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
            )
         {
             return .blocked(message: availabilityMessage)
+        }
+        if invocation.command == .compact {
+            // The command belongs to the chat that accepts it, and this tab is about to show another.
+            if session.bindingTransitionInProgress {
+                return .blocked(message: Self.staleComposerSubmitTargetMessage)
+            }
+            // A chat that isn't loaded yet skips availability, but a message on its way to Codex is
+            // known without loading it.
+            if session.hasCodexSendInFlight {
+                return .blocked(message: CodexAgentModeCoordinator.compactDuringTurnMessage)
+            }
         }
         return nil
     }

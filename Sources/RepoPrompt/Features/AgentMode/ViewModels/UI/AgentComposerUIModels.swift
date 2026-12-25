@@ -33,6 +33,12 @@ enum AgentComposerDraftRestorationReducer {
     }
 }
 
+/// A message the composer shows for a moment, in the chat it is about, without changing the draft.
+struct AgentComposerNotice: Equatable {
+    let tabID: UUID
+    let message: String
+}
+
 struct AgentDraftRestorationProps: Equatable {
     let id: UUID
     let tabID: UUID
@@ -283,6 +289,8 @@ struct AgentComposerModelParameterControlProps: Equatable, Identifiable {
 
 struct AgentComposerProps: Equatable {
     let currentTabID: UUID?
+    /// The saved chat in the tab, or nil before it has one.
+    let agentSessionID: UUID?
     let submitTarget: AgentComposerSubmitTarget?
     let attachments: AgentAttachmentStripSnapshot
     let runState: AgentSessionRunState
@@ -317,6 +325,7 @@ struct AgentComposerProps: Equatable {
 
     static let empty = AgentComposerProps(
         currentTabID: nil,
+        agentSessionID: nil,
         submitTarget: nil,
         attachments: AgentAttachmentStripSnapshot(
             imageAttachments: [],

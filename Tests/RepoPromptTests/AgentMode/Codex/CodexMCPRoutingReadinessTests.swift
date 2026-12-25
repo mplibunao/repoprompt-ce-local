@@ -341,7 +341,9 @@ import XCTest
 
                 let routingMessage = "Wait for Codex routing confirmation before using a native command."
                 for command in [CodexAgentModeCoordinator.NativeSlashCommand.compact, .goal] {
-                    let execution = Task { await coordinator.executeNativeSlashCommand(command, argumentsText: "", session: session) }
+                    let execution = Task {
+                        await coordinator.executeNativeSlashCommand(command, argumentsText: "", session: session, compactionID: nil)
+                    }
                     fixture.cleanup.join(execution)
                     guard await startupTestJoinBounded(execution, "/\(command.rawValue) waited on the held start") else { return }
                     let result = await execution.value

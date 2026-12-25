@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 @testable import RepoPromptApp
 import XCTest
 
@@ -284,6 +285,86 @@ import XCTest
             try await startupTestJoin(head.task)
             XCTAssertEqual(head.phase, .accepted)
             XCTAssertEqual(fixture.controller.startUserTurnTexts, ["head"])
+        }
+
+        /// A message that waited for hydration without a startup ticket and finds a `/compact` in
+        /// flight when it resumes comes back instead of being lost: a typed one to the composer of its
+        /// background tab, above what was typed since, with its attachments and workflow, and a
+        /// steered one to its sender as the refusal.
+        func testMessageRefusedAfterHydrationComesBack() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let sessionID = fixture.sessionID
+            session.codexConversationID = "startup-ticket-test"
+            try await fixture.activateMCPControl(startPending: false)
+            viewModel.test_setCurrentTabIDOverride(UUID())
+            fixture.cleanup.releases.append { [weak viewModel] in viewModel?.test_setCurrentTabIDOverride(nil) }
+            let goalResume = StartupTestHeldGate()
+            let messageHydration = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(contentsOf: [goalResume, messageHydration])
+            fixture.controller.startupHook = { _ in await goalResume.wait() }
+
+            // `/goal` shows its progress as a running state without a startup ticket, so messages
+            // sent meanwhile hold none either.
+            XCTAssertEqual(viewModel.submitUserTurn(text: "/goal show", tabID: fixture.tabID), .submittedControlPlaneCommand)
+            try await eventually { goalResume.isWaiting }
+            // The messages wait for a hydration that outlasts the command.
+            session.hasLoadedPersistedState = false
+            session.persistedLoadTask = Task { @MainActor in
+                await messageHydration.wait()
+                session.hasLoadedPersistedState = true
+            }
+            let image = AgentImageAttachment(source: .url("https://example.invalid/kept.png"))
+            let taggedFile = AgentTaggedFileAttachment(relativePath: "Sources/Kept.swift", displayName: "Kept.swift")
+            session.pendingImageAttachments = [image]
+            session.pendingTaggedFileAttachments = [taggedFile]
+            session.selectedWorkflow = AgentWorkflow.build.definition
+            XCTAssertEqual(viewModel.submitUserTurn(text: "typed message", tabID: fixture.tabID), .submitted)
+            XCTAssertNil(session.unresolvedStartupTicket)
+            XCTAssertEqual(session.pendingImageAttachments, [])
+
+            let steerSubmitted = StartupTestCompletionFlag()
+            viewModel.test_afterMCPDispatchSubmission = { steerSubmitted.value = true }
+            let steer = DispatchOutcome()
+            let steerTask = Task { @MainActor in
+                do {
+                    _ = try await viewModel.mcpDispatchInstruction(
+                        sessionID: sessionID,
+                        text: "steered message",
+                        allowStartingRun: false
+                    )
+                } catch {
+                    steer.error = error
+                }
+                steer.finished = true
+            }
+            fixture.cleanup.join(steerTask)
+            try await eventually { steerSubmitted.value }
+            viewModel.test_afterMCPDispatchSubmission = nil
+            viewModel.storeDraftText(for: fixture.tabID, "typed after sending")
+
+            goalResume.release()
+            try await eventually { !session.runState.isActive }
+            XCTAssertEqual(viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID), .submittedControlPlaneCommand)
+
+            messageHydration.release()
+            try await eventually { steer.finished }
+            guard case let .internalError(message)? = steer.error as? MCPError else {
+                return XCTFail("the steered message didn't get the refusal: \(String(describing: steer.error))")
+            }
+            XCTAssertEqual(message, AgentModeViewModel.codexCompactionRefusalMessage)
+            try await eventually {
+                session.draftText.hasPrefix("typed message") && session.draftText.hasSuffix("typed after sending")
+            }
+            XCTAssertEqual(session.pendingImageAttachments, [image])
+            XCTAssertEqual(session.pendingTaggedFileAttachments, [taggedFile])
+            XCTAssertEqual(session.selectedWorkflow?.id, AgentWorkflow.build.definition.id)
+            XCTAssertFalse(
+                session.items.contains { $0.text.contains("typed message") || $0.text.contains("steered message") },
+                "a refused message reached the transcript"
+            )
+            XCTAssertFalse(fixture.controller.startUserTurnTexts.contains { $0.contains("message") })
         }
 
         func testQueuedFollowUpOfARunWhosePublicationWasRejectedReturnsToTheComposer() async throws {
@@ -1391,6 +1472,12 @@ import XCTest
     @MainActor
     private final class GateResult {
         var value: Bool?
+    }
+
+    @MainActor
+    private final class DispatchOutcome {
+        var error: Error?
+        var finished = false
     }
 
     @MainActor

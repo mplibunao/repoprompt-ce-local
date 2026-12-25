@@ -406,12 +406,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
     }
 
-    func isCodexCompactionInFlight(session: AgentTabSession) -> Bool {
-        session.codexPendingTurnKind == .compact
-            || session.codexAuthoritativeActiveTurn?.turnKind == .compact
-            || session.codexAnonymousActiveTurn?.turnKind == .compact
-    }
-
     private struct CodexRecoveryAttemptKey: Hashable {
         let runID: UUID
         let runAttemptID: UUID
@@ -2590,8 +2584,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         switch command {
         case .compact:
-            guard !runState.isActive else {
-                return "Wait for the current Codex turn to finish before using /compact."
+            // A message on its way to Codex would be queued behind the compaction, which never runs
+            // what is queued behind it.
+            guard !runState.isActive, !session.hasCodexSendInFlight else {
+                return Self.compactDuringTurnMessage
             }
             guard hasKnownCodexThread(session) else {
                 return "Start a Codex conversation before using /compact."
@@ -2633,16 +2629,23 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private static let startupInProgressSlashCommandMessage =
         "Wait for Codex routing confirmation before using a native command."
 
+    static let compactDuringTurnMessage = "Wait for the current Codex turn to finish before using /compact."
+    private static let compactionRequestedMessage = "Requested Codex context compaction."
+
+    /// Runs a control-plane command. `compactionID` names the `/compact` the session accepted; the
+    /// compaction begins only while that record is still pending for the same chat. Returns nil when
+    /// the command no longer belongs to the session's chat and did nothing.
     func executeNativeSlashCommand(
         _ command: NativeSlashCommand,
         argumentsText: String,
         session: AgentTabSession,
+        compactionID: UUID?,
         selectedWorkflowForGoal: AgentWorkflowDefinition? = nil,
         semanticRunStateForControlCommand: AgentSessionRunState? = nil
-    ) async -> NativeSlashCommandExecutionResult {
+    ) async -> NativeSlashCommandExecutionResult? {
         switch command {
         case .compact:
-            await executeCompactSlashCommand(session: session)
+            await executeCompactSlashCommand(session: session, compactionID: compactionID)
         case .goal:
             await executeGoalSlashCommand(
                 argumentsText: argumentsText,
@@ -2656,12 +2659,13 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     }
 
     private func executeCompactSlashCommand(
-        session: AgentTabSession
-    ) async -> NativeSlashCommandExecutionResult {
+        session: AgentTabSession,
+        compactionID: UUID?
+    ) async -> NativeSlashCommandExecutionResult? {
         if let message = nativeSlashCommandAvailabilityMessage(.compact, session: session) {
             return .failed(message)
         }
-        if session.codexController == nil, hasPersistedCodexThreadMetadata(session) {
+        if session.codexController == nil, hasKnownCodexThread(session) {
             session.codexNeedsReconnect = true
         }
         let controller: any CodexSessionControlling
@@ -2684,29 +2688,73 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         guard controller.hasActiveThread else {
             return .failed("Start a Codex conversation before using /compact.")
         }
+        // While the command waited for Codex, the tab can have closed or taken another chat, and a
+        // run or a message can have started. None of them may be taken over by the compaction.
+        guard let compactionID,
+              viewModel?.sessions[session.tabID] === session,
+              session.canBeginCodexCompaction(compactionID)
+        else {
+            return nil
+        }
+        if let message = nativeSlashCommandAvailabilityMessage(.compact, session: session) {
+            return .failed(message)
+        }
         // Availability requires an inactive session, so this is the previous run's result.
         let runStateBeforeCompaction = session.runState
         let compactionOwnership = beginCodexCompaction(session)
         do {
             try await controller.compactThread()
-            return .succeeded("Requested Codex context compaction.")
+            return .succeeded(Self.compactionRequestedMessage)
         } catch {
             let message = "Codex context compaction failed: \(error.localizedDescription)"
             // The request can fail after the compaction was cancelled or replaced; the attempt that
             // now owns the session, and the result a cancellation committed, are not ours to undo.
-            guard session.isCurrentRunAttemptForCurrentBinding(compactionOwnership),
-                  let currentController = session.codexController,
-                  Self.sameCodexControllerInstance(currentController, controller)
-            else {
+            guard session.isCurrentRunAttemptForCurrentBinding(compactionOwnership) else {
                 return .failed(message)
             }
-            resetTrackedCodexTurns(session)
-            if !session.codexFallbackQueue.isEmpty || session.codexFallbackDispatchInFlight != nil {
-                abandonCodexFallbackQueue(
-                    session: session,
-                    reason: "Codex queued follow-ups were cancelled because context compaction failed to start."
+            // Codex can start the compaction without answering its request, so after a timeout its
+            // thread is read. The compaction goes on only when the read names a running turn, because
+            // the completion of a turn without an ID couldn't be matched. An event that arrives during
+            // the read makes its answer out of date. Otherwise the process is retired at once, so
+            // neither the next message nor a late event can meet one that still compacts.
+            if !hasCurrentCodexTurn(session),
+               CodexAppServerClient.isTimeoutError(error),
+               let currentController = session.codexController,
+               Self.sameCodexControllerInstance(currentController, controller)
+            {
+                let progressGenerationBeforeRead = session.codexWatchdogState.progressGeneration
+                let snapshot = try? await controller.readThreadSnapshot(
+                    includeTurns: true,
+                    timeout: codexRecoveryProbeTimeout
                 )
+                guard session.isCurrentRunAttemptForCurrentBinding(compactionOwnership) else {
+                    return .failed(message)
+                }
+                if !hasCurrentCodexTurn(session) {
+                    if let turnID = snapshot?.currentTurnID,
+                       session.codexWatchdogState.progressGeneration == progressGenerationBeforeRead
+                    {
+                        _ = installAuthoritativeCodexTurnForStart(
+                            turnID: turnID,
+                            session: session,
+                            sourceController: controller
+                        )
+                    } else {
+                        _ = invalidateCodexControllerForReconnect(
+                            session: session,
+                            expectedController: controller,
+                            source: "compaction-request-timed-out"
+                        )
+                    }
+                }
             }
+            // No message is admitted under this attempt, so a turn that Codex reports is the
+            // compaction's, also when a replacement controller reports it and couldn't tell its kind.
+            if hasCurrentCodexTurn(session) {
+                return .succeeded(Self.compactionRequestedMessage)
+            }
+            // Nothing else would end the attempt, and it would refuse every message until Stop.
+            resetTrackedCodexTurns(session)
             _ = session.endRunAttempt(ifCurrent: compactionOwnership, source: "codex.compaction.startFailed")
             viewModel?.setAgentRunActive(session.tabID, isActive: false)
             // A compaction that never started is not a run, so the previous run's result stands.
@@ -2734,7 +2782,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         ) {
             return .failed(message)
         }
-        if session.codexController == nil, hasPersistedCodexThreadMetadata(session) {
+        if session.codexController == nil, hasKnownCodexThread(session) {
             session.codexNeedsReconnect = true
         }
         let readiness = await ensureCodexNativeSession(
@@ -2882,10 +2930,34 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         )
     }
 
+    /// Fails a compaction whose reconnect left neither a controller nor a process run ID, and returns
+    /// whether it did. The compaction refuses every message, the stall watchdog needs a controller,
+    /// and Stop in the composer needs the run ID, so nothing else would end it.
+    func failCompactionLeftWithoutController(
+        _ session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        errorMessage: String
+    ) async -> Bool {
+        guard session.isCodexCompactionInFlight,
+              session.activeRunOwnership == ownership,
+              session.codexController == nil,
+              session.runID == nil
+        else { return false }
+        await finalizeCodexRun(
+            session,
+            turnStatus: .failed,
+            reason: "compaction-reconnect-failed",
+            errorMessage: errorMessage,
+            expectedOwnership: ownership
+        )
+        return true
+    }
+
     /// Returns the attempt the compaction runs under.
     private func beginCodexCompaction(_ session: AgentTabSession) -> AgentRunOwnership {
         viewModel?.ensureRunServiceMaterializedForRunStart()
         let ownership = session.activeRunOwnership ?? session.beginRunAttempt(source: "codex.compaction")
+        session.attachCodexCompaction(to: ownership)
         session.codexPendingTurnKind = .compact
         session.runState = .running
         let now = Date()
@@ -3150,6 +3222,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             && identity.controllerGeneration == session.codexControllerGeneration
             && identity.runID == session.runID
             && identity.runAttemptID == session.activeRunAttemptID
+    }
+
+    /// Whether Codex reported a turn, with or without an ID, that the current run still tracks.
+    private func hasCurrentCodexTurn(_ session: AgentTabSession) -> Bool {
+        if let identity = session.codexAuthoritativeActiveTurn {
+            return authoritativeCodexTurnIsCurrent(identity, session: session)
+        }
+        if let anonymous = session.codexAnonymousActiveTurn {
+            return anonymousCodexTurnIsCurrent(anonymous, session: session)
+        }
+        return false
     }
 
     private func recordRejectedCodexTurnStart(
@@ -3623,12 +3706,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         entry: AgentTabSession.CodexFallbackQueueEntry,
         message: String
     ) async {
-        if session.codexFallbackQueue.first?.id == entry.id {
-            session.codexFallbackQueue.removeFirst()
-        }
-        if session.codexFallbackDispatchInFlight?.id == entry.id {
-            session.codexFallbackDispatchInFlight = nil
-        }
+        // A dispatch that was already given up, for example with the turn it started, doesn't decide
+        // about the run that is current now.
+        guard session.codexFallbackDispatchInFlight?.id == entry.id else { return }
+        session.codexFallbackDispatchInFlight = nil
         session.mcpFollowUpRunPending = false
         session.codexPendingTurnKind = nil
         viewModel?.finalizeAttachmentsForTurn(
@@ -3686,26 +3767,19 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             {
                 _ = session.removeItem(at: index)
             }
-            if mode == .restoreInput {
-                let pendingImageIDs = Set(session.pendingImageAttachments.map(\.id))
-                session.pendingImageAttachments.append(contentsOf: entry.images.filter {
-                    !pendingImageIDs.contains($0.id)
-                })
-                let pendingTaggedIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
-                session.pendingTaggedFileAttachments.append(contentsOf: entry.taggedFileAttachments.filter {
-                    !pendingTaggedIDs.contains($0.id)
-                })
-                if case .manual = entry.origin,
-                   !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                {
-                    viewModel?.restoreCodexFallbackDraft(
-                        tabID: session.tabID,
-                        text: entry.draftText,
-                        message: reason
-                    )
-                }
+            // The agent that sent it was told that it's queued, so the chat keeps what wasn't sent.
+            if entry.origin.isMCP, mode == .restoreInput {
+                session.appendItem(.error(
+                    "\(reason) This message wasn't sent:\n\(entry.draftText)",
+                    sequenceIndex: session.nextSequenceIndex
+                ))
             }
         }
+        if mode == .restoreInput {
+            returnQueuedCodexFallbacksToComposer(queued, session: session, reason: reason)
+        }
+        // The composer shows why a message came back only while its tab is on screen.
+        var reportsReason = viewModel?.currentTabID != session.tabID && queued.contains { !$0.origin.isMCP }
         if let inFlight = session.codexFallbackDispatchInFlight {
             if case let .mcp(attemptID) = inFlight.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
@@ -3716,13 +3790,39 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 disposition: .keepFiles
             )
             session.codexFallbackDispatchInFlight = nil
-            if mode == .restoreInput {
-                session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
-            }
+            reportsReason = true
+        }
+        if reportsReason, mode == .restoreInput {
+            session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
         }
         viewModel?.publishMCPStateChange(for: session)
         viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
         viewModel?.scheduleSave(for: session.tabID)
+    }
+
+    /// Returns every typed entry in one step, in the order they were queued, above newer typing. The
+    /// attachments of all entries go with them.
+    private func returnQueuedCodexFallbacksToComposer(
+        _ entries: [AgentTabSession.CodexFallbackQueueEntry],
+        session: AgentTabSession,
+        reason: String
+    ) {
+        let typedEntries = entries.filter { !$0.origin.isMCP }
+        let images = entries.flatMap(\.images)
+        let taggedFiles = entries.flatMap(\.taggedFileAttachments)
+        guard !typedEntries.isEmpty || !images.isEmpty || !taggedFiles.isEmpty else { return }
+        viewModel?.restoreRejectedManualSubmissionComposerState(
+            tabID: session.tabID,
+            session: session,
+            draftText: typedEntries.reversed().reduce("") { text, entry in
+                AgentComposerDraftRestorationReducer.compose(restoredText: entry.draftText, above: text)
+            },
+            images: images,
+            taggedFiles: taggedFiles,
+            selectedWorkflow: nil,
+            selectedWorkflowMutationGeneration: nil,
+            message: reason
+        )
     }
 
     func handleMCPControlReset(
@@ -3888,17 +3988,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         rebindCodexFallbackBlockers(from: nil, to: blockingTurn, session: session)
     }
 
-    /// Binds queued follow-ups when a hook-gate owner's turn announces its lifecycle start
-    /// before its `turn/start` call returns — the receipt and the event stream are
-    /// independent, so either can arrive first. The gate is still held, so no waiter has
-    /// resumed and the queue is still bindable. Waiting for the receipt instead would risk
-    /// this turn ending first, leaving the completion with no blocker to release.
-    private func bindQueuedCodexFallbacksToStartedHookGateOwnerTurn(
+    /// Binds queued follow-ups that wait behind no turn yet to the turn that announces its
+    /// lifecycle start. The accepted receipt and the event stream are independent, so either can
+    /// arrive first. When the start comes first, waiting for the receipt would risk this turn
+    /// ending first. When the receipt came first, a follow-up queued since then has no other
+    /// chance to be bound. Without a blocker, the completion would release neither.
+    private func bindUnboundCodexFallbacksToStartedTurn(
         _ identity: AgentTabSession.CodexAuthoritativeTurnIdentity,
         session: AgentTabSession
     ) {
-        guard session.codexHookGateDispatchOwnerToken != nil,
-              session.codexFallbackHookGateOwnerBlocker == nil,
+        guard session.codexFallbackHookGateOwnerBlocker == nil,
               session.codexFallbackDispatchInFlight == nil,
               identity.threadID == session.codexConversationID,
               identity.runID == session.runID,
@@ -3912,31 +4011,29 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         rebindCodexFallbackBlockers(from: nil, to: blockingTurn, session: session)
     }
 
-    /// Resolves follow-ups belonging to an owner turn that ended without ever becoming
-    /// identifiable — a nil-ID lifecycle, or a run terminalized with no correlated
-    /// completion. Successor release matches an exact identity and a terminal run only hands
-    /// work on through that path, so such a turn can never release its queue.
-    ///
-    /// Both shapes of ownership are resolved here, because the receipt and the lifecycle race
-    /// each other. An owner that has already had its turn accepted is found through the
-    /// receipt-derived blocker; one still inside `turn/start` has no blocker to match yet, and
-    /// is found through the gate it still holds — its coalesced follow-ups are exactly the
-    /// unblocked entries that gate is holding back. Missing the second shape would leave those
-    /// entries with no owner to wait on and a run lineage they can no longer claim under.
-    private func reconcileCodexFallbackQueueForUnidentifiedOwnerTerminal(
-        session: AgentTabSession,
-        reason: String
-    ) {
-        let pending = session.codexFallbackHookGateOwnerBlocker
+    /// Gives up what is still queued when a run ends, unless a queued follow-up was already claimed to
+    /// run next. A queued follow-up is released only by the identified completion of the turn it waits
+    /// for, and that can't come anymore, whichever turn that is. Returns whether a message that an agent
+    /// was told is queued was among them.
+    private func abandonCodexFallbackQueueAtRunEnd(session: AgentTabSession) -> Bool {
+        let ownerBlocker = session.codexFallbackHookGateOwnerBlocker
         session.codexFallbackHookGateOwnerBlocker = nil
-        let boundToAcceptedOwnerTurn = pending.map { blockingTurn in
-            session.codexFallbackQueue.contains { $0.blockingTurn == blockingTurn }
-                || session.codexFallbackDispatchInFlight?.blockingTurn == blockingTurn
-        } ?? false
-        let coalescedBehindUnacceptedOwnerTurn = session.codexHookGateDispatchOwnerToken != nil
-            && session.codexFallbackQueue.contains { $0.state == .queued && $0.blockingTurn == nil }
-        guard boundToAcceptedOwnerTurn || coalescedBehindUnacceptedOwnerTurn else { return }
-        abandonCodexFallbackQueue(session: session, reason: reason)
+        let hasClaimedSuccessor = session.codexFallbackQueue.contains {
+            if case .eligibleForSuccessor = $0.state {
+                true
+            } else {
+                false
+            }
+        }
+        let dispatchFollowsOwner = ownerBlocker != nil
+            && session.codexFallbackDispatchInFlight?.blockingTurn == ownerBlocker
+        guard !hasClaimedSuccessor, !session.codexFallbackQueue.isEmpty || dispatchFollowsOwner else { return false }
+        let hasSteer = session.codexFallbackQueue.contains(where: \.origin.isMCP)
+        abandonCodexFallbackQueue(
+            session: session,
+            reason: "Codex queued follow-ups were cancelled because the run they waited for ended."
+        )
+        return hasSteer
     }
 
     /// Promotes a receipt-derived blocker to the authoritative blocker for the same turn.
@@ -3964,33 +4061,37 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         session: AgentTabSession
     ) {
         upgradeCodexFallbackHookGateOwnerBlocker(to: identity, session: session)
-        bindQueuedCodexFallbacksToStartedHookGateOwnerTurn(identity, session: session)
-        guard var inFlight = session.codexFallbackDispatchInFlight else { return }
+        bindUnboundCodexFallbacksToStartedTurn(identity, session: session)
+        guard let inFlight = session.codexFallbackDispatchInFlight else { return }
         // Successor dispatches begin a new run attempt, so lineage deliberately
         // excludes runAttemptID.
         guard identity.threadID == inFlight.originThreadID,
               identity.controllerInstanceID == inFlight.originControllerInstanceID,
               identity.controllerGeneration == inFlight.originControllerGeneration,
-              identity.runID == inFlight.originRunID
-        else { return }
-        let previousBlockingTurn = inFlight.blockingTurn
-        let blockingTurn = codexFallbackBlockingTurn(for: identity)
-        switch inFlight.state {
+              identity.runID == inFlight.originRunID,
+              markCodexFallbackDispatchStarted(inFlight, session: session) else { return }
+        rebindCodexFallbackBlockers(
+            from: inFlight.blockingTurn,
+            to: codexFallbackBlockingTurn(for: identity),
+            session: session
+        )
+    }
+
+    /// Records that the turn of the follow-up being sent has started, and returns whether that was
+    /// new. The entry is kept only until its request returns.
+    private func markCodexFallbackDispatchStarted(
+        _ dispatch: AgentTabSession.CodexFallbackQueueEntry,
+        session: AgentTabSession
+    ) -> Bool {
+        switch dispatch.state {
         case .awaitingLifecycleStart:
             session.codexFallbackDispatchInFlight = nil
         case .dispatching:
-            inFlight.state = .lifecycleStarted
-            session.codexFallbackDispatchInFlight = inFlight
-        case .lifecycleStarted:
-            return
-        case .queued, .eligibleForSuccessor:
-            return
+            session.codexFallbackDispatchInFlight?.state = .lifecycleStarted
+        case .lifecycleStarted, .queued, .eligibleForSuccessor:
+            return false
         }
-        rebindCodexFallbackBlockers(
-            from: previousBlockingTurn,
-            to: blockingTurn,
-            session: session
-        )
+        return true
     }
 
     private func codexFallbackSuccessorForCompletion(
@@ -4180,14 +4281,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
     }
 
+    /// Whether this chat has a Codex thread. The tab's controller doesn't answer that, because it can
+    /// still hold the thread of the chat that was on the tab before.
     private func hasKnownCodexThread(_ session: AgentTabSession) -> Bool {
-        if session.codexController?.hasActiveThread == true {
-            return true
-        }
-        return hasPersistedCodexThreadMetadata(session)
-    }
-
-    private func hasPersistedCodexThreadMetadata(_ session: AgentTabSession) -> Bool {
         if let conversationID = session.codexConversationID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !conversationID.isEmpty
         {
@@ -5103,10 +5199,22 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         return authoritativeCodexTurnIsCurrent(identity, session: session)
     }
 
+    /// Ends the run with the result of the thread's latest finished turn. A compaction whose turn Codex
+    /// reported takes only that turn's result, because the latest one can be an earlier turn. It fails
+    /// when `recoveryTurnID` is missing or doesn't match. `droppedQueuedSteer` says whether the recovery
+    /// already gave up a queued message that an agent sent.
     private func settleCodexIdleRecovery(
         session: AgentTabSession,
-        snapshot: CodexNativeSessionController.ThreadSnapshot
+        snapshot: CodexNativeSessionController.ThreadSnapshot,
+        recoveryTurnID: String?,
+        compactionTurnWasReported: Bool,
+        droppedQueuedSteer: Bool
     ) async -> CodexRecoveryOutcome {
+        if compactionTurnWasReported,
+           recoveryTurnID == nil || snapshot.latestTerminalTurnID != recoveryTurnID
+        {
+            return .unrecoverable(recoveryFailureMessage(for: .stallWatchdog))
+        }
         let settlement: (
             statusField: String,
             turnStatus: CodexNativeSessionController.TurnStatus,
@@ -5164,13 +5272,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             ))
             viewModel?.scheduleSave(for: session.tabID)
         }
+        if compactionTurnWasReported, settlement.turnStatus == .completed {
+            markCodexContextCompacted(session)
+        }
         await finalizeCodexRun(
             session,
             turnStatus: settlement.turnStatus,
             reason: settlement.reason,
             errorMessage: settlement.errorMessage,
             notifyOnCompleted: settlement.notifyOnCompleted,
-            deleteDeferredFilesWhenFailureHasNoInFlight: settlement.deleteDeferredFiles
+            deleteDeferredFilesWhenFailureHasNoInFlight: settlement.deleteDeferredFiles,
+            droppedQueuedSteer: droppedQueuedSteer
         )
         recordCodexWatchdogTransition(
             "idleSettlement",
@@ -5216,6 +5328,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             let turnID = identity.turnID.trimmingCharacters(in: .whitespacesAndNewlines)
             return turnID.isEmpty ? nil : turnID
         }
+        // Read before a reconnect, which clears the tracked turn.
+        let compactionTurnWasReported = session.isCodexCompactionInFlight && hasCurrentCodexTurn(session)
         var stallRecoveryReason: CodexStallRecoveryReason?
         if trigger == .stallWatchdog {
             let referenceDate = codexWatchdogReferenceDate(for: session)
@@ -5371,7 +5485,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     if expectedRunID == nil {
                         return await settleCodexIdleRecovery(
                             session: session,
-                            snapshot: snapshot
+                            snapshot: snapshot,
+                            recoveryTurnID: recoveryTurnID,
+                            compactionTurnWasReported: compactionTurnWasReported,
+                            droppedQueuedSteer: false
                         )
                     }
                     stallRecoveryReason = .idle
@@ -5508,6 +5625,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         case .stallWatchdog:
             true
         }
+        // The reconnect gives up the queue before this recovery can end the run.
+        let queueHeldSteer = session.codexFallbackQueue.contains(where: \.origin.isMCP)
         let invalidated = invalidateCodexControllerForReconnect(
             session: session,
             expectedController: sourceController,
@@ -5563,6 +5682,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         let recoveredAt = Date()
         session.codexLastEventAt = recoveredAt
         recordCodexWatchdogProgress(for: session, at: recoveredAt)
+
+        // A compaction ends with the Codex process that ran it, and each chat has its own. The new
+        // process never reports that end, so the run fails here unless that process already runs a turn.
+        if trigger == .unexpectedStreamEnd, session.isCodexCompactionInFlight, !hasCurrentCodexTurn(session) {
+            return .unrecoverable(recoveryFailureMessage(for: trigger))
+        }
 
         if trigger == .stallWatchdog {
             let recoveredSnapshot: CodexNativeSessionController.ThreadSnapshot
@@ -5640,7 +5765,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             return await settleCodexIdleRecovery(
                 session: session,
-                snapshot: recoveredSnapshot
+                snapshot: recoveredSnapshot,
+                recoveryTurnID: recoveryTurnID,
+                compactionTurnWasReported: compactionTurnWasReported,
+                droppedQueuedSteer: queueHeldSteer
             )
         }
 
@@ -8729,7 +8857,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         deleteDeferredFilesWhenFailureHasNoInFlight: Bool = false,
         attachmentReservationID: UUID? = nil,
         expectedOwnership: AgentRunOwnership? = nil,
-        providerSuccessor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = nil
+        providerSuccessor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = nil,
+        droppedQueuedSteer: Bool = false
     ) async {
         // A caller settling a specific attempt must not settle whichever attempt owns the
         // session by the time it gets here.
@@ -8753,13 +8882,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         clearCodexPendingAuthRetryTurn(session)
         cancelCodexTransportClosedFallback(for: session.tabID)
         resetTrackedCodexTurns(session)
-        // Terminalizing without a correlated completion — a server request issue, a watchdog
-        // teardown — retires the very turn the queue is waiting on. Resetting tracked turns
-        // without resolving the queue here is what would leave the pump nothing to wait for.
-        reconcileCodexFallbackQueueForUnidentifiedOwnerTerminal(
-            session: session,
-            reason: "Codex queued follow-ups were cancelled because the run ended before the turn they followed was identified."
-        )
+        let droppedQueuedSteer = abandonCodexFallbackQueueAtRunEnd(session: session) || droppedQueuedSteer
         resetCodexWatchdogState(session)
         clearCodexNativeToolLiveness(session)
         session.activeReasoningItemID = nil
@@ -8771,7 +8894,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
         let terminalState: AgentSessionRunState = switch turnStatus {
         case .completed:
-            .completed
+            // An agent that was told its message is queued reads the outcome in the run's result.
+            droppedQueuedSteer ? .failed : .completed
         case .interrupted:
             .cancelled
         case .failed:
@@ -9319,6 +9443,13 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             if let identity = session.codexAuthoritativeActiveTurn {
                 bindCodexFallbackQueueToStartedTurn(identity, session: session)
+            } else if let turn = session.codexAnonymousActiveTurn,
+                      let dispatch = session.codexFallbackDispatchInFlight,
+                      turn.threadID == dispatch.originThreadID,
+                      turn.controllerGeneration == dispatch.originControllerGeneration,
+                      turn.runID == dispatch.originRunID
+            {
+                _ = markCodexFallbackDispatchStarted(dispatch, session: session)
             }
             let statusText = turnKind == .compact ? "Compacting context…" : "Thinking…"
             setRunningStatus(statusText, source: .transport, session: session, urgent: true)
@@ -9373,12 +9504,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 status: status,
                 session: session
             )
-            if completedIdentity == nil {
-                reconcileCodexFallbackQueueForUnidentifiedOwnerTerminal(
-                    session: session,
-                    reason: "Codex queued follow-ups were cancelled because the turn they followed ended with \(status) without an identifiable turn."
-                )
-            }
             if turnKind == .compact {
                 if status == .completed {
                     markCodexContextCompacted(session)

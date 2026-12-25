@@ -1042,6 +1042,17 @@ import XCTest
         /// How many thread snapshots were read, as the stall watchdog's probe reads them.
         private(set) var snapshotReadCount = 0
         var snapshotLatestTurnStatus: CodexNativeSessionController.TurnStatus?
+        /// The turn that `snapshotLatestTurnStatus` belongs to.
+        var snapshotLatestTerminalTurnID: String?
+        /// The turn that a thread snapshot reports as running; nil reports an idle thread.
+        var snapshotActiveTurnID: String?
+        /// Reports a running thread without naming the turn, as when the turn ends between the two
+        /// requests of one read.
+        var snapshotIsActiveWithoutTurnID = false
+        /// Holds each thread snapshot back after it was taken, so its answer can be out of date.
+        var snapshotHold: StartupTestHeldGate?
+        /// Fails every later thread snapshot.
+        var snapshotError: Error?
         /// How many times the test requested thread compaction.
         private(set) var compactCallCount = 0
         /// The resume target of each start, `nil` for a fresh thread.
@@ -1049,6 +1060,13 @@ import XCTest
         var startupHook: ((CodexNativeSessionController.SessionRef?) async throws -> Void)?
         private(set) var startUserTurnTexts: [String] = []
         private(set) var steerUserTurnTexts: [String] = []
+        /// Rejects every later steer when set, the way the app-server does for a turn it can't steer.
+        var steerError: CodexTurnSteerError?
+        /// Holds every later turn-start request open after it was recorded.
+        var startUserTurnHold: StartupTestHeldGate?
+        /// Fails every later turn-start request, after its hold.
+        var startUserTurnError: Error?
+        private(set) var failedStartUserTurnCount = 0
         /// Every server-request response, in the order it reached the controller.
         private(set) var serverRequestResponses: [(id: CodexAppServerRequestID, result: [String: Any])] = []
         var startupError: Error?
@@ -1187,15 +1205,34 @@ import XCTest
             includeTurns _: Bool,
             timeout _: TimeInterval?
         ) async throws -> CodexNativeSessionController.ThreadSnapshot {
+            let snapshot = try readSnapshot(omittingActiveTurnID: snapshotIsActiveWithoutTurnID)
+            await snapshotHold?.wait()
+            return snapshot
+        }
+
+        /// Leaves out the ID of a running turn, as the real probe does on a paginated thread.
+        func readWatchdogProbeSnapshot(
+            timeout _: TimeInterval?
+        ) async throws -> CodexNativeSessionController.ThreadSnapshot {
+            try readSnapshot(omittingActiveTurnID: true)
+        }
+
+        private func readSnapshot(omittingActiveTurnID: Bool) throws -> CodexNativeSessionController.ThreadSnapshot {
             snapshotReadCount += 1
+            if let snapshotError {
+                throw snapshotError
+            }
+            let isActive = snapshotActiveTurnID != nil || snapshotIsActiveWithoutTurnID
+            let activeTurnID = omittingActiveTurnID ? nil : snapshotActiveTurnID
             return CodexNativeSessionController.ThreadSnapshot(
                 conversationID: "startup-ticket-test",
                 rolloutPath: nil,
                 model: nil,
                 reasoningEffort: nil,
-                runtimeStatus: .idle,
-                currentTurnID: nil,
-                activeTurnIDs: [],
+                runtimeStatus: isActive ? .active(activeFlags: []) : .idle,
+                currentTurnID: activeTurnID,
+                activeTurnIDs: activeTurnID.map { [$0] } ?? [],
+                latestTerminalTurnID: snapshotLatestTerminalTurnID,
                 latestTurnStatus: snapshotLatestTurnStatus
             )
         }
@@ -1227,7 +1264,13 @@ import XCTest
             serviceTier _: String?
         ) async throws -> CodexTurnStartReceipt {
             startUserTurnTexts.append(text)
-            return CodexTurnStartReceipt(provisionalSubmissionID: "startup-ticket-test-\(startUserTurnTexts.count)")
+            let submissionID = "startup-ticket-test-\(startUserTurnTexts.count)"
+            await startUserTurnHold?.wait()
+            if let startUserTurnError {
+                failedStartUserTurnCount += 1
+                throw startUserTurnError
+            }
+            return CodexTurnStartReceipt(provisionalSubmissionID: submissionID)
         }
 
         func steerUserTurn(
@@ -1236,6 +1279,9 @@ import XCTest
             expectedTurnID: String
         ) async throws -> CodexTurnSteerReceipt {
             steerUserTurnTexts.append(text)
+            if let steerError {
+                throw steerError
+            }
             return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
         }
 
