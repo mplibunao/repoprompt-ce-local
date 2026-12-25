@@ -9,7 +9,7 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 | 1. Pane state, load endings, and publication | done | pair · Restored chat review; engineer · Refactor: 1193 item 1 load endings | `fix(agent-mode): tell a saved chat that is loading or failed from a new one` |
 | 2. What "loaded" means, saves, and composer sends | done | pair · Saved chat persistence review; engineer · Refactor: 1193 item 2 saved-chat rule | `fix(agent-mode): never save a chat over the file it hasn't loaded` |
 | 3. MCP and archiving | done | engineer · MCP and archiving for unloaded chats | `fix(agent-mode): refuse MCP calls on a chat that isn't loaded` |
-| 4. New chats, workspace switches, and the view | pending | | |
+| 4. New chats, workspace switches, and the view | done | engineer · New chats, workspace switches, pane view | `fix(agent-mode): load the tab on screen after a workspace switch`, `fix(agent-mode): show a loading or failed chat instead of the new-chat screen` |
 | 5. Independent review and full check | pending | | |
 | 6. Live checks | pending | | |
 
@@ -50,3 +50,15 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 - Evidence: with the checks disabled, six of the seven new tests fail. The seventh guards archiving a failed chat, which already worked. One more defect that review found, an archive during a Retry that dropped a rename, has a test that fails without the fix.
 - Refactor: one function turns the refusal into an MCP error, one looks up a live chat for transcript reads, and one test step loads an unreadable chat.
 - Declined from review: capturing every tab's chat before archiving several at once. If a link moves a chat between tabs in that moment, the tab the user picked is archived with the chat it now holds, and no file is lost. Also declined: a debug hook that tells the archive test when archiving starts to wait. The test can't fail by chance, and it fails when the wait is removed.
+
+## 4. New chats, workspace switches, and the view
+
+- Decision: "+" never starts a load. It creates the chat's ID itself, so the chat counts as loaded from its first moment, and its pane goes straight to the new-chat screen. Source: approved plan.
+- Decision: after a workspace switch, Agent Mode loads the tab that is selected now, not the one that was selected when the switch began. Upstream PR 1193 doesn't change this. Before, the tab picked during the switch showed the new-chat screen until it was selected again. With the new loading state it would have said "Restoring conversation…" with nothing loading. Source: approved plan.
+- Decision: a tab picked during a switch that is refused or cancelled loads when that switch ends. Nothing loaded it before, because Agent Mode's switch handler runs only for a switch that goes through. Source: approved plan and orchestrator judgment.
+- Decision: every new selection drops a tab that was still waiting to load, and showing Agent Mode loads the tab on screen before any waiting one. A late sidebar refresh could otherwise make it load a tab that isn't selected. Source: review.
+- Decision: the pane shows "Restoring conversation…" with a spinner while a chat loads, and "This saved conversation could not be loaded." with a Retry button after a failure. It never shows a path or an error description. Source: approved plan.
+- Evidence: with the new-chat and switch changes reverted, two tests fail with six failures. The test for a cancelled switch fails without the code that resumes the tab, and the test for showing Agent Mode fails with the old order. With everything in place, 85 tests pass across the restoration, row, composer, and title bar suites. A throwaway check showed that an ordinary switch still loads its tab once.
+- Left untested: a tab selected after the switch handler finishes but before the switch ends. The same code resumes it, but the test hook for switch phases can't reach that moment. The view has no unit test and is checked on screen.
+- Refactor: selecting a tab is now the only step that clears the waiting tab, apart from the rollback of a tab whose creation failed.
+- Declined from review: disabling Retry while another read of the same chat runs. That read is the retry, and the button works again if it fails. Also declined: deferring a tab picked after the switch ends but before Agent Mode discards the old workspace's chats. It costs one extra read, and the selected tab still loads.

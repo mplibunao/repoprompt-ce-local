@@ -1559,8 +1559,8 @@ struct AgentModeChatDetailView: View {
         transcriptPresentation.isCompressedHistoryRevealed && canRevealCompressedHistory
     }
 
-    private var hasTranscriptContent: Bool {
-        !transcriptPresentation.visibleRows.isEmpty || transcriptPresentation.archivedHistoryState.hasArchivedHistory
+    private var panePresentation: AgentTranscriptPanePresentation {
+        transcriptSnapshot.panePresentation
     }
 
     private var dynamicSummaryLockTargetTurnID: UUID? {
@@ -2395,7 +2395,7 @@ struct AgentModeChatDetailView: View {
             .frame(
                 maxWidth: .infinity,
                 minHeight: viewportHeight,
-                alignment: hasTranscriptContent ? .topLeading : .center
+                alignment: panePresentation == .transcript ? .topLeading : .center
             )
         #if DEBUG
             .onPreferenceChange(AgentToolCardRenderStatePreferenceKey.self) { states in
@@ -2418,10 +2418,15 @@ struct AgentModeChatDetailView: View {
         if shouldShowStreamingHistoryIndicator {
             streamingHistoryIndicator
         }
-        if !hasTranscriptContent {
-            emptyStateView
-        } else {
+        switch panePresentation {
+        case .transcript:
             transcriptBlockRows(blocks: visibleTranscriptBlocks)
+        case .welcome:
+            emptyStateView
+        case .restoring:
+            restoringPaneView
+        case .unavailable:
+            unavailablePaneView
         }
         runningIndicatorSlot
         if let request = runInteractionSnapshot.pendingCodexHookReview {
@@ -5942,6 +5947,40 @@ struct AgentModeChatDetailView: View {
 
             AgentRotatingTipsView(tips: emptyStateTips)
                 .frame(maxWidth: 460)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+    }
+
+    private var restoringPaneView: some View {
+        VStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text("Restoring conversation…")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
+                .foregroundColor(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("agentTranscript.restoring")
+    }
+
+    /// Retry is offered only when a tab is selected. During a workspace switch the pane can describe
+    /// a tab that isn't selected yet, and a retry for that tab does nothing.
+    private var unavailablePaneView: some View {
+        VStack(spacing: 12) {
+            Text("This saved conversation could not be loaded.")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
+                .foregroundColor(.secondary)
+                .multilineTextAlignment(.center)
+                .accessibilityIdentifier("agentTranscript.unavailable")
+            if let tabID = currentTabID {
+                Button("Retry") {
+                    agentModeVM.retryTranscriptRestoration(tabID: tabID)
+                }
+                .accessibilityIdentifier("agentTranscript.retry")
+            }
         }
         .frame(maxWidth: .infinity)
         .padding(.vertical, 24)
