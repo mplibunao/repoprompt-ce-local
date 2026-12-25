@@ -840,31 +840,11 @@ final class CLIProcessRunner {
     ) {
         beforeStart?(channel)
         defer { endpoint.close() }
-        let capacity = 64 * 1024
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 1)
-        defer { buffer.deallocate() }
-        while true {
-            let countsTowardBacklog = endpoint.nextReadCountsTowardBacklog()
-            let count = Darwin.read(endpoint.fd, buffer, capacity)
-            if count > 0 {
-                endpoint.recordRead(count, countsTowardBacklog: countsTowardBacklog)
-                deliver(Data(bytes: buffer, count: count))
-                continue
-            }
-            // 0 is EOF, or a read of the retired endpoint's /dev/null.
-            guard count < 0 else { return }
-            let failure = errno
-            if failure == EINTR {
-                continue
-            }
-            // A read issued while retire() runs can fail with EBADF; that is an ordinary stop.
-            if endpoint.isOpen {
-                let channelName = "\(channel)"
-                processLogger.error(
-                    "\(channelName, privacy: .public) read for pid \(pid, privacy: .public) failed: errno \(failure, privacy: .public)"
-                )
-            }
-            return
+        if let failure = endpoint.readOutput(deliver: deliver) {
+            let channelName = "\(channel)"
+            processLogger.error(
+                "\(channelName, privacy: .public) read for pid \(pid, privacy: .public) failed: errno \(failure, privacy: .public)"
+            )
         }
     }
 

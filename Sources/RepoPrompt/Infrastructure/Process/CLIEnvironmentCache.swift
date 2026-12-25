@@ -150,7 +150,9 @@ actor CLIEnvironmentCache {
         arguments: [String],
         environment: [String: String],
         enableLogging: Bool,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        beforeStdoutRead: (@Sendable () -> Void)? = nil,
+        afterFirstStdoutCheck: (() -> Void)? = nil
     ) -> [String: String]? {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shell)
@@ -159,41 +161,29 @@ actor CLIEnvironmentCache {
         process.environment = environment
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        let out = stdoutPipe.fileHandleForReading
-        let err = stderrPipe.fileHandleForReading
-        var stdoutAccum = Data()
-        var stderrAccum = Data()
-        let group = DispatchGroup()
-        let chunkSize = 64 * 1024
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
-            while true {
-                guard let chunk = try? out.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                stdoutAccum.append(chunk)
-            }
-        }
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
-            while true {
-                guard let chunk = try? err.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                stderrAccum.append(chunk)
-            }
-        }
+        // `CommandPathResolver.runShellQuery` explains the handling of the write ends and captures.
+        process.standardOutput = stdoutPipe.fileHandleForWriting
+        process.standardError = stderrPipe.fileHandleForWriting
         defer {
-            out.closeFile()
-            err.closeFile()
-            group.wait()
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
         }
+        guard let stdoutCapture = try? ShellOutputCapture(
+            adopting: stdoutPipe.fileHandleForReading,
+            beforeRead: beforeStdoutRead
+        ) else {
+            return nil
+        }
+        defer { stdoutCapture.stop() }
+        guard let stderrCapture = try? ShellOutputCapture(adopting: stderrPipe.fileHandleForReading) else {
+            return nil
+        }
+        defer { stderrCapture.stop() }
         let terminationGroup = DispatchGroup()
         terminationGroup.enter()
         process.terminationHandler = { _ in
             terminationGroup.leave()
         }
-        var timedOut = false
         do {
             log("Running: \(shell) \(arguments.joined(separator: " "))", enabled: enableLogging)
             try process.run()
@@ -202,8 +192,11 @@ actor CLIEnvironmentCache {
             log("Failed to run login shell: \(error)", enabled: enableLogging)
             return nil
         }
-        if terminationGroup.wait(timeout: .now() + timeout) == .timedOut {
-            timedOut = true
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
+        // One deadline covers the shell and the drain.
+        let captureDeadline = DispatchTime.now() + timeout
+        if terminationGroup.wait(timeout: captureDeadline) == .timedOut {
             log("Login shell capture timed out after \(timeout)s; terminating process", enabled: enableLogging)
             if process.isRunning {
                 process.terminate()
@@ -211,21 +204,28 @@ actor CLIEnvironmentCache {
             let killDeadline = DispatchTime.now() + loginShellTerminationGraceInterval
             if terminationGroup.wait(timeout: killDeadline) == .timedOut {
                 log("Login shell did not exit after SIGTERM; sending SIGKILL", enabled: enableLogging)
-                kill(process.processIdentifier, SIGKILL)
-                terminationGroup.wait()
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                _ = terminationGroup.wait(timeout: .now() + loginShellTerminationGraceInterval)
             }
+            return nil
         }
-        process.waitUntilExit()
-        if timedOut {
+        // A cut-off environment still parses, and the cache would keep it. Only complete output is
+        // parsed.
+        guard let stdout = stdoutCapture.drainedData(deadline: captureDeadline, afterFirstCheck: afterFirstStdoutCheck),
+              let stderr = stderrCapture.drainedData(deadline: captureDeadline)
+        else {
+            log("Login shell output was not drained by the capture deadline", enabled: enableLogging)
             return nil
         }
         log("Login shell exit status: \(process.terminationStatus)", enabled: enableLogging)
-        if !stderrAccum.isEmpty, let errStr = String(data: stderrAccum, encoding: .utf8) {
+        if !stderr.isEmpty, let errStr = String(data: stderr, encoding: .utf8) {
             log("STDERR from login shell:\n\(errStr)", enabled: enableLogging)
         }
         guard process.terminationStatus == 0 else { return nil }
         var env: [String: String] = [:]
-        if let output = String(data: stdoutAccum, encoding: .utf8) {
+        if let output = String(data: stdout, encoding: .utf8) {
             for line in output.split(separator: "\n", omittingEmptySubsequences: true) {
                 guard let idx = line.firstIndex(of: "=") else { continue }
                 let key = String(line[..<idx])
@@ -351,6 +351,23 @@ actor CLIEnvironmentCache {
 
         static func test_pathLooksInsufficient(_ value: String?) -> Bool {
             pathLooksInsufficient(value)
+        }
+
+        /// Runs `/bin/sh` with an empty environment. It reads neither the user's shell nor the cache.
+        static func test_captureEnvironment(
+            arguments: [String],
+            beforeStdoutRead: (@Sendable () -> Void)? = nil,
+            afterFirstStdoutCheck: (() -> Void)? = nil
+        ) -> [String: String]? {
+            captureEnvironment(
+                shell: "/bin/sh",
+                arguments: arguments,
+                environment: [:],
+                enableLogging: false,
+                timeout: loginShellCaptureTimeout,
+                beforeStdoutRead: beforeStdoutRead,
+                afterFirstStdoutCheck: afterFirstStdoutCheck
+            )
         }
     #endif
 
