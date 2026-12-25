@@ -285,6 +285,14 @@ public extension ClaudeCompatibleBackendConfig {
 struct ClaudeCompatibleEffortEncodedModel: Equatable {
     private static let knownEffortSuffixes: Set<String> = ["low", "medium", "high", "max", "xhigh", "x-high"]
 
+    /// The canonical effort for a trimmed, lowercased name, or nil when the name isn't a known effort.
+    static func canonicalEffort(_ name: String) -> String? {
+        guard knownEffortSuffixes.contains(name) else {
+            return nil
+        }
+        return name == "x-high" ? "xhigh" : name
+    }
+
     let baseModel: String?
     let effortRaw: String?
 
@@ -306,10 +314,10 @@ struct ClaudeCompatibleEffortEncodedModel: Equatable {
         if let separator = lowercased.lastIndex(of: ":") {
             let suffixStart = lowercased.index(after: separator)
             let suffix = String(lowercased[suffixStart...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if Self.knownEffortSuffixes.contains(suffix) {
+            if let effort = Self.canonicalEffort(suffix) {
                 let base = String(trimmed[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
                 baseModel = base.isEmpty || base.lowercased() == ClaudeCompatibleModelNormalizer.defaultSentinelRawValue ? nil : base
-                effortRaw = suffix == "x-high" ? "xhigh" : suffix
+                effortRaw = effort
                 return
             }
         }

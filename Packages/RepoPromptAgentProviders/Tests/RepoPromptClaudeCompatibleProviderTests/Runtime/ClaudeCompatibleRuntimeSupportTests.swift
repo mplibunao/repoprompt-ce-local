@@ -434,4 +434,56 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
             // Expected.
         }
     }
+
+    func testNativeModelListKeepsOnlyUsableModelMetadata() throws {
+        let concreteRow = """
+        {"value": " Claude-Opus-9-1 ", "displayName": "Opus 9.1", "description": "Concrete row",
+         "supportsEffort": true, "supportedEffortLevels": ["HIGH", "x-high", "turbo", 3]}
+        """
+        let aliasRow = """
+        {"value": "opus", "resolvedModel": "claude-opus-9-1", "displayName": "Opus", "description": "Alias row",
+         "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+         "supportsFastMode": true, "accountUuid": "acct-1"}
+        """
+        let otherRows = [
+            #"{"value": "sonnet[1m]", "resolvedModel": "claude-sonnet-9-1[1m]", "displayName": "Sonnet (1M)", "supportedEffortLevels": ["low"]}"#,
+            #"{"value": "claude-haiku-9-1", "supportsEffort": false, "supportedEffortLevels": ["low"]}"#,
+            #"{"value": "claude-opus-9-9", "disabled": true}"#,
+            #"{"value": "best", "resolvedModel": "claude-opus-9-9", "supportedEffortLevels": ["high"]}"#,
+            #"{"value": "fable", "resolvedModel": "claude-fable-9-1", "disabled": true}"#,
+            #"{"value": "default", "displayName": "Default (recommended)"}"#,
+            #"{"value": "haiku", "resolvedModel": "claude-haiku-9-2[1m][1m]"}"#,
+            #"{"value": "sonnet", "resolvedModel": "claude-sonnet-9-3\n[1m]"}"#,
+            #"{"value": "claude-opus-9-1:high"}"#,
+            #"{"value": "glm-5.1"}"#,
+            #"{"value": 7}"#,
+            #"{"displayName": "No value"}"#,
+            #""not an object""#,
+            "null"
+        ]
+        let expectedModels: [ClaudeNativeModelList.Model] = [
+            .init(id: "claude-opus-9-1", displayName: "Opus 9.1", description: "Concrete row", supportedEffortLevels: ["high", "xhigh"]),
+            .init(id: "claude-sonnet-9-1", displayName: nil, description: nil, supportedEffortLevels: ["low"]),
+            .init(id: "claude-haiku-9-1", displayName: nil, description: nil, supportedEffortLevels: [])
+        ]
+
+        for (label, leadingRows) in [("concrete first", [concreteRow, aliasRow]), ("alias first", [aliasRow, concreteRow])] {
+            let json = "[" + (leadingRows + otherRows).joined(separator: ",") + "]"
+            let list = try XCTUnwrap(ClaudeNativeModelList(modelsJSON: json), label)
+            XCTAssertEqual(list.models, expectedModels, label)
+            XCTAssertEqual(list.aliases, ["opus": "claude-opus-9-1", "sonnet[1m]": "claude-sonnet-9-1"], label)
+
+            let records = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(list.storageJSON.utf8)) as? [[String: Any]],
+                label
+            )
+            XCTAssertEqual(
+                Set(records.flatMap(\.keys)),
+                ["value", "resolvedModel", "displayName", "description", "supportsEffort", "supportedEffortLevels", "disabled"],
+                label
+            )
+            XCTAssertTrue(records.filter { $0["resolvedModel"] != nil }.allSatisfy { $0["displayName"] == nil }, label)
+            XCTAssertEqual(ClaudeNativeModelList(modelsJSON: list.storageJSON), list, "\(label): stored JSON restores the same list")
+        }
+    }
 }

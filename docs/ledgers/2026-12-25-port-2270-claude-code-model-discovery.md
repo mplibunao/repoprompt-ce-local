@@ -7,7 +7,7 @@ Make Claude Opus 5.6 and Claude Sonnet 5.6 selectable by name, with their effort
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. Opus 5.6 and Sonnet 5.6 as named models | done | engineer · Orchestrate 1/4: Opus 5.6 and Sonnet 5.6 named models | `feat(models): add Claude Opus 5.6 and Sonnet 5.6 to the Claude Code catalogs` |
-| 2. Parser and store for the reported model list, not yet fed | pending | | |
+| 2. Parser and store for the reported model list, not yet fed | done | pair · Orchestrate 2/4: model list parser and store | `feat(models): parse and store the model list Claude Code reports` |
 | 3. Agent Mode and Oracle catalogs, saved model IDs, and the strict MCP check | pending | | |
 | 4. Effort filters, refresh, and feeding the store | pending | | |
 | 5. Review against upstream, live checks, and pull request | pending | | |
@@ -21,3 +21,14 @@ Make Claude Opus 5.6 and Claude Sonnet 5.6 selectable by name, with their effort
 - Evidence: `ClaudeCompatibleRuntimeSupportTests/testProviderCatalogDefaultsExposeStableRawValues`, `ClaudeCompatiblePluginBridgeTests/testClaudeCodeCatalogKeepsAgentAndChatPinnedModelsConsistent`, and `ModelPickerStringOrderingTests/testClaudeCodePickerExposesOpus55WithSupportedEfforts` pass (1 test each). `make dev-format` left every file unchanged, and `make dev-lint` passes.
 - Review: the agent's own review found nothing to fix. Refactor gate: no changes.
 - Deferred: the adapter's `claudeXHighEligibleBaseRaws` repeats what the package's `supportsXHigh` already says, so each new model needs both edits. The refactor review proposed deriving one from the other. This port doesn't need it, and the bridge test fails when the set misses a model.
+
+## 2. Parser and store for the reported model list, not yet fed
+
+- Decision: the parser (`ClaudeNativeModelList`) is in the provider package, and the store (`ClaudeDiscoveredModelStore`) is in the app. The package owns the Claude protocol and model metadata, and the app owns catalog policy. Efforts are raw strings in the parser because the app's effort type isn't available there. Source: approved plan, following `docs/architecture/provider-plugins.md`.
+- Decision: the last usable list wins as a whole. An empty, malformed, or older report changes nothing, and a newer report with the same content still counts as the latest. Source: approved plan.
+- Decision: the store holds its value in a `@TaskLocal` class, not upstream's `BoxedTaskLocal`, and announces changes through a Combine publisher, not the Observation framework. The app uses neither, and a class value doesn't need the wrapper. Source: approved plan.
+- Decision: the store saves when the new list differs from the saved one. Upstream compares with the list in memory, which can skip a save when a subscriber accepts another report during the notification. Source: review finding.
+- Decision: one package function decides which effort names are valid, for both the parser and model IDs with an effort suffix. Source: refactor review.
+- Evidence: `ClaudeCompatibleRuntimeSupportTests` (5) and `ClaudeDiscoveredModelTests` (3) pass. `make dev-format` left every file unchanged, and `make dev-lint` passes.
+- Review: the agent's review found the skipped save and two IDs with an odd `[1m]` suffix that changed after a save and reload. All three are fixed, and the last round had no findings. The nested-report case has no test, because no subscriber accepts a report.
+- Deferred: the effort order exists twice, in `AgentModelCatalog` and `ClaudeCodeAIModelCatalog`. The refactor review proposed one shared order. The store uses the first one, as the plan says, and both hold the same values.

@@ -1,0 +1,168 @@
+import Combine
+import Foundation
+
+/// What native Claude Code's own model list adds to the built-in catalog: concrete models the app
+/// doesn't ship, and the version each "Latest" alias resolves to.
+struct ClaudeDiscoveredModels: Equatable, Sendable {
+    struct Entry: Equatable, Sendable {
+        let id: String
+        let displayName: String
+        let description: String?
+        let efforts: [ClaudeCodeEffortLevel]
+    }
+
+    private(set) var entries: [Entry] = []
+    private(set) var aliasVersions: [String: String] = [:]
+
+    init() {}
+
+    init?(modelsJSON: String) {
+        guard let list = ClaudeCompatiblePluginNativeModelList(modelsJSON: modelsJSON) else { return nil }
+        self.init(list)
+    }
+
+    init(_ list: ClaudeCompatiblePluginNativeModelList) {
+        for (alias, id) in list.aliases {
+            if let parsed = Self.familyAndVersion(id),
+               parsed.family == ClaudeCompatiblePluginNativeModelList.strippingLongContext(alias)
+            {
+                aliasVersions[alias] = parsed.version
+            }
+        }
+        entries = list.models.compactMap { model in
+            guard Self.isUnknownConcreteID(model.id) else { return nil }
+            return Entry(
+                id: model.id,
+                displayName: Self.derivedName(model.id) ?? model.displayName ?? model.id,
+                description: model.description,
+                efforts: AgentModelCatalog.claudeMenuEffortOrder.filter { model.supportedEffortLevels.contains($0.rawValue) }
+            )
+        }
+    }
+
+    func entry(for baseModelRaw: String) -> Entry? {
+        entries.first { $0.id.caseInsensitiveCompare(baseModelRaw) == .orderedSame }
+    }
+
+    /// A saved selection can outlive the list, so only a model the list describes constrains its effort.
+    func supportedEffort(_ effort: ClaudeCodeEffortLevel?, for baseModelRaw: String?) -> ClaudeCodeEffortLevel? {
+        guard let baseModelRaw, let effort, let entry = entry(for: baseModelRaw) else { return effort }
+        return entry.efforts.contains(effort) ? effort : nil
+    }
+
+    /// "Opus Latest High" becomes "Opus Latest (5.6) High" once the alias has a known version.
+    func labeled(_ builtInName: String, alias: String?) -> String {
+        guard let version = alias.flatMap({ aliasVersions[$0.lowercased()] }) else { return builtInName }
+        return builtInName.replacingOccurrences(of: "Latest", with: "Latest (\(version))")
+    }
+
+    /// Names only what the list adds; nil leaves the built-in name in place. A saved model keeps a
+    /// readable name after the list stops reporting it.
+    func displayName(forBaseModelRaw raw: String) -> String? {
+        let id = raw.lowercased()
+        if let builtIn = AgentModel(rawValue: id) {
+            return aliasVersions[id] == nil ? nil : labeled(builtIn.displayName, alias: id)
+        }
+        guard Self.isUnknownConcreteID(id) else { return nil }
+        return entry(for: id)?.displayName ?? Self.derivedName(id) ?? id
+    }
+
+    /// A well-formed Claude model ID the app doesn't ship. It ignores the stored list on purpose, so a
+    /// saved choice survives an empty cache or a later list without it.
+    static func isUnknownConcreteID(_ raw: String) -> Bool {
+        let id = raw.lowercased()
+        return ClaudeCompatiblePluginNativeModelList.isConcreteID(id)
+            && !shippedIDs.contains(strippingDate(ClaudeCompatiblePluginNativeModelList.strippingLongContext(id)))
+    }
+
+    /// Read from the static model list, not the merged catalog: the catalog reads this store, and the
+    /// store decodes its saved list while holding its lock.
+    private static let shippedIDs = Set(AgentModel.modelsForAgent(.claudeCode).map(\.rawValue))
+
+    private static func strippingDate(_ id: String) -> String {
+        id.replacingOccurrences(of: #"-[0-9]{8}$"#, with: "", options: .regularExpression)
+    }
+
+    private static func familyAndVersion(_ id: String) -> (family: String, version: String)? {
+        let parts = strippingDate(ClaudeCompatiblePluginNativeModelList.strippingLongContext(id))
+            .split(separator: "-")
+            .dropFirst()
+        let version = parts.dropFirst()
+        guard let family = parts.first, family.allSatisfy(\.isLetter), !version.isEmpty,
+              version.allSatisfy({ $0.allSatisfy { $0.isNumber || $0 == "." } })
+        else { return nil }
+        return (String(family), version.joined(separator: "."))
+    }
+
+    private static func derivedName(_ id: String) -> String? {
+        familyAndVersion(id).map { "\($0.family.capitalized) \($0.version)\(id.hasSuffix("[1m]") ? " (1M)" : "")" }
+    }
+}
+
+/// Holds the last usable model list that native Claude Code reported, and saves it for the next
+/// launch. Catalog reads happen off the main actor too, so the value sits behind a lock.
+final class ClaudeDiscoveredModelStore: @unchecked Sendable {
+    /// Task-local so a test can bind its own store without touching the user's defaults.
+    @TaskLocal static var current: ClaudeDiscoveredModelStore = .init(defaults: .standard)
+
+    static let storageKey = "ClaudeCodeDiscoveredModelsJSON"
+
+    private let defaults: UserDefaults
+    private let lock = NSLock()
+    private let changeSubject = PassthroughSubject<Void, Never>()
+    /// Guarded by `lock`. Loaded from `defaults` on first read.
+    private var loaded: ClaudeDiscoveredModels?
+    @MainActor private var lastReport: ContinuousClock.Instant?
+
+    init(defaults: UserDefaults) {
+        self.defaults = defaults
+    }
+
+    var models: ClaudeDiscoveredModels {
+        lock.withLock { loadedLocked() }
+    }
+
+    /// Sends on the main actor after `models` holds the new value, and only when the models or
+    /// alias versions changed.
+    var changes: AnyPublisher<Void, Never> {
+        changeSubject.eraseToAnyPublisher()
+    }
+
+    /// A session replays its original initialize snapshot on later tool and status updates, so a
+    /// report that isn't newer than the last accepted one is ignored. A newer report counts even
+    /// when its content is identical, so an older process can't roll the list back afterwards.
+    @MainActor
+    func accept(modelsJSON: String, reportedAt: ContinuousClock.Instant) {
+        if let lastReport, reportedAt <= lastReport {
+            return
+        }
+        guard let list = ClaudeCompatiblePluginNativeModelList(modelsJSON: modelsJSON) else { return }
+        lastReport = reportedAt
+        let next = ClaudeDiscoveredModels(list)
+        let previous = lock.withLock {
+            let previous = loadedLocked()
+            loaded = next
+            return previous
+        }
+        // Saving and sending can both reach code that reads this store again, possibly accepting a
+        // newer report, so neither runs under the lock and each checks this report is still the latest.
+        // The save compares with what is stored, not the cached value, because a nested accept of the
+        // same list sees the cache already updated and would skip a save the outer call still owes.
+        if previous != next, lastReport == reportedAt {
+            changeSubject.send()
+        }
+        if lastReport == reportedAt, defaults.string(forKey: Self.storageKey) != list.storageJSON {
+            defaults.set(list.storageJSON, forKey: Self.storageKey)
+        }
+    }
+
+    private func loadedLocked() -> ClaudeDiscoveredModels {
+        if let loaded {
+            return loaded
+        }
+        let models = defaults.string(forKey: Self.storageKey).flatMap(ClaudeDiscoveredModels.init(modelsJSON:))
+            ?? ClaudeDiscoveredModels()
+        loaded = models
+        return models
+    }
+}
