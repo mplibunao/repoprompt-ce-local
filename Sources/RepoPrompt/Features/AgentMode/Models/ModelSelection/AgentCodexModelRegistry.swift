@@ -7,7 +7,7 @@ final class AgentCodexModelRegistry {
     private var liveModels: [CodexAppServerClient.RemoteModel] = []
     private var liveModelSignature: [CodexDynamicModelRecord] = []
 
-    private init() {}
+    init() {}
 
     @discardableResult
     func updateLiveModels(_ models: [CodexAppServerClient.RemoteModel]) -> Bool {
@@ -37,57 +37,42 @@ final class AgentCodexModelRegistry {
         staticOptions: [AgentModelOption],
         preferredLiveModels: [CodexAppServerClient.RemoteModel]? = nil
     ) -> [AgentModelOption] {
-        if let preferredLiveModels {
-            if !preferredLiveModels.isEmpty {
-                return resolvedOptions(
-                    dynamicRecords: CodexDynamicModelStore.canonicalRecords(from: preferredLiveModels),
-                    staticOptions: staticOptions
-                )
-            }
-            let cachedRecords = CodexDynamicModelStore.load()
-            if !cachedRecords.isEmpty {
-                return resolvedOptions(
-                    dynamicRecords: cachedRecords,
-                    staticOptions: staticOptions
-                )
-            }
-            return codexOptionsByAddingFastVariants(staticOptions, discoveredRecords: [])
-        }
+        // `updateLiveModels` publishes the live list before it saves the stored list. Every step of a build
+        // takes this one list, so a build that lands between the two writes can't mix them.
+        let liveRecords = preferredLiveModels.map(CodexDynamicModelStore.canonicalRecords(from:))
+            ?? currentLiveRecords()
+        let records = liveRecords.isEmpty ? CodexDynamicModelStore.load() : liveRecords
+        return resolvedOptions(dynamicRecords: records, staticOptions: staticOptions)
+    }
 
-        let knownLiveModels = currentLiveModels()
-        if !knownLiveModels.isEmpty {
-            return resolvedOptions(
-                dynamicRecords: CodexDynamicModelStore.canonicalRecords(from: knownLiveModels),
-                staticOptions: staticOptions
-            )
-        }
-
-        let cachedRecords = CodexDynamicModelStore.load()
-        if !cachedRecords.isEmpty {
-            return resolvedOptions(
-                dynamicRecords: cachedRecords,
-                staticOptions: staticOptions
-            )
-        }
-
-        return codexOptionsByAddingFastVariants(staticOptions, discoveredRecords: [])
+    private func currentLiveRecords() -> [CodexDynamicModelRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        return liveModelSignature
     }
 
     private func resolvedOptions(
         dynamicRecords: [CodexDynamicModelRecord],
         staticOptions: [AgentModelOption]
     ) -> [AgentModelOption] {
+        guard !dynamicRecords.isEmpty else {
+            return codexOptionsByAddingFastVariants(staticOptions, discoveredRecords: dynamicRecords)
+        }
         let dynamicOptions = codexDynamicOptions(from: CodexDynamicModelMapper.options(from: dynamicRecords))
         let dynamicOptionsWithFastVariants = codexOptionsByAddingFastVariants(
             dynamicOptions,
             discoveredRecords: dynamicRecords
         )
-        let staticOptionsWithFastVariants = codexOptionsByAddingFastVariants(
-            staticOptions,
-            discoveredRecords: dynamicRecords
-        )
-        if shouldBackfillRecommendedDefaults(dynamicOptionsWithFastVariants) {
-            return mergeCodexOptions(primary: dynamicOptionsWithFastVariants, fallback: staticOptionsWithFastVariants)
+        if shouldBackfillRecommendedDefaults(dynamicOptionsWithFastVariants, discoveredRecords: dynamicRecords) {
+            let staticOptionsWithFastVariants = codexOptionsByAddingFastVariants(
+                staticOptions,
+                discoveredRecords: dynamicRecords
+            )
+            return mergeCodexOptions(
+                primary: dynamicOptionsWithFastVariants,
+                fallback: staticOptionsWithFastVariants,
+                discoveredRecords: dynamicRecords
+            )
         }
         return dynamicOptionsWithFastVariants
     }
@@ -119,7 +104,11 @@ final class AgentCodexModelRegistry {
 
             synthesized.append(AgentModelOption(
                 rawValue: fastID,
-                displayName: fastDisplayName(for: option, reasoningEffort: specifier.reasoningEffort),
+                displayName: fastDisplayName(
+                    for: option,
+                    reasoningEffort: specifier.reasoningEffort,
+                    discoveredRecords: discoveredRecords
+                ),
                 description: fastDescription(for: option.description),
                 isPlaceholderDefault: false,
                 isProviderDefault: false,
@@ -131,8 +120,12 @@ final class AgentCodexModelRegistry {
         return synthesized
     }
 
-    private func fastDisplayName(for option: AgentModelOption, reasoningEffort: CodexReasoningEffort?) -> String {
-        let baseLabel = AIModel.stripCodexReasoningSuffix(from: option.displayName)
+    private func fastDisplayName(
+        for option: AgentModelOption,
+        reasoningEffort: CodexReasoningEffort?,
+        discoveredRecords: [CodexDynamicModelRecord]
+    ) -> String {
+        let baseLabel = AIModel.stripCodexReasoningSuffix(from: option.displayName, discoveredRecords: discoveredRecords)
         let fastLabel = baseLabel.range(of: " fast", options: [.caseInsensitive, .backwards]) == nil
             ? "\(baseLabel) Fast"
             : baseLabel
@@ -176,12 +169,13 @@ final class AgentCodexModelRegistry {
 
     private func mergeCodexOptions(
         primary: [AgentModelOption],
-        fallback: [AgentModelOption]
+        fallback: [AgentModelOption],
+        discoveredRecords: [CodexDynamicModelRecord]
     ) -> [AgentModelOption] {
         var merged = primary
-        var seen = Set(primary.flatMap { codexEquivalenceKeys(for: $0.rawValue) })
+        var seen = Set(primary.flatMap { codexEquivalenceKeys(for: $0.rawValue, discoveredRecords: discoveredRecords) })
         for option in fallback {
-            let keys = codexEquivalenceKeys(for: option.rawValue)
+            let keys = codexEquivalenceKeys(for: option.rawValue, discoveredRecords: discoveredRecords)
             guard !keys.isEmpty, keys.allSatisfy({ !seen.contains($0) }) else { continue }
             seen.formUnion(keys)
             merged.append(option)
@@ -189,8 +183,11 @@ final class AgentCodexModelRegistry {
         return merged
     }
 
-    private func shouldBackfillRecommendedDefaults(_ options: [AgentModelOption]) -> Bool {
-        let keys = Set(options.flatMap { codexEquivalenceKeys(for: $0.rawValue) })
+    private func shouldBackfillRecommendedDefaults(
+        _ options: [AgentModelOption],
+        discoveredRecords: [CodexDynamicModelRecord]
+    ) -> Bool {
+        let keys = Set(options.flatMap { codexEquivalenceKeys(for: $0.rawValue, discoveredRecords: discoveredRecords) })
         let requiredKeyGroups: [[String]] = [
             ["gpt-5.6-sol-low", "gpt-5.6-low"],
             ["gpt-5.6-sol-medium", "gpt-5.6-medium"],
@@ -202,11 +199,14 @@ final class AgentCodexModelRegistry {
         }
     }
 
-    private func codexEquivalenceKeys(for rawValue: String) -> Set<String> {
+    private func codexEquivalenceKeys(
+        for rawValue: String,
+        discoveredRecords: [CodexDynamicModelRecord]
+    ) -> Set<String> {
         let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !normalized.isEmpty else { return [] }
         var keys: Set<String> = [normalized]
-        let specifier = CodexModelSpecifier(raw: normalized)
+        let specifier = CodexModelSpecifier(raw: normalized, discoveredRecords: discoveredRecords)
         if let base = specifier.baseModel?.lowercased() {
             if base == "gpt-5.3-codex",
                specifier.reasoningEffort == nil || specifier.reasoningEffort == .medium
@@ -258,7 +258,7 @@ final class AgentCodexModelRegistry {
             primary: [AgentModelOption],
             fallback: [AgentModelOption]
         ) -> [AgentModelOption] {
-            mergeCodexOptions(primary: primary, fallback: fallback)
+            mergeCodexOptions(primary: primary, fallback: fallback, discoveredRecords: CodexDynamicModelStore.load())
         }
     #endif
 }
