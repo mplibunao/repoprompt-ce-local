@@ -4357,17 +4357,19 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         if error is CancellationError {
             return false
         }
-        if case let CodexAppServerClient.ClientError.requestFailed(failure) = error,
-           CodexAppServerClient.isMissingRolloutPathResolutionMessage(failure.message)
-        {
-            // A typed rollout-path diagnostic is decided here: once its request, code, or path
-            // rules it out, the looser text classification below must not accept it.
-            return ["thread/resume", "thread/memoryMode/set"].contains(failure.method)
-                && failure.code != -32601 && failure.code != -32602
-                && CodexAppServerClient.isMissingRolloutPathResolutionMessage(
-                    failure.message,
-                    expectedRolloutPath: existingRef?.rolloutPath
-                )
+        if case let CodexAppServerClient.ClientError.requestFailed(failure) = error {
+            // Only these requests can report that the saved thread is gone. The same text from any
+            // other request, such as one sent after the thread resumed, doesn't mean that.
+            guard ["thread/resume", "thread/memoryMode/set"].contains(failure.method) else { return false }
+            if CodexAppServerClient.isMissingRolloutPathResolutionMessage(failure.message) {
+                // A typed rollout-path diagnostic is decided here: once its code or path rules it
+                // out, the looser text classification below must not accept it.
+                return failure.code != -32601 && failure.code != -32602
+                    && CodexAppServerClient.isMissingRolloutPathResolutionMessage(
+                        failure.message,
+                        expectedRolloutPath: existingRef?.rolloutPath
+                    )
+            }
         }
 
         let nsError = error as NSError

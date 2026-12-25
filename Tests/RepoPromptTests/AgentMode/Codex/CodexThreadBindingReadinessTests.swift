@@ -630,6 +630,7 @@ import XCTest
                 ("thread/resume naming another rollout", saved, "thread/resume", -32600, missing(otherPath), false),
                 ("thread/resume naming a path differing only in case", mixedCase, "thread/resume", -32600, missing("/tmp/casesensitive.jsonl"), false),
                 ("another request naming the saved rollout", saved, "config/read", -32600, missing(savedPath), false),
+                ("another request with the legacy missing-thread message", saved, "thread/turns/list", -32600, "no rollout found for thread id saved-thread", false),
                 ("thread/resume rejected for its parameters", saved, "thread/resume", -32602, missing(savedPath), false),
                 ("thread/resume rejected as an unknown method", saved, "thread/resume", -32601, missing(savedPath), false)
             ]
