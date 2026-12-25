@@ -9,7 +9,7 @@ Base: `main` at `4e38c8e04`. The work started on `5a8238b5e`. The commits in bet
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. The provider stops its own child on cancel (1167) | done | pair · Orchestrate 1/3: port 1167 provider stops its own child | `fix(claude-code): stop the claude process of a cancelled Oracle request` |
-| 2. Cleanup polling keeps its interval in a cancelled task (1637) | pending | | |
+| 2. Cleanup polling keeps its interval in a cancelled task (1637) | done | engineer · Orchestrate 2/3: port 1637 cleanup polling interval | `fix(process): keep cleanup polling at its interval in a cancelled task` |
 | 3. Independent review of the branch | pending | | |
 | 4. Live checks and pull request | pending | | |
 
@@ -40,6 +40,23 @@ Base: `main` at `4e38c8e04`. The work started on `5a8238b5e`. The commits in bet
 - Limit: the second Claude test can't prove that its cancel arrives after the cancel handler is installed. It proves that a cancel stops a running child without disposal, on either path. Source: implementing agent's review.
 - Evidence: the implementing agent's two `context_builder` reviews ended with no findings. They led to two fixes: a clearer comment on the hook, and a teardown that cancels and awaits the direct `run` test's task when its setup fails.
 - Decision: the refactor review's three optional suggestions weren't applied. Two would reshape the Claude test fixture, by starting the request inside it and by moving its state to the main actor. The tests were seen failing before the fix in their current shape, and the new shape wouldn't catch more. The third would build the provider's default configuration only when no runner is injected, which moves the init away from upstream's for an object that costs almost nothing to build. Source: orchestrator judgment.
+
+## 2. Cleanup polling keeps its interval in a cancelled task (1637)
+
+- Decision: `ProcessTermination` sleeps between cleanup polls on a one-shot Dispatch timer, because `Task.sleep` returns at once in a cancelled task. Only the three cleanup loops use it: `waitForExitUntil`, and the SIGTERM and SIGKILL loops of `terminateProcessGroup`. The two outer waits in `waitForTerminationStatus` keep `Task.sleep`, so that a cancel still wakes them at once. Source: approved plan, as upstream.
+- Taken from upstream PR 1637: the timer helper, its three call sites, the DEBUG observer that counts polls, the corrected comment on `cancelAllBackgroundCleanup()` in `WorkspaceSwitchSessionProvider.swift`, and both tests.
+- Left out or different:
+  - The entry in upstream's `TaskLocalPayloadLayoutGuardTests`, a test the distribution doesn't have.
+  - The `purpose:` argument of `ProcessLauncher.spawn`, which doesn't exist here.
+  - Upstream's separate process test target. The tests are in `Tests/RepoPromptTests/Services/Process/`.
+  - The tests run on the main actor, because XCTest can drop failures that an async test records elsewhere.
+  - The group test's teardown stops signaling the process group once the group is confirmed gone. Upstream's teardown always signals it, and the group ID could belong to another process by then.
+- Tests added: `ProcessTerminationCancellationTests.testCancelledWaitKeepsReaperPollCadenceForTermResistantRoot` and `ProcessTerminationCancellationTests.testCancelledGroupCleanupKeepsPollCadenceAfterRootReap`. They call `ProcessTermination` directly. A test through `CLIProcessRunner.run` would count no polls, because the runner waits in a detached task, which doesn't inherit the observer.
+- Evidence, before the fix: with only the observer in place, both failed on the poll count: 1,506,179 polls against a limit of 120, and 102,880 against a limit of 40.
+- Evidence, after the fix: both pass, in 2.3 s and 0.3 s. Ten suites that use the runner or `ProcessTermination` pass, 85 tests in all. `make dev-format`, `make dev-lint`, and `make guardrails` pass.
+- Limit: the observer counts polls inside the helper. If the SIGTERM loop of `terminateProcessGroup` alone went back to `Task.sleep`, the group test would count only the SIGKILL loop and could pass. Upstream's test has the same limit.
+- Evidence: the implementing agent's `context_builder` review found the teardown problem above, and its follow-up found nothing.
+- Decision: the refactor review had three optional suggestions. Two were applied: a second cancel of the same watchdog was removed from the group test, and the comment on `cancelAllBackgroundCleanup()` was shortened. The third would drop the interval parameter from the timer helper and from `waitForExitUntil`. It wasn't applied, because it changes more of the shared cleanup code than upstream does and doesn't change behavior. Source: orchestrator judgment.
 
 ## Findings outside the port
 
