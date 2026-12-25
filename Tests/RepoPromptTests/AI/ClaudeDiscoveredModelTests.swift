@@ -62,10 +62,14 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         try ClaudeDiscoveredModelStore.$current.withValue(makeStore(json), operation: body)
     }
 
-    private func makeAgentModeViewModel() -> AgentModeViewModel {
-        AgentModeViewModel(codexControllerFactory: { _, _, _, _, _, _ in
-            preconditionFailure("No Codex session starts in these tests")
-        })
+    /// `preferences`, when given, holds the effort preferences the composer reads and writes.
+    private func makeAgentModeViewModel(preferences: UserDefaults? = nil) -> AgentModeViewModel {
+        AgentModeViewModel(
+            codexControllerFactory: { _, _, _, _, _, _ in
+                preconditionFailure("No Codex session starts in these tests")
+            },
+            testProviderPreferencesDefaults: preferences
+        )
     }
 
     func testAliasOnlyReportAddsOnlyUnshippedModels() throws {
@@ -404,6 +408,59 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus 9.1")
             XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.low])
             XCTAssertEqual(agentMode.ui.composer.props.providerControls?.claudeTools?.effortLevel, .low)
+        }
+    }
+
+    func testComposerEffortChoiceReplacesAnEncodedEffort() async throws {
+        // A handoff leaves the destination tab on an encoded ID, and a later list gives its model
+        // only Low and Medium.
+        let encoded = "claude-opus-9-1:high"
+        let lowAndMedium = #"[{"value": "claude-opus-9-1", "supportedEffortLevels": ["low", "medium"]}]"#
+        let store = try makeStore(nil)
+        try await ClaudeDiscoveredModelStore.$current.withValue(store) {
+            let agentMode = try makeAgentModeViewModel(preferences: makeDefaults())
+            defer { agentMode.test_setCurrentTabIDOverride(nil) }
+            @MainActor
+            func activate(_ modelRaw: String) -> AgentModeViewModel.TabSession {
+                let session = AgentModeViewModel.TabSession(tabID: UUID())
+                session.hasLoadedPersistedState = true
+                session.selectedAgent = .claudeCode
+                session.selectedModelRaw = modelRaw
+                agentMode.test_installLiveSession(session)
+                agentMode.test_setCurrentTabIDOverride(session.tabID)
+                agentMode.applySessionToBindings(session)
+                return session
+            }
+
+            let session = activate(encoded)
+            store.accept(modelsJSON: lowAndMedium, reportedAt: .now)
+            XCTAssertEqual(session.selectedModelRaw, encoded, "A new list alone keeps the saved ID")
+
+            agentMode.setClaudeEffortLevel(.low)
+            XCTAssertEqual(session.selectedModelRaw, "claude-opus-9-1")
+            XCTAssertEqual(agentMode.ui.composer.props.providerControls?.claudeTools?.effortLevel, .low)
+            // What the coordinator hands the controller for the tab's first launch.
+            let controller = ClaudeNativeProcessSessionController(
+                runID: UUID(),
+                tabID: session.tabID,
+                windowID: 1,
+                workspacePath: nil,
+                config: .discovery(commandName: "/usr/bin/false"),
+                environmentResolver: ClaudeCodeLaunchEnvironmentResolver(zaiKeyProvider: { nil })
+            )
+            let request = try await controller.test_resolveApplyFlagSettingsRequest(
+                model: session.selectedModelRaw,
+                effortLevel: agentMode.providerBindingService.claudeEffortLevel(
+                    forModelRaw: session.selectedModelRaw,
+                    agentKind: .claudeCode
+                )
+            )
+            XCTAssertEqual(request?["settings"] as? [String: String], ["model": "claude-opus-9-1", "effortLevel": "low"])
+
+            let controlled = activate(encoded)
+            agentMode.test_setMCPControlledTabIDs([controlled.tabID])
+            agentMode.setClaudeEffortLevel(.medium)
+            XCTAssertEqual(controlled.selectedModelRaw, encoded, "An MCP-controlled tab keeps the ID it was given")
         }
     }
 

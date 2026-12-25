@@ -2603,7 +2603,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testClaudeActiveMCPToolQuery: ClaudeAgentModeCoordinator.MCPActiveToolQuery? = nil,
             testClaudeActiveAgentRunWaitQuery: ClaudeAgentModeCoordinator.ActiveAgentRunWaitQuery? = nil,
             testUsesProductionAgentDefaultsAndModelPolling: Bool = false,
-            testOpenCodeModelParameterStreamProvider: ((String?, String) async -> AsyncStream<OpenCodeACPModelParameterSnapshot>)? = nil
+            testOpenCodeModelParameterStreamProvider: ((String?, String) async -> AsyncStream<OpenCodeACPModelParameterSnapshot>)? = nil,
+            testProviderPreferencesDefaults: UserDefaults? = nil
         ) {
             windowID = testWindowID
             promptManager = nil
@@ -2722,7 +2723,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexCoordinator: codexCoordinator,
                 claudeCoordinator: claudeCoordinator
             )
-            providerBindingService = AgentModeProviderBindingService()
+            providerBindingService = testProviderPreferencesDefaults.map {
+                AgentModeProviderBindingService(preferences: AgentProviderPreferenceSnapshotStore(defaults: $0))
+            } ?? AgentModeProviderBindingService()
             codexCoordinator.attach(viewModel: self)
             claudeCoordinator.installHostCapabilities(
                 makeClaudeCoordinatorHostCapabilities(),

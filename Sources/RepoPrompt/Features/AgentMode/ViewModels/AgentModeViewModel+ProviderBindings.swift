@@ -116,12 +116,33 @@ extension AgentModeViewModel {
             providerBindingService.setClaudeEffortLevel(level)
         }
         providerPreferenceDidChange(.claude, bumpProviderBindingRevision: false)
-        for session in sessions.values where session.runState.isActive {
+        // The model change already scheduled that tab's live update.
+        let retargetedTabID = dropClaudeEffortSuffixForComposerChoice()
+        for session in sessions.values where session.runState.isActive && session.tabID != retargetedTabID {
             claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
                 for: session,
                 reason: "claude_effort_changed"
             )
         }
+    }
+
+    /// An effort suffix wins over the stored preference at launch, so a tab holding one, such as a
+    /// handoff's destination, would keep its old effort after the user picks another. The composer
+    /// selects bare Claude models, so the suffix is dropped and the preference just stored applies.
+    /// An MCP-controlled tab keeps the ID its controller chose; activation sets the control context
+    /// before the tab joins `mcpControlledTabIDs`, so both are checked. Returns the tab it changed.
+    private func dropClaudeEffortSuffixForComposerChoice() -> UUID? {
+        guard let session = activeSession,
+              session.selectedAgent == .claudeCode,
+              session.mcpControlContext == nil,
+              !isMCPControlled(tabID: session.tabID)
+        else {
+            return nil
+        }
+        let specifier = ClaudeModelSpecifier(raw: session.selectedModelRaw)
+        guard specifier.explicitEffortLevel != nil else { return nil }
+        selectedModelRaw = specifier.baseModel ?? AgentModel.defaultModel.rawValue
+        return session.tabID
     }
 
     func providerPreferenceDidChange(
