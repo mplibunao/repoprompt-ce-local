@@ -94,16 +94,9 @@ import XCTest
         /// A model list that arrives while the step before a message waits for its reply changes the
         /// effort the composer shows, so the step runs again before the message.
         func testListArrivingDuringTheStepReachesTheProcessBeforeTheMessage() async throws {
-            let suiteName = "ClaudeIdleShutdownTests.\(UUID().uuidString)"
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-            addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
-            let store = ClaudeDiscoveredModelStore(defaults: defaults)
-            // Each list offers one effort, so a preference stored on this machine can't change it.
+            let store = try makeModelStore()
             func report(_ effort: String) {
-                store.accept(
-                    modelsJSON: #"[{"value": "claude-opus-9-1", "supportedEffortLevels": ["\#(effort)"]}]"#,
-                    reportedAt: .now
-                )
+                store.accept(modelsJSON: Self.opus91Report(effort), reportedAt: .now)
             }
             report("high")
             try await ClaudeDiscoveredModelStore.$current.withValue(store) {
@@ -133,6 +126,64 @@ import XCTest
                 XCTAssertEqual(fixture.claude.reconcileSentMessageCounts, [0, 1, 1, 2, 2], "Both steps precede their message")
                 XCTAssertEqual(fixture.claude.sentMessages.count, 3)
             }
+        }
+
+        /// The step before a message runs at most twice. A list that arrives during both leaves the
+        /// process on an effort the newest list doesn't have, so the message isn't sent.
+        func testMessageIsNotSentWhenTheSecondStepIsAlsoOutOfDate() async throws {
+            let store = try makeModelStore()
+            store.accept(modelsJSON: Self.opus91Report("high"), reportedAt: .now)
+            try await ClaudeDiscoveredModelStore.$current.withValue(store) {
+                let fixture = makeFixture()
+                fixture.session.selectedModelRaw = "claude-opus-9-1"
+                // Holds both replies of the step that `send` causes, and reports one list during each.
+                @MainActor
+                func reporting(_ first: String, _ second: String, during send: @escaping @MainActor () async throws -> Void) async throws {
+                    let replies = [StartupTestHeldGate(), StartupTestHeldGate()]
+                    fixture.cleanup.heldGates.append(contentsOf: replies)
+                    fixture.claude.nextReconcileHold = replies[0]
+                    let turn = Task { try await send() }
+                    for (reply, list) in zip(replies, [first, second]) {
+                        try await startupTestEventually { reply.isWaiting }
+                        if reply === replies[0] {
+                            fixture.claude.nextReconcileHold = replies[1]
+                        }
+                        store.accept(modelsJSON: list, reportedAt: .now)
+                        reply.release()
+                    }
+                    try await turn.value
+                }
+
+                try await fixture.runTurn("first message")
+                // The second list only adds another model, so this session's effort is current.
+                try await reporting(Self.opus91Report("medium"), Self.opus91Report("medium", addingAnotherModel: true)) {
+                    try await fixture.sendTurn("second message")
+                }
+                try await fixture.completeSentTurn()
+                XCTAssertEqual(fixture.claude.sentMessages.count, 2)
+
+                try await reporting(Self.opus91Report("high"), Self.opus91Report("low")) {
+                    try await fixture.submitAndAwaitFailure("third message")
+                }
+                XCTAssertEqual(fixture.claude.sentMessages.count, 2)
+                XCTAssertEqual(fixture.errorTexts, [
+                    "Claude native send failed because the model or effort changed repeatedly before dispatch."
+                ])
+                XCTAssertEqual(fixture.claude.reconciledEfforts, [.high, .high, .medium, .medium, .high])
+            }
+        }
+
+        private func makeModelStore() throws -> ClaudeDiscoveredModelStore {
+            let suiteName = "ClaudeIdleShutdownTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+            return ClaudeDiscoveredModelStore(defaults: defaults)
+        }
+
+        /// A list that gives Opus 9.1 one effort, so a preference stored on this machine can't change it.
+        private static func opus91Report(_ effort: String, addingAnotherModel: Bool = false) -> String {
+            let another = addingAnotherModel ? #", {"value": "claude-fable-9-2", "supportedEffortLevels": ["high"]}"# : ""
+            return #"[{"value": "claude-opus-9-1", "supportedEffortLevels": ["\#(effort)"]}\#(another)]"#
         }
 
         func testBusySessionKeepsProcessUntilWorkClears() async throws {

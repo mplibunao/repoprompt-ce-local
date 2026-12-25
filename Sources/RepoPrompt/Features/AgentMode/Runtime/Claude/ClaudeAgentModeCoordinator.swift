@@ -150,7 +150,8 @@ final class ClaudeAgentModeCoordinator {
     /// How long a background task the CLI reports live can keep an idle process, counted from the
     /// idle timer's anchor. Past it the process is shut down anyway.
     private static let backgroundTaskKeepAliveCap: Duration = .seconds(120 * 60)
-    /// At most one repeat, so a burst of model lists can delay a message by two settings replies.
+    /// At most one repeat, so a burst of model lists can delay a message by two settings replies. A
+    /// model or effort that is out of date again after the repeat fails the send.
     private static let beforeTurnFlagSettingsSteps = 2
     /// Shown when a resume and its retry both failed and the session started a new conversation.
     /// It doesn't say the transcript handoff arrived: the handoff goes with the message being sent
@@ -703,13 +704,24 @@ final class ClaudeAgentModeCoordinator {
         let modelsRevision: UInt64
         let modelRaw: String
         let effortLevel: ClaudeCodeEffortLevel
+        /// The effort a request carries: the model ID's own or `effortLevel`, if the list has it.
+        let listedEffort: ClaudeCodeEffortLevel?
+
+        /// Whether both resolve to the same request, even when the list changed for other models.
+        func resolvesLike(_ other: Self) -> Bool {
+            modelRaw == other.modelRaw && listedEffort == other.listedEffort
+        }
     }
 
     private func claudeFlagSettingsInputs(for session: AgentTabSession) -> ClaudeFlagSettingsInputs {
-        ClaudeFlagSettingsInputs(
-            modelsRevision: ClaudeDiscoveredModelStore.current.revision,
+        let store = ClaudeDiscoveredModelStore.current
+        let effortLevel = currentClaudeEffortLevel(for: session)
+        let specifier = ClaudeModelSpecifier(raw: session.selectedModelRaw)
+        return ClaudeFlagSettingsInputs(
+            modelsRevision: store.revision,
             modelRaw: session.selectedModelRaw,
-            effortLevel: currentClaudeEffortLevel(for: session)
+            effortLevel: effortLevel,
+            listedEffort: store.models.supportedEffort(specifier.explicitEffortLevel ?? effortLevel, for: specifier.baseModel)
         )
     }
 
@@ -1751,10 +1763,11 @@ final class ClaudeAgentModeCoordinator {
             // A running process keeps the model and effort it was last sent, and a model list another
             // session reported since then can change what the composer shows, so the difference is
             // sent first. When the inputs change while the step waits for its reply, it runs once
-            // more; a change during that second wait goes out with the next turn. A failed step is
-            // logged and the turn goes out without another.
+            // more. If the second reply is out of date too, the message isn't sent, because it would
+            // run at an effort the newest list may not have. A failed step is logged and the turn
+            // goes out without another.
             if session.selectedAgent == .claudeCode {
-                for _ in 0 ..< Self.beforeTurnFlagSettingsSteps {
+                for step in 1 ... Self.beforeTurnFlagSettingsSteps {
                     let inputs = claudeFlagSettingsInputs(for: session)
                     let succeeded = await applyCurrentClaudeModelAndEffortIfPossible(
                         for: session,
@@ -1766,7 +1779,15 @@ final class ClaudeAgentModeCoordinator {
                     else {
                         return .superseded
                     }
-                    guard succeeded, claudeFlagSettingsInputs(for: session) != inputs else { break }
+                    let latestInputs = claudeFlagSettingsInputs(for: session)
+                    guard succeeded, latestInputs != inputs else { break }
+                    if step == Self.beforeTurnFlagSettingsSteps, !latestInputs.resolvesLike(inputs) {
+                        return recordSendFailure(
+                            "Claude native send failed because the model or effort changed repeatedly before dispatch.",
+                            session: session,
+                            intent: intent
+                        )
+                    }
                 }
             }
 
