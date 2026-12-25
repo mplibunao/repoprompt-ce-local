@@ -294,6 +294,73 @@ import XCTest
             }
         }
 
+        /// A Codex process started in place of another during one start needs admission of its own.
+        /// Here the first process's helper has used the run's one-shot policy and confirmed a route
+        /// only that process owns. The replacement gets a new policy and a new routing wait, and its
+        /// own route then publishes the thread and sends the message once.
+        func testReplacementProcessIsAdmittedAndRoutedOnItsOwn() async throws {
+            let authError = NSError(
+                domain: "CodexMCPRoutingReadinessTests",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "external auth is active"]
+            )
+            let cases: [(label: String, earlierTimeouts: Int, first: [StartupTestCodexController.ScriptedStart], error: Error?, threadID: String)] = [
+                ("second resume timeout", 1, [.resumeTimeout], nil, "replacement-thread"),
+                ("authentication refreshed during the start", 0, [], authError, savedThreadID)
+            ]
+            for (label, earlierTimeouts, first, error, threadID) in cases {
+                let controllers = StartupTestCodexControllerRecorder()
+                controllers.scriptedStartsByController = [first, [.succeed(threadID: threadID)]]
+                let route = RouteOwner()
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: false,
+                    routingTimeoutMs: 60000,
+                    controllers: controllers,
+                    authRecovery: CountingAuthRecovery(),
+                    routeOwnerValidator: { controller, _, _, _ in route.controller === controller }
+                ) { fixture in
+                    installSavedThread(on: fixture.session)
+                    fixture.session.codexResumeTimeoutState = .init(
+                        conversationID: savedThreadID,
+                        rolloutPath: savedRolloutPath,
+                        consecutiveTimeouts: earlierTimeouts
+                    )
+                    let original = fixture.controller
+                    original.startupError = error
+                    original.startupHook = { [weak original, session = fixture.session, codexClientName, testWindowID] _ in
+                        guard let runID = session.runID else { return }
+                        await ServerNetworkManager.shared.clearClientConnectionPolicy(
+                            for: codexClientName,
+                            windowID: testWindowID,
+                            runID: runID
+                        )
+                        route.controller = original
+                        await MCPRoutingWaiter.notifyRouted(runID: runID)
+                    }
+
+                    let ticket = try fixture.submit("next")
+                    try await startupTestEventually {
+                        controllers.controllers.count == 2 && controllers.controllers[1].startOrResumeCount == 1
+                    }
+                    let runID = try XCTUnwrap(fixture.policies.runIDs.first)
+                    let pending = await ServerNetworkManager.shared.debugPendingPolicySnapshot(for: codexClientName)
+                    XCTAssertEqual(pending.count(where: { $0.runID == runID }), 1, "\(label): the replacement has no admission")
+                    let inherited = await MCPRoutingWaiter.currentTerminalOutcome(runID: runID)
+                    XCTAssertNil(inherited, "\(label): the replacement inherited the first process's route")
+
+                    route.controller = controllers.controllers[1]
+                    await MCPRoutingWaiter.notifyRouted(runID: runID)
+                    try await startupTestJoin(ticket.task)
+
+                    XCTAssertEqual(fixture.errorTexts, [], label)
+                    XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["next"], label)
+                    XCTAssertEqual(fixture.session.codexConversationID, threadID, label)
+                    XCTAssertEqual(fixture.session.runState, .running, label)
+                    XCTAssertEqual(fixture.policies.runIDs, [runID, runID], "\(label): policies installed")
+                }
+            }
+        }
+
         /// While a start waits for its route, every other caller is turned away before it changes
         /// anything; the start then publishes its thread once and sends its own first turn.
         func testCompetingCallersCannotUseAnUnpublishedStart() async throws {
@@ -664,6 +731,12 @@ import XCTest
         @MainActor
         private final class SavedSessionRecorder {
             var sessions: [AgentSession] = []
+        }
+
+        /// The controller whose process owns the run's confirmed route.
+        @MainActor
+        private final class RouteOwner {
+            weak var controller: StartupTestCodexController?
         }
 
         private final class CountingAuthRecovery: CodexManagedAuthRecovering, @unchecked Sendable {

@@ -6284,6 +6284,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     /// `startupClaimToken`; any other caller gets `.startupInProgress` until the claim is released.
     /// `deferPublicationUntilRouting` stages a successful start instead of publishing it, so that
     /// the enclosing routing wait publishes it only once the run's MCP route is confirmed.
+    /// `renewLeaseForReplacement` is how the enclosing lease gives a process that replaces the one it
+    /// admitted its own admission; it returns the outcome to report when that process must not start.
     @discardableResult
     func ensureCodexNativeSession(
         session: AgentTabSession,
@@ -6295,7 +6297,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         preserveExistingRunID: Bool = false,
         skipResumeWhenNoPriorCodexHistory: Bool = false,
         semanticRunState: AgentSessionRunState? = nil,
-        startupClaimToken: UUID? = nil
+        startupClaimToken: UUID? = nil,
+        renewLeaseForReplacement: (@MainActor () async -> CodexNativeReadinessOutcome?)? = nil
     ) async -> CodexNativeReadinessOutcome {
         let managedSessionFence = CodexManagedSessionFence.shared
         let sessionInstallationToken = managedSessionFence.capturePublicationToken()
@@ -6361,7 +6364,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     allowResumeTimeoutFallback: allowResumeTimeoutFallback,
                     skipResumeWhenNoPriorCodexHistory: false,
                     semanticRunState: semanticRunState,
-                    startupClaimToken: claimToken
+                    startupClaimToken: claimToken,
+                    renewLeaseForReplacement: renewLeaseForReplacement
                 )
             }
         }
@@ -6684,7 +6688,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 allowResumeTimeoutFallback: allowResumeTimeoutFallback,
                 skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
                 semanticRunState: semanticRunState,
-                startupClaimToken: claimToken
+                startupClaimToken: claimToken,
+                renewLeaseForReplacement: renewLeaseForReplacement
             )
         }
         // The lease-holding call below recurses with `policyAlreadyInstalled`, deferring publication
@@ -6697,29 +6702,73 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             && requiresTransportStart
         let shouldWaitForRouting = requiresTransportStart
         if shouldInstallPolicy {
-            let allowsAgentExternalControlTools = session.mcpControlContext != nil && session.parentSessionID == nil
-            guard let lease = makeCodexRunLease(
-                tabID: session.tabID,
-                runID: runID,
-                taskLabelKind: session.mcpControlContext?.taskLabelKind,
-                allowsAgentExternalControlTools: allowsAgentExternalControlTools
-            ) else {
-                return .failed(CodexStartupFailure(
-                    phase: .leaseAcquisition,
-                    message: "Codex startup failed: no MCP bootstrap lease could be created for this run.",
-                    failureReason: .agentError
-                ))
+            /// Acquires a lease that admits one Codex process of this run, or returns why it could not.
+            func acquireLease() async -> (lease: MCPBootstrapLease?, stop: CodexNativeReadinessOutcome?) {
+                let allowsAgentExternalControlTools = session.mcpControlContext != nil && session.parentSessionID == nil
+                guard let lease = makeCodexRunLease(
+                    tabID: session.tabID,
+                    runID: runID,
+                    taskLabelKind: session.mcpControlContext?.taskLabelKind,
+                    allowsAgentExternalControlTools: allowsAgentExternalControlTools
+                ) else {
+                    return (nil, .failed(CodexStartupFailure(
+                        phase: .leaseAcquisition,
+                        message: "Codex startup failed: no MCP bootstrap lease could be created for this run.",
+                        failureReason: .agentError
+                    )))
+                }
+                do {
+                    try await lease.requireAcquired()
+                } catch is CancellationError {
+                    return (nil, .cancelled)
+                } catch {
+                    logCodex("[AgentModeVM][CodexBootstrap] lease acquisition failed for tab \(session.tabID) run \(runID): \(error)")
+                    return (nil, .failed(.readiness(error, phase: .leaseAcquisition)))
+                }
+                await lease.providerInitializationStarted(provider: AgentProviderKind.codexExec.rawValue)
+                return (lease, nil)
             }
-            do {
-                try await lease.requireAcquired()
-            } catch is CancellationError {
-                return .cancelled
-            } catch {
-                logCodex("[AgentModeVM][CodexBootstrap] lease acquisition failed for tab \(session.tabID) run \(runID): \(error)")
-                return .failed(.readiness(error, phase: .leaseAcquisition))
-            }
+            let initial = await acquireLease()
+            guard var lease = initial.lease else { return initial.stop ?? .superseded }
 
-            await lease.providerInitializationStarted(provider: AgentProviderKind.codexExec.rawValue)
+            // A process that replaces the one this lease admitted can't use its admission: the policy
+            // admits one connection and expires, and the routing waiter may already hold the retired
+            // process's result. The caller has retired that process, so its lease is settled first
+            // and can't revoke the new one, which is keyed by the same run.
+            func renewLease() async -> CodexNativeReadinessOutcome? {
+                guard let replacement = session.codexController else { return .superseded }
+                let replacementGeneration = session.codexControllerGeneration
+                func stopReason() -> CodexNativeReadinessOutcome? {
+                    if Task.isCancelled {
+                        return .cancelled
+                    }
+                    let isCurrent = codexStartupIdentityIsCurrent(
+                        for: session,
+                        runID: runID,
+                        runAttemptID: runAttemptIDAtEntry,
+                        controllerID: ObjectIdentifier(replacement),
+                        controllerGeneration: replacementGeneration
+                    )
+                        && codexStartupClaimsByTabID[session.tabID]?.token == claimToken
+                        && managedSessionFence.allowsCodexSessionInstallation(sessionInstallationToken)
+                    return isCurrent ? nil : .superseded
+                }
+                if let stop = stopReason() {
+                    return stop
+                }
+                await lease.cancelAndCleanup()
+                if let stop = stopReason() {
+                    return stop
+                }
+                let renewed = await acquireLease()
+                guard let renewedLease = renewed.lease else { return renewed.stop }
+                lease = renewedLease
+                if let stop = stopReason() {
+                    await renewedLease.cancelAndCleanup()
+                    return stop
+                }
+                return nil
+            }
             session.codexNativeStartupDisposition = nil
             // Only a start whose routing wait runs is staged. An inactive caller awaits no routing and
             // publishes its start as it always has; its run state is passed down unchanged so the
@@ -6733,7 +6782,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 allowResumeTimeoutFallback: allowResumeTimeoutFallback,
                 skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
                 semanticRunState: effectiveRunState,
-                startupClaimToken: claimToken
+                startupClaimToken: claimToken,
+                renewLeaseForReplacement: renewLease
             )
 
             let pendingStart = pendingCodexStartsByTabID[session.tabID].flatMap { $0.sessionID == sessionID ? $0 : nil }
@@ -7121,6 +7171,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     failedCandidateController = recoveredController
                     failedCandidateControllerGeneration = session.codexControllerGeneration
                     let recoveredControllerGeneration = failedCandidateControllerGeneration
+                    if let stop = await renewLeaseForReplacement?() {
+                        return stop
+                    }
                     do {
                         var recoveredStartResult = try await startCodexNativeSession(
                             controller: recoveredController,
@@ -7183,6 +7236,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     return stop.readinessOutcome
                 }
                 let freshControllerGeneration = session.codexControllerGeneration
+                if let stop = await renewLeaseForReplacement?() {
+                    return stop
+                }
                 do {
                     var retryResult = try await startCodexNativeSession(
                         controller: freshController,

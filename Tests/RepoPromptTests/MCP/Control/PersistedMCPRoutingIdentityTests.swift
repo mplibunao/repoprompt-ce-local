@@ -58,6 +58,41 @@ import XCTest
             }
         }
 
+        /// Revoking a routed run reports the lost route before it returns, so a routing wait
+        /// registered next for the same run is settled only by the replacement helper's own route.
+        /// A report sent after the return would usually still win the race, so the revocation repeats.
+        func testRevokedRunRoutesAReplacementHelperOnTheSameRun() async throws {
+            try await withEstablishedRun { run in
+                for round in 1 ... 300 {
+                    run.window.mcpServer.registerRunIDMapping(
+                        connectionID: run.c1,
+                        runID: run.runID,
+                        windowID: run.window.windowID,
+                        signalRouting: false
+                    )
+                    await MCPRoutingWaiter.register(runID: run.runID)
+                    await run.manager.revokeClientConnectionPolicy(
+                        for: run.clientName,
+                        windowID: run.window.windowID,
+                        runID: run.runID
+                    )
+                    let revoked = await MCPRoutingWaiter.currentTerminalOutcome(runID: run.runID)
+                    await MCPRoutingWaiter.cleanup(runID: run.runID)
+                    guard revoked == .failed(.signalled) else {
+                        return XCTFail("Round \(round): the lost route was unreported when the revocation returned.")
+                    }
+                }
+
+                await MCPRoutingWaiter.register(runID: run.runID)
+                await run.installRunPolicy()
+                let replacement = await run.apply(run.c4, sessionKey: run.c4Token)
+                XCTAssertEqual(replacement.outcome, "applied")
+                let routed = await MCPRoutingWaiter.currentTerminalOutcome(runID: run.runID)
+                XCTAssertEqual(routed, .routed)
+                await run.assertOwner(run.c4)
+            }
+        }
+
         func testPeerTicketRoutesToItsRunPastAnotherRunsWaitingPolicy() async throws {
             try await withEstablishedRun { run in
                 let peer = try await run.establishPeerRun()

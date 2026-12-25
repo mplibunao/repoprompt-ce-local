@@ -3904,17 +3904,29 @@ actor ServerNetworkManager {
             runIDByConnectionID.removeValue(forKey: connectionID)
         }
 
-        await MainActor.run {
+        let lostRoute = await MainActor.run {
+            var lostRoute = false
             let windows = WindowStatesManager.shared.allWindows.filter { window in
                 guard let windowID else { return true }
                 return window.windowID == windowID
             }
             for window in windows {
                 if let connectionID = window.mcpServer.connectionID(forRunID: runID) {
-                    window.mcpServer.cleanupRunIDMapping(runID: runID, connectionID: connectionID)
+                    window.mcpServer.cleanupRunIDMapping(
+                        runID: runID,
+                        connectionID: connectionID,
+                        signalRoutingFailure: false
+                    )
+                    lostRoute = lostRoute || !window.mcpServer.hasLiveRunID(runID)
                     connectionLog("Cleaned up runID mapping for runID \(runID) in window \(window.windowID)")
                 }
             }
+            return lostRoute
+        }
+        // Delivered before this returns: a caller that registers a new routing wait for the same run
+        // next must not have it failed by the route removed here.
+        if lostRoute {
+            await MCPRoutingWaiter.notifyFailed(runID: runID)
         }
     }
 
