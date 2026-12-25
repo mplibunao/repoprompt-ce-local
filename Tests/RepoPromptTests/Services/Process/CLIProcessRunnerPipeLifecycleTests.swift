@@ -429,6 +429,8 @@ final class CLIProcessRunnerPipeLifecycleTests: XCTestCase {
         _ = await Self.waitUntil(timeout: .seconds(10)) { printedPID() != nil }
         let pid = try XCTUnwrap(printedPID().flatMap { $0 > 0 ? $0 : nil }, "the child never printed its process ID")
 
+        let clock = ContinuousClock()
+        let cancelled = clock.now
         run.cancel()
         do {
             let result = try await run.value
@@ -437,6 +439,8 @@ final class CLIProcessRunnerPipeLifecycleTests: XCTestCase {
         } catch {
             XCTFail("the cancelled run threw \(error) instead of CancellationError")
         }
+        // A run whose cancel never stops the child also ends here, after the child's own 30 s.
+        XCTAssertLessThan(cancelled.duration(to: clock.now), .seconds(10), "the cancel didn't stop the child")
         // The run returns only after its wait task has reaped the child.
         XCTAssertTrue(kill(pid, 0) == -1 && errno == ESRCH, "the cancelled run returned while its child was still running")
     }

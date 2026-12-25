@@ -171,6 +171,7 @@ import XCTest
             // launchd reaps the orphaned descendant asynchronously after SIGKILL.
             let vanished = try await Self.waitForProcessGroupToVanish(processGroupID)
             groupMayRemain = !vanished
+            XCTAssertTrue(vanished, "process group \(processGroupID) survived cancelled cleanup")
         }
 
         @MainActor
@@ -244,20 +245,16 @@ import XCTest
             return true
         }
 
-        /// Returns whether the group vanished within `timeout`, and records a failure when it didn't.
+        /// Returns whether the group vanished within `timeout`. The caller records the failure, on the
+        /// main actor.
         private static func waitForProcessGroupToVanish(
             _ processGroupID: pid_t,
-            timeout: Duration = .seconds(10),
-            file: StaticString = #filePath,
-            line: UInt = #line
+            timeout: Duration = .seconds(10)
         ) async throws -> Bool {
             let clock = ContinuousClock()
             let deadline = clock.now + timeout
             while killpg(processGroupID, 0) == 0 || errno == EPERM {
-                guard clock.now < deadline else {
-                    XCTFail("process group \(processGroupID) survived cancelled cleanup", file: file, line: line)
-                    return false
-                }
+                guard clock.now < deadline else { return false }
                 try await Task.sleep(nanoseconds: 20_000_000)
             }
             return true
