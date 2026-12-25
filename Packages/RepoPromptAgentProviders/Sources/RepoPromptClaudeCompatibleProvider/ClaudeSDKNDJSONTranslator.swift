@@ -5,8 +5,9 @@ public struct ClaudeSDKNDJSONTranslator {
     /// The main model as `system/init` announced it, in the CLI's naming, which keeps variant
     /// suffixes such as `[1m]`.
     private var initModel: String?
-    /// The model the latest main-thread response named, in the API's naming. It takes precedence over
-    /// `initModel`, because a live model switch announces no new `init`.
+    /// The model the latest main-thread response named, in the API's naming, among the responses the
+    /// caller let the translator record. It takes precedence over `initModel`, because a live model
+    /// switch announces no new `init`.
     private var responseModel: String?
     private var toolNameByToolUseID: [String: String] = [:]
     private var invocationIDByToolUseID: [String: UUID] = [:]
@@ -40,7 +41,12 @@ public struct ClaudeSDKNDJSONTranslator {
             .description
     }
 
-    public mutating func parseNDJSONLine(_ lineData: Data) -> [ClaudeProviderStreamResult] {
+    /// Pass `recordsResponseModel: false` for a line that isn't part of the caller's own turn, so the
+    /// model it names doesn't select the context window of a later result.
+    public mutating func parseNDJSONLine(
+        _ lineData: Data,
+        recordsResponseModel: Bool = true
+    ) -> [ClaudeProviderStreamResult] {
         guard let trimmed = trimmedASCIIWhitespace(lineData), !trimmed.isEmpty else { return [] }
         guard let json = (try? JSONSerialization.jsonObject(with: trimmed)) as? [String: Any] else {
             if enableDebugLogging, let snippet = String(data: trimmed.prefix(160), encoding: .utf8) {
@@ -48,15 +54,18 @@ public struct ClaudeSDKNDJSONTranslator {
             }
             return []
         }
-        return parseMessageDictionary(json)
+        return parseMessageDictionary(json, recordsResponseModel: recordsResponseModel)
     }
 
     /// Translates a DTO stream payload returned by `ClaudeSDKProtocolCodec.decodeLine(_:)`.
     public mutating func parseStreamPayload(_ payload: [String: ClaudeProviderJSONValue]) -> [ClaudeProviderStreamResult] {
-        parseMessageDictionary(payload.mapValues { $0.foundationObject() })
+        parseMessageDictionary(payload.mapValues { $0.foundationObject() }, recordsResponseModel: true)
     }
 
-    private mutating func parseMessageDictionary(_ json: [String: Any]) -> [ClaudeProviderStreamResult] {
+    private mutating func parseMessageDictionary(
+        _ json: [String: Any],
+        recordsResponseModel: Bool
+    ) -> [ClaudeProviderStreamResult] {
         if let sessionID = firstString(in: json, keys: ["session_id", "sessionId"]) {
             cliSessionID = sessionID
         }
@@ -65,11 +74,11 @@ public struct ClaudeSDKNDJSONTranslator {
         case "system":
             return parseSystemMessage(json)
         case "assistant", "message":
-            return parseAssistantMessage(json)
+            return parseAssistantMessage(json, recordsResponseModel: recordsResponseModel)
         case "user":
             return parseUserMessage(json)
         case "stream_event":
-            return parseStreamEvent(json)
+            return parseStreamEvent(json, recordsResponseModel: recordsResponseModel)
         case "tool_use":
             return parseTopLevelToolUse(json)
         case "tool_result":
@@ -211,9 +220,12 @@ public struct ClaudeSDKNDJSONTranslator {
         return []
     }
 
-    private mutating func parseAssistantMessage(_ json: [String: Any]) -> [ClaudeProviderStreamResult] {
+    private mutating func parseAssistantMessage(
+        _ json: [String: Any],
+        recordsResponseModel: Bool
+    ) -> [ClaudeProviderStreamResult] {
         let payload = (json["message"] as? [String: Any]) ?? json
-        if !isSubagentMessage(json), let model = Self.modelName(payload["model"]) {
+        if recordsResponseModel, !isSubagentMessage(json), let model = Self.modelName(payload["model"]) {
             responseModel = model
         }
         let usageResult: ClaudeProviderStreamResult? = {
@@ -348,7 +360,10 @@ public struct ClaudeSDKNDJSONTranslator {
         return results
     }
 
-    private mutating func parseStreamEvent(_ json: [String: Any]) -> [ClaudeProviderStreamResult] {
+    private mutating func parseStreamEvent(
+        _ json: [String: Any],
+        recordsResponseModel: Bool
+    ) -> [ClaudeProviderStreamResult] {
         guard let event = json["event"] as? [String: Any] else {
             #if DEBUG
                 if ClaudeReasoningExtractionFeature.isEnabled {
@@ -411,7 +426,7 @@ public struct ClaudeSDKNDJSONTranslator {
             guard !isSubagentMessage(json), let message = event["message"] as? [String: Any] else {
                 return []
             }
-            if let model = Self.modelName(message["model"]) {
+            if recordsResponseModel, let model = Self.modelName(message["model"]) {
                 responseModel = model
             }
             guard let usage = parseUsage(message["usage"] as? [String: Any]) else {

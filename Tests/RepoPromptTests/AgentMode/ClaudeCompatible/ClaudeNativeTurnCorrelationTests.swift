@@ -286,12 +286,13 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
 
     func testUnsolicitedTurnCannotSettleOrSpeakForQueuedHostInput() async throws {
         let controller = makeController()
+        let windows = ["claude-haiku-4-5": 200_000, "claude-opus-4-5[1m]": 1_000_000]
         try await feed(initPayload(), to: controller)
-        try await feed(assistant(text: "provider wake-up text"), to: controller)
+        try await feed(assistant(text: "provider wake-up text", model: "claude-haiku-4-5"), to: controller)
         let host = await controller.test_beginTurnTracking()
         try await feed(approvalRequest(), to: controller)
         await controller.test_handleInboundLine(Data("provider plaintext recovered while the queued input waited for service".utf8))
-        try await feed(result(text: "provider wake-up answer"), to: controller)
+        try await feed(result(text: "provider wake-up answer", windows: windows), to: controller)
         let hostStillPending = await controller.hasTurnInFlight
         XCTAssertTrue(hostStillPending, "The wake-up turn's result must not settle the queued input")
 
@@ -303,9 +304,14 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         // Had a subagent frame claimed the main thread for the host input, this text would belong
         // to the host input instead of starting a second provider turn.
         try await feed(assistant(text: "provider main-thread text after subagent frames"), to: controller)
-        try await feed(assistant(host, text: "owned text"), to: controller)
-        try await feed(assistant(UUID(), text: "unowned text from a foreign input"), to: controller)
-        try await feed(result([host], text: "owned final"), to: controller)
+        try await feed(assistant(host, text: "owned text", model: "claude-opus-4-5"), to: controller)
+        try await feed(assistant(UUID(), text: "unowned text from a foreign input", model: "claude-haiku-4-5"), to: controller)
+        try await feed([
+            "type": "stream_event",
+            "user_message_uuid": UUID().uuidString,
+            "event": ["type": "message_start", "message": ["model": "claude-haiku-4-5"]]
+        ], to: controller)
+        try await feed(result([host], text: "owned final", windows: windows), to: controller)
         try await feed(result([host], text: "unowned duplicate answer"), to: controller)
 
         let events = await eventsAfterShutdown(of: controller)
@@ -332,6 +338,11 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             }
             return false
         }, "Ownership filtering withholds output, not approvals")
+        let reportedWindows = events.compactMap { event -> Int? in
+            guard case let .stream(result) = event else { return nil }
+            return result.modelContextWindow
+        }
+        XCTAssertEqual(reportedWindows, [200_000, 1_000_000], "Each result reports the window of the model its own turn named")
     }
 
     func testPositionalCompletionEmitsOneTurnCompletedAtTheLifecycleBoundary() async throws {
@@ -569,19 +580,23 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         return correlation
     }
 
-    private func assistant(_ inputID: UUID? = nil, text: String = "working") -> [String: Any] {
-        var payload: [String: Any] = [
-            "type": "assistant",
-            "message": ["role": "assistant", "content": [["type": "text", "text": text]]]
-        ]
+    private func assistant(_ inputID: UUID? = nil, text: String = "working", model: String? = nil) -> [String: Any] {
+        var message: [String: Any] = ["role": "assistant", "content": [["type": "text", "text": text]]]
+        if let model {
+            message["model"] = model
+        }
+        var payload: [String: Any] = ["type": "assistant", "message": message]
         if let inputID {
             payload["user_message_uuid"] = inputID.uuidString
         }
         return payload
     }
 
-    private func result(_ inputIDs: [UUID]? = nil, text: String = "answer") -> [String: Any] {
+    private func result(_ inputIDs: [UUID]? = nil, text: String = "answer", windows: [String: Int]? = nil) -> [String: Any] {
         var payload: [String: Any] = ["type": "result", "subtype": "success", "is_error": false, "result": text]
+        if let windows {
+            payload["modelUsage"] = windows.mapValues { ["contextWindow": $0] }
+        }
         if let inputIDs, let lastID = inputIDs.last {
             payload["user_message_uuids"] = inputIDs.map(\.uuidString)
             payload["user_message_uuid"] = lastID.uuidString

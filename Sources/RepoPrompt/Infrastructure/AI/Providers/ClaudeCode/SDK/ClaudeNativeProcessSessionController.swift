@@ -1375,15 +1375,9 @@ final actor ClaudeNativeProcessSessionController {
             publishRuntimeInitIfChanged()
         }
 
-        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []) else {
-            return
-        }
-        // Translation runs even for output no host input owns, so the translator keeps its
-        // session, model, and tool context.
-        let streamResults = translator.parseNDJSONLine(data)
-        guard !correlationFailed else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []), !correlationFailed else { return }
         let isResultPayload = payload["type"] as? String == "result"
-        var completion: DeferredCompletion?
+        var resolution: ClaudeNativeTurnCorrelation.Resolution?
         var ownsOutput = true
         if correlation.enabled {
             do {
@@ -1404,16 +1398,7 @@ final actor ClaudeNativeProcessSessionController {
                     // its output.
                     let resolved = try correlation.resolve(payload)
                     ownsOutput = !resolved.inputIDs.isEmpty || resolved.providerTurnID != nil
-                    let stopReason = streamResults.last(where: { $0.type == "message_stop" })?.stopReason
-                    let status: TurnStatus = resolved.interrupted
-                        ? .cancelled
-                        : determineTurnStatus(from: payload, stopReasonHint: stopReason)
-                    completion = DeferredCompletion(
-                        executionID: resolved.executionID,
-                        turnIDs: resolved.inputIDs + (resolved.providerTurnID.map { [$0] } ?? []),
-                        status: status,
-                        keyed: true
-                    )
+                    resolution = resolved
                 } else {
                     // Subagent frames have their own stream. They own no main-thread output and
                     // don't change which message later unstamped deltas belong to.
@@ -1428,6 +1413,23 @@ final actor ClaudeNativeProcessSessionController {
                 Task { await self.shutdown() }
                 return
             }
+        }
+        // Translation runs even for output no run owns, so the translator keeps its session and tool
+        // context. A response no run owns can name another model, which must not decide the window
+        // that an owned result reports.
+        let streamResults = translator.parseNDJSONLine(data, recordsResponseModel: ownsOutput)
+        var completion: DeferredCompletion?
+        if let resolution {
+            let stopReason = streamResults.last(where: { $0.type == "message_stop" })?.stopReason
+            let status: TurnStatus = resolution.interrupted
+                ? .cancelled
+                : determineTurnStatus(from: payload, stopReasonHint: stopReason)
+            completion = DeferredCompletion(
+                executionID: resolution.executionID,
+                turnIDs: resolution.inputIDs + (resolution.providerTurnID.map { [$0] } ?? []),
+                status: status,
+                keyed: true
+            )
         }
         #if DEBUG
             if ClaudeReasoningExtractionFeature.isEnabled {
