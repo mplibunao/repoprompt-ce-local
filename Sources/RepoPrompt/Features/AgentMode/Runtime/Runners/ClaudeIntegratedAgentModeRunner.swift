@@ -466,6 +466,8 @@ final class ClaudeIntegratedAgentModeRunner {
                     }
                 #endif
                 await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
+            case .answerEnded:
+                break
             case let .runtimeInit(status):
                 // Only the window is recomputed, so usage provenance is left as it is.
                 if claudeCoordinator.observeRuntimeInit(status, session: session) {

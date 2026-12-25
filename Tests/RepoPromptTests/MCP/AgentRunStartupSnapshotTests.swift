@@ -2481,6 +2481,10 @@ import XCTest
             turnInFlight
         }
 
+        var steeringSupport: NativeAgentRuntimeSteeringSupport {
+            .interruptOnly
+        }
+
         var events: AsyncStream<NativeAgentRuntimeEvent> {
             eventsStream
         }
@@ -2512,7 +2516,10 @@ import XCTest
 
         func applyModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws {}
 
-        func sendUserMessage(_ text: String) async throws -> UUID {
+        func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
+            if delivery == .duringReply {
+                throw NativeAgentRuntimeControllerError.steeringDuringReplyUnsupported
+            }
             recordedSentTexts.append(text)
             turnInFlight = true
             return turnID

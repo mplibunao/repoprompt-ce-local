@@ -6,23 +6,27 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
     private typealias CorrelationError = ClaudeNativeTurnCorrelation.CorrelationError
 
     func testMatchingTurnsOnOnlyForSupportedVersionWithLifecycleCapability() {
-        let cases: [(label: String, payload: [String: Any], enabled: Bool)] = [
-            ("minimum version", initPayload(version: "2.1.292"), true),
-            ("later minor version", initPayload(version: "2.2.0"), true),
-            ("earlier patch version", initPayload(version: "2.1.291"), false),
-            ("earlier major version with a higher patch", initPayload(version: "1.9.999"), false),
-            ("lifecycle capability missing", initPayload(capabilities: ["interrupt_receipt_v1"]), false),
-            ("capabilities not a string list", initPayload(capabilities: "msg_lifecycle_v1"), false),
-            ("two-part version", initPayload(version: "2.1"), false),
-            ("prerelease suffix", initPayload(version: "2.1.292-beta"), false),
-            ("signed component", initPayload(version: "+2.1.292"), false),
-            ("version not a string", initPayload(version: 2.1), false),
-            ("version missing", initPayload(version: nil), false)
+        XCTAssertEqual(ClaudeNativeTurnCorrelation().steeringSupport, .undetermined, "Before system/init")
+        let cases: [(label: String, payload: [String: Any], enabled: Bool, steering: NativeAgentRuntimeSteeringSupport)] = [
+            ("minimum version", initPayload(version: "2.1.292"), true, .interruptOnly),
+            ("last version before direct delivery", initPayload(version: "2.1.321"), true, .interruptOnly),
+            ("first version with direct delivery", initPayload(version: "2.1.322"), true, .duringReply),
+            ("later minor version", initPayload(version: "2.2.0"), true, .duringReply),
+            ("earlier patch version", initPayload(version: "2.1.291"), false, .interruptOnly),
+            ("earlier major version with a higher patch", initPayload(version: "1.9.999"), false, .interruptOnly),
+            ("lifecycle capability missing", initPayload(version: "2.1.358", capabilities: ["interrupt_receipt_v1"]), false, .interruptOnly),
+            ("capabilities not a string list", initPayload(version: "2.1.358", capabilities: "msg_lifecycle_v1"), false, .interruptOnly),
+            ("two-part version", initPayload(version: "2.1"), false, .interruptOnly),
+            ("prerelease suffix", initPayload(version: "2.1.292-beta"), false, .interruptOnly),
+            ("signed component", initPayload(version: "+2.1.292"), false, .interruptOnly),
+            ("version not a string", initPayload(version: 2.1), false, .interruptOnly),
+            ("version missing", initPayload(version: nil), false, .interruptOnly)
         ]
         for testCase in cases {
             var correlation = ClaudeNativeTurnCorrelation()
             correlation.observeInit(testCase.payload)
             XCTAssertEqual(correlation.enabled, testCase.enabled, testCase.label)
+            XCTAssertEqual(correlation.steeringSupport, testCase.steering, testCase.label)
         }
     }
 
@@ -416,7 +420,111 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             [Settlement(turnIDs: wakeUp, status: .completed), Settlement(turnIDs: [first], status: .completed)],
             "Each idle frame settles one earlier result's targets, never the second input"
         )
+        let timeline = events.compactMap { event -> String? in
+            switch event {
+            case let .stream(result) where result.type == "final_content": "answer: \(result.text ?? "")"
+            case let .stream(result) where result.type == "message_stop": "stop"
+            case let .stream(result) where result.type == "session_state_changed": "state: \(result.text ?? "")"
+            case .answerEnded: "answer ended"
+            default: nil
+            }
+        }
+        XCTAssertEqual(
+            timeline,
+            [
+                "state: running",
+                "answer: wake-up answer", "stop", "answer ended", "state: idle",
+                "answer: answer", "stop", "answer ended", "state: idle"
+            ],
+            "An answer's end follows all its output, before idle releases its completion"
+        )
         await controller.shutdown()
+    }
+
+    func testHookBlockRetiresOnlyTheInputNoResultWillName() async throws {
+        // Frame orders recorded from Claude Code 2.1.358. A notice right after `completed X` blocked
+        // X alone. Any other notice is followed by a result that names every blocked input.
+        enum Sequence: CaseIterable {
+            case blockedMidTurn
+            case earlierOfTwoBlockedMidTurn
+            case laterOfTwoBlockedMidTurn
+            case twoMergedInTheirOwnTurn
+            case blockedDuringProviderTurn
+        }
+        let notice = "UserPromptSubmit operation blocked by hook: not now"
+        for sequence in Sequence.allCases {
+            let label = "\(sequence)"
+            let controller = makeController()
+            try await feed(initPayload(version: "2.1.358"), to: controller)
+            var expected: [Settlement]
+            var expectedErrorRows = [notice]
+            switch sequence {
+            case .blockedMidTurn:
+                let first = await controller.test_beginTurnTracking()
+                try await feed(assistant(first, text: "calling a tool"), to: controller)
+                let steer = await controller.test_beginTurnTracking()
+                for frame in [
+                    lifecycle("started", steer), lifecycle("completed", steer), hookBlockNotice(notice),
+                    assistant(first, text: "the tool finished"), result([first])
+                ] {
+                    try await feed(frame, to: controller)
+                }
+                expected = [Settlement(turnIDs: [steer], status: .failed), Settlement(turnIDs: [first], status: .completed)]
+            case .earlierOfTwoBlockedMidTurn, .laterOfTwoBlockedMidTurn:
+                // Both recorded orders take the blocked steer in first, whichever was sent first.
+                let first = await controller.test_beginTurnTracking()
+                try await feed(assistant(first, text: "calling a tool"), to: controller)
+                let earlier = await controller.test_beginTurnTracking()
+                let later = await controller.test_beginTurnTracking()
+                let (blocked, accepted) = sequence == .earlierOfTwoBlockedMidTurn ? (earlier, later) : (later, earlier)
+                for frame in [
+                    lifecycle("started", blocked), lifecycle("completed", blocked), hookBlockNotice(notice),
+                    lifecycle("started", accepted), lifecycle("completed", accepted),
+                    assistant(first, text: "the tool finished"), result([first, accepted])
+                ] {
+                    try await feed(frame, to: controller)
+                }
+                expected = [
+                    Settlement(turnIDs: [blocked], status: .failed),
+                    Settlement(turnIDs: [first, accepted], status: .completed)
+                ]
+            case .twoMergedInTheirOwnTurn:
+                let blocked = await controller.test_beginTurnTracking()
+                let accepted = await controller.test_beginTurnTracking()
+                for frame in [
+                    lifecycle("started", blocked), lifecycle("started", accepted), initPayload(version: "2.1.358"),
+                    hookBlockNotice(notice), result([blocked, accepted], text: notice)
+                ] {
+                    try await feed(frame, to: controller)
+                }
+                expected = [Settlement(turnIDs: [blocked, accepted], status: .completed)]
+                expectedErrorRows = []
+            case .blockedDuringProviderTurn:
+                try await feed(assistant(text: "wake-up turn calling a tool"), to: controller)
+                let steer = await controller.test_beginTurnTracking()
+                for frame in [
+                    lifecycle("started", steer), lifecycle("completed", steer), hookBlockNotice(notice),
+                    assistant(text: "the wake-up turn goes on"), result(text: "wake-up answer")
+                ] {
+                    try await feed(frame, to: controller)
+                }
+                expected = [Settlement(turnIDs: [steer], status: .failed)]
+            }
+            let waitsForMore = await controller.hasTurnInFlight
+            XCTAssertFalse(waitsForMore, "No input is left waiting for a result: \(label)")
+            let events = await eventsAfterShutdown(of: controller)
+            if sequence == .blockedDuringProviderTurn {
+                expected.append(Settlement(turnIDs: providerTurnStarts(in: events), status: .completed))
+                XCTAssertTrue(streamText(in: events).contains("the wake-up turn goes on"), "The provider turn keeps its output")
+            }
+            XCTAssertEqual(settlements(in: events), expected, label)
+            XCTAssertEqual(errorRows(in: events), expectedErrorRows, label)
+            let processFailures = events.compactMap { event -> String? in
+                guard case let .error(message) = event else { return nil }
+                return message
+            }
+            XCTAssertEqual(processFailures, [], "The process stays healthy: \(label)")
+        }
     }
 
     func testStdoutEOFReportsAnsweredOutcomeOnceAndFailsOnlyUnansweredInputs() async throws {
@@ -559,6 +667,28 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
 
     private func sessionState(_ state: String) -> [String: Any] {
         ["type": "system", "subtype": "session_state_changed", "state": state]
+    }
+
+    private func lifecycle(_ state: String, _ inputID: UUID) -> [String: Any] {
+        ["type": "command_lifecycle", "state": state, "command_uuid": inputID.uuidString]
+    }
+
+    private func hookBlockNotice(_ content: String) -> [String: Any] {
+        [
+            "type": "system",
+            "subtype": "informational",
+            "level": "notice",
+            "content": content,
+            "prevent_continuation": true,
+            "prompt_submit_outcome": ["kind": "blocked_by_hook", "prompt_kept": false, "reason": "not now"]
+        ]
+    }
+
+    private func errorRows(in events: [ClaudeNativeProcessSessionController.Event]) -> [String] {
+        events.compactMap { event in
+            guard case let .stream(result) = event, result.type == "error" else { return nil }
+            return result.text
+        }
     }
 
     private func approvalRequest() -> [String: Any] {

@@ -40,6 +40,9 @@ struct ClaudeNativeTurnCorrelation {
 
     /// The first Claude Code version that echoes input UUIDs, when it also reports `lifecycleCapability`.
     static let minimumMatchingVersion = [2, 1, 292]
+    /// The first Claude Code version that takes a message marked `priority: next` into the reply it's
+    /// running, when it also reports `lifecycleCapability`.
+    static let minimumDirectDeliveryVersion = [2, 1, 322]
     static let lifecycleCapability = "msg_lifecycle_v1"
     /// Checked before duplicates are removed, so the work per result stays bounded.
     static let maxGroupSize = 64
@@ -63,6 +66,9 @@ struct ClaudeNativeTurnCorrelation {
     }
 
     private(set) var enabled = false
+    /// How this process takes a message while it answers another, read from `system/init`. It can
+    /// rise from `.interruptOnly` to `.duringReply` and never falls.
+    private(set) var steeringSupport: NativeAgentRuntimeSteeringSupport = .undetermined
     /// Host inputs in send order, compacted from `head`; `outstanding` decides membership.
     private var order: [UUID] = []
     private var head = 0
@@ -72,6 +78,10 @@ struct ClaudeNativeTurnCorrelation {
     /// execution's owner after a foreign message.
     private var messageHasHostOwner = false
     private var interrupt: Interrupt?
+    /// The input named by the last main-thread `completed` lifecycle frame, which
+    /// `rejectLastCompletedInput()` retires while no `started` frame, main-thread activity, or result
+    /// has followed it.
+    private var completedInputID: UUID?
 
     var hasOutstanding: Bool {
         !outstanding.isEmpty
@@ -105,15 +115,24 @@ struct ClaudeNativeTurnCorrelation {
         return execution.id
     }
 
-    /// Reads a `system/init` payload. Once matching is on it stays on for this transport.
+    /// Reads a `system/init` payload. A version counts only with `lifecycleCapability`. Once matching
+    /// or direct delivery is on, it stays on for this transport.
     mutating func observeInit(_ payload: [String: Any]) {
-        guard !enabled,
-              let version = payload["claude_code_version"] as? String,
-              let capabilities = payload["capabilities"] as? [String],
-              capabilities.contains(Self.lifecycleCapability),
-              let components = Self.versionComponents(version)
-        else { return }
-        enabled = !components.lexicographicallyPrecedes(Self.minimumMatchingVersion)
+        var components: [Int]?
+        if let capabilities = payload["capabilities"] as? [String],
+           capabilities.contains(Self.lifecycleCapability),
+           let version = payload["claude_code_version"] as? String
+        {
+            components = Self.versionComponents(version)
+        }
+        if let components, !enabled {
+            enabled = !components.lexicographicallyPrecedes(Self.minimumMatchingVersion)
+        }
+        if let components, !components.lexicographicallyPrecedes(Self.minimumDirectDeliveryVersion) {
+            steeringSupport = .duringReply
+        } else if steeringSupport == .undetermined {
+            steeringSupport = .interruptOnly
+        }
     }
 
     /// Inputs registered before `system/init` turns matching on are answered by identity afterward.
@@ -127,6 +146,7 @@ struct ClaudeNativeTurnCorrelation {
     @discardableResult
     mutating func observeActivity(_ payload: [String: Any]) throws -> OutputOwner? {
         guard enabled else { return .host }
+        completedInputID = nil
         let ids = try Self.inputIDs(payload)
         if let ids {
             let known = Set(ids).intersection(outstanding)
@@ -215,6 +235,7 @@ struct ClaudeNativeTurnCorrelation {
         }
         let interrupted = interrupt?.executionID == executionID
         let closedProviderTurnID = closesExecution ? providerTurnID : nil
+        completedInputID = nil
         if closesExecution {
             execution = nil
             messageHasHostOwner = false
@@ -230,6 +251,46 @@ struct ClaudeNativeTurnCorrelation {
             providerTurnID: closedProviderTurnID,
             interrupted: interrupted
         )
+    }
+
+    /// Records a main-thread `command_lifecycle` frame. A `completed` frame for an outstanding input
+    /// makes it the input `rejectLastCompletedInput()` retires; any other `started` or `completed`
+    /// frame clears it, so a notice that follows names no earlier input.
+    mutating func observeLifecycle(state: String?, inputID: UUID?) {
+        guard enabled else { return }
+        switch state {
+        case "started":
+            completedInputID = nil
+        case "completed":
+            completedInputID = inputID.flatMap { outstanding.contains($0) ? $0 : nil }
+        default:
+            break
+        }
+    }
+
+    /// Retires the outstanding input named by the last main-thread `completed` lifecycle frame, while
+    /// no `started` frame, main-thread activity, or result has followed it, and returns its ID. It
+    /// returns nil and changes nothing when there is no such input. A prompt hook's block notice in
+    /// this position blocked this input alone: Claude Code dropped it without a result, such as a
+    /// steer a prompt hook blocked after Claude Code took it into another input's turn, and no result
+    /// will name it. A host execution with no input left closes. A provider turn's execution stays
+    /// open, because its own result is still to come.
+    mutating func rejectLastCompletedInput() -> UUID? {
+        guard let id = completedInputID, outstanding.remove(id) != nil else { return nil }
+        completedInputID = nil
+        if var running = execution, running.inputIDs.remove(id) != nil {
+            if !running.providerInitiated, running.inputIDs.isEmpty {
+                if interrupt?.executionID == running.id {
+                    interrupt = nil
+                }
+                execution = nil
+                messageHasHostOwner = false
+            } else {
+                execution = running
+            }
+        }
+        compact()
+        return id
     }
 
     /// Positional settlement: removes and returns the oldest outstanding input.

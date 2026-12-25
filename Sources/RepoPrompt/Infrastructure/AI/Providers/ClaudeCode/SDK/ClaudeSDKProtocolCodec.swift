@@ -62,8 +62,22 @@ enum ClaudeSDKProtocolCodec {
         try ClaudeCompatiblePluginProtocolCodec.encodeControlResponseError(requestID: requestID, error: error)
     }
 
-    static func encodeUserMessage(text: String, sessionID: String?, uuid: UUID? = nil) throws -> Data {
-        try ClaudeCompatiblePluginProtocolCodec.encodeUserMessage(text: text, sessionID: sessionID, uuid: uuid)
+    static func encodeUserMessage(
+        text: String,
+        sessionID: String?,
+        uuid: UUID? = nil,
+        delivery: NativeAgentRuntimeMessageDelivery = .standard
+    ) throws -> Data {
+        let pluginDelivery: ClaudeCompatiblePluginProtocolCodec.UserMessageDelivery = switch delivery {
+        case .standard: .standard
+        case .duringReply: .duringReply
+        }
+        return try ClaudeCompatiblePluginProtocolCodec.encodeUserMessage(
+            text: text,
+            sessionID: sessionID,
+            uuid: uuid,
+            delivery: pluginDelivery
+        )
     }
 
     private static func mapInboundMessage(_ inbound: ClaudeCompatiblePluginProtocolCodec.InboundMessage) -> InboundMessage {

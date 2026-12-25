@@ -1487,7 +1487,8 @@ final class ClaudeAgentModeCoordinator {
              .invalidControlResponse,
              .controlRequestTimedOut:
             return true
-        case .liveModelSwitchRequiresRestart:
+        case .liveModelSwitchRequiresRestart,
+             .steeringDuringReplyUnsupported:
             return false
         }
     }

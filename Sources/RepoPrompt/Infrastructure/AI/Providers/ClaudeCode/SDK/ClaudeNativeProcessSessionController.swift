@@ -89,6 +89,9 @@ final actor ClaudeNativeProcessSessionController {
         case turnCompleted(turnID: UUID, status: TurnStatus)
         /// The host inputs one result answers on the matched path, settled together.
         case turnsCompleted(turnIDs: [UUID], status: TurnStatus)
+        /// A result that settles a host input or a provider turn has emitted all its output. Its
+        /// completion follows, at once or after Claude Code reports `idle`.
+        case answerEnded
         case error(String)
     }
 
@@ -125,6 +128,8 @@ final actor ClaudeNativeProcessSessionController {
         case inputWriteFailed(String)
         case controlRequestTimedOut(requestID: String)
         case liveModelSwitchRequiresRestart
+        /// A `.duringReply` message was refused before anything was written.
+        case steeringDuringReplyUnsupported
 
         var errorDescription: String? {
             switch self {
@@ -140,6 +145,8 @@ final actor ClaudeNativeProcessSessionController {
                 "Claude control request timed out: \(requestID)"
             case .liveModelSwitchRequiresRestart:
                 "Changing to the selected model requires restarting Claude because its launch environment changes."
+            case .steeringDuringReplyUnsupported:
+                "This Claude process can't take a message during its reply. No message was sent."
             }
         }
     }
@@ -391,6 +398,18 @@ final actor ClaudeNativeProcessSessionController {
         turnInFlight
     }
 
+    /// `.interruptOnly` when the process is gone, stopping, or failed. A `.duringReply` send checks
+    /// this same property, so the choice of delivery and the write read the same state.
+    var steeringSupport: NativeAgentRuntimeSteeringSupport {
+        guard canSendUserMessage else { return .interruptOnly }
+        return correlation.steeringSupport
+    }
+
+    /// False when the process is gone, stopping, or failed.
+    private var canSendUserMessage: Bool {
+        process != nil && !isShuttingDown && !correlationFailed
+    }
+
     func idleProbe() -> IdleProbe {
         IdleProbe(
             turnInFlight: turnInFlight,
@@ -556,15 +575,24 @@ final actor ClaudeNativeProcessSessionController {
         return true
     }
 
-    @discardableResult
-    func sendUserMessage(_ text: String) async throws -> UUID {
-        guard process != nil, !isShuttingDown, !correlationFailed else {
+    func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
+        guard canSendUserMessage else {
             throw ControllerError.processNotRunning
         }
+        // A direct write is never retried as a standard one; the caller chooses again.
+        if delivery == .duringReply, steeringSupport != .duringReply {
+            throw ControllerError.steeringDuringReplyUnsupported
+        }
         let id = UUID()
-        let payload = try ClaudeSDKProtocolCodec.encodeUserMessage(text: text, sessionID: sessionID, uuid: id)
+        let payload = try ClaudeSDKProtocolCodec.encodeUserMessage(
+            text: text,
+            sessionID: sessionID,
+            uuid: id,
+            delivery: delivery
+        )
         try sendLine(payload)
-        // No suspension between the write and registration, so the echo can't arrive first.
+        // No suspension between the checks, the write, and registration, so the echo can't arrive
+        // first and the capability can't change before the write.
         correlation.register(id)
         emit(.inputRegistered(turnID: id))
         return id
@@ -1521,6 +1549,15 @@ final actor ClaudeNativeProcessSessionController {
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []), !correlationFailed else { return }
+        // Before any result is resolved: the blocked input joined a running execution whose result
+        // won't name it.
+        if correlation.enabled,
+           let notice = Self.hookBlockNotice(in: payload),
+           let blockedID = correlation.rejectLastCompletedInput()
+        {
+            rejectHookBlockedInput(blockedID, notice: notice)
+            return
+        }
         let isResultPayload = payload["type"] as? String == "result"
         var resolution: ClaudeNativeTurnCorrelation.Resolution?
         var ownsOutput = true
@@ -1530,13 +1567,14 @@ final actor ClaudeNativeProcessSessionController {
                 var owner = correlation.outputOwner
                 if Self.isMainThreadActivity(payload) {
                     owner = try observeActivity(payload)
-                } else if payload["type"] as? String == "command_lifecycle",
-                          !Self.isSubagentActivity(payload),
-                          payload["state"] as? String == "started",
-                          let commandID = payload["command_uuid"] as? String,
-                          UUID(uuidString: commandID) != nil
-                {
-                    owner = try observeActivity(["user_message_uuid": commandID])
+                } else if payload["type"] as? String == "command_lifecycle", !Self.isSubagentActivity(payload) {
+                    let state = payload["state"] as? String
+                    let rawCommandID = payload["command_uuid"] as? String
+                    let commandID = rawCommandID.flatMap(UUID.init(uuidString:))
+                    correlation.observeLifecycle(state: state, inputID: commandID)
+                    if state == "started", commandID != nil, let rawCommandID {
+                        owner = try observeActivity(["user_message_uuid": rawCommandID])
+                    }
                 }
                 if isResultPayload {
                     // Resolve before forwarding, so a result that answers no run forwards none of
@@ -1664,13 +1702,44 @@ final actor ClaudeNativeProcessSessionController {
                 }
                 let status = determineTurnStatus(from: payload, stopReasonHint: result.stopReason)
                 let id = dequeueTurnID()
-                emitOrDeferCompletion(DeferredCompletion(executionID: id, turnIDs: [id], status: status))
+                finishAnswer(DeferredCompletion(executionID: id, turnIDs: [id], status: status))
             }
         }
         // A result that closes no host input or provider turn settles nothing here.
-        if let completion, !completion.turnIDs.isEmpty {
-            emitOrDeferCompletion(completion)
+        if let completion {
+            finishAnswer(completion)
         }
+    }
+
+    /// The text of a main-thread notice that a prompt hook blocked a message and Claude Code dropped
+    /// it, or nil for any other frame.
+    private static func hookBlockNotice(in payload: [String: Any]) -> String? {
+        guard payload["type"] as? String == "system",
+              (payload["subtype"] as? String)?.lowercased() == "informational",
+              !isSubagentActivity(payload),
+              payload["prevent_continuation"] as? Bool == true,
+              let outcome = payload["prompt_submit_outcome"] as? [String: Any],
+              outcome["kind"] as? String == "blocked_by_hook",
+              outcome["prompt_kept"] as? Bool == false
+        else { return nil }
+        for candidate in [payload["content"], outcome["reason"]] {
+            if let text = (candidate as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+        }
+        return "A prompt hook blocked this message."
+    }
+
+    /// Reports an input that a prompt hook blocked after Claude Code took it into another input's
+    /// turn, and that correlation has already retired. That turn goes on, and no result will name
+    /// this input, so it fails now rather than at `idle`.
+    private func rejectHookBlockedInput(_ id: UUID, notice: String) {
+        writeRawEventLogRecord(kind: "turn.hookBlocked", payload: [
+            "turnID": id.uuidString,
+            "notice": notice
+        ] as [String: Any])
+        emit(.stream(AIStreamResult(type: "error", text: notice)))
+        emit(.turnsCompleted(turnIDs: [id], status: .failed))
     }
 
     /// Announces a newly observed provider turn before callers emit its output or approval request.
@@ -1713,7 +1782,12 @@ final actor ClaudeNativeProcessSessionController {
         }
     }
 
-    private func emitOrDeferCompletion(_ completion: DeferredCompletion) {
+    /// Ends the answer, then completes it now or defers completion until `idle`. A completion with no
+    /// turn IDs ends no answer and completes nothing. The positional path calls this on a result's
+    /// `message_stop`, its last output, and the keyed path after all of the result's translated output.
+    private func finishAnswer(_ completion: DeferredCompletion) {
+        guard !completion.turnIDs.isEmpty else { return }
+        emit(.answerEnded)
         if observedSessionStateChangedEvents {
             // The record keeps turnInFlight true until idle or the fallback, and a later
             // send cannot become the target of this completion.

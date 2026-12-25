@@ -592,8 +592,13 @@ import XCTest
         /// Errors the next session starts throw, one per start in order, after the start is recorded.
         var failingStarts: [NativeAgentRuntimeControllerError] = []
         private(set) var sentMessages: [String] = []
+        /// The delivery of each sent message, in send order.
+        private(set) var sentDeliveries: [NativeAgentRuntimeMessageDelivery] = []
         /// The provider turn each sent message started, in send order.
         private(set) var sentTurnIDs: [UUID] = []
+        /// What every runtime reports as `steeringSupport`, and what a `.duringReply` send checks
+        /// when it writes.
+        var steeringSupport: NativeAgentRuntimeSteeringSupport = .interruptOnly
         /// Events the next send emits after its write and before it registers the input, as Claude
         /// Code output that reaches the controller while the input is being written.
         var eventsDuringNextSend: [NativeAgentRuntimeEvent] = []
@@ -647,8 +652,14 @@ import XCTest
             return nil
         }
 
-        fileprivate func recordSentMessage(_ text: String, turnID: UUID, runtime: Int) {
+        fileprivate func recordSentMessage(
+            _ text: String,
+            delivery: NativeAgentRuntimeMessageDelivery,
+            turnID: UUID,
+            runtime: Int
+        ) {
             sentMessages.append(text)
+            sentDeliveries.append(delivery)
             sentTurnIDs.append(turnID)
             events.append(.messageSent(runtime: runtime))
         }
@@ -726,6 +737,10 @@ import XCTest
             get async { await recorder.answerTurnInFlight() }
         }
 
+        var steeringSupport: NativeAgentRuntimeSteeringSupport {
+            get async { await recorder.steeringSupport }
+        }
+
         var events: AsyncStream<NativeAgentRuntimeEvent> {
             eventStream
         }
@@ -770,7 +785,7 @@ import XCTest
         }
 
         /// Registers the input after the write and announces it, as the real controller does.
-        func sendUserMessage(_ text: String) async throws -> UUID {
+        func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
             let send = await recorder.beginSend()
             if let hold = send.hold {
                 await hold.wait()
@@ -778,8 +793,11 @@ import XCTest
             if let failure = send.failure {
                 throw failure
             }
+            if delivery == .duringReply, await recorder.steeringSupport != .duringReply {
+                throw NativeAgentRuntimeControllerError.steeringDuringReplyUnsupported
+            }
             let turnID = UUID()
-            await recorder.recordSentMessage(text, turnID: turnID, runtime: index)
+            await recorder.recordSentMessage(text, delivery: delivery, turnID: turnID, runtime: index)
             for event in await recorder.takeEventsDuringSend() {
                 eventContinuation.yield(event)
             }
