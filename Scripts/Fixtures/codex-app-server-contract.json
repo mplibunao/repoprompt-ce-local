@@ -597,6 +597,31 @@
     },
     {
       "union": "ClientRequest.json",
+      "method": "thread/backgroundTerminals/list",
+      "alwaysSent": [
+        "threadId"
+      ],
+      "responseSchema": "v2/ThreadBackgroundTerminalsListResponse.json",
+      "consumedResponse": [
+        {
+          "path": "data",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].itemId",
+          "presence": "required",
+          "nullable": false
+        },
+        {
+          "path": "data[].processId",
+          "presence": "required",
+          "nullable": false
+        }
+      ]
+    },
+    {
+      "union": "ClientRequest.json",
       "method": "thread/name/set",
       "alwaysSent": [
         "threadId",

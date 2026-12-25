@@ -494,6 +494,54 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
             }
         }
 
+        /// The payloads are Codex 0.170.0's for a `sleep` that is still running in a paginated thread.
+        /// The turn's full page leaves the command out until it exits.
+        func testNativeToolProbeReportsRunningCommandThatFullPageOmits() async throws {
+            let log = RequestLog()
+            let controller = makeController(log: log) { method, params, _ in
+                XCTAssertEqual(params?["threadId"] as? String, "thread-fixture")
+                switch method {
+                case "thread/read":
+                    return Self.response(active: true)
+                case "thread/turns/list":
+                    return Self.page(turns: [[
+                        "id": "active-probe", "status": "inProgress", "itemsView": "full",
+                        "items": [["type": "userMessage", "id": "01a2ab88-d24b-7180-ba20-6be1b617de33"]]
+                    ]])
+                case "thread/backgroundTerminals/list":
+                    return [
+                        "data": [[
+                            "itemId": "exec-831601b1-af93-4803-aca1-76f50045dac1", "processId": "29123",
+                            "command": "sleep 50", "cwd": "/tmp", "osPid": NSNull()
+                        ]],
+                        "nextCursor": NSNull()
+                    ]
+                default:
+                    throw CodexAppServerClient.ClientError.invalidResponse
+                }
+            }
+            controller.test_configureSnapshotRuntime(version: .init(major: 0, minor: 170, patch: 0))
+            controller.test_installThreadState(threadID: "thread-fixture")
+            let started = try XCTUnwrap(controller.test_parseToolLifecycleEvent(method: "item/started", params: [
+                "threadId": "thread-fixture", "turnId": "active-probe",
+                "item": [
+                    "type": "commandExecution", "id": "exec-831601b1-af93-4803-aca1-76f50045dac1",
+                    "command": "/bin/zsh -lc 'sleep 50'", "cwd": "/tmp", "processId": "29123",
+                    "source": "unifiedExecStartup", "status": "inProgress"
+                ]
+            ]))
+
+            let snapshot = try await controller.readNativeToolProbeSnapshot(expectedTurnID: "active-probe", timeout: 2)
+
+            XCTAssertTrue(snapshot.hasAuthoritativeActiveTurnItems)
+            let item = try XCTUnwrap(snapshot.activeToolItems.first, "Without this item the watchdog reattaches and kills the command")
+            XCTAssertEqual(item.turnID, "active-probe")
+            XCTAssertEqual(item.kind, .commandExecution)
+            XCTAssertEqual(item.status, .inProgress)
+            XCTAssertEqual(item.invocationID, try XCTUnwrap(started.invocationID), "The watchdog matches the command by this ID")
+            XCTAssertEqual(log.methods, ["thread/read", "thread/turns/list", "thread/backgroundTerminals/list"])
+        }
+
         func testNativeToolProbeRejectsWrongTurnPartialOrMalformedItemAuthority() async throws {
             let variants = [
                 "wrong-turn", "summary", "notLoaded", "missing-view", "missing-items", "malformed-item", "terminal-turn",

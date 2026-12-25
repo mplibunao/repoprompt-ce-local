@@ -608,7 +608,7 @@ final class CodexNativeSessionController {
         let latestTerminalTurnID: String?
         let latestTurnStatus: TurnStatus?
         let latestTurnFailure: TurnFailure?
-        let activeToolItems: [ToolItemObservation]
+        var activeToolItems: [ToolItemObservation]
         let hasAuthoritativeActiveTurnItems: Bool
 
         init(
@@ -2176,11 +2176,26 @@ final class CodexNativeSessionController {
             try Self.validateThreadSnapshotResponse(result, expectedThreadID: threadID, requiresPage: true)
         }
         try Task.checkCancellation()
-        return Self.parseThreadSnapshot(
+        var snapshot = Self.parseThreadSnapshot(
             from: result,
             fallbackEffort: nil,
             authoritativeToolTurnID: hydrateCurrentTurn ? nativeToolTurnID : nil
         )
+        // Codex stores a paginated thread's items only when they complete, so even a full page omits
+        // a command that is still running. Ask Codex which commands it is running instead.
+        if hydrateCurrentTurn, let nativeToolTurnID, snapshot.hasAuthoritativeActiveTurnItems,
+           !snapshot.activeToolItems.contains(where: { $0.kind == .commandExecution && $0.status == .inProgress })
+        {
+            let method = "thread/backgroundTerminals/list"
+            let terminals = try await performRequest(
+                method: method,
+                params: ["threadId": threadID],
+                timeout: deadline.map { try Self.remainingControlPlaneTimeout(deadline: $0, method: method) }
+            )
+            try Task.checkCancellation()
+            snapshot.activeToolItems += try Self.runningCommandItems(from: terminals, turnID: nativeToolTurnID)
+        }
+        return snapshot
     }
 
     func outstandingBlockingNativeToolCallNames() async -> [String] {
@@ -3013,6 +3028,33 @@ final class CodexNativeSessionController {
             }
         }
         return nil
+    }
+
+    /// Codex doesn't say which turn started a running command. `turnID` is the probed turn, and the
+    /// coordinator counts an item only when it matches a command that the app saw start in that turn.
+    private static func runningCommandItems(
+        from result: [String: Any],
+        turnID: String
+    ) throws -> [ThreadSnapshot.ToolItemObservation] {
+        guard let terminals = result["data"] as? [[String: Any]] else {
+            throw CodexAppServerClient.ClientError.invalidResponse
+        }
+        return try terminals.map { terminal in
+            guard let itemID = nonEmptyString(terminal["itemId"] as? String),
+                  let processID = nonEmptyString(terminal["processId"] as? String)
+            else {
+                throw CodexAppServerClient.ClientError.invalidResponse
+            }
+            return .init(
+                turnID: turnID,
+                itemID: itemID,
+                invocationID: stableInvocationID(from: itemID),
+                kind: .commandExecution,
+                toolName: nil,
+                processID: processID,
+                status: .inProgress
+            )
+        }
     }
 
     private static func parseThreadSnapshotToolItem(
