@@ -189,6 +189,28 @@ struct CodexManagedLoginAction: Equatable {
     }
 }
 
+/// What a row's handoff menu offers as its defaults. Rows compare this value, not the run snapshot,
+/// so a change of only the run's status text leaves every row equal.
+struct AgentRowHandoffDefaults: Equatable {
+    let defaultDestinationAgent: AgentProviderKind
+    let defaultModelRaw: String
+    /// This chat's effort, or nil when that effort is scoped to one chat, so a handoff starts at
+    /// Persistent only when the user picks it in the popover.
+    let defaultReasoningEffortRaw: String?
+
+    /// Returns nil when the session can't be forked. Nil is the only sign that a handoff isn't
+    /// available, because a separate flag could disagree with it.
+    init?(from runInteraction: AgentRunInteractionUISnapshot) {
+        guard runInteraction.canForkCurrentSession else { return nil }
+        defaultDestinationAgent = runInteraction.selectedAgent
+        defaultModelRaw = runInteraction.selectedModelRaw
+        let effortRaw = runInteraction.selectedReasoningEffortRaw
+        defaultReasoningEffortRaw = CodexReasoningEffort.parse(effortRaw)?.isScopedToOneChat == true
+            ? nil
+            : effortRaw
+    }
+}
+
 /// The compared inputs of one transcript row. The row builds its callbacks from these values and
 /// the owners it holds, so no closure takes part in row equality.
 struct AgentTranscriptRowInputs: Equatable {
@@ -204,7 +226,8 @@ struct AgentTranscriptRowInputs: Equatable {
     let rawToolResultPayloadRenderRevision: Int
     /// The run whose tools the header cancel button stops, or nil when the row doesn't show the button.
     let cancelRunID: UUID?
-    let runInteraction: AgentRunInteractionUISnapshot
+    /// The handoff menu's defaults, or nil when the row offers no handoff.
+    let handoffDefaults: AgentRowHandoffDefaults?
     let runtimeFooter: AgentMessageRuntimeFooter?
     let autoExpandEnabled: Bool
     let liveBashExecution: AgentModeViewModel.BashLiveExecutionState?
@@ -289,19 +312,15 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
     }
 
     /// The handoff from this row, available only while the session can be forked. Its cutoff is this
-    /// row's item, and it hands off with the agent, model, and effort the user submits. The popover
-    /// starts from this chat's effort unless that effort is scoped to one chat.
+    /// row's item, and it hands off with the agent, model, and effort the user submits.
     var handoffConfig: AgentHandoffConfig? {
-        guard inputs.runInteraction.canForkCurrentSession else { return nil }
+        guard let defaults = inputs.handoffDefaults else { return nil }
         let itemID = inputs.item.id
-        let sourceEffortRaw = inputs.runInteraction.selectedReasoningEffortRaw
         return AgentHandoffConfig(
             itemID: itemID,
-            defaultDestinationAgent: inputs.runInteraction.selectedAgent,
-            defaultModelRaw: inputs.runInteraction.selectedModelRaw,
-            defaultReasoningEffortRaw: CodexReasoningEffort.parse(sourceEffortRaw)?.isScopedToOneChat == true
-                ? nil
-                : sourceEffortRaw,
+            defaultDestinationAgent: defaults.defaultDestinationAgent,
+            defaultModelRaw: defaults.defaultModelRaw,
+            defaultReasoningEffortRaw: defaults.defaultReasoningEffortRaw,
             availableAgentsProvider: { [weak agentModeVM] in
                 agentModeVM?.availableAgents ?? []
             },

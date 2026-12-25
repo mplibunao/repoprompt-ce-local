@@ -67,11 +67,7 @@
         func testTailDeltaKeepsSettledRowsUnchanged() async throws {
             let fixture = try await makeFixture(hosted: true)
             let userView = try await fixture.settledUserView()
-            let renderedAtSetup = Set(fixture.recorder.bodies.keys)
-            XCTAssertTrue(
-                renderedAtSetup.isSuperset(of: [Row.user0, Row.opener0, Row.ordinaryError, Row.loginError, Row.opener2]),
-                "settled rows must render before the delta, or zero re-renders proves nothing"
-            )
+            fixture.assertRendered([Row.user0, Row.opener0, Row.ordinaryError, Row.loginError, Row.opener2])
             let selection = NSRange(location: 8, length: 12)
             userView.setSelectedRange(selection)
             let storage = userView.attributedString()
@@ -94,6 +90,78 @@
             XCTAssertTrue(fixture.attachedViews(Row.user0).contains { $0 === userView })
             XCTAssertEqual(userView.selectedRange(), selection)
             XCTAssertTrue(userView.attributedString().isEqual(to: storage))
+        }
+
+        /// A new running status redraws no mounted row, so a Codex reasoning title doesn't cost a bubble
+        /// body per finished message. A changed reasoning effort, which the handoff menu shows, still
+        /// redraws the message rows but not the tool rows, which have no menu.
+        func testRunningStatusChangeKeepsMountedRowsUnchanged() async throws {
+            let fixture = try await makeFixture(hosted: true)
+            _ = try await fixture.settledUserView()
+            fixture.assertRendered([Row.user0, Row.user1, Row.bashCall, Row.bashResult, Row.opener2, Row.tail])
+            try await fixture.waitForQuiet()
+
+            var finishedBlockIDs: Set<String> = []
+            for rowID in [Row.user0, Row.user1] {
+                let block = try XCTUnwrap(
+                    fixture.store.snapshot.presentation.visibleBlocks.first { block in
+                        block.rows.contains { $0.id == rowID }
+                    },
+                    "a visible block must hold the finished row"
+                )
+                finishedBlockIDs.insert(block.id)
+            }
+
+            // The view replaces another tab's snapshot with `.empty`, whose rows stay equal whatever the
+            // status does. Rows that can't be forked have no handoff values that could differ.
+            let before = fixture.vm.ui.runInteraction.snapshot
+            let title = "Checking the parser"
+            guard before.currentTabID == fixture.tabID,
+                  before.runState == .running,
+                  before.canForkCurrentSession,
+                  before.runningStatusText != title
+            else {
+                throw FixtureFailure("the run snapshot must belong to the fixture's tab, be running, and be forkable")
+            }
+            var expected = before
+            expected.runningStatusText = title
+            fixture.recorder.resetCounts()
+            let publications = PublicationCounter(fixture.store)
+
+            // A Codex title reaches the view model through the session, and the refresh publishes it.
+            fixture.session.runningStatusText = title
+            fixture.vm.updateBindingsFromSession(fixture.session)
+            try await fixture.waitUntil("the detail view builds the finished rows' blocks again") {
+                fixture.recorder.builtBlockIDs.isSuperset(of: finishedBlockIDs)
+            }
+            try await fixture.waitForQuiet()
+
+            XCTAssertEqual(fixture.vm.ui.runInteraction.snapshot, expected)
+            XCTAssertEqual(publications.count, 0, "the transcript itself didn't change")
+            let redrawn = fixture.recorder.bodies.keys.map { fixture.item($0) }
+                .sorted { $0.sequenceIndex < $1.sequenceIndex }
+            XCTAssertTrue(
+                redrawn.isEmpty,
+                "a status change redrew rows (sequence index, kind): \(redrawn.map { "\($0.sequenceIndex) \($0.kind)" })"
+            )
+
+            // A changed effort is a handoff default, so the user and assistant message rows must redraw.
+            // Without this, rows that never receive the defaults would pass the check above. The tool
+            // rows show no menu, so they must stay untouched. The new effort differs from whatever the
+            // session already has, so saved preferences can't make the control a no-op.
+            let effort = fixture.session.selectedReasoningEffortRaw == "high" ? "medium" : "high"
+            fixture.recorder.resetCounts()
+            fixture.session.selectedReasoningEffortRaw = effort
+            fixture.vm.updateBindingsFromSession(fixture.session)
+            try await fixture.waitUntil("a changed effort redraws a user row and an assistant row") {
+                [Row.user0, Row.opener2].allSatisfy { fixture.recorder.bodies[$0] != nil }
+            }
+            try await fixture.waitForQuiet()
+            XCTAssertEqual(
+                Set(fixture.recorder.bodies.keys).intersection([Row.bashCall, Row.bashResult]),
+                [],
+                "tool rows have no handoff, so a changed default has nothing to tell them"
+            )
         }
 
         /// A change to one row's text, runtime footer, live Bash execution, or recent-assistant
@@ -122,14 +190,14 @@
 
             // Live Bash execution: the card shows the live state, then its stored result once the
             // execution entry is gone.
-            try await fixture.expectReRenderedRows([Row.bashResult], "live Bash execution") {
+            try await fixture.expectReRenderedRows([Row.bashResult], "live Bash execution", requiresBubbleBody: false) {
                 fixture.publish { snapshot in
                     snapshot.activeBashLiveExecutionByItemID[Row.bashResult] = Fixture.liveBashExecution
                 }
             } until: {
                 fixture.toolCards.states[Row.bashResult]?.bashPhase == .live
             }
-            try await fixture.expectReRenderedRows([Row.bashResult], "Bash execution removed") {
+            try await fixture.expectReRenderedRows([Row.bashResult], "Bash execution removed", requiresBubbleBody: false) {
                 fixture.publish { snapshot in
                     snapshot.activeBashLiveExecutionByItemID[Row.bashResult] = nil
                 }
@@ -274,8 +342,9 @@
         }
 
         /// The row's handoff copies the transcript up to its own item and starts from the compared agent
-        /// settings, except an effort scoped to one chat. Performing it hands off with the agent, model,
-        /// and effort the user submits, Persistent included.
+        /// settings, except an effort scoped to one chat. A changed default, or a session that can't be
+        /// forked, makes the row unequal, so the menu never keeps old defaults. Performing it hands off
+        /// with the agent, model, and effort the user submits, Persistent included.
         func testHandoffPreservesCutoffDefaultsAndSubmittedSelection() async throws {
             let fixture = try await makeFixture(hosted: false)
             let cutoff = fixture.item(Row.conclusion1)
@@ -284,18 +353,31 @@
             run.selectedAgent = .codexExec
             run.selectedModelRaw = "default-model"
             run.selectedReasoningEffortRaw = "medium"
-            let config = try XCTUnwrap(fixture.row(for: cutoff, runInteraction: run).handoffConfig)
+            let original = fixture.row(for: cutoff, runInteraction: run)
+            let config = try XCTUnwrap(original.handoffConfig)
 
             let clipboard = await config.buildPayloadForClipboard()
             XCTAssertTrue(clipboard.contains("Run the tests"), "the payload covers the rows up to the cutoff")
             XCTAssertFalse(clipboard.contains("LATERMARK"), "the payload stops at the row's item")
             XCTAssertEqual(config.itemID, Row.conclusion1)
+            XCTAssertEqual(config.defaultDestinationAgent, .codexExec)
             XCTAssertEqual(config.defaultModelRaw, "default-model")
+            XCTAssertEqual(config.defaultReasoningEffortRaw, "medium")
 
-            var changed = run
-            changed.selectedModelRaw = "changed-model"
+            var modelOnly = run
+            modelOnly.selectedModelRaw = "changed-model"
+            XCTAssertNotEqual(fixture.row(for: cutoff, runInteraction: modelOnly), original)
+            var agentOnly = run
+            agentOnly.selectedAgent = .claudeCode
+            XCTAssertNotEqual(fixture.row(for: cutoff, runInteraction: agentOnly), original)
+
+            var changed = modelOnly
+            changed.selectedAgent = .claudeCode
             changed.selectedReasoningEffortRaw = "low"
-            let changedConfig = try XCTUnwrap(fixture.row(for: cutoff, runInteraction: changed).handoffConfig)
+            let changedRow = fixture.row(for: cutoff, runInteraction: changed)
+            XCTAssertNotEqual(changedRow, original)
+            let changedConfig = try XCTUnwrap(changedRow.handoffConfig)
+            XCTAssertEqual(changedConfig.defaultDestinationAgent, .claudeCode)
             XCTAssertEqual(changedConfig.defaultModelRaw, "changed-model")
             XCTAssertEqual(changedConfig.defaultReasoningEffortRaw, "low")
 
@@ -306,7 +388,9 @@
 
             var unforkable = run
             unforkable.canForkCurrentSession = false
-            XCTAssertNil(fixture.row(for: cutoff, runInteraction: unforkable).handoffConfig)
+            let unforkableRow = fixture.row(for: cutoff, runInteraction: unforkable)
+            XCTAssertNil(unforkableRow.handoffConfig)
+            XCTAssertNotEqual(unforkableRow, original)
 
             try await config.performHandoff(AgentHandoffSelection(
                 agent: .claudeCode,
@@ -744,7 +828,7 @@
                     rawToolResultPayload: nil,
                     rawToolResultPayloadRenderRevision: 0,
                     cancelRunID: cancelRunID,
-                    runInteraction: runInteraction,
+                    handoffDefaults: AgentRowHandoffDefaults(from: runInteraction),
                     runtimeFooter: nil,
                     autoExpandEnabled: true,
                     liveBashExecution: nil,
@@ -909,12 +993,26 @@
             }
         }
 
+        /// Checks that the given rows have rendered since the counts were last reset. Without it, a later
+        /// count of zero re-renders proves nothing.
+        func assertRendered(_ rows: Set<UUID>, file: StaticString = #filePath, line: UInt = #line) {
+            let missing = rows.subtracting(recorder.bodies.keys).map { item($0).sequenceIndex }.sorted()
+            XCTAssertTrue(missing.isEmpty, "rows never rendered (sequence index): \(missing)", file: file, line: line)
+        }
+
         /// Applies one change and checks that the given rows re-render to reach the expected state, and
         /// that no other row re-renders unless the change re-projected its item. (A derived refresh can
         /// re-project the streaming tail as no longer streaming.)
+        ///
+        /// - Parameter requiresBubbleBody: Pass false when the changed value reaches its consumer through
+        ///   the environment, as a Bash card reads its live execution. A tool row has no handoff closure,
+        ///   so no field of its bubble changes and SwiftUI may skip the bubble's body while the card
+        ///   updates. `reached` is then the proof that the change arrived, and the row's own body may run
+        ///   or not.
         func expectReRenderedRows(
             _ rows: Set<UUID>,
             _ label: String,
+            requiresBubbleBody: Bool = true,
             file: StaticString = #filePath,
             line: UInt = #line,
             change: () -> Void,
@@ -925,11 +1023,14 @@
             change()
             try await waitUntil(label, reached)
             try await waitForQuiet()
+            XCTAssertTrue(reached(), "\(label): the expected state must hold once rendering settles", file: file, line: line)
             let reprojected = Set(store.snapshot.presentation.visibleRows.filter { item in
                 itemsBefore[item.id].map { $0 != item } ?? true
             }.map(\.id))
             let reRendered = Set(recorder.bodies.keys)
-            XCTAssertTrue(rows.isSubset(of: reRendered), "\(label): the changed rows must re-render", file: file, line: line)
+            if requiresBubbleBody {
+                XCTAssertTrue(rows.isSubset(of: reRendered), "\(label): the changed rows must re-render", file: file, line: line)
+            }
             XCTAssertEqual(
                 reRendered.subtracting(reprojected).union(rows),
                 rows,
@@ -999,9 +1100,9 @@
         }
     }
 
-    /// Counts bubble bodies and native text-view updates per row, and remembers each row's latest
-    /// runtime-footer status and native content replacement. Native views are attributed to rows when they
-    /// first report with a row scope.
+    /// Counts bubble bodies and native text-view updates per row, records which blocks the detail view
+    /// builds, and remembers each row's latest runtime-footer status and native content replacement.
+    /// Native views are attributed to rows when they first report with a row scope.
     @MainActor
     private final class RenderRecorder {
         private final class Witness {
@@ -1016,6 +1117,7 @@
 
         private(set) var serial = 0
         private(set) var bodies: [UUID: Int] = [:]
+        private(set) var builtBlockIDs: Set<String> = []
         private(set) var nativeUpdates: [UUID: Int] = [:]
         private(set) var nativeReplacementTimes: [UUID: TimeInterval] = [:]
         private(set) var footerTexts: [UUID: String] = [:]
@@ -1024,6 +1126,8 @@
         func receive(_ event: AgentTranscriptTailRenderProbe.Event) {
             serial &+= 1
             switch event {
+            case let .block(id):
+                builtBlockIDs.insert(id)
             case let .body(id, _):
                 bodies[id, default: 0] += 1
             case let .footer(id?, text):
@@ -1042,13 +1146,14 @@
                 case .make, .size, .ensureLayout, .draw:
                     break
                 }
-            case .block, .footer(nil, _), .markdownCompile:
+            case .footer(nil, _), .markdownCompile:
                 break
             }
         }
 
         func resetCounts() {
             bodies = [:]
+            builtBlockIDs = []
             nativeUpdates = [:]
         }
 
