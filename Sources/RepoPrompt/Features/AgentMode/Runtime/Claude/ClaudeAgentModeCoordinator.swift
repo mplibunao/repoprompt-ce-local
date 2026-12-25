@@ -890,6 +890,26 @@ final class ClaudeAgentModeCoordinator {
         return controllerLaunchSettingsByTabID[session.tabID] != expected
     }
 
+    /// How the attached process takes a steer now, or nil while it hasn't said and is still working.
+    /// Every steer goes through the interrupt path, including on a process that could take it during
+    /// its reply. A missing process, or one whose launch settings no longer match, is replaced by
+    /// the send, so there is nothing to wait for. Claude Code says how it takes a steer only in
+    /// `system/init`, and it can't take one in before that frame, so waiting doesn't delay the steer.
+    func steeringDelivery(for session: AgentTabSession) async -> NativeAgentRuntimeMessageDelivery? {
+        guard let controller = session.claudeController,
+              !hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session)
+        else {
+            return .standard
+        }
+        switch await controller.steeringSupport {
+        case .duringReply, .interruptOnly:
+            return .standard
+        case .undetermined:
+            // With no turn in flight there is nothing to interrupt, and no reason to wait.
+            return await controller.hasTurnInFlight ? nil : .standard
+        }
+    }
+
     private func effectiveClaudeRuntimeVariantChanged(
         for session: AgentTabSession
     ) -> Bool {

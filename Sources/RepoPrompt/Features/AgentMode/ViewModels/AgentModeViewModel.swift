@@ -627,6 +627,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     #if DEBUG
         private(set) var testRunServiceWasMaterialized = false
     #endif
+    private let claudeSteeringDeliveryTimeoutSeconds: TimeInterval
     private let sessionLifecycleAuthority = AgentSessionLifecycleAuthority()
     /// The clock `agent_manage stop_session` waits on for a released process.
     private(set) var providerRetirementClock: AgentProviderIdleClock = .continuous
@@ -893,6 +894,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private nonisolated static let childAgentRunWaitDrainTimeoutSeconds: TimeInterval = 2.0
+    /// Twice the 30 seconds the app gives Claude Code's MCP servers to start.
+    private nonisolated static let claudeSteeringDeliveryTimeoutSeconds: TimeInterval = 60
 
     #if DEBUG
         var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)?
@@ -2480,6 +2483,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let idleProviderShutdownMinutes = { GlobalSettingsStore.shared.idleProviderShutdownMinutes() }
         self.idleProviderShutdownMinutes = idleProviderShutdownMinutes
         acpIdleClock = .continuous
+        claudeSteeringDeliveryTimeoutSeconds = Self.claudeSteeringDeliveryTimeoutSeconds
         codexCoordinator = CodexAgentModeCoordinator(
             windowID: windowID,
             runtimeWorkspacePathsProvider: codexRuntimeWorkspacePathsProvider,
@@ -2646,6 +2650,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testIdleClock: AgentProviderIdleClock? = nil,
             testClaudeActiveMCPToolQuery: ClaudeAgentModeCoordinator.MCPActiveToolQuery? = nil,
             testClaudeActiveAgentRunWaitQuery: ClaudeAgentModeCoordinator.ActiveAgentRunWaitQuery? = nil,
+            testClaudeSteeringDeliveryTimeoutSeconds: TimeInterval? = nil,
             testUsesProductionAgentDefaultsAndModelPolling: Bool = false,
             testOpenCodeModelParameterStreamProvider: ((String?, String) async -> AsyncStream<OpenCodeACPModelParameterSnapshot>)? = nil,
             testProviderPreferencesDefaults: UserDefaults? = nil
@@ -2698,6 +2703,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ?? { GlobalSettingsStore.defaultIdleProviderShutdownMinutes }
             self.idleProviderShutdownMinutes = idleProviderShutdownMinutes
             acpIdleClock = testIdleClock ?? .continuous
+            claudeSteeringDeliveryTimeoutSeconds = testClaudeSteeringDeliveryTimeoutSeconds
+                ?? Self.claudeSteeringDeliveryTimeoutSeconds
             let testWatchdogRecoveryThreshold: TimeInterval = if let explicitRecoveryThreshold = testCodexStallWatchdogRecoveryThreshold {
                 explicitRecoveryThreshold
             } else if testCodexStallWatchdogProbeThreshold == nil, let legacyWatchdogThreshold {
@@ -3122,6 +3129,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 self?.mcpServer?.hasActiveChildAgentRunWaits(runID: runID) ?? false
             },
             childAgentRunWaitDrainTimeoutSeconds: Self.childAgentRunWaitDrainTimeoutSeconds,
+            claudeSteeringDeliveryTimeoutSeconds: claudeSteeringDeliveryTimeoutSeconds,
             acpIdleRetirement: .init(
                 shutdownMinutes: idleProviderShutdownMinutes,
                 clock: acpIdleClock,
@@ -7421,7 +7429,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private static func sessionHoldsNoQueuedRunWork(_ session: TabSession) -> Bool {
         session.agentTask == nil
             && session.pendingInstructions.isEmpty
-            && session.claudeSteeringFlushTask == nil
+            && session.claudeSteeringFlush == nil
             && session.acpSteeringFlushTask == nil
     }
 
@@ -18326,7 +18334,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 supersedingProtectedTurnIDs: []
             )
             session.pendingClaudeSteeringInstructions.append(steering)
-            runService.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(origin.isMCPDispatch)")
             guard !origin.isMCPDispatch else {
                 Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering flush owned by MCP dispatch tab=\(session.tabID) queue=\(session.pendingClaudeSteeringInstructions.count)")

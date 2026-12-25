@@ -576,35 +576,73 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
     func testCompletionRetiresEveryAnsweredInputBeforeDecidingTheRunEnds() throws {
         typealias Runner = ClaudeIntegratedAgentModeRunner
         let first = UUID(), second = UUID(), third = UUID(), predecessor = UUID()
+        let attempt = UUID()
         let session = AgentModeViewModel.TabSession(tabID: UUID())
+        func settle(_ turnIDs: [UUID], waitForAllUnprotected: Bool) -> (terminal: Bool, answeredUnprotected: Bool)? {
+            Runner.settleCompletedTurnIDs(turnIDs, session: session, attemptID: attempt, waitForAllUnprotected: waitForAllUnprotected)
+        }
 
         session.claudeExpectedTurnIDs = [first, second, third]
-        let partial = try XCTUnwrap(Runner.settleCompletedTurnIDs([first, second], session: session, waitForAllUnprotected: true))
+        let partial = try XCTUnwrap(settle([first, second], waitForAllUnprotected: true))
         XCTAssertFalse(partial.terminal, "A keyed answer waits for the run's other unprotected input")
         XCTAssertEqual(session.claudeExpectedTurnIDs, [third])
-        XCTAssertEqual(Runner.settleCompletedTurnIDs([second, third], session: session, waitForAllUnprotected: true)?.terminal, true)
-        XCTAssertNil(Runner.settleCompletedTurnIDs([third], session: session, waitForAllUnprotected: true), "A repeated answer is stale")
+        XCTAssertEqual(settle([second, third], waitForAllUnprotected: true)?.terminal, true)
+        XCTAssertNil(settle([third], waitForAllUnprotected: true), "A repeated answer is stale")
 
         session.claudeExpectedTurnIDs = [predecessor, first]
         session.claudeSupersedingProtectedTurnIDs = [predecessor]
         session.pendingSupersedingTurnCompletions = 1
-        let predecessorOnly = try XCTUnwrap(Runner.settleCompletedTurnIDs([predecessor], session: session, waitForAllUnprotected: true))
+        let predecessorOnly = try XCTUnwrap(settle([predecessor], waitForAllUnprotected: true))
         XCTAssertFalse(predecessorOnly.terminal, "A protected predecessor's answer doesn't end the run")
         XCTAssertFalse(predecessorOnly.answeredUnprotected, "Its outcome can't become the successor's")
 
         session.claudeExpectedTurnIDs = [predecessor, first]
         session.claudeSupersedingProtectedTurnIDs = [predecessor]
         session.pendingSupersedingTurnCompletions = 1
-        XCTAssertEqual(Runner.settleCompletedTurnIDs([predecessor, first], session: session, waitForAllUnprotected: true)?.terminal, true)
+        XCTAssertEqual(settle([predecessor, first], waitForAllUnprotected: true)?.terminal, true)
         XCTAssertTrue(session.claudeExpectedTurnIDs.isEmpty)
         XCTAssertTrue(session.claudeSupersedingProtectedTurnIDs.isEmpty)
         XCTAssertEqual(session.pendingSupersedingTurnCompletions, 0)
 
         session.claudeExpectedTurnIDs = [first, second]
         XCTAssertEqual(
-            Runner.settleCompletedTurnIDs([first], session: session, waitForAllUnprotected: false)?.terminal,
+            settle([first], waitForAllUnprotected: false)?.terminal,
             true,
             "Positional settlement keeps ending the run at its first unprotected answer"
+        )
+
+        // A steer still pending for the attempt holds it once the answer's inputs are retired, so
+        // the steer can still be answered. Steering for another attempt doesn't.
+        let otherAttempt = UUID()
+        let idleFlush = Task<Void, Never> {}
+        let pendingSteering: [(label: String, queuedFor: UUID?, flushFor: UUID?, holds: Bool)] = [
+            ("queued for this attempt", attempt, nil, true),
+            ("being sent for this attempt", nil, attempt, true),
+            ("queued for another attempt", otherAttempt, nil, false),
+            ("being sent for another attempt", nil, otherAttempt, false)
+        ]
+        for row in pendingSteering {
+            session.claudeExpectedTurnIDs = [first]
+            session.pendingClaudeSteeringInstructions = row.queuedFor.map { [Self.steering(for: $0)] } ?? []
+            session.claudeSteeringFlush = row.flushFor.map { .init(id: UUID(), attemptID: $0, task: idleFlush) }
+            let settlement = try XCTUnwrap(settle([first], waitForAllUnprotected: true), row.label)
+            XCTAssertEqual(settlement.terminal, !row.holds, row.label)
+            XCTAssertTrue(settlement.answeredUnprotected, row.label)
+            XCTAssertTrue(session.claudeExpectedTurnIDs.isEmpty, row.label)
+        }
+    }
+
+    private static func steering(for attemptID: UUID) -> AgentModeViewModel.TabSession.ClaudeSteeringInstruction {
+        AgentModeViewModel.TabSession.ClaudeSteeringInstruction(
+            id: UUID(),
+            targetRunID: UUID(),
+            targetRunAttemptID: attemptID,
+            providerText: "steer",
+            attachments: [],
+            taggedFileAttachments: [],
+            draftText: "steer",
+            optimisticUserItemID: nil,
+            createdAt: Date()
         )
     }
 

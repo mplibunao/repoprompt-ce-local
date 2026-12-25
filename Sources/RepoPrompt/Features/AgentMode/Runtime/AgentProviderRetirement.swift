@@ -145,7 +145,7 @@ enum AgentProviderRetirement {
         if !session.pendingInstructions.isEmpty
             || session.pendingSupersedingTurnCompletions > 0
             || !session.pendingClaudeSteeringInstructions.isEmpty
-            || session.claudeSteeringFlushTask != nil
+            || session.claudeSteeringFlush != nil
             || !session.pendingACPSteeringInstructions.isEmpty
             || session.acpSteeringFlushTask != nil
         {

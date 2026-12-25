@@ -197,7 +197,8 @@ import XCTest
         codexControllers: StartupTestCodexControllerRecorder? = nil,
         claude: StartupTestClaudeRecorder? = nil,
         idle: StartupTestIdleEnvironment? = nil,
-        acpProvider: (any ACPAgentProvider)? = nil
+        acpProvider: (any ACPAgentProvider)? = nil,
+        claudeSteeringDeliveryTimeoutSeconds: TimeInterval? = nil
     ) -> AgentModeViewModel {
         let viewModel = AgentModeViewModel(
             testWorkspacePath: storageRoot.path,
@@ -225,7 +226,8 @@ import XCTest
             },
             testClaudeActiveAgentRunWaitQuery: idle.map { idle in
                 { runID in MainActor.assumeIsolated { idle.runIDsWithActiveChildWaits.contains(runID) } }
-            }
+            },
+            testClaudeSteeringDeliveryTimeoutSeconds: claudeSteeringDeliveryTimeoutSeconds
         )
         if claude != nil || acpProvider != nil {
             viewModel.test_agentAvailabilityForRunOverride = { _ in true }
@@ -610,6 +612,8 @@ import XCTest
         private(set) var reconcileSentMessageCounts: [Int] = []
         /// Errors the next reconciles throw, one per reconcile in order.
         var failingReconciles: [NativeAgentRuntimeControllerError] = []
+        /// What `interruptTurn(reason:)` reports.
+        var interruptOutcome: NativeAgentRuntimeInterruptOutcome = .noTurnInFlight
         /// What `hasTurnInFlight` reports, read once `turnInFlightHold` is released.
         var reportsTurnInFlight = false
         /// When set, `hasTurnInFlight` waits for it before answering.
@@ -652,12 +656,18 @@ import XCTest
             return nil
         }
 
+        /// Checks the delivery and records the write in one step, as the real controller does
+        /// without suspending. A `.duringReply` delivery that `steeringSupport` doesn't allow
+        /// throws, and nothing is recorded.
         fileprivate func recordSentMessage(
             _ text: String,
             delivery: NativeAgentRuntimeMessageDelivery,
             turnID: UUID,
             runtime: Int
-        ) {
+        ) throws {
+            if delivery == .duringReply, steeringSupport != .duringReply {
+                throw NativeAgentRuntimeControllerError.steeringDuringReplyUnsupported
+            }
             sentMessages.append(text)
             sentDeliveries.append(delivery)
             sentTurnIDs.append(turnID)
@@ -793,11 +803,8 @@ import XCTest
             if let failure = send.failure {
                 throw failure
             }
-            if delivery == .duringReply, await recorder.steeringSupport != .duringReply {
-                throw NativeAgentRuntimeControllerError.steeringDuringReplyUnsupported
-            }
             let turnID = UUID()
-            await recorder.recordSentMessage(text, delivery: delivery, turnID: turnID, runtime: index)
+            try await recorder.recordSentMessage(text, delivery: delivery, turnID: turnID, runtime: index)
             for event in await recorder.takeEventsDuringSend() {
                 eventContinuation.yield(event)
             }
@@ -816,7 +823,7 @@ import XCTest
 
         func interruptTurn(reason _: String) async -> NativeAgentRuntimeInterruptOutcome {
             await recorder.recordControl(.interrupt)
-            return .noTurnInFlight
+            return await recorder.interruptOutcome
         }
 
         func shutdown() async {

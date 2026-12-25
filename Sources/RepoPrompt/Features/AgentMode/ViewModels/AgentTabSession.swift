@@ -256,8 +256,24 @@ final class AgentTabSession: ObservableObject {
     var pendingClaudeSteeringInstructions: [ClaudeSteeringInstruction] = []
     /// Claude turn IDs whose terminal events should be treated as superseded by accepted steering.
     var claudeSupersedingProtectedTurnIDs: Set<UUID> = []
-    /// Task that drains `pendingClaudeSteeringInstructions` one-by-one, waiting for MCP tool idle between each.
-    var claudeSteeringFlushTask: Task<Void, Never>?
+
+    /// The task that drains `pendingClaudeSteeringInstructions` one steer at a time, and the attempt
+    /// it sends for. The record is written and cleared as one value, so a flush that ends late can
+    /// neither clear its successor's record nor keep a later attempt open.
+    struct ClaudeSteeringFlush {
+        let id: UUID
+        let attemptID: UUID
+        let task: Task<Void, Never>
+    }
+
+    var claudeSteeringFlush: ClaudeSteeringFlush?
+
+    /// Whether a steer queued for `attemptID` waits to be sent, or a flush for that attempt is
+    /// running. Either keeps the attempt from ending on an answer.
+    func hasPendingClaudeSteering(for attemptID: UUID) -> Bool {
+        claudeSteeringFlush?.attemptID == attemptID
+            || pendingClaudeSteeringInstructions.contains { $0.targetRunAttemptID == attemptID }
+    }
 
     /// ACP steering queue — carries text accepted for serialized live steering.
     struct ACPSteeringInstruction: Identifiable {
@@ -939,12 +955,18 @@ final class AgentTabSession: ObservableObject {
     var claudeProviderOutputBoundary: (attemptID: UUID, startSequenceIndex: Int)?
     /// The transcript row a Claude attempt's terminal belongs to, when it isn't the latest user row.
     var claudeTerminalAnchor: (ownership: AgentRunOwnership, anchor: AgentRunTerminalCommitBarrier.TerminalAnchor)?
+    /// The current Claude attempt has a turn Claude Code registered: its first host input, or the
+    /// turn it adopted. A steer waits for it, because an interrupt sent before Claude Code checks
+    /// the first message's prompt fails that message. The expected and accepted sets don't show it,
+    /// because both are empty again once an adopted turn has been answered.
+    var claudeAttemptHasRegisteredTurn = false
 
     /// Records a host input Claude accepted. A later host input supersedes provider turns the
     /// attempt read before it, so those stop holding the attempt and its queued steering open.
     func acceptClaudeHostTurn(_ turnID: UUID) {
         claudeExpectedTurnIDs.insert(turnID)
         claudeAcceptedHostTurnIDs.insert(turnID)
+        claudeAttemptHasRegisteredTurn = true
         let supersededProviderTurnIDs = claudeLiveSuccessorTurnIDs
         for index in pendingClaudeSteeringInstructions.indices
             where pendingClaudeSteeringInstructions[index].targetRunAttemptID == activeRunAttemptID
@@ -961,6 +983,7 @@ final class AgentTabSession: ObservableObject {
         claudeExpectedTurnIDs.removeAll()
         claudeAcceptedHostTurnIDs.removeAll()
         claudeLiveSuccessorTurnIDs.removeAll()
+        claudeAttemptHasRegisteredTurn = false
     }
 
     func terminalAnchor(for ownership: AgentRunOwnership) -> AgentRunTerminalCommitBarrier.TerminalAnchor {
@@ -1092,8 +1115,8 @@ final class AgentTabSession: ObservableObject {
         pendingCommandRunningFlushTask?.cancel()
         pendingCommandRunningFlushTask = nil
         pendingCommandRunningByKey.removeAll()
-        claudeSteeringFlushTask?.cancel()
-        claudeSteeringFlushTask = nil
+        claudeSteeringFlush?.task.cancel()
+        claudeSteeringFlush = nil
         acpSteeringFlushTask?.cancel()
         acpSteeringFlushTask = nil
         clearClaudeReasoningStatus(clearDisplayedStatus: true)
@@ -1505,10 +1528,16 @@ final class AgentTabSession: ObservableObject {
         expectedRunID: UUID? = nil
     ) -> Bool {
         guard isCurrentRunAttempt(ownership, expectedRunID: expectedRunID) else { return false }
-        return ownership.binding.tabID == tabID
-            && ownership.binding.persistentSessionID == activeAgentSessionID
-            && ownership.binding.persistentBindingGeneration == persistentSessionBindingIdentity?.generation
-            && ownership.binding.bindingTransitionGeneration == bindingTransitionGeneration
+        return isBound(as: ownership.binding)
+    }
+
+    /// Whether the session still has the binding `binding` was taken under, with no binding
+    /// transition under way. The attempt-specific generation isn't compared.
+    func isBound(as binding: AgentRunBindingIdentity) -> Bool {
+        binding.tabID == tabID
+            && binding.persistentSessionID == activeAgentSessionID
+            && binding.persistentBindingGeneration == persistentSessionBindingIdentity?.generation
+            && binding.bindingTransitionGeneration == bindingTransitionGeneration
             && !bindingTransitionInProgress
     }
 
