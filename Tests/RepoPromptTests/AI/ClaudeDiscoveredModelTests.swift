@@ -281,6 +281,10 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
                 XCTAssertThrowsError(try resolve(refused), refused)
             }
 
+            // A second effort suffix would reach Claude Code inside the model name.
+            XCTAssertEqual(try resolve("claudeCode:claude-sonnet-5-6:low"), "claude-sonnet-5-6:low")
+            XCTAssertThrowsError(try resolve("claudeCode:claude-sonnet-5-6:high:low"))
+
             // A stored role pin stays usable after the list stops offering its model.
             AgentMCPSelectionResolver.testRoleDefaultsStore = AgentModelsProfileRoleDefaultsStore(
                 overrides: [AgentModelCatalog.TaskLabelKind.engineer.rawValue: "claudeCode:claude-opus-9-9:high"]

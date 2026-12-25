@@ -213,6 +213,11 @@ enum ClaudeCompatibleModelCatalogAdapter {
             }
             return agentKind == .claudeCode
         }
+        // A second effort suffix stays in the base. The built-in lookup below would parse it again
+        // and find the model, while the launch would send the suffix inside the model name.
+        if agentKind == .claudeCode, baseModel.contains(":") {
+            return false
+        }
         // Checked before the effort, so a saved effort that a newer list drops doesn't turn the
         // saved model into the default.
         if agentKind == .claudeCode, ClaudeDiscoveredModels.isUnknownConcreteID(baseModel) {
