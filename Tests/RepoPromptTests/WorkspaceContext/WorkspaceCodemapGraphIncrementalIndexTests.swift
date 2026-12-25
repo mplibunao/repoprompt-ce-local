@@ -878,11 +878,11 @@ final class WorkspaceCodemapGraphIncrementalIndexTests: XCTestCase {
         let gate = CodemapGraphIndexGate()
         await gate.close()
         let pauses = CodemapLockedValues<UInt64>()
-        // Each batch reads one catalog page. Parking the second read until the admission hold below
-        // is in place keeps indexing from finishing before the hold can keep it incomplete.
+        // Each batch reads one catalog page, and only the first page's request has no cursor. That
+        // read always passes, because the pull loop can't pause until one batch has published.
+        // Parking the later reads keeps indexing incomplete until the gate opens.
         let pageGate = CodemapGraphIndexGate()
         await pageGate.close()
-        let pageReads = CodemapLockedValues<Int>()
         let fixture = try CodemapStoreFixture(
             name: #function,
             enginePolicy: WorkspaceCodemapBindingEnginePolicy(
@@ -893,9 +893,8 @@ final class WorkspaceCodemapGraphIncrementalIndexTests: XCTestCase {
                 pauses.append(applyNanoseconds)
                 await gate.pass()
             },
-            beforeCatalogPageRead: { _ in
-                pageReads.append(1)
-                if pageReads.values.count >= 2 {
+            beforeCatalogPageRead: { request in
+                if request.cursor != nil {
                     await pageGate.pass()
                 }
             }
@@ -914,14 +913,8 @@ final class WorkspaceCodemapGraphIncrementalIndexTests: XCTestCase {
         let engine = try fixture.runtime().bindingEngine()
         let rootEpoch = try await waitForGraphIndexRoot(engine: engine, rootID: loaded.id)
 
-        // Hold further pages until the pull loop has committed and entered the gated pause, so
+        // The page gate opens only after the pull loop has committed and entered the gated pause, so
         // the completing publication provably arrives while the loop is paused.
-        let hold = await engine.debugAcquireGraphIndexAdmissionHold(
-            rootEpoch: rootEpoch,
-            expiresAfterMilliseconds: 600_000
-        )
-        let holdID = try XCTUnwrap(hold?.holdID)
-        await pageGate.open()
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(30))
         while pauses.values.isEmpty, clock.now < deadline {
@@ -930,8 +923,8 @@ final class WorkspaceCodemapGraphIncrementalIndexTests: XCTestCase {
         XCTAssertFalse(pauses.values.isEmpty, "The pull loop must be paused before indexing completes")
         let completedBeforePause = await engine.accounting().graphIndexRoots
             .first { $0.rootEpoch == rootEpoch }?.phase == .complete
-        XCTAssertFalse(completedBeforePause, "The admission hold must keep indexing incomplete")
-        _ = await engine.debugReleaseGraphIndexAdmissionHold(holdID, rootEpoch: rootEpoch)
+        XCTAssertFalse(completedBeforePause, "The page gate must keep indexing incomplete")
+        await pageGate.open()
 
         let completed = try await waitForGraphCompletion(engine: engine, rootID: loaded.id)
         XCTAssertEqual(completed.progress.counts.processedCandidateCount, UInt64(fileCount))
