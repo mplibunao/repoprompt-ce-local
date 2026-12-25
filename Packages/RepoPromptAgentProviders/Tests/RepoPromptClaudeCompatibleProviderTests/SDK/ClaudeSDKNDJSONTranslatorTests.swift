@@ -218,6 +218,57 @@ final class ClaudeSDKNDJSONTranslatorTests: XCTestCase {
         }
     }
 
+    func testContextWindowComesFromTheSessionModelsOwnEntry() {
+        func announced(_ model: String) -> [String: Any] {
+            ["type": "system", "subtype": "init", "model": model]
+        }
+        func response(_ model: String) -> [String: Any] {
+            ["type": "assistant", "message": ["model": model, "content": [Any]()]]
+        }
+        func child(_ frame: [String: Any]) -> [String: Any] {
+            frame.merging(["parent_tool_use_id": "toolu_child"]) { _, new in new }
+        }
+        let streamedOpus: [String: Any] = [
+            "type": "stream_event",
+            "event": ["type": "message_start", "message": ["model": "claude-opus-4-5"]]
+        ]
+        let haiku = ["claude-haiku-4-5": 200_000]
+        let mixed = ["claude-haiku-4-5": 200_000, "claude-opus-4-5[1m]": 1_000_000, "claude-sonnet-4-5": 200_000]
+        let bothVariants = ["claude-opus-4-5": 200_000, "claude-opus-4-5[1m]": 1_000_000]
+        let cases: [(label: String, frames: [[String: Any]], windows: [String: Int], expected: Int?)] = [
+            ("a response's model among helpers", [response("claude-opus-4-5")], mixed, 1_000_000),
+            ("only a helper's entry", [response("claude-opus-4-5")], haiku, nil),
+            ("variants the response can't tell apart", [response("claude-opus-4-5")], bothVariants, nil),
+            ("the variant the response names", [response("claude-opus-4-5[1m]")], bothVariants, 1_000_000),
+            ("a live switch, then a late init", [announced("claude-haiku-4-5"), streamedOpus, announced("claude-haiku-4-5")], mixed, 1_000_000),
+            (
+                "child and placeholder models",
+                [response("claude-opus-4-5"), child(response("claude-haiku-4-5")), response("<synthetic>")],
+                mixed,
+                1_000_000
+            ),
+            ("the announced variant", [announced("claude-opus-4-5[1m]"), child(announced("claude-haiku-4-5"))], bothVariants, 1_000_000),
+            ("an announced model's only variant", [announced("claude-opus-4-5")], mixed, 1_000_000),
+            ("a backend's own name for the announced model", [announced("opus")], ["glm-4.6": 200_000], 200_000),
+            ("no entry for the announced model", [announced("claude-opus-4-1")], mixed, nil),
+            ("no known model, one agreed window", [], ["a": 200_000, "b": 200_000], 200_000),
+            ("no known model, conflicting windows", [], mixed, nil)
+        ]
+        for testCase in cases {
+            var translator = ClaudeSDKNDJSONTranslator()
+            for frame in testCase.frames {
+                _ = translator.parseNDJSONLine(jsonLine(frame))
+            }
+            let result = translator.parseNDJSONLine(jsonLine([
+                "type": "result",
+                "subtype": "success",
+                "modelUsage": testCase.windows.mapValues { ["contextWindow": $0] }
+            ]))
+            XCTAssertEqual(result.map(\.type), ["message_stop"], testCase.label)
+            XCTAssertEqual(result.last?.modelContextWindow, testCase.expected, testCase.label)
+        }
+    }
+
     private func jsonObject(from jsonString: String?, file: StaticString = #filePath, line: UInt = #line) throws -> [String: String] {
         let value = try XCTUnwrap(jsonString, file: file, line: line)
         let data = Data(value.utf8)

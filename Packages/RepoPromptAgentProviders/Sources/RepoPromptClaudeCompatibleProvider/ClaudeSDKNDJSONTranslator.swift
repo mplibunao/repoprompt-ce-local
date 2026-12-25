@@ -2,6 +2,12 @@ import Foundation
 
 public struct ClaudeSDKNDJSONTranslator {
     public private(set) var cliSessionID: String?
+    /// The main model as `system/init` announced it, in the CLI's naming, which keeps variant
+    /// suffixes such as `[1m]`.
+    private var initModel: String?
+    /// The model the latest main-thread response named, in the API's naming. It takes precedence over
+    /// `initModel`, because a live model switch announces no new `init`.
+    private var responseModel: String?
     private var toolNameByToolUseID: [String: String] = [:]
     private var invocationIDByToolUseID: [String: UUID] = [:]
     private let enableDebugLogging: Bool
@@ -93,6 +99,9 @@ public struct ClaudeSDKNDJSONTranslator {
         if subtype == "init" {
             if let sessionID = firstString(in: json, keys: ["session_id", "sessionId"]) {
                 cliSessionID = sessionID
+            }
+            if !isSubagentMessage(json), let model = Self.modelName(json["model"]) {
+                initModel = model
             }
             return [ClaudeProviderStreamResult(type: ClaudeProviderStreamResult.lifecycleType, text: "initialized")]
         }
@@ -204,6 +213,9 @@ public struct ClaudeSDKNDJSONTranslator {
 
     private mutating func parseAssistantMessage(_ json: [String: Any]) -> [ClaudeProviderStreamResult] {
         let payload = (json["message"] as? [String: Any]) ?? json
+        if !isSubagentMessage(json), let model = Self.modelName(payload["model"]) {
+            responseModel = model
+        }
         let usageResult: ClaudeProviderStreamResult? = {
             // A sub-agent's usage describes its own context, not this session's.
             guard !isSubagentMessage(json),
@@ -396,10 +408,13 @@ public struct ClaudeSDKNDJSONTranslator {
             return []
 
         case "message_start":
-            guard !isSubagentMessage(json),
-                  let message = event["message"] as? [String: Any],
-                  let usage = parseUsage(message["usage"] as? [String: Any])
-            else {
+            guard !isSubagentMessage(json), let message = event["message"] as? [String: Any] else {
+                return []
+            }
+            if let model = Self.modelName(message["model"]) {
+                responseModel = model
+            }
+            guard let usage = parseUsage(message["usage"] as? [String: Any]) else {
                 return []
             }
             return [
@@ -913,15 +928,63 @@ public struct ClaudeSDKNDJSONTranslator {
         return !parent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
+    /// A usable model name, or nil for a missing name or a placeholder: the CLI tags messages it
+    /// writes itself, such as API errors, with `<synthetic>`.
+    private static func modelName(_ value: Any?) -> String? {
+        guard let model = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !model.isEmpty,
+              !model.hasPrefix("<")
+        else { return nil }
+        return model
+    }
+
+    /// This session's context window from `result.modelUsage`, which is keyed by model in the CLI's
+    /// naming and also lists helper models used during the turn. When the entries don't identify the
+    /// session's model, the window is unknown:
+    /// - Once a response has named the model, a name with an explicit variant takes that entry.
+    ///   Otherwise every entry for the model, ignoring variants, must agree on one window, because
+    ///   responses usually omit the variant.
+    /// - Before that, a lone entry belongs to the `init` model whatever it is called, because a
+    ///   compatible backend may report its own name. With several, the model's exact entry is taken,
+    ///   then a window its variants agree on.
+    /// - With no model known, only a window that every entry agrees on is taken.
     private func parseModelContextWindow(_ value: [String: Any]?) -> Int? {
         guard let value else { return nil }
-        for (_, usageAny) in value {
-            guard let usage = usageAny as? [String: Any] else { continue }
-            if let contextWindow = numberToInt(usage["contextWindow"]), contextWindow > 0 {
-                return contextWindow
-            }
+        var windows: [String: Int] = [:]
+        for (model, usageAny) in value {
+            guard let usage = usageAny as? [String: Any],
+                  let contextWindow = numberToInt(usage["contextWindow"]),
+                  contextWindow > 0
+            else { continue }
+            windows[model] = contextWindow
         }
-        return nil
+        func agreedWindow(_ candidates: some Sequence<Int>) -> Int? {
+            let distinct = Set(candidates)
+            return distinct.count == 1 ? distinct.first : nil
+        }
+        func sameModelWindow(_ model: String) -> Int? {
+            let base = Self.baseModelID(model)
+            return agreedWindow(windows.filter { Self.baseModelID($0.key) == base }.values)
+        }
+        if let responseModel {
+            if Self.baseModelID(responseModel) != responseModel, let window = windows[responseModel] {
+                return window
+            }
+            return sameModelWindow(responseModel)
+        }
+        if let initModel {
+            if value.count == 1 {
+                return windows.values.first
+            }
+            return windows[initModel] ?? sameModelWindow(initModel)
+        }
+        return agreedWindow(windows.values)
+    }
+
+    /// A model ID without a trailing bracketed variant such as `[1m]`.
+    private static func baseModelID(_ model: String) -> String {
+        guard model.hasSuffix("]"), let open = model.lastIndex(of: "[") else { return model }
+        return String(model[..<open])
     }
 
     private func parseUsage(_ value: [String: Any]?) -> TokenUsage? {
