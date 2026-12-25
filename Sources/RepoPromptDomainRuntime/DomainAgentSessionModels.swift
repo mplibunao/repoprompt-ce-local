@@ -464,6 +464,9 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
         case processCrash = "process_crash"
         case timeout
         case agentError = "agent_error"
+        /// Codex didn't open the saved conversation in time. The conversation is kept, so a later
+        /// send can try it again.
+        case resumeTimedOut = "resume_timed_out"
         case cancelled
 
         /// Fallback heuristic for restored/legacy snapshots whose terminal
@@ -477,7 +480,15 @@ package struct DomainAgentRunSnapshot: Equatable, Sendable {
             if ["cancelled", "canceled", "interrupted", "aborted"].contains(where: text.contains) {
                 return .cancelled
             }
-            if ["timed out", "timeout", "deadline exceeded", "took too long"].contains(where: text.contains) {
+            let namesTimeout = ["timed out", "timeout", "deadline exceeded", "took too long"].contains(where: text.contains)
+            // The wording of a Codex start that timed out while it was to open a saved conversation.
+            if text.hasPrefix("codex native resume failed:") || text.hasPrefix("codex startup failed:"),
+               text.contains("no new thread was started"),
+               namesTimeout
+            {
+                return .resumeTimedOut
+            }
+            if namesTimeout {
                 return .timeout
             }
             if [

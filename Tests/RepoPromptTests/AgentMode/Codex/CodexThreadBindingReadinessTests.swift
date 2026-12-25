@@ -586,6 +586,52 @@ import XCTest
             )
         }
 
+        /// The fresh attempt that follows a missing rollout asked Codex for a new thread, so its
+        /// failure doesn't count against the saved thread and isn't reported as a failed resume. A
+        /// controller that the failure left unusable is still retired.
+        func testFailedFreshStartAfterAMissingRolloutIsNotAResumeFailure() async throws {
+            let rolloutPath = "/tmp/saved-rollout.jsonl"
+            let timeout = "Request timed out after 120.0s"
+            let processGone = CodexAppServerClient.ClientError.processNotRunning.localizedDescription
+            let cases: [(
+                label: String,
+                freshAttempt: StartupTestCodexController.ScriptedStart,
+                error: String,
+                reason: AgentRunMCPSnapshot.FailureReason
+            )] = [
+                ("skills/extraRoots/set times out", .requestTimeout(method: "skills/extraRoots/set"), timeout, .timeout),
+                ("thread/start times out", .requestTimeout(method: "thread/start"), timeout, .timeout),
+                ("the process is gone", .processNotRunning, processGone, .agentError)
+            ]
+            for testCase in cases {
+                let label = testCase.label
+                let fixture = makeFixture()
+                startupTestInstallSavedCodexHistory(
+                    on: fixture.session,
+                    conversationID: "saved-thread",
+                    rolloutPath: rolloutPath
+                )
+                fixture.session.codexResumeTimeoutState = .init(
+                    conversationID: "saved-thread",
+                    rolloutPath: rolloutPath,
+                    consecutiveTimeouts: 1
+                )
+                fixture.controller.scriptedStarts = [.missingRollout(rolloutPath: rolloutPath), testCase.freshAttempt]
+
+                let ticket = try fixture.submit("next")
+                try await startupTestJoin(ticket.task)
+
+                XCTAssertEqual(fixture.controller.startOrResumeTargets.map { $0?.conversationID }, ["saved-thread", nil], label)
+                XCTAssertEqual(fixture.session.codexResumeTimeoutState.consecutiveTimeouts, 0, label)
+                XCTAssertEqual(fixture.session.codexConversationID, "saved-thread", label)
+                XCTAssertEqual(fixture.session.codexRolloutPath, rolloutPath, label)
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, [], label)
+                XCTAssertEqual(fixture.errorTexts, ["Codex native start failed: \(testCase.error)"], label)
+                XCTAssertEqual(fixture.session.lastTerminalCommitRevision?.failureReason, testCase.reason, label)
+                XCTAssertNil(fixture.session.codexController, "\(label): the failed controller was kept")
+            }
+        }
+
         /// A failed resume becomes a fresh start only for Codex's rollout-path diagnostic naming the
         /// saved thread's own rollout, or for the legacy missing-thread messages. Other missing-file
         /// errors, other paths, and other requests keep failing as the resume they are. Hook-trust

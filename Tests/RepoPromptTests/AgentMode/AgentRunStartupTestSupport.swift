@@ -1023,12 +1023,14 @@ import XCTest
     final class StartupTestCodexController: @preconcurrency CodexSessionControlling {
         /// How the app-server answers one `startOrResume` call.
         enum ScriptedStart {
-            /// `thread/resume` times out.
-            case resumeTimeout
+            /// The request named `method` times out, as `CodexAppServerClient` reports it.
+            case requestTimeout(method: String)
+            /// The app-server process isn't running when the start sends its requests.
+            case processNotRunning
             /// `thread/resume` fails because Codex cannot find the rollout at `rolloutPath`.
             case missingRollout(rolloutPath: String)
-            /// The thread named `threadID` starts or resumes.
-            case succeed(threadID: String)
+            /// The thread named `threadID` starts or resumes, with `rolloutPath` as its history file.
+            case succeed(threadID: String, rolloutPath: String? = nil)
         }
 
         private(set) var hasActiveThread = false
@@ -1170,15 +1172,18 @@ import XCTest
                 throw startupError
             }
             var threadID = "startup-ticket-test"
+            var rolloutPath: String?
             if !scriptedStarts.isEmpty {
                 switch scriptedStarts.removeFirst() {
-                case .resumeTimeout:
+                case let .requestTimeout(method):
                     throw CodexAppServerClient.ClientError.requestFailed(.init(
-                        method: "thread/resume",
+                        method: method,
                         code: nil,
                         message: "Request timed out after 120.0s",
                         data: nil
                     ))
+                case .processNotRunning:
+                    throw CodexAppServerClient.ClientError.processNotRunning
                 case let .missingRollout(rolloutPath):
                     throw CodexAppServerClient.ClientError.requestFailed(.init(
                         method: "thread/resume",
@@ -1186,13 +1191,14 @@ import XCTest
                         message: "failed to resolve rollout path \(rolloutPath): file does not exist",
                         data: nil
                     ))
-                case let .succeed(scriptedThreadID):
+                case let .succeed(scriptedThreadID, scriptedRolloutPath):
                     threadID = scriptedThreadID
+                    rolloutPath = scriptedRolloutPath
                 }
             }
             let reference = CodexNativeSessionController.SessionRef(
                 conversationID: threadID,
-                rolloutPath: nil,
+                rolloutPath: rolloutPath,
                 model: model,
                 reasoningEffort: reasoningEffort
             )
