@@ -481,6 +481,99 @@ final class ManageSelectionSliceValidationTests: XCTestCase {
     }
 }
 
+/// An automatic name replaces a tab's name only while the tab still has a default name.
+@MainActor
+final class AutomaticTabNamingTests: XCTestCase {
+    func testAutomaticNameReplacesOnlyADefaultName() async throws {
+        let fixture = try await makeSelectionFixture(name: "default-names")
+        defer { fixture.cleanup() }
+        let promptManager = fixture.window.promptManager
+        let manager = fixture.window.workspaceManager
+
+        // One background tab per row, because the rename can't set an empty name.
+        func makeTab(named name: String) async throws -> UUID {
+            let created = await promptManager.createBackgroundComposeTab(strategy: .blank, name: name)
+            return try XCTUnwrap(created).id
+        }
+        func storedTab(_ id: UUID) throws -> ComposeTabState {
+            try XCTUnwrap(manager.composeTab(with: id))
+        }
+
+        let defaultNames = [
+            "", " \n\t", "T17", "New Chat", "  new   CHAT\n", "Untitled Chat", "Untitled", "Agent Session", "New Session"
+        ]
+        for name in defaultNames {
+            let id = try await makeTab(named: name)
+            XCTAssertTrue(promptManager.renameComposeTab(id, to: "Review plan", onlyIfDefaultName: true), "\(name.debugDescription) is a default name")
+            XCTAssertEqual(try storedTab(id).name, "Review plan", name.debugDescription)
+        }
+
+        let chosenNames = ["Chosen", "T", "T2 review", "T2 (handoff)", "New Chat about support", "Untitled Chat about support"]
+        for name in chosenNames {
+            let id = try await makeTab(named: name)
+            let before = try storedTab(id)
+            XCTAssertFalse(promptManager.renameComposeTab(id, to: "Review plan", onlyIfDefaultName: true), "\(name) is a chosen name")
+            let after = try storedTab(id)
+            XCTAssertEqual(after.name, name)
+            XCTAssertEqual(after.lastModified, before.lastModified, "A refusal writes nothing: \(name)")
+        }
+
+        let numbered = try await makeTab(named: "T17")
+        XCTAssertFalse(promptManager.renameComposeTab(numbered, to: "New Chat", onlyIfDefaultName: true))
+        XCTAssertFalse(promptManager.renameComposeTab(numbered, to: "T5", onlyIfDefaultName: true))
+        XCTAssertEqual(try storedTab(numbered).name, "T17")
+
+        XCTAssertFalse(promptManager.renameComposeTab(UUID(), to: "Review plan", onlyIfDefaultName: true))
+        XCTAssertFalse(promptManager.renameComposeTab(UUID(), to: "Review plan"))
+
+        let chosen = try await makeTab(named: "Chosen")
+        XCTAssertTrue(promptManager.renameComposeTab(chosen, to: "Renamed by hand"))
+        XCTAssertEqual(try storedTab(chosen).name, "Renamed by hand")
+    }
+
+    func testTaskNameKeepsANameChosenAfterTheRunStarted() async throws {
+        let fixture = try await makeSelectionFixture(name: "task-name")
+        defer { fixture.cleanup() }
+        let promptManager = fixture.window.promptManager
+
+        // The run's context copies the tab's name, so the name I choose comes after it.
+        XCTAssertTrue(promptManager.renameComposeTab(fixture.tabID, to: "T2"))
+        _ = try fixture.installContext(selection: StoredSelection())
+        XCTAssertTrue(promptManager.renameComposeTab(fixture.tabID, to: "Chosen"))
+
+        let first = "<taskname=\"Generated\"/>\nReview saving."
+        try await storePrompt(first, in: fixture)
+        XCTAssertEqual(tabName(fixture), "Chosen")
+        XCTAssertEqual(tabPrompt(fixture), first, "The prompt is stored with its tag whether or not the name applied")
+
+        // An unchanged prompt skips the task name, so this prompt differs from the first.
+        XCTAssertTrue(promptManager.renameComposeTab(fixture.tabID, to: "T3"))
+        let second = "<taskname=\"Second\"/>\nReview saving again."
+        try await storePrompt(second, in: fixture)
+        XCTAssertEqual(tabName(fixture), "Second", "The same call names a tab that has a default name")
+        XCTAssertEqual(tabPrompt(fixture), second)
+    }
+
+    private func tabName(_ fixture: Fixture) -> String? {
+        fixture.window.workspaceManager.composeTab(for: fixture.identity)?.name
+    }
+
+    private func tabPrompt(_ fixture: Fixture) -> String? {
+        fixture.window.workspaceManager.composeTab(for: fixture.identity)?.promptText
+    }
+
+    /// Sets the tab's prompt through the `prompt` tool, as a Context Builder run does.
+    private func storePrompt(_ text: String, in fixture: Fixture) async throws {
+        fixture.window.mcpServer.setRequestMetadataOverrideForTesting(fixture.metadata)
+        defer { fixture.window.mcpServer.setRequestMetadataOverrideForTesting(nil) }
+        let tools = await fixture.window.mcpServer.windowMCPToolCatalogService.tools
+        let tool = try XCTUnwrap(tools.first { $0.name == MCPWindowToolName.prompt })
+        _ = try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+            try await tool(["op": .string("set"), "text": .string(text)])
+        }
+    }
+}
+
 @MainActor
 private func makeSelectionFixture(name: String, gitBacked: Bool = false) async throws -> Fixture {
     let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()

@@ -3991,23 +3991,6 @@ class OracleViewModel: ObservableObject {
         return message
     }
 
-    @MainActor
-    private func renameComposeTabIfDefault(tabID: UUID, sessionName: String) {
-        let trimmed = sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let tab = workspaceManager.composeTab(with: tabID), isDefaultComposeTabName(tab.name) else { return }
-        if tab.name != trimmed {
-            promptViewModel.renameComposeTab(tabID, to: trimmed)
-        }
-    }
-
-    private func isDefaultComposeTabName(_ name: String) -> Bool {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { return false }
-        let prefix = trimmed.prefix(1)
-        guard prefix == "T" || prefix == "t" else { return false }
-        return Int(trimmed.dropFirst()) != nil
-    }
-
     // MARK: - Finalise an AI response
 
     private func processAIResponse(
@@ -4030,7 +4013,7 @@ class OracleViewModel: ObservableObject {
                         print("Chat session renamed to: \(extractedName)")
                     }
                     if let tabID = sessions[idx].composeTabID {
-                        renameComposeTabIfDefault(tabID: tabID, sessionName: sessions[idx].name)
+                        promptViewModel.renameComposeTab(tabID, to: sessions[idx].name, onlyIfDefaultName: true)
                     }
                 }
             }
@@ -4038,7 +4021,7 @@ class OracleViewModel: ObservableObject {
             await MainActor.run {
                 guard let idx = sessions.firstIndex(where: { $0.id == sessionID }),
                       let tabID = sessions[idx].composeTabID else { return }
-                renameComposeTabIfDefault(tabID: tabID, sessionName: sessions[idx].name)
+                promptViewModel.renameComposeTab(tabID, to: sessions[idx].name, onlyIfDefaultName: true)
             }
         }
 
