@@ -4940,11 +4940,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard session.applyEditsApprovalSubscriptionTask == nil else { return }
         let tabID = session.tabID
         let scope = applyEditsScope(for: tabID)
-        let initialAutoEditEnabled = session.autoEditEnabled
         let approvalStore = applyEditsApprovalStore
-        session.applyEditsApprovalSubscriptionTask = Task { [weak self] in
+        session.applyEditsApprovalSubscriptionTask = Task { [weak self, weak session] in
+            // Read when the task runs, so the store starts with the session's current setting.
+            guard let startingAutoEditEnabled = session?.autoEditEnabled else { return }
             await approvalStore.setAutoEditEnabled(
-                initialAutoEditEnabled,
+                startingAutoEditEnabled,
                 for: scope,
                 updateGlobalDefault: false
             )
@@ -5960,27 +5961,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         session.hasLoadedPersistedState = true
 
-        let autoEditEnabled = agentSession.autoEditEnabled
-        let tabID = session.tabID
-        Task { @MainActor [weak self] in
-            guard let self,
-                  persistentBindingTransitionIsCurrent(token.transition)
-            else {
-                return
-            }
+        if var controlContext = session.mcpControlContext, controlContext.forceAutoEditEnabled {
+            // The store keeps control's forced value until control ends and restores the loaded
+            // setting. The session keeps the loaded setting, which is the one a save writes.
+            controlContext.autoEditEnabledBeforeOverride = session.autoEditEnabled
+            session.mcpControlContext = controlContext
+        } else {
+            // The store holds the chat's setting when the load returns.
             await applyEditsApprovalStore.setAutoEditEnabled(
-                autoEditEnabled,
-                for: applyEditsScope(for: tabID),
-                updateGlobalDefault: false
-            )
-            guard !persistentBindingTransitionIsCurrent(token.transition),
-                  let currentSession = sessions[tabID]
-            else {
-                return
-            }
-            await applyEditsApprovalStore.setAutoEditEnabled(
-                currentSession.autoEditEnabled,
-                for: applyEditsScope(for: tabID),
+                session.autoEditEnabled,
+                for: applyEditsScope(for: session.tabID),
                 updateGlobalDefault: false
             )
         }
@@ -6244,7 +6234,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             transition: session.persistentBindingTransitionToken(),
             requestedSessionID: binding.sessionID
         )
-        guard await applyPersistedHydration(payload, to: session, token: hydrationToken) else {
+        guard await applyPersistedHydration(payload, to: session, token: hydrationToken),
+              // The load waits for the approval store, and a workspace switch can remove the session meanwhile.
+              sessions[tabID] === session
+        else {
             return .sessionNotFound
         }
         let hydrated = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)

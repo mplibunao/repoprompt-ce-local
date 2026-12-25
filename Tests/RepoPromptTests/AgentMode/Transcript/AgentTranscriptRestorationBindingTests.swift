@@ -6,6 +6,7 @@
     /// A workspace switch can activate a tab with a saved Agent session while the prompt shows no
     /// tab, which starts the session's persisted load. These tests cover the later real selection of
     /// that tab: it must publish the saved rows whether the load already finished or is still running.
+    /// They also cover the saved Auto Edit setting, which the session and the approval store share.
     @MainActor
     final class AgentTranscriptRestorationBindingTests: XCTestCase {
         private static let waitTimeout: TimeInterval = 5
@@ -71,6 +72,90 @@
             }
         }
 
+        /// The session and the approval store hold the saved setting when the load returns, and a later
+        /// change by the user replaces it in both.
+        func testLoadedChatAutoEditSettingReachesTheApprovalStoreAndAUserChangeReplacesIt() async throws {
+            for (globalDefault, saved) in [(true, false), (false, true)] {
+                let label = "global default \(globalDefault), saved \(saved)"
+                try await withGlobalAutoEditDefault(globalDefault) {
+                    try await withSavedTabFixture(savedAutoEditEnabled: saved) { fixture in
+                        let viewModel = fixture.viewModel
+                        let store = viewModel.applyEditsApprovalStore
+                        let scope = viewModel.applyEditsScope(for: fixture.tabID)
+                        let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
+                        try await waitForStartingApprovalSync(held)
+                        let storedBeforeLoad = await store.autoEditEnabled(for: scope)
+                        XCTAssertEqual(storedBeforeLoad, globalDefault, "Precondition: the store holds the starting value. \(label)")
+
+                        fixture.gate.open()
+                        await held.producer.value
+
+                        XCTAssertTrue(held.session.hasLoadedPersistedState, "Precondition: hydration completed. \(label)")
+                        XCTAssertEqual(held.session.autoEditEnabled, saved, "The session holds the saved setting. \(label)")
+                        let storedAfterLoad = await store.autoEditEnabled(for: scope)
+                        XCTAssertEqual(storedAfterLoad, saved, "The approval store holds the saved setting. \(label)")
+
+                        await fixture.prompt.switchComposeTab(fixture.tabID)
+                        viewModel.setAutoEditEnabled(!saved)
+                        try await waitUntil("the user's change reaches the store and the session. \(label)") {
+                            let stored = await store.autoEditEnabled(for: scope)
+                            return stored == !saved && held.session.autoEditEnabled == !saved
+                        }
+                    }
+                }
+            }
+        }
+
+        /// MCP control keeps Auto Edit on for its run. A load that finishes while control holds the
+        /// chat leaves that in place, keeps the saved setting on the session, and makes it the one
+        /// control restores.
+        func testLoadUnderMCPControlKeepsAutoEditOnAndControlRestoresTheSavedSetting() async throws {
+            try await withGlobalAutoEditDefault(true) {
+                try await withSavedTabFixture(savedAutoEditEnabled: false) { fixture in
+                    let viewModel = fixture.viewModel
+                    let store = viewModel.applyEditsApprovalStore
+                    let scope = viewModel.applyEditsScope(for: fixture.tabID)
+                    let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
+                    let sessionID = held.binding.sessionID
+                    try await waitForStartingApprovalSync(held)
+                    XCTAssertTrue(held.session.autoEditEnabled, "Precondition: the tab started with the global default.")
+
+                    // Control is already active when this load finishes. Real activation would join a
+                    // held load, so the test installs the state activation leaves.
+                    let registration = await AgentRunSessionStore.register(sessionID: sessionID)
+                    held.session.mcpControlContext = AgentModeViewModel.AgentMCPControlContext(
+                        sessionID: sessionID,
+                        activationID: UUID(),
+                        registration: registration,
+                        currentEpoch: nil,
+                        preparedEpoch: nil,
+                        pendingEpochTransition: nil,
+                        originatingConnectionID: nil,
+                        interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil),
+                        suppressUserNotifications: true,
+                        forceAutoEditEnabled: true,
+                        autoEditEnabledBeforeOverride: true,
+                        taskLabelKind: nil
+                    )
+
+                    fixture.gate.open()
+                    await held.producer.value
+
+                    XCTAssertTrue(held.session.hasLoadedPersistedState, "Precondition: hydration completed.")
+                    XCTAssertFalse(held.session.autoEditEnabled, "The session keeps the saved setting, which a save writes.")
+                    let storedUnderControl = await store.autoEditEnabled(for: scope)
+                    XCTAssertTrue(storedUnderControl, "Auto Edit stays on while MCP control holds the chat.")
+
+                    await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+
+                    XCTAssertNil(held.session.mcpControlContext, "Precondition: control ended.")
+                    XCTAssertFalse(held.session.autoEditEnabled, "The session holds the saved setting after control.")
+                    let storedAfterControl = await store.autoEditEnabled(for: scope)
+                    XCTAssertFalse(storedAfterControl, "The approval store holds the saved setting after control.")
+                }
+            }
+        }
+
         // MARK: - Scenario steps
 
         private struct HeldActivation {
@@ -99,6 +184,14 @@
             fixture.capturedProducer = producer
             await viewModel.test_waitForSessionListCacheRefresh()
             return HeldActivation(session: session, binding: binding, producer: producer)
+        }
+
+        /// Waits until the session's approval subscription has written the tab's starting value, so
+        /// only the load can change the store afterwards.
+        private func waitForStartingApprovalSync(_ held: HeldActivation) async throws {
+            try await waitUntil("the session's approval subscription is installed") {
+                held.session.applyEditsApprovalSubscriptionID != nil
+            }
         }
 
         private func assertSavedTranscriptPublished(
@@ -138,8 +231,26 @@
 
         // MARK: - Fixture
 
-        private func withSavedTabFixture(_ body: (SavedTabFixture) async throws -> Void) async throws {
-            let fixture = try await makeSavedTabFixture()
+        /// Sets the global Auto Edit default a new tab starts from, and restores the stored value after.
+        private func withGlobalAutoEditDefault(_ enabled: Bool, _ body: () async throws -> Void) async throws {
+            let defaultsKey = "agentModeAutoEditEnabled"
+            let previous = UserDefaults.standard.object(forKey: defaultsKey)
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(enabled)
+            defer {
+                if let previous {
+                    UserDefaults.standard.set(previous, forKey: defaultsKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: defaultsKey)
+                }
+            }
+            try await body()
+        }
+
+        private func withSavedTabFixture(
+            savedAutoEditEnabled: Bool = false,
+            _ body: (SavedTabFixture) async throws -> Void
+        ) async throws {
+            let fixture = try await makeSavedTabFixture(savedAutoEditEnabled: savedAutoEditEnabled)
             var bodyError: Error?
             do {
                 try await body(fixture)
@@ -154,7 +265,7 @@
 
         /// Builds a real window whose workspace has one compose tab bound to a saved Agent session,
         /// with Agent Mode hidden, the prompt showing no tab, and both DEBUG hooks installed.
-        private func makeSavedTabFixture() async throws -> SavedTabFixture {
+        private func makeSavedTabFixture(savedAutoEditEnabled: Bool) async throws -> SavedTabFixture {
             let rootURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("AgentTranscriptRestorationBindingTests-\(UUID().uuidString)", isDirectory: true)
             let repoURL = rootURL.appendingPathComponent("repo", isDirectory: true)
@@ -228,7 +339,7 @@
                     composeTabID: tabID,
                     name: "Saved session",
                     lastRunState: AgentSessionRunState.completed.rawValue,
-                    autoEditEnabled: false
+                    autoEditEnabled: savedAutoEditEnabled
                 ).withItems([savedRow])
                 let savedFileURL = try await dataService.saveAgentSession(savedSession, for: workspace)
 
@@ -312,10 +423,10 @@
             }
         }
 
-        private func waitUntil(_ description: String, condition: () -> Bool) async throws {
+        private func waitUntil(_ description: String, condition: () async -> Bool) async throws {
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: .seconds(Self.waitTimeout))
-            while !condition() {
+            while await !condition() {
                 guard clock.now < deadline else {
                     throw WaitTimeout(description: description)
                 }
