@@ -125,6 +125,60 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         }
     }
 
+    /// A first send copies the source tab's Auto Edit setting to the chat it opens. The approval store
+    /// holds the copied setting for the new tab, and the global default doesn't change.
+    func testFirstSendStoresTheCopiedAutoEditSettingForTheNewChat() async throws {
+        let defaultsKey = "agentModeAutoEditEnabled"
+        let previousDefault = UserDefaults.standard.object(forKey: defaultsKey)
+        defer {
+            if let previousDefault {
+                UserDefaults.standard.set(previousDefault, forKey: defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: defaultsKey)
+            }
+        }
+        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let sourceTabID = try XCTUnwrap(workspace.activeComposeTabID)
+        let sourceSession = viewModel.session(for: sourceTabID)
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+        XCTAssertFalse(sourceSession.autoEditEnabled, "Precondition: the source tab has the setting off.")
+        // Turning the setting on in another tab sets the global default that a new tab starts from.
+        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
+        let draft = "Edit the readme"
+        viewModel.storeDraftText(for: sourceTabID, draft)
+        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession))
+        XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
+        var destinationTabID: UUID?
+        viewModel.test_submitUserTurnResultOverride = { _, tabID, _ in
+            destinationTabID = tabID
+            return .submitted
+        }
+        defer { viewModel.test_submitUserTurnResultOverride = nil }
+
+        let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(
+            text: draft,
+            target: target,
+            createAndActivateSessionTab: {
+                guard let tabID = await viewModel.createAndActivateSessionTab() else { return nil }
+                let newSession = viewModel.session(for: tabID)
+                // The subscription sets its ID after it stores the starting value.
+                let startingValueStored = await self.waitUntil { newSession.applyEditsApprovalSubscriptionID != nil }
+                XCTAssertTrue(startingValueStored, "Precondition: the new tab stored its starting value.")
+                XCTAssertTrue(newSession.autoEditEnabled, "Precondition: the new tab started with the global default.")
+                return tabID
+            }
+        )
+
+        XCTAssertEqual(result, .submitted)
+        let destinationScope = try viewModel.applyEditsScope(for: XCTUnwrap(destinationTabID))
+        let stored = await viewModel.applyEditsApprovalStore.autoEditEnabled(for: destinationScope)
+        XCTAssertFalse(stored, "The approval store holds the setting the new chat was given.")
+        XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "Copying the setting leaves the global default alone.")
+    }
+
     /// A first send from a worktree-scoped tab returns the attachment refusal without opening an
     /// Agent tab or submitting a turn, and keeps the draft and the tab's scope.
     func testWorktreeScopedTabFirstSendRefusesWithoutCreatingAgentTab() async throws {
@@ -360,6 +414,15 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
         return window
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return false }
+            await Task.yield()
+        }
+        return true
     }
 
     private func makeTarget(session: AgentModeViewModel.TabSession) -> AgentComposerSubmitTarget {

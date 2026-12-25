@@ -16429,6 +16429,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID)
                 return blocked
             }
+            // The store holds the new chat's setting before the message is submitted.
+            await applyEditsApprovalStore.setAutoEditEnabled(
+                destinationSession.autoEditEnabled,
+                for: applyEditsScope(for: destinationTabID),
+                updateGlobalDefault: false
+            )
             if preparesExecutionLocation {
                 do {
                     try await prepareInitialExecutionLocation(pendingState.initialStartLocation, for: destinationSession) {
