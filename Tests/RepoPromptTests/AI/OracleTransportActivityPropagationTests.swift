@@ -454,7 +454,7 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
         let cases: [(label: String, lines: [String])] = try [
             (
                 "a later message names the one it replaces",
-                [intro, refused, claudeAssistantLine(answer, uuid: "answer", supersedes: ["refused"])]
+                [intro, refused, claudeAssistantLine(answer, uuid: "answer", supersedes: ["refused-thinking", "refused"])]
             ),
             (
                 "the replacing message has no text of its own",
