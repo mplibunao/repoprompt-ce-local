@@ -11,7 +11,8 @@ Re-implement upstream PR 1567 (squash commit `d17409d48`, closing upstream issue
 | 3. Reads, native-tool probe, and Stop | done | pair · Orchestrate 3/3: port 1567 reads, probe, and Stop | `fix(codex): bound Codex snapshot reads and page Stop's active-turn check` |
 | 4. Checks and integration hand-off | done | orchestrator | `docs: record the port 1567 run ledger` |
 | 5. Live check and pull request | done | orchestrator | `docs: record the port 1567 live check` |
-| 6. Watchdog killed a running command | fixed, live rerun pending | implementation sub-agent | `fix(codex): keep the watchdog from killing a command Codex is still running` |
+| 6. Watchdog killed a running command | fix replaced by item 7 | implementation sub-agent | `fix(codex): keep the watchdog from killing a command Codex is still running` |
+| 7. Watchdog reattached other silent turns | fixed, live rerun pending | implementation sub-agent | `fix(codex): keep the watchdog from reattaching a silent turn Codex reports active` |
 
 ## 1. Wire contract: fixture, schema test, doc note
 
@@ -65,8 +66,33 @@ Re-implement upstream PR 1567 (squash commit `d17409d48`, closing upstream issue
 - Evidence: `testNativeToolProbeReportsRunningCommandThatFullPageOmits`, built from those payloads, fails with only the source change reverted and passes with it. `CodexBoundedThreadSnapshotTests` (16) and `CodexNativeSessionControllerInterruptTests` (2) pass, as do `make dev-lint` and `make conductor-selftest`.
 - Evidence: a throwaway check, since deleted, ran the coordinator's watchdog recovery after 400 seconds without progress. With the fix, a running command restarts the watchdog's clock, and a command missing from Codex's list doesn't. Without the fix, neither does.
 - Evidence: `Scripts/check_codex_app_server_schema.py` against the bundled Codex 0.170.0 prints "Checked: 47 methods, 208 parameter paths, 115 response paths".
-- Not covered: `main`'s accidental protection applied to every silent turn, and this fix restores it only for shell commands. With this port, the watchdog can still reattach after about 300 seconds without any Codex event, for example during a long third-party MCP call or a long model response.
-- Not verified live: the scripted `sleep 420` run on a debug build with this fix.
+- Not covered: `main`'s side effect protects every silent turn, and this fix protected only shell commands. Item 7 replaces it.
+
+## 7. Watchdog reattached other silent turns
+
+- Finding: item 6's fix left other silent turns exposed. Turns without a Codex event for more than five minutes are everyday use, such as a 10 to 20 minute `context_builder` call, an agent that waits for another agent, or a high-effort model response. Source: the coordinator's review of item 6.
+- Evidence: a throwaway check, since deleted, ran the app's own watchdog loop at 100 times normal speed against `main` (`1ab0f1490`), item 6's fix (`e9f3669e4`), and this fix. Codex answered every probe with its 0.170.0 payloads, including `deprecationNotice` for a full-history read, and sent nothing else for 620 simulated seconds:
+
+  | Silent turn | `main` | Item 6's fix | This fix |
+  |---|---|---|---|
+  | Shell command still running | no reattach | no reattach | no reattach |
+  | `context_builder` call that the app tracks | no reattach | no reattach | no reattach |
+  | `agent_run` wait that the app tracks | no reattach | no reattach | no reattach |
+  | RepoPrompt call that the app hasn't registered yet | no reattach | reattach at 303 s | no reattach |
+  | Third-party MCP call | no reattach | reattach at 303 s | no reattach |
+  | Model response without events | no reattach | reattach at 303 s | no reattach |
+  | Control: model response without events, `legacy` history | reattach at 303 s | reattach at 301 s | reattach at 302 s |
+  | Turn that ended, but whose completion event was lost | not recovered | recovered at 303 s | recovered at 302 s |
+
+- Decision: the port must not make the watchdog reattach a turn that `main` leaves alone, whatever the turn is waiting for. Source: the task.
+- Decision: when a probe of a paginated thread reports an active turn, the watchdog counts the answer as progress. `historyMode` in the `thread/read` response selects these threads, because Codex sends `deprecationNotice` on exactly that condition. Source: the task proposed counting the answer as progress; limiting it to paginated threads is the implementing agent's judgment, so that `legacy` threads keep the stall detection they have on `main`.
+- Decision: the `thread/backgroundTerminals/list` request from item 6 is removed with its contract entry, because the watchdog no longer needs it. Source: the task.
+- Decision: upstream commit `4f0ee21dd` isn't the fix. It lets a silent active turn wait 600 seconds instead of 300 and then reattaches it, which still ends a turn that `main` leaves alone. Source: the task.
+- Limit: a turn that has really stalled while Codex still answers probes isn't detected on a paginated thread, on this branch or on `main`. The user can stop it by hand. Recovery still runs when Codex reports that the turn is over, or stops answering probes.
+- Limit: a thread with `legacy` history is still reattached after 300 seconds of silence during a model response, on this branch and on `main`. By default, Codex 0.170.0 starts new threads as paginated and doesn't convert older ones, so this affects only chats that an older Codex started.
+- Evidence: `testAnsweredProbeKeepsSilentActiveTurnOnPaginatedThread` covers the six silent turns and the `legacy` control. It fails for the shell command, the unregistered RepoPrompt call, the third-party call, and the model response with only the coordinator change reverted, and passes with it. The rest of `CodexBoundedThreadSnapshotTests` passes, as do `CodexNativeSessionControllerInterruptTests`, `CodexThreadBindingReadinessTests`, `CodexStartupSettlementTests`, `CodexMCPRoutingReadinessTests`, `CodexApprovalDecisionConstraintTests`, and `make dev-lint`.
+- Evidence: `Scripts/check_codex_app_server_schema.py` against the bundled Codex 0.170.0 prints "Checked: 46 methods, 207 parameter paths, 113 response paths".
+- Not verified live: the scripted `sleep 420` run, a long third-party MCP call, and a long model response on a debug build with this fix.
 
 ## Run decisions
 
