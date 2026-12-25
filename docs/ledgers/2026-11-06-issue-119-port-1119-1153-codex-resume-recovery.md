@@ -150,26 +150,26 @@ A review of section 9's commit on 2026-12-25 confirmed that fix. It also found f
 
 - Decision: take the lease renewal out of this port, with the fixes that exist only because of it: the generation identifiers, the ownership claim, the earlier publication of the token association, and their tests. The renewal becomes a separate port of upstream PR 1263 with its own plan. The reconnect and tab-repair paths weren't written for a lease that is renewed during an attempt, and each of four review rounds found a narrower race there. Source: coordinator, 2026-12-25.
 - Decision: the port keeps the fix for a controller whose process or connection was lost during a start, including when a sign-in refresh then fails (sections 7 and 8), and both fixes in section 6. Source: coordinator, 2026-12-25.
-- Decision: the change that made `cleanupRunRoutingState` report a lost route before it returns is removed too, because no remaining fix depends on it. A new send starts a new process run with its own run ID, so a late report for the old run can't reach the next wait. Source: implementer's judgment, from `ensureCodexNativeSession` and from the run IDs in the probe below.
-- Decision: accept that a send fails once when a start replaces the Codex process after the first process's helper had routed. The replacement's helper is refused on both this branch and `main`. `main` sends the turn anyway, so it runs without RepoPrompt tools, and after a second resume timeout it also replaces the saved thread. A visible failure that keeps the conversation is better, and it matches the comment in `main`'s code that a child without RepoPrompt tools must not reach its first turn. Source: coordinator, 2026-12-25, from the table below.
+- Decision: the change that made `cleanupRunRoutingState` report a lost route before it returns is removed too, because no remaining fix depends on it. A new attempt after the failed controller is retired starts a new process run with its own run ID, so a late report for the old run can't reach that attempt's wait. A send that reuses a live controller, or a recovery within a run, can keep the run ID. Source: implementer's judgment, from `ensureCodexNativeSession` and from the run IDs in the probe below.
+- Decision: accept that a send fails once when a start replaces the Codex process after the first process's helper had routed. The replacement's helper is refused on both this branch and `main`. If `main` reads the first helper's stored routing success before it expires, it sends the turn anyway, so the turn runs without RepoPrompt tools, and after a second resume timeout it also replaces the saved thread. A visible failure that keeps the conversation is better, and it matches the comment in `main`'s code that a child without RepoPrompt tools must not reach its first turn. Source: coordinator, 2026-12-25, from the table below.
 
 ### What the user sees when a start replaces the Codex process
 
-"Main" is `main` at `d50b9c9ab`. Every row is the first send.
+"Main" is `main` at `d50b9c9ab`. Every row is the send that replaces the process. In the timeout rows, an earlier send had already timed out once.
 
 | Path | This port | Main |
 | --- | --- | --- |
 | Second resume timeout, first helper had routed, its route signal still stored | Fails: "Codex startup failed: MCP routing was not confirmed for this run." Saved thread kept | Sent without RepoPrompt tools on a fresh thread, which replaces the saved one |
 | Second resume timeout, first helper had routed, its route signal expired | Fails with the same message. Saved thread kept | Fails with the same message. Saved thread replaced |
 | Second resume timeout, first helper never connected, its policy expired | Fails: "Codex startup failed: MCP routing timed out before a child connection was observed." Saved thread kept | Fails with the same message. Saved thread replaced |
-| Sign-in refreshed during the start, first helper had routed | Fails: "Codex startup failed: MCP routing was not confirmed for this run." Saved thread kept | Sent without RepoPrompt tools on the saved thread |
-| Sign-in refreshed during the start, first helper never connected | Sent with RepoPrompt tools | Sent with RepoPrompt tools |
+| Sign-in refreshed during the start, first helper had routed, its route signal still stored | Fails: "Codex startup failed: MCP routing was not confirmed for this run." Saved thread kept | Sent without RepoPrompt tools on the saved thread |
+| Sign-in refreshed during the start, first helper never connected, its policy still valid when the replacement's helper joins | Sent with RepoPrompt tools | Sent with RepoPrompt tools |
 
-- Evidence: a throwaway probe measured every row on both versions, and the send after it. That next send went out with an admitted helper in every row. On this port it started a fresh thread after a resume timeout and resumed the saved thread after a sign-in refresh. No run stayed `running` after a failure.
+- Evidence: a throwaway probe measured every row on both versions, and the send after it. That next send went out with an admitted helper in every row. On this port it started a fresh thread after a second resume timeout, and it resumed the saved thread after a send that failed following a sign-in refresh. No run stayed `running` after a failure.
 - Limits of the probe: the Codex processes, helper sockets, leases, helper admission, and route-owner query were real. Codex's thread replies were scripted. The two expiries were simulated by removing the stored signal or the policy.
-- Not known: which of the first two rows is typical. The stored signal and the resume request both last 120 seconds, so `main` sends only if the replacement starts before the signal expires.
+- Not known: which of the first two rows is typical. The stored signal and the resume request both last 120 seconds, so `main` sends only if it reads the signal in its routing check before the signal expires. Starting the replacement before then isn't enough. A slow sign-in refresh can also outlast the signal, or the 60 seconds that an unused policy stays valid.
 - Not known: how often a sign-in refresh replaces the process after its helper has routed.
-- Evidence: `CodexMCPRoutingReadinessTests/testRoutingFailureAfterResumeTimeoutsKeepsTheSavedTupleAndLaterSendStartsFresh` stays and covers a replacement whose route is never confirmed.
+- Evidence: `CodexMCPRoutingReadinessTests/testRoutingFailureAfterResumeTimeoutsKeepsTheSavedTupleAndLaterSendStartsFresh` stays. It shows that a replacement whose route is never confirmed leaves the saved thread in place, and that the next send targets a fresh thread. Neither fresh start in the test gets a route, so only the probe showed the next send succeeding.
 
 ### Deferred
 
