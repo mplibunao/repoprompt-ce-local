@@ -117,6 +117,121 @@ import XCTest
             XCTAssertEqual(manager.composeTab(for: identity)?.selection, remoteSelection)
         }
 
+        func testSelfEchoDoesNotAdoptNewerRevisionFromAnotherWindow() async throws {
+            let workspace = WorkspaceModel(
+                name: "Self echo race",
+                repoPaths: ["/tmp/self-echo-race"]
+            )
+            try writeWorkspace(workspace)
+            try writeLegacyIndex([workspace])
+
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app,
+                profileIdentifier: "self-echo-race-\(UUID().uuidString)",
+                storageDirectory: storageRoot.appendingPathComponent("runtime-state", isDirectory: true),
+                workspaceStorageDirectory: storageRoot,
+                eventDirectory: storageRoot.appendingPathComponent("events", isDirectory: true),
+                temporaryDirectory: storageRoot.appendingPathComponent("tmp", isDirectory: true),
+                externalReloadInterval: nil
+            ))
+            try await runtime.start()
+            defer { Task { _ = await runtime.shutdown() } }
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -792)
+            let peer = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -793)
+            let manager = makeManager(windowID: -792, domainWorkspaceAuthorityClient: client)
+            await manager.awaitInitialized()
+            let bridge = DomainWorkspacePresentationBridge(workspaceManager: manager, client: client)
+            bridge.start()
+            defer { bridge.stop() }
+            await bridge.awaitInitialProjection()
+
+            // Hold window one's own echo until window two has committed, so the echo is handled
+            // while the authority already holds a newer document than the echoed revision.
+            let baselineSequence = await runtime.workspaceStore.snapshot().publicationSequence
+            let echoHeld = WorkspaceDuplicateCleanupSuspensionGate()
+            let releaseEcho = WorkspaceDuplicateCleanupSuspensionGate()
+            bridge.setEventWillBeginHandlerForTesting { event in
+                guard event.workspaceID == workspace.id,
+                      event.kind == .workingStateCommitted,
+                      event.sequence > baselineSequence
+                else { return }
+                await echoHeld.open()
+                await releaseEcho.wait()
+            }
+            defer {
+                Task { await releaseEcho.open() }
+                bridge.setEventWillBeginHandlerForTesting(nil)
+            }
+
+            let initialSnapshot = await client.snapshot()
+            let initialRow = try XCTUnwrap(initialSnapshot.workspaces.first {
+                $0.document.workspaceID == workspace.id
+            })
+
+            // Step 1: window one commits a prompt edit.
+            var windowOneEdit = try JSONDecoder().decode(
+                WorkspaceModel.self,
+                from: initialRow.document.documentBytes
+            )
+            windowOneEdit.currentPromptText = "Prompt from window one"
+            let windowOneOutcome = try await client.replaceWorking(
+                windowOneEdit,
+                fileURL: initialRow.document.fileURL,
+                expectedWorkspaceRevision: initialRow.revisions.workingRevision
+            )
+            XCTAssertEqual(windowOneOutcome.disposition, .applied)
+            let windowOneRevision = try XCTUnwrap(
+                windowOneOutcome.after?.workingRevision
+                    ?? windowOneOutcome.workspace?.revisions.workingRevision
+            )
+
+            // Step 2: window two commits a pinned tab from window one's revision while window one
+            // still holds its own echo.
+            await echoHeld.wait()
+            var windowTwoEdit = windowOneEdit
+            let pinnedTab = ComposeTabState(name: "Pinned by window two", isPinned: true)
+            windowTwoEdit.composeTabs.append(pinnedTab)
+            let windowTwoOutcome = try await peer.replaceWorking(
+                windowTwoEdit,
+                fileURL: initialRow.document.fileURL,
+                expectedWorkspaceRevision: windowOneRevision
+            )
+            XCTAssertEqual(windowTwoOutcome.disposition, .applied)
+
+            // Step 3: both windows handle their events.
+            let latestSequence = await runtime.workspaceStore.snapshot().publicationSequence
+            await releaseEcho.open()
+            let projected = await bridge.waitUntilProjected(through: latestSequence)
+            XCTAssertTrue(projected)
+
+            let latestSnapshot = await client.canonicalWorkspaceSnapshot(workspace.id)
+            let latest = try XCTUnwrap(latestSnapshot)
+            let projectedWorkspace = try XCTUnwrap(manager.workspace(withID: workspace.id))
+            XCTAssertTrue(
+                projectedWorkspace.composeTabs.contains { $0.id == pinnedTab.id },
+                "Window one must show the tab window two committed while its own echo was pending."
+            )
+            XCTAssertEqual(projectedWorkspace.currentPromptText, windowOneEdit.currentPromptText)
+            XCTAssertEqual(
+                manager.debugDomainAuthorityBaseline(for: workspace.id).revisions,
+                latest.revisions
+            )
+
+            // Step 4: window one edits the prompt again and saves. The tab must survive.
+            var nextEdit = projectedWorkspace
+            nextEdit.currentPromptText = "Next edit from window one"
+            _ = try await manager.saveWorkspaceToFileAsync(
+                nextEdit,
+                preserveDiskRepoPathsIfUnchangedSinceBaseline: false
+            )
+            let authoritative = try await authoritativeWorkspace(workspace.id, in: runtime)
+            XCTAssertEqual(authoritative.currentPromptText, nextEdit.currentPromptText)
+            XCTAssertTrue(
+                authoritative.composeTabs.contains { $0.id == pinnedTab.id },
+                "Window one's next save must not remove the tab window two added."
+            )
+        }
+
         func testAuthoritativeRetirementSurvivesReloadPreservesSidecarsAndUnhideRestoresDetection() async throws {
             let mergedPromptID = UUID()
             let duplicateTabID = UUID()
