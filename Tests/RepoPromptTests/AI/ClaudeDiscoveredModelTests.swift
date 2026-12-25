@@ -536,6 +536,35 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         }
     }
 
+    func testEffortChoiceKeepsTheModelWhileClaudeIsDisconnected() throws {
+        let agentMode = try makeAgentModeViewModel(preferences: makeDefaults())
+        agentMode.test_agentAvailabilityContextOverride = AgentModelCatalog.AvailabilityContext(
+            claudeCodeAvailable: false,
+            codexAvailable: true,
+            openCodeAvailable: false
+        )
+        var lastUsedClaudeModels: [String] = []
+        agentMode.test_lastUsedModelObserver = { agent, modelRaw in
+            if agent == .claudeCode {
+                lastUsedClaudeModels.append(modelRaw)
+            }
+        }
+        defer { agentMode.test_setCurrentTabIDOverride(nil) }
+        // An open tab keeps its model after Claude Code disconnects.
+        let session = AgentModeViewModel.TabSession(tabID: UUID())
+        session.hasLoadedPersistedState = true
+        session.selectedAgent = .claudeCode
+        session.selectedModelRaw = "claude-sonnet-5-6:high"
+        agentMode.test_installLiveSession(session)
+        agentMode.test_setCurrentTabIDOverride(session.tabID)
+        agentMode.applySessionToBindings(session)
+        XCTAssertEqual(agentMode.selectedModelRaw, "claude-sonnet-5-6:high")
+
+        agentMode.setClaudeEffortLevel(.low)
+        XCTAssertEqual(session.selectedModelRaw, "claude-sonnet-5-6")
+        XCTAssertEqual(lastUsedClaudeModels, ["claude-sonnet-5-6"])
+    }
+
     func testOnlyNativeClaudeSessionsFeedTheStore() throws {
         let response: [String: Any] = try [
             "models": JSONSerialization.jsonObject(with: Data(Self.discoveryJSON.utf8)),

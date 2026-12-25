@@ -144,7 +144,7 @@ extension AgentModeViewModel {
         // A session that is already saved and unchanged would skip the scheduled save, and a reload
         // would bring the suffix back.
         session.isDirty = true
-        selectedModelRaw = specifier.baseModel ?? AgentModel.defaultModel.rawValue
+        selectModelDroppingEffortSuffix(specifier.baseModel ?? AgentModel.defaultModel.rawValue)
         return session.tabID
     }
 

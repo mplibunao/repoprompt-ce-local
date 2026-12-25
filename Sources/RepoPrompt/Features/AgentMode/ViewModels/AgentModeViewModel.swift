@@ -370,7 +370,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 syncRunInteractionUIState()
                 return
             }
-            if !isModelRawValid(selectedModelRaw, for: selectedAgent) {
+            if !isModelRawValid(selectedModelRaw, for: selectedAgent, availability: effortOnlyModelEditAvailability) {
                 isRestoringState = true
                 selectedModelRaw = defaultModelRaw(for: selectedAgent)
                 isRestoringState = false
@@ -635,6 +635,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private let acpIdleClock: AgentProviderIdleClock
 
     private var isRestoringState = false
+    /// The availability the model setter checks against during `selectModelDroppingEffortSuffix(_:)`.
+    private var effortOnlyModelEditAvailability: AgentModelCatalog.AvailabilityContext?
     private var activeUISyncSuppressionDepth = 0
     private var isActiveUISyncSuppressed: Bool {
         activeUISyncSuppressionDepth > 0
@@ -831,6 +833,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_beforeMCPDeactivationAutoEditRestore: (@MainActor () async -> Void)?
         /// Overrides provider availability for submissions and run starts.
         var test_agentAvailabilityForRunOverride: ((AgentProviderKind) -> Bool)?
+        /// Replaces the connected providers that model selection and validation read.
+        var test_agentAvailabilityContextOverride: AgentModelCatalog.AvailabilityContext?
+        /// Called with each last-used model the view model records, whether or not it writes the
+        /// production defaults.
+        var test_lastUsedModelObserver: ((AgentProviderKind, String) -> Void)?
         /// Runs in a persisted session load just before the data service prepares its payload, with
         /// the requested session ID, so a test can count and hold the disk loads that start.
         var test_beforePersistedHydrationPrepare: (@MainActor (UUID) async -> Void)?
@@ -1670,7 +1677,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         isRestoringState = false
     }
 
+    /// Selects `modelRaw` for an edit that only drops its effort suffix. The model stays the same, so
+    /// it stays selected while its provider is disconnected, when the setter's check would replace
+    /// it with the default.
+    func selectModelDroppingEffortSuffix(_ modelRaw: String) {
+        effortOnlyModelEditAvailability = agentAvailabilityContext.assumingAvailable(selectedAgent)
+        defer { effortOnlyModelEditAvailability = nil }
+        selectedModelRaw = modelRaw
+    }
+
     private func persistLastUsedModelIfNeeded(agent: AgentProviderKind, modelRaw: String) {
+        #if DEBUG
+            test_lastUsedModelObserver?(agent, modelRaw)
+        #endif
         guard usesProductionAgentDefaultsAndModelPolling, shouldPersistLastUsedModel(agent: agent, modelRaw: modelRaw) else { return }
         Self.persistModelForAgent(agentRaw: agent.rawValue, modelRaw: modelRaw)
     }
@@ -1793,7 +1812,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
-        promptManager?.apiSettingsViewModel?.agentModeAvailabilityContext ?? .current
+        #if DEBUG
+            if let test_agentAvailabilityContextOverride {
+                return test_agentAvailabilityContextOverride
+            }
+        #endif
+        return promptManager?.apiSettingsViewModel?.agentModeAvailabilityContext ?? .current
     }
 
     /// Whether a submission or run start may use `agent`.
@@ -1833,12 +1857,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func isModelRawValid(
         _ rawModel: String,
-        for agent: AgentProviderKind
+        for agent: AgentProviderKind,
+        availability: AgentModelCatalog.AvailabilityContext? = nil
     ) -> Bool {
         AgentModelCatalog.isValid(
             rawModel: rawModel,
             for: agent,
-            availability: agentAvailabilityContext,
+            availability: availability ?? agentAvailabilityContext,
             codexDynamicModels: codexDynamicModels
         )
     }
