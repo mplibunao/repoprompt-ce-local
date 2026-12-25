@@ -464,11 +464,11 @@ package.
 
 ## Bundled Codex artifact
 
-Debug and release packaging include the complete official OpenAI Codex 0.170.0 standalone
+Debug and release packaging include the complete official OpenAI Codex 0.177.3 standalone
 package. The authority is the repository-owned
 [`Vendor/Codex/manifest.json`](../Vendor/Codex/manifest.json), which pins the official
-[`rust-v0.170.0` release](https://github.com/openai/codex/releases/tag/rust-v0.170.0), the
-official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.170.0/codex-package_SHA256SUMS),
+[`rust-v0.177.3` release](https://github.com/openai/codex/releases/tag/rust-v0.177.3), the
+official [`codex-package_SHA256SUMS`](https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-package_SHA256SUMS),
 both macOS package assets, their complete extracted layouts, file hashes, architectures, and
 primary executable signing identities. The upstream release publishes SHA-256 sums but does
 not document a public GPG, minisign, or SLSA verification procedure, so acquisition requires
@@ -526,11 +526,13 @@ The bundled package is RepoPrompt's default Codex runtime authority; runtime sel
 falls through to the user's shell `PATH`. Advanced users may set one explicit absolute external
 override with `REPOPROMPT_CODEX_EXECUTABLE`. RepoPrompt rejects overrides older than 0.149.0,
 the external admission minimum, which stays deliberately below the exact bundled and
-schema-gate pin at 0.170.0 because no outgoing request needs the newer version.
+schema-gate pin at 0.177.3 because no outgoing request needs the newer version.
 [`docs/architecture/codex-app-server-schema-gate.md`](architecture/codex-app-server-schema-gate.md)
 owns the per-rotation schema findings behind both numbers and the limits of what admission at
-the floor proves. Bundled and external runtimes both use RepoPrompt-owned `CODEX_HOME`
-and `CODEX_SQLITE_HOME` directories in the build flavor's profile,
+the floor proves. An admitted override can still be too old for a model: OpenAI
+[asks for Codex 0.177.1 or later](https://help.openai.com/en/articles/20001275-chatgpt-work-and-codex)
+to use GPT-6.3 Astra with ChatGPT sign-in. Bundled and external runtimes both use RepoPrompt-owned
+`CODEX_HOME` and `CODEX_SQLITE_HOME` directories in the build flavor's profile,
 `~/Library/Application Support/RepoPrompt CE/Codex/Release/` for release and
 `~/Library/Application Support/RepoPrompt CE Debug/Codex/Debug/` for debug, leaving
 `~/.codex` and official Codex App state unmodified. On each launch RepoPrompt reads three global
@@ -551,7 +553,7 @@ preserves other TOML, applies repeated updates idempotently, and stops with an a
 conflict instead of guessing when the code-mode policy is ambiguous, uses dotted or inline
 definitions that would redefine the owned table/keys, or uses `non_prefixed_mcp_tool_names`.
 
-The 0.170.0 packages contain a standalone `bin/codex-exec-server` executable, which
+The 0.177.3 packages contain a standalone `bin/codex-exec-server` executable, which
 `codex-package.json` names in its `execServer` field. RepoPrompt still launches only
 `bin/codex`, but runtime selection refuses a bundled package whose helper is missing or not
 executable. The packages contain no bundled Zsh: as the
@@ -568,7 +570,7 @@ To diagnose acquisition independently of a build, run:
 python3 Scripts/codex_runtime_artifact.py acquire --arch all
 python3 Scripts/codex_runtime_artifact.py verify \
   --arch aarch64-apple-darwin \
-  --package .build/codex-runtime/0.170.0/aarch64-apple-darwin
+  --package .build/codex-runtime/0.177.3/aarch64-apple-darwin
 python3 Scripts/codex_runtime_artifact.py stage-bundle \
   --arch all \
   --cache-root .build/codex-runtime \
@@ -611,7 +613,7 @@ uses the same artifact verifier as packaging to reject extracted-layout, Mach-O
 inventory/architecture, normalized-payload, and OpenAI signing-identity drift. The official
 output directory contains a proposed `candidate-manifest.json`, `candidate-provenance.json`,
 sanitized `release-metadata.json`, the upstream checksum file, self-checksums, and a
-deterministic `candidate-report.md`. The live 0.170.0 pin remains authoritative until a
+deterministic `candidate-report.md`. The live 0.177.3 pin remains authoritative until a
 complete rotation change is reviewed and deliberately applied.
 
 The tool has no way to accept layout drift, and it refuses a candidate that isn't newer than
@@ -638,27 +640,22 @@ payloads. Replace the manifest with the reviewed `candidate-manifest.json`, then
 `SUPPORTED_VERSION` and the other pins to the new version. The 0.170.0 rotation added
 `bin/codex-exec-server` this way.
 
-The known-good production rollback for the 0.170.0 rotation is Codex 0.159.0
+The known-good production rollback for the 0.177.3 rotation is Codex 0.170.0
+(`rust-v0.170.0`; manifest SHA-256
+`82a2ee4d43e4695af909c2bb64b84d4f7c6f7823b9f058f0a0619da959c2cd08`, arm64 package archive
+SHA-256 `975524bf13aedd1b122d8d0e00c09ee67091b8f688c0b374943dbb3cf22c7893`, x86_64 package
+archive SHA-256 `2e971524460a570b913dbdc9b49e5e9c14556e44e7f62f00b95b4a8f1e2cdf25`), the
+runtime in production build 74. The older verified fallback is Codex 0.159.0
 (`rust-v0.159.0`; manifest SHA-256
 `e4f0751ca1be87f05920b76fd867d349759dc468e4e4e2f0db8e321be8197246`, arm64 package archive
 SHA-256 `7748d07d7921a67b91d015e9d0f43177c675977e67f955b2f8fb96dc880dd5d7`, x86_64 package
-archive SHA-256 `ab64d30288454124c7c15abd81672a9dfda7e3e723d76c4cfa6c0aba4b439017`), the
-runtime the last promoted build bundled. The previous pin, Codex 0.164.0 (`rust-v0.164.0`;
-manifest SHA-256 `316b368a777d469a2b814c4c48a5fdcc70da5ade492ac0ee1706febe8401910a`, arm64
-package archive SHA-256 `dd99e9092270691a67bdde7be04ac283dea9da8e86cbde356c2cc851a79205fa`,
-x86_64 package archive SHA-256
-`cfb2a9988d7ea448511166a35789af07a0065d1117db54350b17d46cf03d0294`), was never promoted, so
-it's a comparison point rather than a rollback target. The older verified fallback is
-Codex 0.156.1 (`rust-v0.156.1`; manifest SHA-256
-`ac9160b972a8d2c816e1496e1368220fffea939d836d40f2af043b4e240e2d53`, arm64 package archive
-SHA-256 `fea42f9625091f011e38f059da974d52e57ba31831648bb1c7f0b1a385fde547`, x86_64 package
-archive SHA-256 `618dbcd55419fa041871f777a14b107ceb3fe2d339ef81e21e6ab5374420dc71`). Roll back by
+archive SHA-256 `ab64d30288454124c7c15abd81672a9dfda7e3e723d76c4cfa6c0aba4b439017`). Roll back by
 reverting each complete rotation change made since the target runtime and rebuilding from the
 restored manifest, rather than mixing old and new authority files. Returning to 0.159.0 means
-reverting both the 0.170.0 and the 0.164.0 rotations. A source revert does not undo saved
-model selections that only the newer runtime advertises, or any state the newer runtime wrote
-under the RepoPrompt-owned Codex home; restore those from the [rollback unit](#rollback-unit)
-archive when needed.
+reverting the 0.177.3, 0.170.0, and 0.164.0 rotations. A source revert doesn't undo saved
+model selections that only the newer runtime advertises, such as `gpt-6.3-astra-persistent`,
+or any state the newer runtime wrote under the RepoPrompt-owned Codex home; restore those from
+the [rollback unit](#rollback-unit) archive when needed.
 
 The manual **Codex Runtime Update Candidate** workflow runs only from `main`, has
 `contents: read`, uploads those evidence files, and cannot commit, open a pull request, or

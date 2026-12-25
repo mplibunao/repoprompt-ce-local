@@ -21,9 +21,9 @@ consumes at its current integration boundary.
 
 ## Version contract
 
-- The contract floor is **Codex CLI 0.170.0**.
-- Local validation accepts 0.170.0 or newer so a developer can detect drift before CI moves.
-- CI installs exactly `@openai/codex@0.170.0`, making the required check deterministic.
+- The contract floor is **Codex CLI 0.177.3**.
+- Local validation accepts 0.177.3 or newer so a developer can detect drift before CI moves.
+- CI installs exactly `@openai/codex@0.177.3`, making the required check deterministic.
 - The gate fails before generation when the installed CLI is older than the floor.
 
 This schema baseline and exact CI pin are distinct from
@@ -65,7 +65,7 @@ hook-key → `{trusted_hash}` object shape cannot be expressed by the current ch
 After a trust write, the post-write `hooks/list` result is the semantic success authority;
 `config/batchWrite.status` alone is not.
 
-The current 0.170.0 baseline checks 46 methods, 207 parameter paths, and 113 response paths. A failure names
+The current 0.177.3 baseline checks 46 methods, 207 parameter paths, and 113 response paths. A failure names
 the union, method, and exact missing field, required field, response path, or enum value.
 
 This is intentionally not a complete protocol mirror. New upstream methods do not fail the gate
@@ -82,9 +82,10 @@ history isn't `paginated`. Runtimes below 0.164.0 keep full-history reads.
 These fields exist in Codex 0.159.0 and newer. The 0.164.0 gate is a runtime activation choice.
 
 `thread/read` also returns `historyMode`. A `paginated` thread, the default for a new thread in Codex
-0.170.0, stores an item only when it completes, so no history read shows a running command, a tool
-call in flight, or a model response. When the watchdog's `thread/read` reports an active turn on a
-paginated thread, the watchdog counts the reply as progress and doesn't request the turn's page.
+0.170.0 and 0.177.3, stores an item only when it completes, so no history read shows a running
+command, a tool call in flight, or a model response. When the watchdog's `thread/read` reports an
+active turn on a paginated thread, the watchdog counts the reply as progress and doesn't request
+the turn's page.
 
 ## First baseline findings (2026-07-19)
 
@@ -478,6 +479,88 @@ hooks are reviewed, the trust write, and the post-write verification all use tha
   `HookSource` values, which RepoPrompt treats as free-form text. A rotation that renamed or removed
   `user` would pass the gate, and global hooks would stop appearing for approval. Each runtime
   rotation checks it by approving a global hook in the debug app.
+
+## 0.177.3 rotation findings (2026-12-25)
+
+This rotation moves the bundled runtime from 0.170.0 to `rust-v0.177.3` in one step. It
+corresponds to upstream PR 2051 (0.170.0 to 0.173.0) and upstream PR 2072 (0.173.0 to 0.177.3).
+
+**Official artifacts.** The repository candidate flow verified both official macOS packages in
+official online mode against the unchanged 0.170.0 manifest: release metadata, the official
+checksum asset, both archive hashes, and the extracted packages agree. The layout doesn't
+change. Each target keeps its 50 tree entries and 30 thin Mach-Os with the same paths, kinds,
+and executable bits, the primary executables keep the pinned OpenAI signing identities,
+hardened runtime, and trusted timestamps, and the release-signing entitlement profile is
+unchanged. Each target changes 33 file payloads. `libpcre2` and `libz` keep their normalized
+payload digests, and the other 28 Mach-Os have new ones. The generated manifest is
+byte-identical to the one upstream PR 2072 pins. Codex's `LICENSE` and `NOTICE` at the tag, and
+the voice notice, source manifest, and licences packaged in both targets, are byte-identical
+to 0.170.0.
+
+**Bounded schema.** The exact verified 0.177.3 CLI passes the bounded experimental projection
+unchanged at 46 methods, 207 parameter paths, and 113 response paths. A full generated-bundle
+comparison with verified 0.170.0 schemas (479 to 495 files) finds:
+
+- one removal: the server request `currentTime/read`, which RepoPrompt doesn't handle. Every
+  client request and notification is still present;
+- new client methods, among them `account/voiceSettings/read`, `account/voiceSettings/write`,
+  `thread/search/stream`, `thread/metadata/list`, and `thread/environment/attach`, and the
+  notifications `thread/search/partial` and `thread/sample/textDelta`, none of which RepoPrompt
+  calls or handles;
+- optional fields only on the requests RepoPrompt sends: `thread/start` gains
+  `daybreakProgramPropagationEnrolled` and `useSearchMcp`, and `thread/resume` gains
+  `useSearchMcp`. `turn/start` and `turn/steer` keep their top-level and required fields;
+- `thread/realtime/start` loses `voice`. RepoPrompt doesn't call it;
+- `thread/turns/list` returns the new `ThreadTurnsListTurn`, which adds an optional `metadata`
+  field to the turn. RepoPrompt calls this method and doesn't read that field;
+- the `CodexErrorInfo` values `apiKeySpendLimitExceeded`, `organizationSpendLimitExceeded`,
+  `projectSpendLimitExceeded`, and `bioPolicy`, and the plan types `finserv`, `hc_consumption`,
+  and `law`. RepoPrompt reads both as free-form text;
+- an unchanged `HookSource` set, which still includes the `user` source that the global hook
+  approval above depends on.
+
+No new outgoing request requires 0.177.3, so the external admission minimum remains 0.149.0,
+while the schema contract and CI pin move to 0.177.3.
+
+**Model discovery.** This rotation exists for the Persistent effort on GPT-6.3 Astra
+(`gpt-6.3-astra`). OpenAI's server filters the model list by client version: on 2026-12-25,
+for one ChatGPT account, a Codex home at client 0.170.0 listed `gpt-6.3-astra` with the efforts
+`low` to `ultra`, and a Codex 0.180.0 home also listed `persistent`. The model catalog bundled in
+the 0.177.3 executable
+([`codex-rs/models-manager/models.json` at `rust-v0.177.3`](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/models-manager/models.json))
+lists `persistent` for `gpt-6.3-astra` and for no other model. For that effort the catalog
+has the instructions Codex adds to a Persistent turn and a 24-hour turn budget
+(`budget_seconds` 86400). The instructions say the deadline refreshes every 12 hours. Codex
+0.170.0 already accepts `persistent` on a turn, so the version gate is in the model list.
+Availability still comes from `model/list` and depends on the account.
+
+**Saved threads.** Measured with isolated Codex homes and a loopback fake model, outside the app:
+a thread that moves from 0.170.0 to 0.177.3 and back resumes as the same thread each time, and
+each request includes the full earlier conversation. A thread whose turn ran at `persistent` on
+0.177.3 resumes the same way on 0.170.0, which keeps that effort. 0.177.3 adds two state-database
+and two thread-history migrations, which add a table, a column, and indexes, and 0.170.0 opens a
+database that a newer version migrated.
+
+**Native subagents.** Native subagents are agents that Codex starts itself with its
+`spawn_agent` tool. The 0.177.3 catalog marks every GPT-6 model with `multi_agent_version` `v2`,
+and Codex reads `features.multi_agent` only for a model without that field, the same in 0.170.0
+and 0.177.3. Measured on a loopback fake model, with `features.multi_agent=false` both 0.170.0
+(`gpt-6.2-astra`) and 0.177.3 (`gpt-6.3-astra`) offer `spawn_agent` at every effort tried. With
+`agents.enabled=false` and `features.multi_agent_v2=false`, neither does, and Codex 0.149.0,
+0.153.4, 0.156.1, and 0.170.0 accept both keys in `thread/start` config and as `-c` arguments.
+A thread created on 0.170.0 and resumed on 0.177.3 with those two keys gets a notice that the
+collaboration tools are no longer available, and Codex answers a `spawn_agent` call with
+`unsupported call`. Codex records `multi_agent_version` (`v2` or `disabled`), `model`, and
+`effort` in each turn's `turn_context` in the session log, and a thread that ran a turn with the
+two keys stays `disabled` after it returns to 0.170.0. For these models Codex sends Ultra to the
+API as `xhigh`, so without native subagents Ultra behaves as XHigh.
+
+**Unverified.** Nothing above ran in the app yet. Unchecked: the packaged runtime version, the
+`persistent` effort in the app's model list, a Persistent turn, resuming a 0.170.0 thread in the
+app, a shell command that prints nothing for seven minutes, approving a global hook, x86_64
+runtime behavior (the artifact checks covered that package, but nothing ran it), voice capture,
+the Developer ID re-signing path, and accounts other than the one whose model lists this section
+cites.
 
 ## Files and tests
 
