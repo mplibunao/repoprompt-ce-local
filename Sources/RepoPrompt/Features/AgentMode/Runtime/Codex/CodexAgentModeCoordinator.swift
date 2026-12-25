@@ -7008,11 +7008,13 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             _ candidate: (any CodexSessionControlling)?,
             generation: UUID
         ) -> Bool {
+            guard session.activeRunAttemptID == runAttemptIDAtEntry else { return false }
+            guard let installed = session.codexController else {
+                // Clearing an idle session's controller can clear its run ID as well.
+                return session.runID == nil || session.runID == runID
+            }
             guard session.runID == runID,
-                  session.activeRunAttemptID == runAttemptIDAtEntry
-            else { return false }
-            guard let installed = session.codexController else { return true }
-            guard let candidate,
+                  let candidate,
                   session.codexControllerGeneration == generation
             else { return false }
             return Self.sameCodexControllerInstance(installed, candidate)

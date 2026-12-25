@@ -298,6 +298,40 @@ import XCTest
             }
         }
 
+        /// When Codex's connection closes during an idle command's start, the tab's controller and
+        /// run ID can be cleared before the start throws. Nothing replaced them, so the command still
+        /// reports the connection error.
+        func testIdleCommandReportsTheErrorOfAStartWhoseConnectionClosed() async {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let coordinator = fixture.viewModel.test_codexCoordinator
+            startupTestInstallSavedCodexHistory(
+                on: session,
+                conversationID: "saved-thread",
+                rolloutPath: "/tmp/saved-rollout.jsonl"
+            )
+            fixture.controller.startupHook = { [weak controller = fixture.controller] _ in
+                await coordinator.test_handleCodexNativeEvent(
+                    .error("transport closed"),
+                    session: session,
+                    sourceController: controller
+                )
+                throw NSError(
+                    domain: "CodexThreadBindingReadinessTests",
+                    code: 5,
+                    userInfo: [NSLocalizedDescriptionKey: "transport closed"]
+                )
+            }
+
+            let result = await coordinator.executeNativeSlashCommand(.compact, argumentsText: "", session: session)
+
+            XCTAssertNil(session.codexController, "the closed connection's controller was kept")
+            XCTAssertEqual(
+                result,
+                .failed("Codex context compaction failed: Codex native resume failed: transport closed")
+            )
+        }
+
         /// A start whose managed-auth refresh was still running when its controller was replaced
         /// reports superseded; neither refresh outcome reconnects or retires the replacement.
         func testManagedAuthRefreshAfterTheControllerWasReplacedLeavesTheReplacementAlone() async {
