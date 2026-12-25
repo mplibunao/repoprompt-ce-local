@@ -2667,7 +2667,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         if let message = nativeSlashCommandAvailabilityMessage(.compact, session: session) {
             return .failed(message)
         }
-        if session.codexController == nil, hasPersistedCodexThreadMetadata(session) {
+        if session.codexController == nil, hasKnownCodexThread(session) {
             session.codexNeedsReconnect = true
         }
         let controller: any CodexSessionControlling
@@ -2773,7 +2773,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         ) {
             return .failed(message)
         }
-        if session.codexController == nil, hasPersistedCodexThreadMetadata(session) {
+        if session.codexController == nil, hasKnownCodexThread(session) {
             session.codexNeedsReconnect = true
         }
         let readiness = await ensureCodexNativeSession(
@@ -4256,14 +4256,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
     }
 
+    /// Whether this chat has a Codex thread. The tab's controller doesn't answer that, because it can
+    /// still hold the thread of the chat that was on the tab before.
     private func hasKnownCodexThread(_ session: AgentTabSession) -> Bool {
-        if session.codexController?.hasActiveThread == true {
-            return true
-        }
-        return hasPersistedCodexThreadMetadata(session)
-    }
-
-    private func hasPersistedCodexThreadMetadata(_ session: AgentTabSession) -> Bool {
         if let conversationID = session.codexConversationID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !conversationID.isEmpty
         {

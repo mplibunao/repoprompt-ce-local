@@ -405,7 +405,9 @@ import XCTest
         /// While `/compact` waits for Codex to resume the chat, its tab doesn't take another saved chat,
         /// as it doesn't during a run, because the command and the thread it resumes belong to the chat
         /// that accepted it. Once the compaction has ended, the tab takes the other chat, and while it
-        /// does, it accepts no `/compact` for the chat it leaves.
+        /// does, it accepts no `/compact` for the chat it leaves. The other chat never reached Codex, so
+        /// its own `/compact` is refused and doesn't compact the thread that Codex still holds for the
+        /// first chat.
         func testTabKeepsItsChatWhileItsCompactionWaitsForCodex() async throws {
             let fixture = makeFixture()
             let session = fixture.session
@@ -420,7 +422,23 @@ import XCTest
             try await eventually { resume.isWaiting }
 
             let otherChat = UUID()
-            let workspace = WorkspaceModel(name: "Compaction", repoPaths: [])
+            let workspace = WorkspaceModel(name: "Compaction", repoPaths: [], customStoragePath: storageRoot)
+            _ = try await AgentSessionDataService.shared.saveAgentSession(
+                AgentSession(
+                    id: otherChat,
+                    workspaceID: workspace.id,
+                    name: "Never reached Codex",
+                    transcript: AgentTranscriptIO.buildTranscript(
+                        from: [.user("task", sequenceIndex: 0)],
+                        terminalState: .failed,
+                        nextSequenceIndex: 1,
+                        policy: .liveSession(hidePendingQuestionToolCall: false)
+                    ),
+                    agentKind: AgentProviderKind.codexExec.rawValue,
+                    lastRunState: "failed"
+                ),
+                for: workspace
+            )
             let routed = await viewModel.activateRoutedAgentSession(
                 tabID: fixture.tabID,
                 sessionID: otherChat,
@@ -447,8 +465,20 @@ import XCTest
             }
             XCTAssertEqual(fixture.controller.startOrResumeCount, startsBefore)
             session.finishPersistentBindingTransition(generation: transition)
-            let binding = try await viewModel.test_rebindPersistentSession(otherChat, to: session)
-            XCTAssertEqual(binding.sessionID, otherChat)
+
+            let opened = await viewModel.activateRoutedAgentSession(
+                tabID: fixture.tabID,
+                sessionID: otherChat,
+                workspace: workspace
+            )
+            XCTAssertEqual(opened, .ready)
+            XCTAssertEqual(session.activeAgentSessionID, otherChat)
+            XCTAssertTrue(session.hasLoadedPersistedState)
+            XCTAssertEqual(
+                viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .blocked(message: "Start a Codex conversation before using /compact.")
+            )
+            XCTAssertEqual(fixture.controller.compactCallCount, 1, "the other chat compacted the first chat's thread")
         }
 
         /// A tab that asks for a chat whose `/compact` still waits for Codex in another tab is refused,
