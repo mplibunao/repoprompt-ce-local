@@ -408,6 +408,75 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             try await waitUntil(segmented, "segmented reveal") { segmented.nativeStrings == revealedOutputs }
         }
 
+        func testStreamingMarkdownStaysFormattedWithoutFreezeBoundary() async throws {
+            var compiles = 0
+            AgentTranscriptTailRenderProbe.sink = { event in
+                if case .markdownCompile = event {
+                    compiles += 1
+                }
+            }
+            defer { AgentTranscriptTailRenderProbe.sink = nil }
+
+            // 349 lines in the large tier. The appended line crosses the line limit, and without a
+            // blank line the resolver finds no boundary.
+            let line = "- An item with **bold** text"
+            let base = Array(repeating: line, count: 349).joined(separator: "\n")
+            let crossing = base + "\n" + line
+            let latest = crossing + " Final words."
+            XCTAssertFalse(MarkdownStreamingFreezeBoundaryResolver.shouldConsiderSegmentation(for: base))
+            XCTAssertTrue(MarkdownStreamingFreezeBoundaryResolver.shouldConsiderSegmentation(for: crossing))
+            XCTAssertNil(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: crossing))
+            let baseOutput = Self.compile(base).string
+            XCTAssertNotEqual(baseOutput, base)
+
+            let host = MarkdownVisibilityHost(text: base)
+            defer { host.close() }
+            try await waitUntil(host, "first compile") { host.nativeStrings == [baseOutput] }
+            compiles = 0
+
+            // Appending without suspending keeps the compile the appends schedule from running
+            // before the checks.
+            for text in [crossing, latest] {
+                host.model.text = text
+                host.layout()
+                XCTAssertTrue(
+                    host.nativeStrings == [baseOutput],
+                    "The view shows \(host.nativeStrings == [text] ? "its source text" : "other text") instead of the compiled base"
+                )
+            }
+
+            let latestOutput = Self.compile(latest).string
+            try await waitUntil(host, "final compile") { host.nativeStrings != [baseOutput] }
+            XCTAssertTrue(host.nativeStrings == [latestOutput], "The first output after the base isn't the compiled final text")
+            XCTAssertEqual(compiles, 1)
+        }
+
+        func testRendererSwitchesShowCompiledTextInTheSameLayout() async throws {
+            let base = Self.paragraphs(110)
+            let long = Self.paragraphs(300)
+            let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
+            let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
+            let host = MarkdownVisibilityHost(text: base)
+            defer { host.close() }
+            let baseOutput = Self.compile(base).string
+            try await waitUntil(host, "first compile") { host.nativeStrings == [baseOutput] }
+
+            // Only synchronous layouts from here, because a queued compile runs as soon as the test suspends.
+            host.model.text = long
+            host.layout()
+            XCTAssertTrue(
+                host.nativeStrings == [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted(),
+                "Single to segmented: the view shows \(host.nativeStrings == [parts.prefix, parts.tail].sorted() ? "the parts' source text" : "other text")"
+            )
+
+            host.model.renderCadence = .immediate
+            host.layout()
+            XCTAssertTrue(
+                host.nativeStrings == [Self.compile(long).string],
+                "Segmented to single: the view shows \(host.nativeStrings == [long] ? "its source text" : "other text")"
+            )
+        }
+
         /// Lays out the host and services the main actor until `condition` holds.
         private func waitUntil(
             _ host: MarkdownVisibilityHost,
@@ -462,6 +531,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
     private final class MarkdownVisibilityHostModel: ObservableObject {
         @Published var text: String
         @Published var useMonospaced = false
+        @Published var renderCadence = MarkdownRenderCadence.streamingCoalesced
         @Published var isPresentationVisible = true
 
         init(text: String) {
@@ -473,7 +543,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         @ObservedObject var model: MarkdownVisibilityHostModel
 
         var body: some View {
-            MarkdownTextView(text: model.text, useMonospaced: model.useMonospaced, renderCadence: .streamingCoalesced)
+            MarkdownTextView(text: model.text, useMonospaced: model.useMonospaced, renderCadence: model.renderCadence)
                 .environment(\.windowIsPresentationVisible, model.isPresentationVisible)
                 .frame(width: 640, alignment: .topLeading)
         }
