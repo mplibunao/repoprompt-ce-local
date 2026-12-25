@@ -10,7 +10,7 @@ Make Claude Opus 5.6 and Claude Sonnet 5.6 selectable by name, with their effort
 | 2. Parser and store for the reported model list, not yet fed | done | pair · Orchestrate 2/4: model list parser and store | `feat(models): parse and store the model list Claude Code reports` |
 | 3. Agent Mode and Oracle catalogs, saved model IDs, and the strict MCP check | done | pair · Orchestrate 3/4: catalogs, saved IDs, strict MCP check | `feat(models): list the Claude models that Claude Code reports` |
 | 4. Effort filters, refresh, and feeding the store | done | pair · Orchestrate 4/4: effort filters, refresh, feed the store | `feat(models): discover Claude models from Claude Code sessions` |
-| 5. Review against upstream, live checks, and pull request | pending | Codex reviewer · Review: port 2270 against upstream | `fix(models): keep the effort label current and saved model IDs with a suffix`, `test(models): make the refresh test independent of stored effort preferences`, `docs(ledgers): record the upstream review of the Claude model discovery port` |
+| 5. Review against upstream, live checks, and pull request | pending | Codex reviewer · Review: port 2270 against upstream | `fix(models): keep the effort label current and saved model IDs with a suffix`, `test(models): make the refresh test independent of stored effort preferences`, `docs(ledgers): record the upstream review of the Claude model discovery port`, `fix(mcp): refuse a Claude model ID with two efforts`, `fix(agent-mode): let a composer effort choice replace a saved suffix`, `fix(claude): send the effort the newest model list allows`, `docs(ledgers): record the second review of the Claude model discovery port` |
 
 ## 1. Opus 5.6 and Sonnet 5.6 as named models
 
@@ -81,7 +81,7 @@ Differences from upstream. The reviewer judged each one justified or harmless on
 
 Findings, all rated should-fix:
 
-1. The first request of a session uses the model list from before that session started. Withdrawn. Upstream has the same order. It affects one launch after a model's efforts change.
+1. The first request of a session uses the model list from before that session started. Withdrawn at first, because it seemed to affect one launch only. That was wrong: a running process never reads the effort again, so the difference lasts as long as the process. The second review raised it again, and it is fixed (see below).
 2. A model without efforts can still inherit `CLAUDE_CODE_EFFORT_LEVEL` from the user's shell. Withdrawn. The approved plan keeps the user's own variable, and it does no harm: on Claude Code 2.1.358, `claude-haiku-4-5-20251001`, which supports no effort, answered the same with the variable set to `xhigh` and without it.
 3. The composer's effort label could keep an effort that a new list had dropped. Fixed: the provider controls are rebuilt before the composer syncs.
 4. A saved built-in model with `[1m]` or a date added, such as `claude-opus-5-6[1m]`, still became `opus`. Upstream does the same. Fixed: a selection is compared by its exact ID, and only the check for duplicate rows ignores the suffix.
@@ -93,7 +93,20 @@ The second look confirmed both fixes and added one nit: the refresh test relied 
 - Review: a second agent read the ledger, the change to `provider-plugins.md`, and the new code comments, and found nothing to change.
 - Decision: the branch was then rebased onto the release candidate `aaca8cb70`, which holds #364. Both changes edit `observeRuntimeInit`. The function keeps #364's auto-compact window and return value, and passes the model list to the store first, above the check that returns early for other runtimes. Source: approved plan.
 - Evidence: after that rebase, 11 suites that cover the coordinator and the catalogs pass (120 tests).
-- Pending: the debug-app checks, `pr-ready`, and the pull request.
+- Pending: the debug-app checks and the pull request.
+
+### Second review
+
+Two more reviewers from other model families read the branch before the rebase onto the release candidate. One had no findings. The other found three should-fix defects, and all three are fixed:
+
+1. Agent Mode built its first request before Claude Code reported the new list, and a running process never received a later change. The composer could show Low while the process ran with High. The controller now passes the reported list to the store first and builds the request from it. Before each later turn it compares the current choice with what the process was last sent, and sends it only when it differs. Upstream already checks the composer's choice before each turn, in code that this repository doesn't have, so there the difference ends with the next message.
+2. After a handoff to a model ID with an effort, such as `claude-opus-9-1:high`, that effort won over one the user picked later in the composer. Picking an effort now drops the suffix from the tab's model ID. A new list alone never changes a saved ID, and a tab controlled through MCP keeps the ID it was given.
+3. MCP accepted a model ID with two efforts, such as `claudeCode:claude-sonnet-5-6:high:low`, and the launch sent `claude-sonnet-5-6:high` as the model name. It is now refused.
+
+- Decision: picking an effort drops the suffix instead of replacing it, because the composer's own model menu selects IDs without one. The stored preference then applies, and falls back to a listed effort when a later list drops it. Source: orchestrator judgment.
+- Decision: if the extra request before a turn fails, the failure is logged and the turn still goes out. Nothing retries within the turn. Source: orchestrator judgment.
+- Evidence: each fix has a test that fails without it. For the first, a scripted stand-in for `claude` records the requests it receives at startup and over two turns on one process. The nine suites that cover the changed files pass (116 tests).
+- Not covered: when a saved effort is no longer listed, the request names only the model. Whether Claude Code then drops an effort it already holds hasn't been checked against the real CLI.
 
 ### Found outside the port, not fixed
 
