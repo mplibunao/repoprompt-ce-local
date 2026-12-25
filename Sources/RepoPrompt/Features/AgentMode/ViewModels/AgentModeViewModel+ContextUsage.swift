@@ -25,6 +25,13 @@ extension AgentModeViewModel {
         session.contextCompactedAt = nil
     }
 
+    /// The context ring reads the view model's copy of the active session's usage. Changing the
+    /// session's provider or model can resize or clear that usage while no run is refreshing the UI.
+    func refreshActiveContextUsage(from session: TabSession) {
+        contextUsageSnapshot = session.contextUsageSnapshot
+        contextUsage = session.codexContextUsage
+    }
+
     func startNonCodexTurnAccountingIfNeeded(for session: TabSession, initialMessage: String, submissionID: UUID?) {
         guard let estimator = nonCodexContextUsageEstimator(for: session.selectedAgent) else { return }
         if session.activeNonCodexTurnTokenAccumulator != nil {

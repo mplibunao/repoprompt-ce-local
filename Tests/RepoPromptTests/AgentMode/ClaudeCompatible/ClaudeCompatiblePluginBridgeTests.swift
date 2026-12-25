@@ -522,6 +522,52 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
             XCTAssertEqual(sidebar.snapshot.displayUsageLabel, "Estimated")
         }
 
+        func testPickerChangesRefreshVisibleUsageOfIdleSession() {
+            let viewModel = makeViewModel()
+            let tabID = UUID()
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            defer { viewModel.test_setCurrentTabIDOverride(nil) }
+            let session = AgentTabSession(tabID: tabID)
+            defer { session.saveDebounceTask?.cancel() }
+            session.hasLoadedPersistedState = true
+            session.selectedAgent = .claudeCode
+            session.selectedModelRaw = "claude-opus-5-5"
+            session.codexContextUsage = AgentContextUsage(modelContextWindow: 1_000_000, lastTotalTokens: 150_000, totalTotalTokens: 150_000)
+            session.contextUsageSnapshot = .fromAgentContextUsage(session.codexContextUsage, source: .claudeUsageEvent, confidence: .exact)
+            viewModel.test_installLiveSession(session)
+            viewModel.applySessionToBindings(session)
+            var ring: AgentRuntimeSidebarViewModel.ContextSnapshot {
+                viewModel.ui.runtimeMetrics.runtimeVM.snapshot
+            }
+            XCTAssertEqual(ring.effectiveContextWindowTokens, 1_000_000)
+
+            viewModel.selectedModelRaw = "claude-opus-4-6"
+            XCTAssertEqual(session.selectedModelRaw, "claude-opus-4-6")
+            XCTAssertEqual(viewModel.contextUsage, session.codexContextUsage)
+            XCTAssertEqual(viewModel.contextUsageSnapshot, session.contextUsageSnapshot)
+            XCTAssertEqual(ring.displayUsedTokens, 150_000, "A model switch keeps the occupancy")
+            XCTAssertEqual(ring.effectiveContextWindowTokens, 200_000, "The ring divides by the new model's window")
+
+            // GLM's own default model stays selected across the switch, so only the provider observer runs.
+            let glmModel = viewModel.defaultModelRaw(for: .claudeCodeGLM)
+            session.selectedModelRaw = glmModel
+            session.codexContextUsage = AgentContextUsage(
+                modelContextWindow: 200_000,
+                lastTotalTokens: nil,
+                totalTotalTokens: nil,
+                awaitingPostCompactionUsage: true
+            )
+            viewModel.applySessionToBindings(session)
+            XCTAssertTrue(ring.awaitingPostCompactionUsage)
+
+            viewModel.selectedAgent = .claudeCodeGLM
+            XCTAssertEqual(session.selectedAgent, .claudeCodeGLM)
+            XCTAssertEqual(session.selectedModelRaw, glmModel)
+            XCTAssertEqual(viewModel.contextUsage, session.codexContextUsage)
+            XCTAssertEqual(viewModel.contextUsageSnapshot, session.contextUsageSnapshot)
+            XCTAssertFalse(ring.awaitingPostCompactionUsage, "The new provider has no compaction to wait for")
+        }
+
         func testPendingUsageSurvivesHydrationAndHistoryReopen() async throws {
             // Rows saved before fences existed carry no key and are ordinary measurements.
             let legacyRow = try JSONDecoder().decode(

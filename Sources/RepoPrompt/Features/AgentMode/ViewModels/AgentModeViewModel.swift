@@ -344,6 +344,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     selectedModelRaw = defaultModelRaw(for: selectedAgent)
                 }
                 codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
+                refreshActiveContextUsage(from: session)
                 updatePermissionBindingState(from: session)
                 scheduleSave(for: session.tabID)
             }
@@ -379,6 +380,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             if let session = activeSession {
                 session.selectedModelRaw = selectedModelRaw
                 codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
+                refreshActiveContextUsage(from: session)
                 updatePermissionBindingState(from: session)
                 scheduleSave(for: session.tabID)
                 claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
