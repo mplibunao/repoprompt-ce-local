@@ -82,8 +82,8 @@ enum ClaudeCompatibleModelCatalogAdapter {
     }
 
     /// `isValid` keeps a well-formed saved ID usable after the list stops reporting it. A new
-    /// explicit request must name a listed model and one of its listed efforts, so a mistyped ID is
-    /// refused before launch instead of failing inside Claude Code.
+    /// explicit request must name a listed model, and an effort in it must be a listed one, so a
+    /// mistyped ID is refused before launch instead of failing inside Claude Code.
     static func isUnsupportedNativeSelection(_ rawModel: String, for agentKind: AgentProviderKind) -> Bool {
         guard agentKind == .claudeCode else { return false }
         let selection = ClaudeModelSpecifier(raw: rawModel)
