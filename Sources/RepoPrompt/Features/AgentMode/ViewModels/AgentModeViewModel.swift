@@ -3547,11 +3547,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// The composer's model label is built ahead of time, so a new Claude Code model list or alias
-    /// version reaches it only through a sync.
+    /// version reaches it only through a sync. The shown effort comes from the controls binding,
+    /// which falls back to a listed effort only when it is rebuilt.
     private func observeClaudeDiscoveredModels() {
         ClaudeDiscoveredModelStore.current.changes
             .sink { [weak self] in
-                self?.syncComposerUIState()
+                guard let self else { return }
+                if let session = activeSession {
+                    updatePermissionBindingState(from: session, syncUI: false)
+                }
+                syncComposerUIState()
             }
             .store(in: &cancellables)
     }

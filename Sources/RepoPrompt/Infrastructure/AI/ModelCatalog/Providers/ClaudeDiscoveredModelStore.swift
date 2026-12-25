@@ -30,7 +30,7 @@ struct ClaudeDiscoveredModels: Equatable, Sendable {
             }
         }
         entries = list.models.compactMap { model in
-            guard Self.isUnknownConcreteID(model.id) else { return nil }
+            guard Self.isUnknownConcreteID(model.id), !Self.isFormOfShippedModel(model.id) else { return nil }
             return Entry(
                 id: model.id,
                 displayName: Self.derivedName(model.id) ?? model.displayName ?? model.id,
@@ -67,12 +67,19 @@ struct ClaudeDiscoveredModels: Equatable, Sendable {
         return entry(for: id)?.displayName ?? Self.derivedName(id) ?? id
     }
 
-    /// A well-formed Claude model ID the app doesn't ship. It ignores the stored list on purpose, so a
-    /// saved choice survives an empty cache or a later list without it.
+    /// A well-formed Claude model ID that isn't exactly one of the app's raw values. The match is
+    /// exact because a selection is resolved by its raw value, so a built-in model saved with `[1m]`
+    /// or a date is unknown too. It ignores the stored list on purpose, so a saved choice survives an
+    /// empty cache or a later list without it.
     static func isUnknownConcreteID(_ raw: String) -> Bool {
         let id = raw.lowercased()
-        return ClaudeCompatiblePluginNativeModelList.isConcreteID(id)
-            && !shippedIDs.contains(strippingDate(ClaudeCompatiblePluginNativeModelList.strippingLongContext(id)))
+        return ClaudeCompatiblePluginNativeModelList.isConcreteID(id) && !shippedIDs.contains(id)
+    }
+
+    /// A reported model that is a built-in one with `[1m]` or a date added, which would only repeat
+    /// a built-in row.
+    private static func isFormOfShippedModel(_ id: String) -> Bool {
+        shippedIDs.contains(strippingDate(ClaudeCompatiblePluginNativeModelList.strippingLongContext(id)))
     }
 
     /// Read from the static model list, not the merged catalog: the catalog reads this store, and the

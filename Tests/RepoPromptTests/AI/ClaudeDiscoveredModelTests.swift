@@ -79,6 +79,9 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
 
         let crossFamily = try XCTUnwrap(ClaudeDiscoveredModels(modelsJSON: #"[{"value": "opus", "resolvedModel": "claude-sonnet-5-5"}]"#))
         XCTAssertEqual(crossFamily, ClaudeDiscoveredModels(), "An alias that resolves to another family gets no version")
+
+        let datedCopy = try XCTUnwrap(ClaudeDiscoveredModels(modelsJSON: #"[{"value": "claude-opus-5-6-20261201"}]"#))
+        XCTAssertEqual(datedCopy.entries, [], "A dated copy of a built-in model adds no second row")
     }
 
     func testLastUsableListSurvivesBadReportsAndRelaunch() throws {
@@ -226,14 +229,23 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
 
         // No list, as on a new profile or after the saved list is lost.
         try withStore(nil) {
-            for raw in ["claude-opus-9-9", "claude-opus-9-9:high", "claude-opus-9-9:xhigh"] {
-                XCTAssertEqual(restored(raw), [raw, raw, "claude_code__\(raw)"])
+            // The last two are a built-in model with `[1m]` and with a date, which the app doesn't
+            // ship in exactly that form.
+            for raw in ["claude-opus-9-9", "claude-opus-9-9:high", "claude-opus-9-9:xhigh", "claude-opus-5-6[1m]", "claude-haiku-4-5-20251001"] {
+                XCTAssertEqual(restored(raw), [raw, raw, "claude_code__\(raw)"], raw)
             }
             XCTAssertEqual(
                 AgentModelCatalog.displayName(for: "claude-opus-9-9:high", agentKind: .claudeCode, availability: availability),
                 "Opus 9.9 High"
             )
+            XCTAssertEqual(
+                AgentModelCatalog.displayName(for: "claude-opus-5-6[1m]", agentKind: .claudeCode, availability: availability),
+                "Opus 5.6 (1M)"
+            )
             XCTAssertEqual(AIModel.claudeCodeModel(specifier: "claude-opus-9-9").displayName, "Claude Code Opus 9.9")
+            // The Oracle's own dated model keeps its name and only the efforts its definition lists.
+            XCTAssertEqual(AIModel.claudeCodeModel(specifier: "claude-haiku-4-5-20251001").displayName, "Claude Code Haiku 4.5")
+            XCTAssertNil(AIModel.fromModelName("claude_code__claude-haiku-4-5-20251001:high"))
             for malformed in ["claude-opus", "claude-opus-9-9:turbo", "gpt-9"] {
                 XCTAssertEqual(restored(malformed)[0], defaultRaw, malformed)
             }
@@ -262,7 +274,9 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
                 "claudeCode:claude-opus-9-1:xhigh",
                 "claudeCode:claude-fable-9-2:high",
                 "claudeCode:claude-opus-9-9",
-                "claudeCode:claude-opus-9-9:high"
+                "claudeCode:claude-opus-9-9:high",
+                "claudeCode:claude-opus-5-6[1m]",
+                "claudeCode:claude-haiku-4-5-20251001"
             ] {
                 XCTAssertThrowsError(try resolve(refused), refused)
             }
@@ -367,13 +381,27 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             XCTAssertEqual(AIModel.claudeCodeOpus.displayName, "Claude Code Opus Latest (5.5)")
             XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus Latest (5.5)")
 
-            // Only the selected model's efforts change, so its name stays the same.
-            agentMode.selectedModelRaw = "claude-opus-9-1"
+            // Only the selected model's efforts change, so its name stays the same. The shown effort
+            // comes from the provider controls, which exist only for an active session.
+            let tabID = UUID()
+            agentMode.test_setCurrentTabIDOverride(tabID)
+            defer { agentMode.test_setCurrentTabIDOverride(nil) }
+            let session = AgentModeViewModel.TabSession(tabID: tabID)
+            session.hasLoadedPersistedState = true
+            session.selectedModelRaw = "claude-opus-9-1"
+            agentMode.test_installLiveSession(session)
+            agentMode.applySessionToBindings(session)
             XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.low, .high])
-            let fewerEfforts = olderOpus.replacingOccurrences(of: #"["low", "high"]"#, with: #"["high"]"#)
-            store.accept(modelsJSON: fewerEfforts, reportedAt: start.advanced(by: .seconds(2)))
+            XCTAssertEqual(
+                agentMode.ui.composer.props.providerControls?.claudeTools?.effortLevel,
+                .high,
+                "With no stored effort, a model that lists Low and High shows High"
+            )
+            let onlyLow = olderOpus.replacingOccurrences(of: #"["low", "high"]"#, with: #"["low"]"#)
+            store.accept(modelsJSON: onlyLow, reportedAt: start.advanced(by: .seconds(2)))
             XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus 9.1")
-            XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.high])
+            XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.low])
+            XCTAssertEqual(agentMode.ui.composer.props.providerControls?.claudeTools?.effortLevel, .low)
         }
     }
 

@@ -113,14 +113,24 @@ enum ClaudeCodeAIModelCatalog {
     }
 
     static func validatedAgentCatalogEffortModel(specifier rawSpecifier: String) -> AIModel? {
-        guard let canonical = canonicalAgentCatalogEffortSpecifier(rawSpecifier), AgentModelCatalog.isValid(
-            rawModel: canonical,
-            for: .claudeCode,
-            availability: agentCatalogValidationAvailability
-        ) else {
+        guard let canonical = canonicalAgentCatalogEffortSpecifier(rawSpecifier),
+              !isOracleOnlyModel(ClaudeModelSpecifier(raw: canonical).baseModel),
+              AgentModelCatalog.isValid(
+                  rawModel: canonical,
+                  for: .claudeCode,
+                  availability: agentCatalogValidationAvailability
+              )
+        else {
             return nil
         }
         return .claudeCodeModel(specifier: canonical)
+    }
+
+    /// A dated model that only this catalog ships. Agent Mode accepts any effort on a Claude ID it
+    /// doesn't ship, so such a model would get efforts its definition doesn't list.
+    private static func isOracleOnlyModel(_ baseModelRaw: String?) -> Bool {
+        guard let baseModelRaw, ClaudeDiscoveredModels.isUnknownConcreteID(baseModelRaw) else { return false }
+        return modelDefinitions.contains { $0.runtimeModelRaw.caseInsensitiveCompare(baseModelRaw) == .orderedSame }
     }
 
     static func displayName(for specifier: String) -> String {
