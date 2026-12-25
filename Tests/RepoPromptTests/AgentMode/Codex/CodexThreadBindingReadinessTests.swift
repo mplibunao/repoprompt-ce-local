@@ -449,12 +449,45 @@ import XCTest
 
         /// A Codex process that exits during a start leaves a controller that refuses every later
         /// start. The start reports the exit once and keeps the saved thread, and the next send gets a
-        /// new controller aimed at that thread, or at a fresh one when none is saved.
+        /// new controller aimed at that thread, or at a fresh one when none is saved. When the exit
+        /// looks like an authentication failure and the refresh can't fix it, the user sees the
+        /// refresh's guidance instead of the exit, and the next send still gets a new controller.
         func testSendAfterTheProcessExitsDuringAStartGetsANewController() async throws {
-            for savedThreadID in [nil, "saved-thread"] as [String?] {
-                let label = savedThreadID ?? "no saved thread"
+            typealias ClientError = CodexAppServerClient.ClientError
+            let authExit = ClientError.processExited(.init(
+                executablePath: "/usr/local/bin/codex",
+                launchDirectory: "/tmp",
+                pid: 4242,
+                status: .exited(code: 1),
+                stderrTail: Data("external auth is active".utf8),
+                stderrWasTruncated: false,
+                stderrWasSettled: true
+            ))
+            let signIn = "Sign in to Codex again."
+            let missing = "The Codex executable is unavailable."
+            let cases: [(label: String, savedThreadID: String?, exit: ClientError, refresh: CodexManagedAuthRefreshResult?, reported: Error)] = [
+                ("no saved thread", nil, .processNotRunning, nil, ClientError.processNotRunning),
+                ("saved thread", "saved-thread", .processNotRunning, nil, ClientError.processNotRunning),
+                (
+                    "sign-in required",
+                    "saved-thread",
+                    authExit,
+                    .requiresUserLogin(message: signIn),
+                    AIProviderError.invalidConfiguration(detail: signIn)
+                ),
+                (
+                    "executable unavailable",
+                    nil,
+                    authExit,
+                    .executableUnavailable(message: missing),
+                    AIProviderError.invalidConfiguration(detail: missing)
+                )
+            ]
+            for (label, savedThreadID, exit, refresh, reported) in cases {
                 let controllers = StartupTestCodexControllerRecorder()
-                let fixture = makeFixture(controllers: controllers)
+                let authRecovery = refresh.map { GatedAuthRecovery(result: $0) }
+                authRecovery?.gate.release()
+                let fixture = makeFixture(authRecovery: authRecovery, controllers: controllers)
                 let session = fixture.session
                 let exited = fixture.controller
                 if let savedThreadID {
@@ -470,14 +503,14 @@ import XCTest
                     // still holds the tab's startup claim, so it starts no recovery of its own.
                     exited?.loseTransport()
                     await session?.codexEventTask?.value
-                    throw CodexAppServerClient.ClientError.processNotRunning
+                    throw exit
                 }
 
                 let first = try fixture.submit("first")
                 try await startupTestJoin(first.task)
                 let phase = savedThreadID == nil ? "start" : "resume"
-                let exitError = "Codex native \(phase) failed: Codex app-server process is not running."
-                XCTAssertEqual(fixture.errorTexts, [exitError], label)
+                let startError = "Codex native \(phase) failed: \(reported.localizedDescription)"
+                XCTAssertEqual(fixture.errorTexts, [startError], label)
                 XCTAssertEqual(session.runState, .failed, label)
                 XCTAssertEqual(session.codexConversationID, savedThreadID, label)
 
@@ -490,7 +523,7 @@ import XCTest
                     label
                 )
                 XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["second"], label)
-                XCTAssertEqual(fixture.errorTexts, [exitError], label)
+                XCTAssertEqual(fixture.errorTexts, [startError], label)
             }
         }
 

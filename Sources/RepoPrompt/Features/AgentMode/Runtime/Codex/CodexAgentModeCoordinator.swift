@@ -7132,6 +7132,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 generation: failedCandidateControllerGeneration
             ) else { return .superseded }
             var effectiveError: Error = error
+            // What the failed controller itself reported. Guidance from an unsuccessful refresh
+            // replaces the error the user sees, but this one decides whether to retire the controller.
+            var controllerError: Error = error
             if session.runState.isActive,
                let runID = session.runID,
                CodexManagedAuthRecoveryClassifier.isRecoverable(message: error.localizedDescription),
@@ -7199,6 +7202,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                         )
                     } catch {
                         effectiveError = error
+                        controllerError = error
                     }
                 }
             }
@@ -7274,7 +7278,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 resetCodexResumeTimeoutState(for: session)
             }
             retireOrMarkFailedStartup(
-                error: effectiveError,
+                error: controllerError,
                 candidate: failedCandidateController,
                 timeoutSource: attemptedResume ? "resume-timeout" : "start-timeout"
             )
