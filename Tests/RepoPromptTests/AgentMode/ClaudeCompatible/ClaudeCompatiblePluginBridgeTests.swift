@@ -777,6 +777,85 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    final class ClaudeEffortSuffixPersistenceTests: XCTestCase {
+        /// A handoff saves its destination with an encoded ID. An effort chosen there before the
+        /// first send must reach the saved session, or reopening it brings the old effort back.
+        func testEffortChoiceOnASavedHandoffSurvivesReopening() async throws {
+            // The window's composer stores effort preferences and the last-used model in the
+            // standard defaults.
+            let touchedKeys = ["claudeCodeEffortLevel", "claudeCodeEffortLevelsByModelSlug", "agentMode.lastUsedModelsByAgent"]
+            let previousValues = touchedKeys.map { UserDefaults.standard.object(forKey: $0) }
+            defer {
+                for (key, value) in zip(touchedKeys, previousValues) {
+                    UserDefaults.standard.set(value, forKey: key)
+                }
+            }
+            let fixture = try await TemporaryAgentSessionWindow.make(name: "ClaudeEffortSuffixPersistence")
+            defer { fixture.tearDown() }
+            fixture.window.apiSettingsViewModel.isClaudeCodeConnected = true
+            let viewModel = fixture.viewModel
+            let tabID = fixture.tabID
+            let request = AgentChatItem.user("Continue from the handoff")
+            let transcript = AgentTranscript(turns: [AgentTranscriptTurn(
+                request: AgentTranscriptRequestAnchor(from: request),
+                terminalState: .completed,
+                startedAt: request.timestamp,
+                completedAt: request.timestamp
+            )], nextSequenceIndex: 1)
+            func save(model: String) async throws -> UUID {
+                let id = UUID()
+                try await fixture.save(AgentSession(
+                    id: id, workspaceID: fixture.workspace.id, composeTabID: tabID, name: "Handoff",
+                    transcript: transcript, agentKind: AgentProviderKind.claudeCode.rawValue,
+                    agentModel: model, lastRunState: "completed"
+                ))
+                return id
+            }
+            func route(to sessionID: UUID) async throws -> AgentTabSession {
+                let routed = await viewModel.activateRoutedAgentSession(tabID: tabID, sessionID: sessionID, workspace: fixture.workspace)
+                XCTAssertEqual(routed, .ready)
+                return try XCTUnwrap(viewModel.sessions[tabID])
+            }
+
+            let handoffID = try await save(model: "claude-sonnet-5-6:high")
+            let otherID = try await save(model: "opus")
+            let initial = viewModel.session(for: tabID)
+            _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: handoffID, on: initial, updateWorkspaceMetadata: true))
+            initial.hasLoadedPersistedState = false
+            let session = await viewModel.ensureSessionReady(tabID: tabID)
+            viewModel.applySessionToBindings(session)
+            await viewModel.flushSave(for: tabID)
+            XCTAssertEqual(viewModel.activeSession?.tabID, tabID)
+            XCTAssertEqual(session.selectedModelRaw, "claude-sonnet-5-6:high")
+            XCTAssertFalse(session.isDirty, "The session is saved and unchanged")
+
+            viewModel.setClaudeEffortLevel(.low)
+            await viewModel.flushSave(for: tabID)
+            _ = try await route(to: otherID)
+            let reopened = try await route(to: handoffID)
+
+            XCTAssertEqual(reopened.selectedModelRaw, "claude-sonnet-5-6")
+            // What the coordinator hands the controller for the reopened tab's first launch.
+            let controller = ClaudeNativeProcessSessionController(
+                runID: UUID(),
+                tabID: tabID,
+                windowID: 1,
+                workspacePath: nil,
+                config: .discovery(commandName: "/usr/bin/false"),
+                environmentResolver: ClaudeCodeLaunchEnvironmentResolver(zaiKeyProvider: { nil })
+            )
+            let firstRequest = try await controller.test_resolveApplyFlagSettingsRequest(
+                model: reopened.selectedModelRaw,
+                effortLevel: viewModel.providerBindingService.claudeEffortLevel(
+                    forModelRaw: reopened.selectedModelRaw,
+                    agentKind: .claudeCode
+                )
+            )
+            XCTAssertEqual(firstRequest?["settings"] as? [String: String], ["model": "claude-sonnet-5-6", "effortLevel": "low"])
+        }
+    }
+
     /// A registered window whose ephemeral workspace saves agent sessions under a temporary root.
     @MainActor
     private final class TemporaryAgentSessionWindow {

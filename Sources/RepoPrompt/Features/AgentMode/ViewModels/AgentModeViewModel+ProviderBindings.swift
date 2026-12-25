@@ -141,6 +141,9 @@ extension AgentModeViewModel {
         }
         let specifier = ClaudeModelSpecifier(raw: session.selectedModelRaw)
         guard specifier.explicitEffortLevel != nil else { return nil }
+        // A session that is already saved and unchanged would skip the scheduled save, and a reload
+        // would bring the suffix back.
+        session.isDirty = true
         selectedModelRaw = specifier.baseModel ?? AgentModel.defaultModel.rawValue
         return session.tabID
     }
