@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Markdown
 @testable import RepoPromptApp
 import SwiftUI
@@ -185,6 +186,29 @@ final class EnhancedMarkdownBareURLTests: XCTestCase {
         XCTAssertNotEqual(ordinary, preview)
         XCTAssertFalse(ordinary.hasSameRenderingConfiguration(as: preview))
         XCTAssertNil(MarkdownStreamingAppendDelta.between(previous: ordinary, requested: preview))
+    }
+
+    func testAppendThatCompletesACharacterWaitsForTheStreamingCadence() {
+        func signature(_ text: String) -> MarkdownRenderSignature {
+            MarkdownRenderSignature(text: text, fontSize: 13, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled)
+        }
+        let published = String(repeating: "plain words ", count: 2000) + "cafe"
+        let now = Date(timeIntervalSinceReferenceDate: 0)
+        func decision(for text: String) -> MarkdownRenderSchedulingDecision {
+            MarkdownStreamingCompilePolicy.decision(
+                cadence: .streamingCoalesced,
+                hasCompiledText: true,
+                lastPublishedSignature: signature(published),
+                requestedSignature: signature(text),
+                lastPublishedAt: now.addingTimeInterval(-0.075),
+                now: now
+            )
+        }
+
+        guard case .compileAfter = decision(for: published + "\u{0301} cafe") else {
+            return XCTFail("An append that starts with a combining accent compiles at once")
+        }
+        XCTAssertEqual(decision(for: "P" + published.dropFirst()), .compileNow, "A changed earlier character is a replacement")
     }
 
     private func assertSuppressedBareURLIsNotVisuallyMarked(
@@ -408,6 +432,162 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             try await waitUntil(segmented, "segmented reveal") { segmented.nativeStrings == revealedOutputs }
         }
 
+        func testStreamingMarkdownStaysFormattedWithoutFreezeBoundary() async throws {
+            var compiledAt: [ContinuousClock.Instant] = []
+            AgentTranscriptTailRenderProbe.sink = { event in
+                if case .markdownCompile = event {
+                    compiledAt.append(.now)
+                }
+            }
+            defer { AgentTranscriptTailRenderProbe.sink = nil }
+
+            // 349 lines in the large tier. The appended line crosses the line limit, and without a
+            // blank line the resolver finds no boundary.
+            let line = "- An item with **bold** text"
+            let base = Array(repeating: line, count: 349).joined(separator: "\n")
+            let crossing = base + "\n" + line
+            let latest = crossing + " Final words."
+            XCTAssertFalse(MarkdownStreamingFreezeBoundaryResolver.shouldConsiderSegmentation(for: base))
+            XCTAssertTrue(MarkdownStreamingFreezeBoundaryResolver.shouldConsiderSegmentation(for: crossing))
+            XCTAssertNil(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: crossing))
+            let baseOutput = Self.compile(base).string
+            XCTAssertNotEqual(baseOutput, base)
+
+            let host = MarkdownVisibilityHost(text: base)
+            defer { host.close() }
+            try await waitUntil(host, "first compile") { host.nativeStrings == [baseOutput] }
+            compiledAt = []
+            MarkdownTextView.boundarySearchCount = 0
+
+            // Appending without suspending keeps the compile the appends schedule from running
+            // before the checks.
+            var lastAppendAt = ContinuousClock.now
+            for text in [crossing, latest] {
+                lastAppendAt = .now
+                host.model.text = text
+                host.layout()
+                XCTAssertTrue(
+                    host.nativeStrings == [baseOutput],
+                    "The view shows \(host.nativeStrings == [text] ? "its source text" : "other text") instead of the compiled base"
+                )
+            }
+
+            let latestOutput = Self.compile(latest).string
+            try await waitUntil(host, "final compile") { host.nativeStrings != [baseOutput] }
+            XCTAssertTrue(host.nativeStrings == [latestOutput], "The first output after the base isn't the compiled final text")
+            XCTAssertEqual(compiledAt.count, 1)
+            let quietWindow = MarkdownStreamingCompileTier(text: latest).quietWindow
+            XCTAssertGreaterThanOrEqual(
+                try XCTUnwrap(compiledAt.first) - lastAppendAt,
+                .seconds(quietWindow),
+                "The final compile ran before the quiet window ended"
+            )
+            XCTAssertEqual(MarkdownTextView.boundarySearchCount, 2, "Each append searches once, and publishing doesn't search again")
+        }
+
+        func testRendererSwitchesShowCompiledTextInTheSameLayout() async throws {
+            let base = Self.paragraphs(110)
+            let long = Self.paragraphs(300)
+            let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
+            let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
+            let host = MarkdownVisibilityHost(text: base)
+            defer { host.close() }
+            let baseOutput = Self.compile(base).string
+            try await waitUntil(host, "first compile") { host.nativeStrings == [baseOutput] }
+
+            // Only synchronous layouts from here, because a queued compile runs as soon as the test suspends.
+            host.model.text = long
+            host.layout()
+            XCTAssertTrue(
+                host.nativeStrings == [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted(),
+                "Single to segmented: the view shows \(host.nativeStrings == [parts.prefix, parts.tail].sorted() ? "the parts' source text" : "other text")"
+            )
+
+            host.model.renderCadence = .immediate
+            host.layout()
+            XCTAssertTrue(
+                host.nativeStrings == [Self.compile(long).string],
+                "Segmented to single: the view shows \(host.nativeStrings == [long] ? "its source text" : "other text")"
+            )
+        }
+
+        func testRevealAfterHiddenRendererSwitchShowsCompiledTextInTheSameLayout() async throws {
+            var compiles = 0
+            AgentTranscriptTailRenderProbe.sink = { event in
+                if case .markdownCompile = event {
+                    compiles += 1
+                }
+            }
+            defer { AgentTranscriptTailRenderProbe.sink = nil }
+            let base = Self.paragraphs(110)
+            let long = Self.paragraphs(300)
+            let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
+            let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
+            let partOutputs = [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted()
+
+            // The reply ends while the window is hidden, after the parts cleared the single renderer.
+            let host = MarkdownVisibilityHost(text: long)
+            defer { host.close() }
+            try await waitUntil(host, "segmented first compile") { host.nativeStrings == partOutputs }
+            var signals = 0
+            let subscription = host.model.revealedMarkdownInstalls.sink { signals += 1 }
+            defer { subscription.cancel() }
+            host.model.isPresentationVisible = false
+            host.layout()
+            compiles = 0
+            host.model.renderCadence = .immediate
+            try await idle(host)
+            XCTAssertEqual(compiles, 0, "Nothing compiles while hidden")
+
+            // Only synchronous layouts until the assertion, because a queued compile runs as soon as
+            // the test suspends.
+            host.model.isPresentationVisible = true
+            host.layout()
+            XCTAssertTrue(
+                host.nativeStrings == [Self.compile(long).string],
+                "Reveal after the reply ended: the view shows \(host.nativeStrings == [long] ? "its source text" : "other text")"
+            )
+            try await idle(host)
+            XCTAssertEqual(signals, 1, "The reveal signal is sent once")
+
+            // Parts that first mount while the window is hidden.
+            let partsHost = MarkdownVisibilityHost(text: base)
+            defer { partsHost.close() }
+            let baseOutput = Self.compile(base).string
+            try await waitUntil(partsHost, "first compile") { partsHost.nativeStrings == [baseOutput] }
+            partsHost.model.isPresentationVisible = false
+            partsHost.layout()
+            partsHost.model.text = long
+            partsHost.layout()
+            partsHost.model.isPresentationVisible = true
+            partsHost.layout()
+            XCTAssertTrue(
+                partsHost.nativeStrings == partOutputs,
+                "Reveal after the parts mounted: the view shows \(partsHost.nativeStrings == [parts.prefix, parts.tail].sorted() ? "the parts' source text" : "other text")"
+            )
+        }
+
+        func testRevealQueuesFirstCompileOfARowMountedWhileHidden() async throws {
+            var compiles = 0
+            AgentTranscriptTailRenderProbe.sink = { event in
+                if case .markdownCompile = event {
+                    compiles += 1
+                }
+            }
+            defer { AgentTranscriptTailRenderProbe.sink = nil }
+            let text = Self.paragraphs(3)
+            let host = MarkdownVisibilityHost(text: text, isPresentationVisible: false)
+            defer { host.close() }
+
+            host.model.isPresentationVisible = true
+            host.layout()
+            XCTAssertEqual(compiles, 0, "The update that shows the window doesn't wait for the row to compile")
+
+            let output = Self.compile(text).string
+            try await waitUntil(host, "queued first compile") { host.nativeStrings == [output] }
+            XCTAssertEqual(compiles, 1)
+        }
+
         /// Lays out the host and services the main actor until `condition` holds.
         private func waitUntil(
             _ host: MarkdownVisibilityHost,
@@ -462,10 +642,13 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
     private final class MarkdownVisibilityHostModel: ObservableObject {
         @Published var text: String
         @Published var useMonospaced = false
-        @Published var isPresentationVisible = true
+        @Published var renderCadence = MarkdownRenderCadence.streamingCoalesced
+        @Published var isPresentationVisible: Bool
+        let revealedMarkdownInstalls = PassthroughSubject<Void, Never>()
 
-        init(text: String) {
+        init(text: String, isPresentationVisible: Bool) {
             self.text = text
+            self.isPresentationVisible = isPresentationVisible
         }
     }
 
@@ -473,8 +656,9 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         @ObservedObject var model: MarkdownVisibilityHostModel
 
         var body: some View {
-            MarkdownTextView(text: model.text, useMonospaced: model.useMonospaced, renderCadence: .streamingCoalesced)
+            MarkdownTextView(text: model.text, useMonospaced: model.useMonospaced, renderCadence: model.renderCadence)
                 .environment(\.windowIsPresentationVisible, model.isPresentationVisible)
+                .environment(\.revealedMarkdownInstalls, model.revealedMarkdownInstalls)
                 .frame(width: 640, alignment: .topLeading)
         }
     }
@@ -487,8 +671,8 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         let window: NSWindow
         let hostingView: NSHostingView<MarkdownVisibilityHostView>
 
-        init(text: String) {
-            model = MarkdownVisibilityHostModel(text: text)
+        init(text: String, isPresentationVisible: Bool = true) {
+            model = MarkdownVisibilityHostModel(text: text, isPresentationVisible: isPresentationVisible)
             hostingView = NSHostingView(rootView: MarkdownVisibilityHostView(model: model))
             window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),

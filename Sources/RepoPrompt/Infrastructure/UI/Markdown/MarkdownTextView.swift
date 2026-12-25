@@ -50,9 +50,11 @@ struct MarkdownRenderSignature: Equatable {
             suppressBareLinksTouchingEndBoundary == other.suppressBareLinksTouchingEndBoundary
     }
 
+    /// Compares bytes, because a combining mark at the start of an append changes the last character
+    /// of the text before it.
     func isAppendOnlyRelative(to other: Self) -> Bool {
         hasSameRenderingConfiguration(as: other) &&
-            text.hasPrefix(other.text)
+            text.utf8.starts(with: other.text.utf8)
     }
 }
 
@@ -364,6 +366,11 @@ private struct MarkdownRenderRequestContext: Equatable {
     let cadence: MarkdownRenderCadence
 }
 
+private struct MarkdownRenderObservation: Equatable {
+    let request: MarkdownRenderRequestContext
+    let isPresentationVisible: Bool
+}
+
 private struct SegmentedStreamingMarkdownTextView: View, Equatable {
     let text: String
     let allowInteraction: Bool
@@ -460,6 +467,10 @@ struct MarkdownTextView: View, Equatable {
     let suppressBareLinksTouchingEndBoundary: Bool
     let renderCadence: MarkdownRenderCadence
     private let allowsStreamingSegmentation: Bool
+    /// Where to split a long streaming reply, or nil to render it whole. It decides both the renderer
+    /// and whether the single renderer keeps its state. It is resolved with the view value because the
+    /// search can take a second on a long reply, and publishing compiled text evaluates the body again.
+    private let segmentedBoundary: MarkdownStreamingFreezeBoundary?
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @Environment(\.revealedMarkdownInstalls) private var revealedMarkdownInstalls
     @Environment(\.markdownFileLinkOpener) private var markdownFileLinkOpener
@@ -481,6 +492,13 @@ struct MarkdownTextView: View, Equatable {
     /// Whether showing the window scheduled a compile that hasn't published yet.
     @State private var isRevealCompilePending = false
     @State private var publishedRevealCompileCount = 0
+    /// Whether the segmented renderer took over since this view last published compiled text.
+    @State private var wasSegmented = false
+
+    #if DEBUG
+        /// Lets a test count boundary searches.
+        static var boundarySearchCount = 0
+    #endif
 
     init(
         text: String,
@@ -502,6 +520,19 @@ struct MarkdownTextView: View, Equatable {
         self.suppressBareLinksTouchingEndBoundary = suppressBareLinksTouchingEndBoundary
         self.renderCadence = renderCadence
         self.allowsStreamingSegmentation = allowsStreamingSegmentation
+        if MarkdownStreamingSegmentationPolicy.shouldUseSegmentedRenderer(
+            isMarkdown: isMarkdown,
+            allowsStreamingSegmentation: allowsStreamingSegmentation,
+            renderCadence: renderCadence,
+            text: text
+        ) {
+            #if DEBUG
+                Self.boundarySearchCount += 1
+            #endif
+            segmentedBoundary = MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text)
+        } else {
+            segmentedBoundary = nil
+        }
     }
 
     static func == (lhs: MarkdownTextView, rhs: MarkdownTextView) -> Bool {
@@ -523,16 +554,23 @@ struct MarkdownTextView: View, Equatable {
                 .onAppear {
                     updateMarkdownRenderingLifecycle()
                 }
-                .onChange(of: renderRequestContext) { _, _ in
-                    updateMarkdownRenderingLifecycle()
-                }
                 // A hidden window compiles nothing and keeps the last compiled output. Hiding
                 // cancels the pending compile here because the compile task holds this view's
                 // value from when it was scheduled and can't see the change. Revealing schedules
                 // the latest request under the usual cadence.
-                .onChange(of: windowIsPresentationVisible) { _, _ in
+                //
+                // Request and visibility share one observation so that a reveal is recorded before
+                // anything compiles. SwiftUI doesn't order two change actions, so a request change
+                // could otherwise publish inline first, and the reveal signal would be lost.
+                .onChange(of: renderObservation) { previous, current in
+                    let visibilityChanged = previous.isPresentationVisible != current.isPresentationVisible
+                    if visibilityChanged {
+                        isRevealCompilePending = current.isPresentationVisible
+                    }
                     updateMarkdownRenderingLifecycle()
-                    isRevealCompilePending = compileTask != nil
+                    if visibilityChanged {
+                        isRevealCompilePending = compileTask != nil
+                    }
                 }
                 // Sent from a change handler instead of the compile, so that SwiftUI has applied the
                 // published text by the time a receiver acts on it.
@@ -591,18 +629,16 @@ struct MarkdownTextView: View, Equatable {
         )
     }
 
-    private var segmentedBoundary: MarkdownStreamingFreezeBoundary? {
-        guard shouldUseSegmentedStreamingRenderer else { return nil }
-        return MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text)
+    private var renderObservation: MarkdownRenderObservation {
+        MarkdownRenderObservation(request: renderRequestContext, isPresentationVisible: windowIsPresentationVisible)
     }
 
-    private var shouldUseSegmentedStreamingRenderer: Bool {
-        MarkdownStreamingSegmentationPolicy.shouldUseSegmentedRenderer(
-            isMarkdown: isMarkdown,
-            allowsStreamingSegmentation: allowsStreamingSegmentation,
-            renderCadence: renderCadence,
-            text: text
-        )
+    /// Whether a first compile runs inside the update that asks for it. Only the parts of a segmented
+    /// reply turn segmentation off. They, and a view that returns from the segmented renderer, replace
+    /// formatted text, so a queued compile would show the source text first. Every other view queues
+    /// its first compile, because a transcript that mounted while hidden reveals all its rows at once.
+    private var compilesFirstTextInline: Bool {
+        !allowsStreamingSegmentation || wasSegmented
     }
 
     private var displayAttributedString: NSAttributedString {
@@ -624,7 +660,7 @@ struct MarkdownTextView: View, Equatable {
             cancelPendingCompile()
             return
         }
-        guard !shouldUseSegmentedStreamingRenderer else {
+        guard segmentedBoundary == nil else {
             clearSingleRendererRenderState()
             return
         }
@@ -651,6 +687,8 @@ struct MarkdownTextView: View, Equatable {
         switch decision {
         case .skip:
             return
+        case .compileNow where compilesFirstTextInline && attributedText == nil:
+            compileMarkdown(for: context.signature, requestID: beginCompileRequest())
         case .compileNow:
             enqueueCompile(for: context.signature, after: nil)
         case let .compileAfter(delay):
@@ -658,10 +696,14 @@ struct MarkdownTextView: View, Equatable {
         }
     }
 
-    private func enqueueCompile(for signature: MarkdownRenderSignature, after delay: TimeInterval?) {
+    private func beginCompileRequest() -> Int {
         cancelPendingCompile()
         latestRequestID += 1
-        let requestID = latestRequestID
+        return latestRequestID
+    }
+
+    private func enqueueCompile(for signature: MarkdownRenderSignature, after delay: TimeInterval?) {
+        let requestID = beginCompileRequest()
 
         compileTask = Task { @MainActor in
             if let delay {
@@ -681,11 +723,13 @@ struct MarkdownTextView: View, Equatable {
     }
 
     private func clearSingleRendererRenderState() {
-        guard attributedText != nil
+        guard !wasSegmented
+            || attributedText != nil
             || compileTask != nil
             || latestRequestedSignature != nil
             || lastPublishedSignature != nil
             || lastPublishedAt != nil
+            || isRevealCompilePending
         else {
             return
         }
@@ -694,6 +738,8 @@ struct MarkdownTextView: View, Equatable {
         latestRequestedSignature = nil
         lastPublishedSignature = nil
         lastPublishedAt = nil
+        isRevealCompilePending = false
+        wasSegmented = true
     }
 
     private func compileMarkdown(for signature: MarkdownRenderSignature, requestID: Int) {
@@ -720,12 +766,13 @@ struct MarkdownTextView: View, Equatable {
             )
         }
 
-        guard !Task.isCancelled, latestRequestID == requestID, latestRequestedSignature == signature, renderRequestContext.signature == signature else { return }
+        guard latestRequestID == requestID, latestRequestedSignature == signature, renderRequestContext.signature == signature else { return }
 
         attributedText = compiled
         lastPublishedSignature = signature
         lastPublishedAt = Date()
         compileTask = nil
+        wasSegmented = false
         if isRevealCompilePending {
             isRevealCompilePending = false
             publishedRevealCompileCount += 1
