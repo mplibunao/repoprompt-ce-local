@@ -100,7 +100,6 @@ actor MCPRoutingWaiter {
     }
 
     private struct WaitState {
-        let generation = UUID()
         var continuations: [WaitingContinuation] = []
         var connectionObservationContinuations: [ConnectionObservationContinuation] = []
         var expiryTask: Task<Void, Never>?
@@ -117,12 +116,6 @@ actor MCPRoutingWaiter {
             waitersByRunID[runID] = WaitState()
             log.debug("register: runID=\(runID.uuidString)")
         }
-    }
-
-    /// Identifies the run's current registration. A signal that can outlive it passes this value
-    /// back, so that it can't settle a later registration of the same run.
-    func generation(runID: UUID) -> UUID? {
-        waitersByRunID[runID]?.generation
     }
 
     func currentTerminalOutcome(runID: UUID) -> MCPRoutingWaitOutcome? {
@@ -315,9 +308,8 @@ actor MCPRoutingWaiter {
     /// Records only the first exact run-owned policy match. Duplicate/replacement connections
     /// never restart grace, including after a recoverable route rollback.
     @discardableResult
-    func notifyConnectionObserved(runID: UUID, generation: UUID? = nil) async -> Bool {
+    func notifyConnectionObserved(runID: UUID) async -> Bool {
         guard var state = waitersByRunID[runID],
-              generation == nil || generation == state.generation,
               state.terminalOutcome == nil,
               state.firstConnectionObservation == nil
         else { return false }
@@ -355,10 +347,8 @@ actor MCPRoutingWaiter {
         waitersByRunID[runID]?.firstConnectionObservation != nil
     }
 
-    /// Without a generation, a signal settles whichever registration is current. A policy
-    /// application captures its generation first and sends no signal when no wait was registered.
-    func notifyRouted(runID: UUID, generation: UUID? = nil) async {
-        guard await resolve(runID: runID, outcome: .routed, generation: generation) else { return }
+    func notifyRouted(runID: UUID) async {
+        guard await resolve(runID: runID, outcome: .routed) else { return }
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: runID,
@@ -368,8 +358,8 @@ actor MCPRoutingWaiter {
         #endif
     }
 
-    func notifyFailed(runID: UUID, generation: UUID? = nil) async {
-        guard await resolve(runID: runID, outcome: .failed(.signalled), generation: generation) else { return }
+    func notifyFailed(runID: UUID) async {
+        guard await resolve(runID: runID, outcome: .failed(.signalled)) else { return }
         #if DEBUG
             await ServerNetworkManager.shared.debugRecordRunRoutingEvent(
                 runID: runID,
@@ -382,11 +372,8 @@ actor MCPRoutingWaiter {
     // MARK: - Internal
 
     @discardableResult
-    private func resolve(runID: UUID, outcome: MCPRoutingWaitOutcome, generation: UUID? = nil) async -> Bool {
-        guard var state = waitersByRunID[runID],
-              generation == nil || generation == state.generation,
-              state.terminalOutcome == nil
-        else { return false }
+    private func resolve(runID: UUID, outcome: MCPRoutingWaitOutcome) async -> Bool {
+        guard var state = waitersByRunID[runID], state.terminalOutcome == nil else { return false }
         state.terminalOutcome = outcome
         state.expiryTask = scheduleExpiry(runID: runID)
 
@@ -564,24 +551,20 @@ extension MCPRoutingWaiter {
     }
 
     @discardableResult
-    static func notifyConnectionObserved(runID: UUID, generation: UUID? = nil) async -> Bool {
-        await shared.notifyConnectionObserved(runID: runID, generation: generation)
-    }
-
-    static func generation(runID: UUID) async -> UUID? {
-        await shared.generation(runID: runID)
+    static func notifyConnectionObserved(runID: UUID) async -> Bool {
+        await shared.notifyConnectionObserved(runID: runID)
     }
 
     static func connectionWasObserved(runID: UUID) async -> Bool {
         await shared.connectionWasObserved(runID: runID)
     }
 
-    static func notifyRouted(runID: UUID, generation: UUID? = nil) async {
-        await shared.notifyRouted(runID: runID, generation: generation)
+    static func notifyRouted(runID: UUID) async {
+        await shared.notifyRouted(runID: runID)
     }
 
-    static func notifyFailed(runID: UUID, generation: UUID? = nil) async {
-        await shared.notifyFailed(runID: runID, generation: generation)
+    static func notifyFailed(runID: UUID) async {
+        await shared.notifyFailed(runID: runID)
     }
 
     static func cleanup(runID: UUID) async {
@@ -604,9 +587,9 @@ extension MCPRoutingWaiter {
         }
     }
 
-    nonisolated static func signalFailed(_ runID: UUID, generation: UUID? = nil) {
+    nonisolated static func signalFailed(_ runID: UUID) {
         Task.detached(priority: .utility) {
-            await shared.notifyFailed(runID: runID, generation: generation)
+            await shared.notifyFailed(runID: runID)
         }
     }
 }
