@@ -1024,6 +1024,8 @@ final class AgentTabSession: ObservableObject {
     private(set) var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
     private(set) var authoritativeHydratedBindingTransitionGeneration: UInt64?
     var persistedLoadTask: Task<Void, Never>?
+    /// The link whose saved chat failed to load. Runtime-only, never saved or published.
+    private var restorationFailureBinding: AgentPersistentSessionBindingIdentity?
     /// An Auto Edit switch the user made while the saved chat wasn't loaded. The load applies it
     /// instead of the saved value, so it doesn't undo the switch. Runtime-only.
     var autoEditChoiceWhileUnloaded: Bool?
@@ -1358,6 +1360,25 @@ final class AgentTabSession: ObservableObject {
     func clearApprovalRequests() {
         pendingApproval = nil
         queuedApprovalRequests.removeAll()
+    }
+
+    /// Whether the saved chat of the current link was never loaded because its load failed. Only a
+    /// new link or a successful load retires the failure. Items the session gains or loses meanwhile,
+    /// such as an error row or Clear Chat, don't: the saved chat is still on disk and unread.
+    var hasCurrentRestorationFailure: Bool {
+        restorationFailureBinding != nil && restorationFailureBinding == persistentSessionBindingIdentity
+    }
+
+    func recordRestorationFailure() {
+        restorationFailureBinding = persistentSessionBindingIdentity
+    }
+
+    /// Returns whether a current failure was cleared, which changes what the transcript pane shows.
+    @discardableResult
+    func clearRestorationFailure() -> Bool {
+        let wasCurrent = hasCurrentRestorationFailure
+        restorationFailureBinding = nil
+        return wasCurrent
     }
 
     func persistentBindingTransitionToken() -> AgentModeViewModel.PersistentBindingTransitionToken {

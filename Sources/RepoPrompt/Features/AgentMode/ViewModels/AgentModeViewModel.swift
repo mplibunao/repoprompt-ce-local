@@ -583,7 +583,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     // MARK: - Dependencies
 
-    private let windowID: Int
+    let windowID: Int
     weak var promptManager: PromptViewModel?
     private let workspaceFileContextStore: WorkspaceFileContextStore?
     weak var workspaceManager: WorkspaceManagerViewModel?
@@ -5500,6 +5500,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             targetSession.finishPersistentBindingTransition(generation: targetToken.transitionGeneration)
             if let sourceSession, let sourceToken {
                 sourceSession.finishPersistentBindingTransition(generation: sourceToken.transitionGeneration)
+                republishCurrentTabAfterUnchangedBindingTransition(sourceSession, bindingBefore: sourceToken.binding)
             }
         }
 
@@ -5550,6 +5551,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 throw PersistentBindingMutationError.staleTransition
             }
         }
+        // Marked unloaded before the install, so the loading presentation the install publishes
+        // doesn't describe the new link with the old chat's loaded state.
+        let targetWasLoaded = targetSession.hasLoadedPersistedState
         if requiresHydration {
             targetSession.hasLoadedPersistedState = false
         }
@@ -5558,6 +5562,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             on: targetSession,
             invalidateAsyncWork: true
         ), binding.sessionID == requestedSessionID else {
+            // A refused install keeps the old link and its chat as they were. Left unloaded, the
+            // tab would show the loading state with no load to end it.
+            if requiresHydration {
+                targetSession.hasLoadedPersistedState = targetWasLoaded
+            }
             if let sourceSession, sourceSession !== targetSession {
                 _ = installPersistentSessionBindingUpdatingInferredWorkspace(
                     sessionID: requestedSessionID,
@@ -5584,6 +5593,35 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
         return binding
+    }
+
+    /// A refresh of the current tab during a binding transition publishes the loading presentation
+    /// in place of its rows, and ending the transition publishes nothing. When a refused route or
+    /// rebind ends the transition with the link unchanged, publish the tab again, or it stays on
+    /// the loading state with nothing loading.
+    private func republishCurrentTabAfterUnchangedBindingTransition(
+        _ session: TabSession,
+        bindingBefore: AgentPersistentSessionBindingIdentity?
+    ) {
+        guard session.tabID == currentTabID,
+              sessions[session.tabID] === session,
+              !session.bindingTransitionInProgress,
+              session.persistentSessionBindingIdentity == bindingBefore
+        else {
+            return
+        }
+        let published = activeTranscriptPresentation
+        if published.tabID == session.tabID,
+           published.bindingsHydrated,
+           published.hydratedPersistentBinding == session.persistentSessionBindingIdentity
+        {
+            // Starting the transition cleared the session's hydration stamps. Stamping the
+            // published rows again in place means the publication below can't differ only in the
+            // stamps. That difference would raise the revision, and the view reads a new revision
+            // as a scroll. Content that changed during the transition still gets a new revision.
+            setActiveTranscriptBindingsHydrated(true)
+        }
+        applySessionToBindings(session)
     }
 
     private func loadSessionFromDisk(for session: TabSession) async {
@@ -5620,6 +5658,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #endif
             return
         }
+        // A tab activation shows a new load through the loading marker, but a load started
+        // without one, such as an MCP caller's, must take down the failed state itself.
+        if session.clearRestorationFailure(), session.tabID == currentTabID, !isActiveUISyncSuppressed {
+            syncTranscriptUIState()
+        }
         let startRevision = session.sourceItemsRevision
         let expectedBinding = session.persistentSessionBindingIdentity
         let expectedSessionID = expectedBinding?.sessionID
@@ -5636,10 +5679,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 hydrationToken: hydrationToken,
                 startRevision: startRevision
             )
+            // Settling before the task finishes gives the activation that started the load and
+            // every activation that joined it the same result, whichever of them resumes first.
+            settlePersistedSessionLoad(session, expectedBinding: expectedBinding)
         }
         session.persistedLoadTask = persistedLoadTask
         defer {
-            session.persistedLoadTask = nil
+            // A canceled load can unwind after its successor installed a task of its own.
+            if session.persistedLoadTask == persistedLoadTask {
+                session.persistedLoadTask = nil
+            }
         }
         Self.logCodexDebug(
             "[AgentModeVM][PersistedLoad] start tab=\(session.tabID) revision=\(startRevision) sessionID=\(expectedSessionID?.uuidString ?? "nil")"
@@ -5648,6 +5697,56 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #if DEBUG
             logLoadTask(outcome: "createdTaskComplete")
         #endif
+    }
+
+    /// Whether a persisted load still owns the link it started with: it isn't canceled, its session
+    /// is still the tab's live one, and the session still has the same link. This leaves out the
+    /// transition generation and item revision that `persistentBindingTransitionIsCurrent` compares.
+    /// A change to either with the link unchanged makes a loaded file unsafe to apply, but it doesn't
+    /// take the load's outcome away from it: a missing file still counts as loaded, and a file that
+    /// may exist but wasn't applied still settles as a failure.
+    private func persistedLoadStillOwnsBinding(
+        _ session: TabSession,
+        expectedBinding: AgentPersistentSessionBindingIdentity?
+    ) -> Bool {
+        !Task.isCancelled
+            && sessions[session.tabID] === session
+            && session.persistentSessionBindingIdentity == expectedBinding
+    }
+
+    /// Ends a load that `performPersistedSessionLoad` left unloaded without anyone taking it over.
+    /// Every caller that cancels a load removes its session, marks it fresh, or installs another
+    /// link, and decides what the tab shows itself, so a canceled or replaced load is left alone.
+    /// A load that found no file has already counted the chat as loaded. What remains ended
+    /// without applying a saved file that may exist: no workspace was active, the session gained
+    /// items, or a binding transition (a deep-link route) moved the transition counter without
+    /// changing the link. That is a failed load. Counting it as loaded would let the next save
+    /// replace the saved chat, and leaving it unloaded would show the loading state with nothing
+    /// loading and no way to load again.
+    private func settlePersistedSessionLoad(
+        _ session: TabSession,
+        expectedBinding: AgentPersistentSessionBindingIdentity?
+    ) {
+        guard persistedLoadStillOwnsBinding(session, expectedBinding: expectedBinding),
+              !session.hasLoadedPersistedState
+        else {
+            return
+        }
+        session.recordRestorationFailure()
+        #if DEBUG
+            WorkspaceRestorePerfLog.event(
+                "agentSessionHydration.loadTask",
+                fields: [
+                    "windowID": "\(windowID)",
+                    "tabID": WorkspaceRestorePerfLog.shortID(session.tabID),
+                    "sessionID": WorkspaceRestorePerfLog.shortID(expectedBinding?.sessionID),
+                    "outcome": "settledAsFailure"
+                ]
+            )
+        #endif
+        if session.tabID == currentTabID, !isActiveUISyncSuppressed {
+            syncTranscriptUIState()
+        }
     }
 
     private func isActivationTargetedPersistedHydration(for session: TabSession) -> Bool {
@@ -5681,14 +5780,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let performStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             var prepareDurationMS: Double?
             var applyDurationMS: Double?
-            func logPerform(outcome: String, currentRevision: Int? = nil, error: Error? = nil) {
+            func logPerform(outcome: String, error: Error? = nil) {
                 var fields: [String: String] = [
                     "windowID": "\(windowID)",
                     "tabID": WorkspaceRestorePerfLog.shortID(session.tabID),
                     "sessionID": WorkspaceRestorePerfLog.shortID(expectedSessionID),
                     "outcome": outcome,
                     "startRevision": "\(startRevision)",
-                    "currentRevision": "\(currentRevision ?? session.sourceItemsRevision)",
+                    "currentRevision": "\(session.sourceItemsRevision)",
                     "prepareDuration": prepareDurationMS.map(WorkspaceRestorePerfLog.formatMS) ?? "notRun",
                     "applyDuration": applyDurationMS.map(WorkspaceRestorePerfLog.formatMS) ?? "notRun",
                     "total": performStartMS.map { WorkspaceRestorePerfLog.formatElapsedMS(since: $0) } ?? "notMeasured"
@@ -5740,18 +5839,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 prepareStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             #endif
             let preparedPayload = try await dataService.preparePersistedHydration(request)
-            guard persistentBindingTransitionIsCurrent(hydrationToken.transition) else {
-                #if DEBUG
-                    logPerform(outcome: "staleAfterPrepare")
-                #endif
-                return
-            }
             guard let payload = preparedPayload else {
                 #if DEBUG
                     if let prepareStartMS {
                         prepareDurationMS = WorkspaceRestorePerfLog.elapsedMS(since: prepareStartMS)
                     }
                 #endif
+                // With no saved file, loading can't lose anything, so the chat counts as loaded
+                // even if it gained items or a binding transition moved meanwhile. A new chat,
+                // whose file is written only by its first save, must never be marked failed.
+                guard persistedLoadStillOwnsBinding(session, expectedBinding: hydrationToken.transition.binding) else {
+                    #if DEBUG
+                        logPerform(outcome: "staleAfterPrepare")
+                    #endif
+                    return
+                }
                 session.hasLoadedPersistedState = true
                 // The chat has no file yet. A switch made during the lookup is its setting, so save it.
                 if let autoEditChoice = session.autoEditChoiceWhileUnloaded {
@@ -5762,6 +5864,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
                 #if DEBUG
                     logPerform(outcome: "noPayload")
+                #endif
+                return
+            }
+            guard persistentBindingTransitionIsCurrent(hydrationToken.transition) else {
+                #if DEBUG
+                    logPerform(outcome: "staleAfterPrepare")
                 #endif
                 return
             }
@@ -5803,16 +5911,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 #endif
                 return
             }
-            guard session.sourceItemsRevision == startRevision else {
-                Self.logCodexDebug(
-                    "[AgentModeVM][PersistedLoad] skip superseded hydrate tab=\(session.tabID) startRevision=\(startRevision) currentRevision=\(session.sourceItemsRevision)"
-                )
-                session.hasLoadedPersistedState = true
-                #if DEBUG
-                    logPerform(outcome: "revisionSuperseded", currentRevision: session.sourceItemsRevision)
-                #endif
-                return
-            }
 
             #if DEBUG
                 let applyStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
@@ -5831,15 +5929,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #endif
         } catch {
             print("[AgentModeVM] Failed to load session: \(error)")
-            if persistentBindingTransitionIsCurrent(hydrationToken.transition) {
+            // The data service wraps the errors it throws, so a canceled read can arrive as a load
+            // failure. The code that canceled the load sets what the tab shows next.
+            let wasCancelled = error is CancellationError || Task.isCancelled
+            if !wasCancelled, persistentBindingTransitionIsCurrent(hydrationToken.transition) {
                 session.hasLoadedPersistedState = true
+                session.recordRestorationFailure()
             }
             #if DEBUG
                 if let prepareStartMS, prepareDurationMS == nil {
                     prepareDurationMS = WorkspaceRestorePerfLog.elapsedMS(since: prepareStartMS)
                 }
-                let outcome = (error is CancellationError || Task.isCancelled) ? "cancelledDuringPrepare" : "error"
-                logPerform(outcome: outcome, error: error)
+                logPerform(outcome: wasCancelled ? "cancelledDuringPrepare" : "error", error: error)
             #endif
         }
     }
@@ -5977,6 +6078,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             scheduleSave(for: session.tabID)
         }
         session.hasLoadedPersistedState = true
+        session.clearRestorationFailure()
 
         // The store holds the session's setting when the load returns. Under MCP control that's
         // control's value, and control restores the loaded one when it ends.
@@ -6144,7 +6246,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let session = session(for: tabID)
         let transitionGeneration = session.beginPersistentBindingTransition()
         let transitionToken = session.persistentBindingTransitionToken()
-        defer { session.finishPersistentBindingTransition(generation: transitionGeneration) }
+        defer {
+            session.finishPersistentBindingTransition(generation: transitionGeneration)
+            republishCurrentTabAfterUnchangedBindingTransition(session, bindingBefore: transitionToken.binding)
+        }
         let hydrationRequest = AgentSessionHydrationRequest(
             workspace: workspace,
             tabID: tabID,
@@ -11956,7 +12061,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             && currentSnapshot.visibleRows.isEmpty
             && currentSnapshot.workingRows.isEmpty
             && currentSnapshot.archivedHistoryState == .empty
-        guard !isDuplicateLoadingSnapshot else { return }
+        guard !isDuplicateLoadingSnapshot else {
+            // The loading presentation is already out, but what the pane shows for it can have
+            // changed since, for example because a load started or a binding transition ended.
+            if !isActiveUISyncSuppressed {
+                syncTranscriptUIState()
+            }
+            return
+        }
 
         activeTranscriptPresentation = loadingTranscriptPresentationSnapshot(
             tabID: tabID,
@@ -21897,6 +22009,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if session.activeAgentSessionID != nil && !session.hasLoadedPersistedState {
             return false
         }
+        // A chat whose load failed can look empty, but the pane says it couldn't be loaded, and
+        // "+" is how the user leaves it for a new chat.
+        if session.hasCurrentRestorationFailure {
+            return false
+        }
 
         let hasTranscript = !session.transcript.turns.isEmpty || !session.items.isEmpty
         let hasDraft = !session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -21910,6 +22027,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let hasActiveRun = session.runState.isActive
 
         return !(hasTranscript || hasDraft || hasPendingAttachments || hasPendingInteraction || hasActiveRun)
+    }
+
+    /// Loads the current tab's saved chat again after its last load failed, the way a tab click
+    /// does. It doesn't clear drafts or settings, and it doesn't change the link. A load that
+    /// succeeds replaces the items the session gained since the failure, such as an error row,
+    /// with the saved chat. A repeated click finds the failure already cleared and does nothing.
+    func retryTranscriptRestoration(tabID: UUID) {
+        guard tabID == currentTabID,
+              let session = sessions[tabID],
+              session.hasCurrentRestorationFailure,
+              session.persistedLoadTask == nil,
+              activeSessionLoadInProgressTabID != tabID,
+              !session.runState.isActive
+        else {
+            return
+        }
+        session.clearRestorationFailure()
+        session.hasLoadedPersistedState = false
+        onTabChanged(tabID)
     }
 
     /// Ensure a session exists for a tab (creates one if needed)

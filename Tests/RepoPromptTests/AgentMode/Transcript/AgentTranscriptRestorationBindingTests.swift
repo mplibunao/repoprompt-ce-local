@@ -1,28 +1,43 @@
 #if DEBUG
+    import Combine
     import Foundation
     @testable import RepoPromptApp
     import XCTest
 
-    /// A workspace switch can activate a tab with a saved Agent session while the prompt shows no
-    /// tab, which starts the session's persisted load. These tests cover the later real selection of
-    /// that tab: it must publish the saved rows whether the load already finished or is still running.
+    /// Activating a tab whose Agent session is saved on disk starts the session's persisted load.
+    /// These tests cover what the transcript publishes while that load runs and after it ends: the
+    /// saved rows, which state the pane shows, and Retry after a load that failed. Several start the
+    /// load from a workspace switch while the prompt doesn't show a tab, then select the tab.
     /// They also cover the saved Auto Edit setting, which the session and the approval store share.
     @MainActor
     final class AgentTranscriptRestorationBindingTests: XCTestCase {
         private static let waitTimeout: TimeInterval = 5
+        /// Truncated JSON, so decoding the saved session fails.
+        private static let unreadableFileBytes = Data(#"{"id": "#.utf8)
 
         func testSameTabSelectionAfterCompletedHydrationReappliesBindings() async throws {
             try await withSavedTabFixture { fixture in
                 let viewModel = fixture.viewModel
                 let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
 
+                let panesDuringSwitch = fixture.panes.entries.filter(\.isWorkspaceSwitchPending)
+                XCTAssertFalse(panesDuringSwitch.isEmpty, "Precondition: the switch published the transcript.")
+                XCTAssertEqual(
+                    panesDuringSwitch.map(\.tabID),
+                    Array(repeating: nil, count: panesDuringSwitch.count),
+                    "Precondition: no tab was selected during the switch."
+                )
+                XCTAssertEqual(
+                    panesDuringSwitch.map(\.pane),
+                    Array(repeating: .restoring, count: panesDuringSwitch.count),
+                    "With no tab selected, a pending switch describes the incoming workspace's saved tab."
+                )
+
                 fixture.gate.open()
                 await held.producer.value
-                // The creating activation clears the load task and runs its post-load check in one
-                // main-actor slice, so a cleared task means that check has run.
-                try await waitUntil("the creating activation finishes its persisted load") {
-                    held.session.persistedLoadTask == nil
-                }
+                // No tab is selected yet, so the creating activation is the only one. It clears the load
+                // task and runs its post-load check before it finishes.
+                await waitForActivations(1, in: fixture, description: "the creating activation finishes its persisted load")
 
                 XCTAssertTrue(held.session.hasLoadedPersistedState, "Precondition: hydration completed.")
                 XCTAssertNil(fixture.prompt.activeComposeTabID, "Precondition: no tab was selected during hydration.")
@@ -35,6 +50,13 @@
                 await fixture.prompt.switchComposeTab(fixture.tabID)
 
                 assertSavedTranscriptPublished(fixture, held)
+                // The session is loaded before its rows are published, so a pane that read only the
+                // loaded flag would show the new-chat screen in between.
+                let tabPanes = fixture.panes.panes(for: fixture.tabID)
+                XCTAssertTrue(
+                    tabPanes == [.transcript] || tabPanes == [.restoring, .transcript],
+                    "Panes published for the tab: \(tabPanes)"
+                )
             }
         }
 
@@ -54,21 +76,127 @@
                 XCTAssertFalse(viewModel.activeTranscriptPresentation.bindingsHydrated, "Precondition: the transcript shows loading.")
                 XCTAssertEqual(viewModel.activeTranscriptPresentation.workingRows.map(\.id), [], "Precondition: the transcript shows loading.")
                 XCTAssertEqual(viewModel.activeTranscriptPresentation.visibleRows.map(\.id), [], "Precondition: the transcript shows loading.")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.currentTabID, fixture.tabID)
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .restoring)
 
-                let bothActivationsFinished = fixture.recorder.expectation(
-                    forCompletions: 2,
-                    description: "the workspace-switch activation and the selection's activation of the tab both finish"
-                )
                 fixture.gate.open()
                 await held.producer.value
                 // A joining activation can publish before the creating one clears the load task, so
                 // the load-task assertion below waits for both activations.
-                await fulfillment(of: [bothActivationsFinished], timeout: Self.waitTimeout)
+                await waitForActivations(
+                    2,
+                    in: fixture,
+                    description: "the workspace-switch activation and the selection's activation of the tab both finish"
+                )
 
                 let generations = fixture.recorder.generations
                 XCTAssertEqual(generations.count, 2, "Finished activations of the tab, by generation: \(generations)")
                 XCTAssertEqual(Set(generations).count, generations.count, "Finished activations of the tab, by generation: \(generations)")
                 assertSavedTranscriptPublished(fixture, held)
+                XCTAssertEqual(fixture.panes.panes(for: fixture.tabID), [.restoring, .transcript])
+            }
+        }
+
+        /// The tab is selected while its load is held, and either activation can finish last. Each
+        /// case checks the pane after both finish.
+        func testFinishedLoadWithoutMessagesShowsWhy() async throws {
+            let cases: [(label: String, savedFile: SavedFile, expectedPane: AgentTranscriptPanePresentation)] = [
+                ("saved chat without messages", .empty, .welcome),
+                ("no saved file", .missing, .welcome),
+                ("unreadable saved file", .unreadable, .unavailable)
+            ]
+            for testCase in cases {
+                try await withSavedTabFixture(savedFile: testCase.savedFile) { fixture in
+                    let viewModel = fixture.viewModel
+                    let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
+                    await fixture.prompt.switchComposeTab(fixture.tabID)
+                    XCTAssertEqual(fixture.gate.entryCount, 1, "Precondition: the selection started no second load. \(testCase.label)")
+
+                    fixture.gate.open()
+                    await held.producer.value
+                    await waitForActivations(
+                        2,
+                        in: fixture,
+                        description: "both activations of the tab finish: \(testCase.label)"
+                    )
+
+                    let transcriptUI = viewModel.ui.transcript.snapshot
+                    XCTAssertEqual(transcriptUI.currentTabID, fixture.tabID, testCase.label)
+                    XCTAssertEqual(transcriptUI.panePresentation, testCase.expectedPane, testCase.label)
+                    XCTAssertEqual(transcriptUI.presentation.visibleRows.map(\.id), [], testCase.label)
+                    XCTAssertNil(viewModel.activeSessionLoadInProgressTabID, testCase.label)
+
+                    guard testCase.savedFile == .unreadable else { return }
+                    // An error row and then Clear Chat change the chat's items, but its saved file is
+                    // still unread. The pane keeps saying so over the published row and after Clear Chat.
+                    held.session.appendItem(AgentChatItem(id: UUID(), timestamp: Date(), kind: .error, text: "Provider error"))
+                    viewModel.updateBindingsFromSession(held.session)
+                    XCTAssertFalse(viewModel.ui.transcript.snapshot.presentation.visibleRows.isEmpty, "Precondition: the error row is published.")
+                    XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable, "With the error row published")
+                    viewModel.clearChat(tabID: fixture.tabID)
+                    // Clear Chat schedules a save, which this test doesn't cover.
+                    held.session.saveDebounceTask?.cancel()
+                    XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable, "After Clear Chat")
+                }
+            }
+        }
+
+        func testRetryLoadsTheChatOnceItsFileIsReadable() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the first load finishes")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable, "Precondition: the load failed.")
+
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                await waitForActivations(2, in: fixture, description: "Retry of the unreadable file finishes")
+                XCTAssertEqual(fixture.gate.entryCount, 2, "Retry loaded the file again.")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable)
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(
+                    try Data(contentsOf: fixture.savedFileURL),
+                    Self.unreadableFileBytes,
+                    "Showing the failure, Retry, and a save must leave the unreadable file alone."
+                )
+
+                try fixture.savedFileBytes.write(to: fixture.savedFileURL)
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                await waitForActivations(3, in: fixture, description: "Retry of the repaired file finishes")
+
+                // The first load, the Retry of the unreadable file, and one load shared by both Retry calls.
+                assertSavedTranscriptPublished(fixture, held, expectedLoadCount: 3)
+            }
+        }
+
+        /// A deep-link route moves the session's binding transition before it reads its own file, so
+        /// a load already running for the same link can no longer apply its payload. That load must
+        /// still end in a state the user can act on.
+        func testLoadInvalidatedByRefusedRouteOffersRetry() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+
+                let routeResult = await viewModel.activateRoutedAgentSession(
+                    tabID: fixture.tabID,
+                    sessionID: UUID(),
+                    workspace: fixture.workspace
+                )
+                XCTAssertEqual(routeResult, .sessionNotFound, "Precondition: the route found no saved chat.")
+                XCTAssertEqual(held.session.persistentSessionBindingIdentity, held.binding, "Precondition: the route kept the link.")
+
+                fixture.gate.open()
+                await held.producer.value
+                await waitForActivations(1, in: fixture, description: "the held load finishes")
+                XCTAssertFalse(held.session.hasLoadedPersistedState, "Precondition: the route invalidated the held load.")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.currentTabID, fixture.tabID)
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable)
+
+                viewModel.retryTranscriptRestoration(tabID: fixture.tabID)
+                await waitForActivations(2, in: fixture, description: "Retry finishes")
+                assertSavedTranscriptPublished(fixture, held, expectedLoadCount: 2)
             }
         }
 
@@ -339,8 +467,23 @@
             let owner = viewModel.test_receiveWorkspaceSwitchNotification(fixture.workspace)
             await viewModel.test_handleWorkspaceSwitch(fixture.workspace, owner: owner)
             await fulfillment(of: [fixture.gate.firstEntry], timeout: Self.waitTimeout)
+            return try await heldActivation(fixture)
+        }
 
-            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID], "Precondition: the switch created the tab's session.")
+        /// Shows Agent Mode with the saved tab already selected, then returns with the tab's persisted
+        /// load held before preparation.
+        private func activateSelectedTabAndHoldPreparation(_ fixture: SavedTabFixture) async throws -> HeldActivation {
+            XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.tabID, "Precondition: the prompt shows the tab.")
+            fixture.viewModel.setAgentModeActive(true)
+            await fulfillment(of: [fixture.gate.firstEntry], timeout: Self.waitTimeout)
+            let held = try await heldActivation(fixture)
+            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .restoring, "Precondition: the pane shows loading.")
+            return held
+        }
+
+        private func heldActivation(_ fixture: SavedTabFixture) async throws -> HeldActivation {
+            let viewModel = fixture.viewModel
+            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID], "Precondition: the activation created the tab's session.")
             let binding = try XCTUnwrap(session.persistentSessionBindingIdentity, "Precondition: the session is bound.")
             let producer = try XCTUnwrap(session.persistedLoadTask, "Precondition: the session's persisted load is running.")
             fixture.capturedProducer = producer
@@ -367,9 +510,17 @@
             try await waitUntil(description) { held.session.autoEditEnabled == expected }
         }
 
+        /// Waits until the fixture tab has finished `count` activations in total, including any that
+        /// finished before the call, so a test can call it after the step that causes them.
+        private func waitForActivations(_ count: Int, in fixture: SavedTabFixture, description: String) async {
+            let finished = fixture.recorder.expectation(forCompletions: count, description: description)
+            await fulfillment(of: [finished], timeout: Self.waitTimeout)
+        }
+
         private func assertSavedTranscriptPublished(
             _ fixture: SavedTabFixture,
             _ held: HeldActivation,
+            expectedLoadCount: Int = 1,
             file: StaticString = #filePath,
             line: UInt = #line
         ) {
@@ -394,11 +545,18 @@
             let transcriptUI = viewModel.ui.transcript.snapshot
             XCTAssertTrue(transcriptUI.isHydrated, file: file, line: line)
             XCTAssertEqual(transcriptUI.currentTabID, tabID, file: file, line: line)
+            XCTAssertEqual(transcriptUI.panePresentation, .transcript, file: file, line: line)
             XCTAssertEqual(transcriptUI.presentation.workingRows.map(\.id), savedRowIDs, file: file, line: line)
             XCTAssertEqual(transcriptUI.presentation.visibleRows.map(\.id), savedRowIDs, file: file, line: line)
             XCTAssertNil(transcriptUI.activeSessionLoadInProgressTabID, file: file, line: line)
 
-            XCTAssertEqual(fixture.gate.entryCount, 1, "The saved session was loaded from disk more than once.", file: file, line: line)
+            XCTAssertEqual(
+                fixture.gate.entryCount,
+                expectedLoadCount,
+                "The saved session was loaded from disk a different number of times.",
+                file: file,
+                line: line
+            )
             XCTAssertNil(held.session.persistedLoadTask, file: file, line: line)
         }
 
@@ -420,10 +578,16 @@
         }
 
         private func withSavedTabFixture(
+            savedFile: SavedFile = .oneRow,
+            selectsTab: Bool = false,
             savedAutoEditEnabled: Bool = false,
             _ body: (SavedTabFixture) async throws -> Void
         ) async throws {
-            let fixture = try await makeSavedTabFixture(savedAutoEditEnabled: savedAutoEditEnabled)
+            let fixture = try await makeSavedTabFixture(
+                savedFile: savedFile,
+                selectsTab: selectsTab,
+                savedAutoEditEnabled: savedAutoEditEnabled
+            )
             var bodyError: Error?
             do {
                 try await body(fixture)
@@ -437,8 +601,13 @@
         }
 
         /// Builds a real window whose workspace has one compose tab bound to a saved Agent session,
-        /// with Agent Mode hidden, the prompt showing no tab, and both DEBUG hooks installed.
-        private func makeSavedTabFixture(savedAutoEditEnabled: Bool) async throws -> SavedTabFixture {
+        /// with Agent Mode hidden and both DEBUG hooks installed. The prompt shows a tab only when
+        /// `selectsTab` is true. `savedFile` decides what the session's file holds when the tab loads.
+        private func makeSavedTabFixture(
+            savedFile: SavedFile,
+            selectsTab: Bool,
+            savedAutoEditEnabled: Bool
+        ) async throws -> SavedTabFixture {
             let rootURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("AgentTranscriptRestorationBindingTests-\(UUID().uuidString)", isDirectory: true)
             let repoURL = rootURL.appendingPathComponent("repo", isDirectory: true)
@@ -489,7 +658,7 @@
                 let workspace = manager.workspaces[index]
                 window.promptManager.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
                     workspace.composeTabs,
-                    activeComposeTabID: nil
+                    activeComposeTabID: selectsTab ? tabID : nil
                 )
                 viewModel.test_setSidebarIndexBuilders(
                     prioritized: { _ in
@@ -513,8 +682,17 @@
                     name: "Saved session",
                     lastRunState: AgentSessionRunState.completed.rawValue,
                     autoEditEnabled: savedAutoEditEnabled
-                ).withItems([savedRow])
+                ).withItems(savedFile == .empty ? [] : [savedRow])
                 let savedFileURL = try await dataService.saveAgentSession(savedSession, for: workspace)
+                let savedFileBytes = try Data(contentsOf: savedFileURL)
+                switch savedFile {
+                case .oneRow, .empty:
+                    break
+                case .missing:
+                    try FileManager.default.removeItem(at: savedFileURL)
+                case .unreadable:
+                    try Self.unreadableFileBytes.write(to: savedFileURL)
+                }
 
                 let fixture = SavedTabFixture(
                     window: window,
@@ -523,7 +701,8 @@
                     workspace: workspace,
                     tabID: tabID,
                     savedRowID: savedRow.id,
-                    savedFileURL: savedFileURL
+                    savedFileURL: savedFileURL,
+                    savedFileBytes: savedFileBytes
                 )
                 let gate = fixture.gate
                 let recorder = fixture.recorder
@@ -612,6 +791,19 @@
         }
     }
 
+    /// What the session file of the saved tab holds when the tab loads it.
+    private enum SavedFile {
+        /// A saved chat with one user row.
+        case oneRow
+        /// A saved chat with no messages.
+        case empty
+        /// No file: the tab is linked to a session that was never saved, or whose file is gone.
+        case missing
+        /// A file that can't be decoded. The fixture saves the readable bytes in `savedFileBytes`,
+        /// and a test can write them back to repair the file.
+        case unreadable
+    }
+
     @MainActor
     private final class SavedTabFixture {
         let window: WindowState
@@ -621,8 +813,11 @@
         let tabID: UUID
         let savedRowID: UUID
         let savedFileURL: URL
+        /// The file's bytes as saved with one row, before `SavedFile` removed or replaced them.
+        let savedFileBytes: Data
         let gate = PreparationGate()
         let recorder: ActivationCompletionRecorder
+        let panes: PaneRecorder
         var capturedProducer: Task<Void, Never>?
 
         var prompt: PromptViewModel {
@@ -640,7 +835,8 @@
             workspace: WorkspaceModel,
             tabID: UUID,
             savedRowID: UUID,
-            savedFileURL: URL
+            savedFileURL: URL,
+            savedFileBytes: Data
         ) {
             self.window = window
             self.rootURL = rootURL
@@ -648,8 +844,10 @@
             self.workspace = workspace
             self.tabID = tabID
             recorder = ActivationCompletionRecorder(tabID: tabID)
+            panes = PaneRecorder(window.agentModeViewModel)
             self.savedRowID = savedRowID
             self.savedFileURL = savedFileURL
+            self.savedFileBytes = savedFileBytes
         }
     }
 
@@ -713,6 +911,44 @@
                 pending = (count: count, expectation: expectation)
             }
             return expectation
+        }
+    }
+
+    /// Records the tab and pane of every transcript snapshot the store publishes, including
+    /// snapshots for no tab. The store drops equal snapshots, so every change of pane is recorded.
+    @MainActor
+    private final class PaneRecorder {
+        struct Entry {
+            let tabID: UUID?
+            let pane: AgentTranscriptPanePresentation
+            /// Whether a workspace switch was pending when the snapshot was published.
+            let isWorkspaceSwitchPending: Bool
+        }
+
+        private(set) var entries: [Entry] = []
+        private var cancellable: AnyCancellable?
+
+        init(_ viewModel: AgentModeViewModel) {
+            cancellable = viewModel.ui.transcript.$snapshot.sink { [weak self, weak viewModel] snapshot in
+                MainActor.assumeIsolated {
+                    let isWorkspaceSwitchPending = viewModel?.hasPendingWorkspaceSwitchDiscard == true
+                        || viewModel?.workspaceManager?.isSwitchingWorkspace == true
+                    self?.entries.append(Entry(
+                        tabID: snapshot.currentTabID,
+                        pane: snapshot.panePresentation,
+                        isWorkspaceSwitchPending: isWorkspaceSwitchPending
+                    ))
+                }
+            }
+        }
+
+        /// The panes published for `tabID`, in order, with consecutive repeats collapsed.
+        func panes(for tabID: UUID?) -> [AgentTranscriptPanePresentation] {
+            entries.filter { $0.tabID == tabID }.map(\.pane).reduce(into: []) { panes, pane in
+                if panes.last != pane {
+                    panes.append(pane)
+                }
+            }
         }
     }
 #endif

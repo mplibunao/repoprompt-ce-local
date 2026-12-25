@@ -1,8 +1,22 @@
 import Foundation
 
+/// The transcript pane's content: the chat's rows, or a state that explains their absence.
+enum AgentTranscriptPanePresentation: Equatable {
+    /// The chat's messages or archived history.
+    case transcript
+    /// The tab's saved chat is still loading.
+    case restoring
+    /// The new-chat screen, for a tab without a chat or with an empty one.
+    case welcome
+    /// The tab's saved chat couldn't be read. The pane offers Retry, in place of any rows the
+    /// session gained since, which aren't part of the saved chat.
+    case unavailable
+}
+
 struct AgentTranscriptUISnapshot: Equatable {
     var currentTabID: UUID?
     var presentation: AgentTranscriptPresentationSnapshot
+    var panePresentation: AgentTranscriptPanePresentation
     var isHydrated: Bool
     var presentationRevision: Int
     var followBindingState: AgentModeViewModel.ActiveTranscriptFollowBindingState
@@ -15,6 +29,9 @@ struct AgentTranscriptUISnapshot: Equatable {
     static let empty = AgentTranscriptUISnapshot(
         currentTabID: nil,
         presentation: .empty,
+        // The view falls back to `.empty` before Agent Mode publishes for its tab, which says
+        // nothing about whether that tab has a chat, so it must not show the new-chat screen.
+        panePresentation: .restoring,
         isHydrated: false,
         presentationRevision: 0,
         followBindingState: .init(),
@@ -37,6 +54,7 @@ struct AgentTranscriptUISnapshot: Equatable {
         lhs.currentTabID == rhs.currentTabID
             && lhs.presentationRevision == rhs.presentationRevision
             && lhs.presentation.tabID == rhs.presentation.tabID
+            && lhs.panePresentation == rhs.panePresentation
             && lhs.isHydrated == rhs.isHydrated
             && lhs.followBindingState == rhs.followBindingState
             && lhs.activeSessionLoadInProgressTabID == rhs.activeSessionLoadInProgressTabID
