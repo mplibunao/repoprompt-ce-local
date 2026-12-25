@@ -188,6 +188,29 @@ final class EnhancedMarkdownBareURLTests: XCTestCase {
         XCTAssertNil(MarkdownStreamingAppendDelta.between(previous: ordinary, requested: preview))
     }
 
+    func testAppendThatCompletesACharacterWaitsForTheStreamingCadence() {
+        func signature(_ text: String) -> MarkdownRenderSignature {
+            MarkdownRenderSignature(text: text, fontSize: 13, forceTextColor: nil, useMonospaced: false, bareURLLinkificationPolicy: .disabled)
+        }
+        let published = String(repeating: "plain words ", count: 2000) + "cafe"
+        let now = Date(timeIntervalSinceReferenceDate: 0)
+        func decision(for text: String) -> MarkdownRenderSchedulingDecision {
+            MarkdownStreamingCompilePolicy.decision(
+                cadence: .streamingCoalesced,
+                hasCompiledText: true,
+                lastPublishedSignature: signature(published),
+                requestedSignature: signature(text),
+                lastPublishedAt: now.addingTimeInterval(-0.075),
+                now: now
+            )
+        }
+
+        guard case .compileAfter = decision(for: published + "\u{0301} cafe") else {
+            return XCTFail("An append that starts with a combining accent compiles at once")
+        }
+        XCTAssertEqual(decision(for: "P" + published.dropFirst()), .compileNow, "A changed earlier character is a replacement")
+    }
+
     private func assertSuppressedBareURLIsNotVisuallyMarked(
         _ attributed: NSAttributedString,
         urlText: String,
@@ -434,6 +457,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             defer { host.close() }
             try await waitUntil(host, "first compile") { host.nativeStrings == [baseOutput] }
             compiledAt = []
+            MarkdownTextView.boundarySearchCount = 0
 
             // Appending without suspending keeps the compile the appends schedule from running
             // before the checks.
@@ -458,6 +482,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
                 .seconds(quietWindow),
                 "The final compile ran before the quiet window ended"
             )
+            XCTAssertEqual(MarkdownTextView.boundarySearchCount, 2, "Each append searches once, and publishing doesn't search again")
         }
 
         func testRendererSwitchesShowCompiledTextInTheSameLayout() async throws {
@@ -542,6 +567,27 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             )
         }
 
+        func testRevealQueuesFirstCompileOfARowMountedWhileHidden() async throws {
+            var compiles = 0
+            AgentTranscriptTailRenderProbe.sink = { event in
+                if case .markdownCompile = event {
+                    compiles += 1
+                }
+            }
+            defer { AgentTranscriptTailRenderProbe.sink = nil }
+            let text = Self.paragraphs(3)
+            let host = MarkdownVisibilityHost(text: text, isPresentationVisible: false)
+            defer { host.close() }
+
+            host.model.isPresentationVisible = true
+            host.layout()
+            XCTAssertEqual(compiles, 0, "The update that shows the window doesn't wait for the row to compile")
+
+            let output = Self.compile(text).string
+            try await waitUntil(host, "queued first compile") { host.nativeStrings == [output] }
+            XCTAssertEqual(compiles, 1)
+        }
+
         /// Lays out the host and services the main actor until `condition` holds.
         private func waitUntil(
             _ host: MarkdownVisibilityHost,
@@ -597,11 +643,12 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         @Published var text: String
         @Published var useMonospaced = false
         @Published var renderCadence = MarkdownRenderCadence.streamingCoalesced
-        @Published var isPresentationVisible = true
+        @Published var isPresentationVisible: Bool
         let revealedMarkdownInstalls = PassthroughSubject<Void, Never>()
 
-        init(text: String) {
+        init(text: String, isPresentationVisible: Bool) {
             self.text = text
+            self.isPresentationVisible = isPresentationVisible
         }
     }
 
@@ -624,8 +671,8 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         let window: NSWindow
         let hostingView: NSHostingView<MarkdownVisibilityHostView>
 
-        init(text: String) {
-            model = MarkdownVisibilityHostModel(text: text)
+        init(text: String, isPresentationVisible: Bool = true) {
+            model = MarkdownVisibilityHostModel(text: text, isPresentationVisible: isPresentationVisible)
             hostingView = NSHostingView(rootView: MarkdownVisibilityHostView(model: model))
             window = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 700, height: 800),
