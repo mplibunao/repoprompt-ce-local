@@ -467,7 +467,10 @@ final class ClaudeIntegratedAgentModeRunner {
                 #endif
                 await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
             case let .runtimeInit(status):
-                claudeCoordinator.observeRuntimeInit(status, session: session)
+                // Only the window is recomputed, so usage provenance is left as it is.
+                if claudeCoordinator.observeRuntimeInit(status, session: session) {
+                    hooks.bindingObservation.updateBindings(session)
+                }
                 if status.isRepoPromptServerFailed {
                     return .failed(
                         errorText: ClaudeAgentModeCoordinator.mcpInitializationFailureMessage(sessionID: status.sessionID),

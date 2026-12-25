@@ -56,8 +56,8 @@ struct ClaudeSDKNDJSONTranslator {
         )
     }
 
-    mutating func parseNDJSONLine(_ lineData: Data) -> [AIStreamResult] {
-        providerTranslator.parseNDJSONLine(lineData).map {
+    mutating func parseNDJSONLine(_ lineData: Data, recordsResponseModel: Bool = true) -> [AIStreamResult] {
+        providerTranslator.parseNDJSONLine(lineData, recordsResponseModel: recordsResponseModel).map {
             ClaudeCompatibleProviderRuntimeBridge.streamResult(from: $0)
         }
     }
