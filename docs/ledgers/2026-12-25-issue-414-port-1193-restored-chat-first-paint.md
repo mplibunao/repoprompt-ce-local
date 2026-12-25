@@ -8,7 +8,7 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 |------|---------|---------------|---------|
 | 1. Pane state, load endings, and publication | done | pair · Restored chat review; engineer · Refactor: 1193 item 1 load endings | `fix(agent-mode): tell a saved chat that is loading or failed from a new one` |
 | 2. What "loaded" means, saves, and composer sends | done | pair · Saved chat persistence review; engineer · Refactor: 1193 item 2 saved-chat rule | `fix(agent-mode): never save a chat over the file it hasn't loaded` |
-| 3. MCP and archiving | pending | | |
+| 3. MCP and archiving | done | engineer · MCP and archiving for unloaded chats | `fix(agent-mode): refuse MCP calls on a chat that isn't loaded` |
 | 4. New chats, workspace switches, and the view | pending | | |
 | 5. Independent review and full check | pending | | |
 | 6. Live checks | pending | | |
@@ -39,3 +39,14 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 - Left out, with their own issues: an attachment added right after a workspace switch disappears (#459), archiving a tab drops its unsent message (#460), and an unreadable archived chat isn't listed (#461). The save rule does cover the moment that #459 describes: a test edits a chat before its load starts, and the file is unchanged.
 - Evidence: with the fixes reverted, the six new or extended tests failed. With them, 161 tests pass across the restoration, composer, admission, MCP resume, and worktree suites. Throwaway tests showed that a refused move between tabs gives the first tab its messages back.
 - Declined from review: scheduling the save after a migrating load once instead of twice. The second call only replaces the pending timer.
+
+## 3. MCP and archiving
+
+- Decision: MCP calls that would use a chat's history refuse until the chat is loaded, with the same text the composer shows: resuming it, taking control of it, configuring it, sending it an instruction, and reading its transcript. Before, they reported success or returned an empty transcript. Upstream PR 1363 refuses at the same points. Source: design review.
+- Decision: this covers `/goal` sent over MCP during a load. It used to add a row at once, and that row made a healthy load fail. Source: condition set by a design reviewer.
+- Decision: starting a run and running a native command each check again right before the work starts. No known way in reaches those two checks, so they have no test. Source: review.
+- Decision: archiving a chat with edits waits for a load that is running or hasn't started, then saves. A chat that failed to load archives as it is, and its file is untouched. Source: design review.
+- A refused resume can't delete the chat's file. The tab made for the resume has a new ID, and deletion matches the tab ID stored in the file. A test resumes an unreadable chat and finds the file unchanged and the tab gone.
+- Evidence: with the checks disabled, six of the seven new tests fail. The seventh guards archiving a failed chat, which already worked. One more defect that review found, an archive during a Retry that dropped a rename, has a test that fails without the fix.
+- Refactor: one function turns the refusal into an MCP error, one looks up a live chat for transcript reads, and one test step loads an unreadable chat.
+- Declined from review: capturing every tab's chat before archiving several at once. If a link moves a chat between tabs in that moment, the tab the user picked is archived with the chat it now holds, and no file is lost. Also declined: a debug hook that tells the archive test when archiving starts to wait. The test can't fail by chance, and it fails when the wait is removed.

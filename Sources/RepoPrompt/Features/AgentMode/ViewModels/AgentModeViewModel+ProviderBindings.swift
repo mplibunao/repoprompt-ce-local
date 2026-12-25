@@ -16,10 +16,11 @@ extension AgentModeViewModel {
         }
         // Recorded here, where the user made the switch. The approval store also changes when MCP
         // control turns Auto Edit on for its run, and a load must not keep that value. The load
-        // applies the choice and saves it.
+        // applies the choice and saves it. Marked changed, so archiving the chat waits for its load.
         let session = session(for: tabID)
-        if !session.hasLoadedPersistedState {
+        if !session.isSavedChatLoaded {
             session.autoEditChoiceWhileUnloaded = enabled
+            session.isDirty = true
         }
         let scope = applyEditsScope(for: tabID)
         Task { [applyEditsApprovalStore] in

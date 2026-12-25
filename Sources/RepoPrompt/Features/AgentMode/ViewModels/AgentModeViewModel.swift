@@ -4981,7 +4981,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let autoEditChanged = session.autoEditEnabled != snapshot.autoEditEnabled
         session.autoEditEnabled = snapshot.autoEditEnabled
         // A chat that is still loading has no rows to save yet. Its load saves a switch made meanwhile.
-        if autoEditChanged, session.mcpControlContext == nil, session.hasLoadedPersistedState {
+        if autoEditChanged, session.mcpControlContext == nil, session.isSavedChatLoaded {
             session.isDirty = true
             scheduleSave(for: session.tabID)
         }
@@ -9123,6 +9123,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 )
                 registerOutstandingProvisionalMCPSessionTarget(provisionalTarget)
                 try Task.checkCancellation()
+                // Checked after the target is registered with its runtime identity, so the discard
+                // below also removes the session this path created. For a resume the discard removes
+                // that tab and restores the sidebar entry, and calls no file deleter.
+                try requireSavedChatLoadedForMCP(hydrated)
                 try requireSpawnAdmissionStillCurrent(
                     childTabID: createdTabID,
                     parentSessionID: effectiveParentSessionID,
@@ -9334,6 +9338,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 "The requested Agent session runtime changed while its target was prepared."
             )
         }
+        try requireSavedChatLoadedForMCP(hydrated)
         let resolvedSessionID = sessionID
         let indexedParentSessionID = ownerValidatedSessionIndex[resolvedSessionID]?.parentSessionID
         let target = MCPSessionTarget(
@@ -9646,6 +9651,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
     }
 
+    /// For MCP callers that have waited for the chat's load. An unloaded chat is empty in memory, so
+    /// using it would run without its history, or report an empty chat as the saved one.
+    func requireSavedChatLoadedForMCP(_ session: TabSession) throws {
+        if let message = session.savedChatNotLoadedMessage {
+            throw MCPError.invalidParams(message)
+        }
+    }
+
     func mcpConfigureSession(
         tabID: UUID,
         agentRaw: String?,
@@ -9660,6 +9673,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             throw MCPError.invalidParams("The agent session binding changed before model configuration.")
         }
         let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
+        try requireSavedChatLoadedForMCP(session)
         let expectedSessionID = session.activeAgentSessionID
         func requireConfigurationAdmission() throws {
             guard requireInactiveRunState || !modelParameterSelections.isEmpty else { return }
@@ -10005,6 +10019,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else {
             throw MCPError.invalidParams("The requested agent session binding changed before MCP control activation.")
         }
+        try requireSavedChatLoadedForMCP(session)
         if requireInactiveRunState, session.runState.isActive {
             throw MCPError.invalidParams(
                 "The requested agent session is already running and cannot be reactivated for inactive MCP control."
@@ -11477,6 +11492,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             throw MCPError.invalidParams(
                 "The run is waiting on \(interaction.kind.rawValue). Use agent_run.respond instead."
+            )
+        }
+        // Before any delivery is chosen or the composer is touched: a chat that holds none of its
+        // saved messages would run without them, and a command such as /goal adds a row that makes
+        // a healthy load fail. A load still running refuses too, so the caller isn't told the
+        // instruction started a run that the load's end then drops.
+        if let message = session.savedChatNotLoadedMessage {
+            // This caller hasn't waited for the load, so during a Retry the failure is the last
+            // load's, and the one running may succeed.
+            throw MCPError.invalidParams(
+                session.persistedLoadTask == nil ? message : TabSession.savedChatLoadingMessage
             )
         }
 
@@ -15496,7 +15522,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     func preflightComposeTabsRemoval(
         _ tabIDs: Set<UUID>,
-        reason _: PromptViewModel.ComposeTabRemovalReason,
+        reason: PromptViewModel.ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> PromptViewModel.ComposeTabRemovalDecision {
         guard workspaceManager?.workspaces.contains(where: { $0.id == workspaceID }) == true else {
@@ -15508,7 +15534,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         var flushedSessionClaims: [RemovalPreflightSessionClaim] = []
         for tabID in tabIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
-            switch await flushSaveRequired(for: tabID, workspaceID: workspaceID) {
+            // Archiving keeps the chat's file, so the edits made while it loads must reach it. Close
+            // and Delete remove the file, so they have nothing to wait for.
+            switch await flushSaveRequired(
+                for: tabID,
+                workspaceID: workspaceID,
+                waitsForLoadOfEditedChat: reason == .stash
+            ) {
             case .success:
                 flushedSessionClaims.append(removalPreflightSessionClaim(for: tabID))
             case let .failure(failure):
@@ -16233,13 +16265,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         _ = await saveSession(for: tabID)
     }
 
+    /// With `waitsForLoadOfEditedChat`, an edited chat that isn't loaded yet is loaded first. Until
+    /// then every save of it is refused, and its edits would be dropped. A failed chat isn't loaded
+    /// again, because its file loses nothing, but a Retry that is already running is waited for.
     private func flushSaveRequired(
         for tabID: UUID,
-        workspaceID: UUID
+        workspaceID: UUID,
+        waitsForLoadOfEditedChat: Bool
     ) async -> Result<Void, AgentSessionPersistenceFailure> {
         guard let capturedSession = sessions[tabID] else { return .success(()) }
         let capturedBinding = capturedSession.persistentSessionBindingIdentity
-        capturedSession.saveDebounceTask?.cancel()
+        if waitsForLoadOfEditedChat, capturedSession.isDirty, !capturedSession.isSavedChatLoaded,
+           capturedSession.persistedLoadTask != nil || !capturedSession.hasCurrentRestorationFailure
+        {
+            await loadSessionFromDisk(for: capturedSession)
+        }
 
         if let sessionID = capturedSession.activeAgentSessionID {
             while saveInFlightSessionIDs.contains(sessionID) {
@@ -16264,6 +16304,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             ))
         }
 
+        // Canceled only once the session is known to be the captured one. During the waits above it
+        // can be linked to another chat, whose scheduled save must stay.
+        capturedSession.saveDebounceTask?.cancel()
         switch await saveSession(for: tabID) {
         case .saved:
             guard !capturedSession.isDirty else {
@@ -18335,7 +18378,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if !semanticRunState.isActive || (session.activeAgentSessionID != nil && !session.hasLoadedPersistedState) {
             await prepareSessionForRunStart(tabID: tabID, session: session)
         }
-        guard isAcceptingChat(), let result = await codexCoordinator.executeNativeSlashCommand(
+        guard isAcceptingChat() else { return nil }
+        // The load above may have ended without the saved chat. The command would run without its
+        // history, and a row it adds could never be saved.
+        if let message = session.savedChatNotLoadedMessage {
+            return .failed(message)
+        }
+        guard let result = await codexCoordinator.executeNativeSlashCommand(
             invocation.command,
             argumentsText: invocation.argumentsText,
             session: session,
@@ -19435,6 +19484,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
            let outcome = startupTicketStopOutcome(startupTicket, session: session)
         {
             return outcome
+        }
+        // The load above may have ended without the saved chat. A run would start without its
+        // history and could never be saved.
+        if let message = session.savedChatNotLoadedMessage {
+            await settleStartRejectedBeforeProvider(
+                session: session,
+                startupTicket: startupTicket,
+                submissionID: submissionID,
+                message: message,
+                attachments: attachments
+            )
+            return .failed(message: message)
         }
         await prepareMCPWaitTrackingForRunStart(session: session, startupTicket: startupTicket)
         #if DEBUG

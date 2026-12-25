@@ -1416,18 +1416,33 @@ struct AgentManageMCPToolService {
         ])
     }
 
+    /// The live session that `reference` names, loaded, or nil when no live session has that ID. A
+    /// chat that isn't loaded throws, because it has no messages in memory and would read as empty.
+    /// The tab can also be linked to another chat while this one loads.
+    private func loadedLiveSession(
+        reference: String,
+        agentModeVM: AgentModeViewModel
+    ) async throws -> (sessionID: UUID, session: AgentModeViewModel.TabSession)? {
+        let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sessionID = UUID(uuidString: normalizedReference),
+              let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID)
+        else {
+            return nil
+        }
+        let session = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID)
+        guard session.activeAgentSessionID == sessionID else {
+            throw MCPError.invalidParams("The requested Agent session changed while its transcript was loading.")
+        }
+        try agentModeVM.requireSavedChatLoadedForMCP(session)
+        return (sessionID, session)
+    }
+
     private func resolveTranscript(
         reference: String,
         workspace: WorkspaceModel,
         agentModeVM: AgentModeViewModel
     ) async throws -> (sessionID: UUID, name: String?, transcript: AgentTranscript) {
-        let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let referenceUUID = UUID(uuidString: normalizedReference)
-        if let referenceUUID,
-           let liveSession = try agentModeVM.authoritativeLiveSession(for: referenceUUID),
-           let sessionID = liveSession.activeAgentSessionID
-        {
-            let hydrated = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID)
+        if let (sessionID, hydrated) = try await loadedLiveSession(reference: reference, agentModeVM: agentModeVM) {
             let liveName = agentModeVM.sessionIndex[sessionID]?.name
             return (sessionID, liveName, hydrated.transcript)
         }
@@ -1443,13 +1458,7 @@ struct AgentManageMCPToolService {
         targetWindow: WindowState,
         agentModeVM: AgentModeViewModel
     ) async throws -> HandoffSessionInfo {
-        let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        let referenceUUID = UUID(uuidString: normalizedReference)
-        if let referenceUUID,
-           let liveSession = try agentModeVM.authoritativeLiveSession(for: referenceUUID),
-           let sessionID = liveSession.activeAgentSessionID
-        {
-            let hydrated = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID)
+        if let (sessionID, hydrated) = try await loadedLiveSession(reference: reference, agentModeVM: agentModeVM) {
             let liveName = targetWindow.workspaceManager.composeTab(with: hydrated.tabID)?.name
                 ?? agentModeVM.sessionIndex[sessionID]?.name
                 ?? "Agent Session"
