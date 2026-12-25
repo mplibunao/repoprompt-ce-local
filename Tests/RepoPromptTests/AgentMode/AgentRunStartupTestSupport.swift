@@ -603,12 +603,8 @@ import XCTest
         var failingSends: [NativeAgentRuntimeControllerError] = []
         /// For each model and effort reconcile, how many messages had been sent before it.
         private(set) var reconcileSentMessageCounts: [Int] = []
-        /// The effort each model and effort reconcile carried, in call order.
-        private(set) var reconciledEfforts: [NativeAgentRuntimeEffortLevel?] = []
         /// Errors the next reconciles throw, one per reconcile in order.
         var failingReconciles: [NativeAgentRuntimeControllerError] = []
-        /// When set, the next reconcile is recorded and then waits for it, as a reply on its way.
-        var nextReconcileHold: StartupTestHeldGate?
         /// What `hasTurnInFlight` reports, read once `turnInFlightHold` is released.
         var reportsTurnInFlight = false
         /// When set, `hasTurnInFlight` waits for it before answering.
@@ -670,15 +666,11 @@ import XCTest
             controls.append(control)
         }
 
-        /// Records a reconcile and returns the hold its reply waits for, if any.
-        fileprivate func recordReconcile(effortLevel: NativeAgentRuntimeEffortLevel?) throws -> StartupTestHeldGate? {
+        fileprivate func recordReconcile() throws {
             reconcileSentMessageCounts.append(sentMessages.count)
-            reconciledEfforts.append(effortLevel)
             if !failingReconciles.isEmpty {
                 throw failingReconciles.removeFirst()
             }
-            defer { nextReconcileHold = nil }
-            return nextReconcileHold
         }
 
         fileprivate func answerTurnInFlight() async -> Bool {
@@ -772,10 +764,8 @@ import XCTest
 
         func applyModelAndEffort(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws {}
 
-        func reconcileModelAndEffort(model _: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws -> Bool {
-            if let reply = try await recorder.recordReconcile(effortLevel: effortLevel) {
-                await reply.wait()
-            }
+        func reconcileModelAndEffort(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws -> Bool {
+            try await recorder.recordReconcile()
             return true
         }
 

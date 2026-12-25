@@ -120,8 +120,6 @@ final class ClaudeDiscoveredModelStore: @unchecked Sendable {
     /// Guarded by `lock`. Loaded from `defaults` on first read.
     private var loaded: ClaudeDiscoveredModels?
     @MainActor private var lastReport: ContinuousClock.Instant?
-    /// Advances each time `models` changes, so a reader can tell it changed even when it changed back.
-    @MainActor private(set) var revision: UInt64 = 0
 
     init(defaults: UserDefaults) {
         self.defaults = defaults
@@ -163,9 +161,6 @@ final class ClaudeDiscoveredModelStore: @unchecked Sendable {
             let previous = loadedLocked()
             loaded = next
             return previous
-        }
-        if previous != next {
-            revision &+= 1
         }
         // Saving and sending can both reach code that reads this store again, possibly accepting a
         // newer report, so neither runs under the lock and each checks this report is still the latest.

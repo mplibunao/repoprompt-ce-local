@@ -538,9 +538,7 @@ final actor ClaudeNativeProcessSessionController {
             throw ControllerError.liveModelSwitchRequiresRestart
         }
         storeFlagSettingsChoice(choice)
-        // The caller of a reconcile compares the effort it supplied before and after the reply, so
-        // the request carries that effort rather than the preference read again in the meantime.
-        let settings = flagSettings(for: choice, readsEffortChoice: !onlyIfChanged)
+        let settings = flagSettings(for: choice)
 
         guard process != nil else { return false }
         guard isInitialized || hasCompletedInitialFlagSettings else {
@@ -839,11 +837,11 @@ final actor ClaudeNativeProcessSessionController {
 
     /// Reads the model list when called, so settings built later reflect a list that arrived after
     /// the choice was made.
-    private func flagSettings(for choice: FlagSettingsChoice, readsEffortChoice: Bool = true) -> FlagSettings? {
+    private func flagSettings(for choice: FlagSettingsChoice) -> FlagSettings? {
         let isNative = config.runtimeVariant == .standard
         let modelSpecifier = choice.model.map { ClaudeModelSpecifier(raw: $0) }
         let effectiveEffortLevel = modelSpecifier?.explicitEffortLevel
-            ?? (isNative && readsEffortChoice ? effortChoice?(choice.model) : nil)
+            ?? (isNative ? effortChoice?(choice.model) : nil)
             ?? choice.suppliedEffortLevel
             ?? config.effortLevel
         let launchEnvironment = choice.launchEnvironment

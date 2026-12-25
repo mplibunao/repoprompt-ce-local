@@ -150,9 +150,6 @@ final class ClaudeAgentModeCoordinator {
     /// How long a background task the CLI reports live can keep an idle process, counted from the
     /// idle timer's anchor. Past it the process is shut down anyway.
     private static let backgroundTaskKeepAliveCap: Duration = .seconds(120 * 60)
-    /// At most one repeat, so a burst of model lists can delay a message by two settings replies. A
-    /// model or effort that is out of date again after the repeat fails the send.
-    private static let beforeTurnFlagSettingsSteps = 2
     /// Shown when a resume and its retry both failed and the session started a new conversation.
     /// It doesn't say the transcript handoff arrived: the handoff goes with the message being sent
     /// and stays staged if that send fails.
@@ -665,64 +662,33 @@ final class ClaudeAgentModeCoordinator {
     }
 
     /// With `onlyIfChanged`, nothing is sent when the process already holds what the session's
-    /// model and effort resolve to. Returns false when the request failed, which it logs.
-    @discardableResult
+    /// model and effort resolve to.
     func applyCurrentClaudeModelAndEffortIfPossible(
         for session: AgentTabSession,
         reason: String,
         onlyIfChanged: Bool = false
-    ) async -> Bool {
+    ) async {
         guard session.selectedAgent.usesClaudeNativeRuntime,
               let controller = session.claudeController
         else {
-            return true
+            return
         }
         let model = effectiveClaudeModel(for: session)
         let effortLevel = currentClaudeEffortLevel(for: session)
         do {
             if onlyIfChanged {
-                guard try await controller.reconcileModelAndEffort(model: model, effortLevel: effortLevel) else { return true }
+                guard try await controller.reconcileModelAndEffort(model: model, effortLevel: effortLevel) else { return }
             } else {
                 try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
             }
             Self.flagSettingsLogger.debug(
                 "Applied Claude flag settings for tab=\(session.tabID.uuidString, privacy: .public) reason=\(reason, privacy: .public) model=\(model ?? "default", privacy: .public) effort=\(effortLevel.rawValue, privacy: .public)"
             )
-            return true
         } catch {
             Self.flagSettingsLogger.error(
                 "Failed applying Claude flag settings for tab=\(session.tabID.uuidString, privacy: .public) reason=\(reason, privacy: .public) model=\(model ?? "default", privacy: .public) effort=\(effortLevel.rawValue, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
             )
-            return false
         }
-    }
-
-    /// What the session's model and effort resolve from. The list is compared by revision, because
-    /// the controller reads it again while the step waits, and a list that changes and changes back
-    /// in that time compares equal by content.
-    private struct ClaudeFlagSettingsInputs: Equatable {
-        let modelsRevision: UInt64
-        let modelRaw: String
-        let effortLevel: ClaudeCodeEffortLevel
-        /// The effort a request carries: the model ID's own or `effortLevel`, if the list has it.
-        let listedEffort: ClaudeCodeEffortLevel?
-
-        /// Whether both resolve to the same request, even when the list changed for other models.
-        func resolvesLike(_ other: Self) -> Bool {
-            modelRaw == other.modelRaw && listedEffort == other.listedEffort
-        }
-    }
-
-    private func claudeFlagSettingsInputs(for session: AgentTabSession) -> ClaudeFlagSettingsInputs {
-        let store = ClaudeDiscoveredModelStore.current
-        let effortLevel = currentClaudeEffortLevel(for: session)
-        let specifier = ClaudeModelSpecifier(raw: session.selectedModelRaw)
-        return ClaudeFlagSettingsInputs(
-            modelsRevision: store.revision,
-            modelRaw: session.selectedModelRaw,
-            effortLevel: effortLevel,
-            listedEffort: store.models.supportedEffort(specifier.explicitEffortLevel ?? effortLevel, for: specifier.baseModel)
-        )
     }
 
     func ensureClaudeToolTrackingIfNeeded(for session: AgentTabSession, runID: UUID) async {
@@ -1760,34 +1726,15 @@ final class ClaudeAgentModeCoordinator {
                 return .superseded
             }
 
-            // A running process keeps the model and effort it was last sent, and a model list another
-            // session reported since then can change what the composer shows, so the difference is
-            // sent first. When the inputs change while the step waits for its reply, it runs once
-            // more. If the second reply is out of date too, the message isn't sent, because it would
-            // run at an effort the newest list may not have. A failed step is logged and the turn
-            // goes out without another.
+            // A running process keeps the effort it was last sent, and a model list another session
+            // reported since then can change the one the composer shows. A failure is logged and
+            // the turn goes out anyway.
             if session.selectedAgent == .claudeCode {
-                for step in 1 ... Self.beforeTurnFlagSettingsSteps {
-                    let inputs = claudeFlagSettingsInputs(for: session)
-                    let succeeded = await applyCurrentClaudeModelAndEffortIfPossible(
-                        for: session,
-                        reason: "before_turn",
-                        onlyIfChanged: true
-                    )
-                    guard intentIsCurrent(intent, for: session),
-                          sessionOwnsClaudeController(controller, for: session)
-                    else {
-                        return .superseded
-                    }
-                    let latestInputs = claudeFlagSettingsInputs(for: session)
-                    guard succeeded, latestInputs != inputs else { break }
-                    if step == Self.beforeTurnFlagSettingsSteps, !latestInputs.resolvesLike(inputs) {
-                        return recordSendFailure(
-                            "Claude native send failed because the model or effort changed repeatedly before dispatch.",
-                            session: session,
-                            intent: intent
-                        )
-                    }
+                await applyCurrentClaudeModelAndEffortIfPossible(for: session, reason: "before_turn", onlyIfChanged: true)
+                guard intentIsCurrent(intent, for: session),
+                      sessionOwnsClaudeController(controller, for: session)
+                else {
+                    return .superseded
                 }
             }
 
