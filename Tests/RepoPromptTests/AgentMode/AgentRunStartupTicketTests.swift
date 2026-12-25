@@ -481,6 +481,84 @@ import XCTest
             XCTAssertEqual(claude.sentMessages.count, 1)
         }
 
+        /// An MCP message carries only its own attachments. What is staged in the composer stays there,
+        /// in an idle and in a running chat, whether Claude Code gets the message or not, and goes out
+        /// with the next typed message.
+        func testComposerAttachmentsGoOnlyWithATypedMessage() async throws {
+            let claude = StartupTestClaudeRecorder()
+            let fixture = makeFixture(claude: claude)
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            session.selectedAgent = .claudeCode
+            let taggedContent = "let stagedMarker = 1"
+            let prompt = try await makePromptManager(files: ["Staged.swift": taggedContent])
+            defer { withExtendedLifetime(prompt) {} }
+            viewModel.promptManager = prompt
+            try await fixture.activateMCPControl(startPending: false)
+            let imageURL = "https://example.invalid/staged.png"
+            let image = AgentImageAttachment(source: .url(imageURL))
+            let taggedFile = AgentTaggedFileAttachment(relativePath: "Staged.swift", displayName: "Staged.swift")
+
+            // The message's row as it was submitted, because a refused message's row can go again.
+            var submittedRow: AgentChatItem?
+            viewModel.test_afterMCPDispatchSubmission = { submittedRow = session.items.last { $0.kind == .user } }
+
+            func dispatch(_ text: String) async throws {
+                session.pendingImageAttachments = [image]
+                session.pendingTaggedFileAttachments = [taggedFile]
+                _ = try await viewModel.mcpDispatchInstruction(
+                    sessionID: fixture.sessionID,
+                    text: text,
+                    allowStartingRun: true
+                )
+                if let ticket = session.unresolvedStartupTicket {
+                    fixture.cleanup.tickets.append(ticket)
+                }
+            }
+            func expectOwnAttachmentsOnly(_ text: String, line: UInt = #line) throws {
+                let row = try XCTUnwrap(submittedRow, text, line: line)
+                XCTAssertEqual(row.text, text, line: line)
+                XCTAssertEqual(row.attachments, [], text, line: line)
+                XCTAssertEqual(row.taggedFileAttachments, [], text, line: line)
+                XCTAssertFalse(claude.sentMessages.contains { $0.contains(imageURL) }, text, line: line)
+                XCTAssertFalse(claude.sentMessages.contains { $0.contains(taggedContent) }, text, line: line)
+                XCTAssertEqual(session.pendingImageAttachments, [image], text, line: line)
+                XCTAssertEqual(session.pendingTaggedFileAttachments, [taggedFile], text, line: line)
+            }
+
+            claude.failingStarts = [.processNotRunning]
+            try await dispatch("idle refused")
+            try await eventually(seconds: 15) { session.runState == .failed && !session.terminalCommitInProgress }
+            XCTAssertEqual(claude.sentMessages, [])
+            try expectOwnAttachmentsOnly("idle refused")
+
+            try await dispatch("idle delivered")
+            try await eventually(seconds: 15) { claude.sentMessages.count == 1 && session.runState == .running }
+            XCTAssertTrue(claude.sentMessages[0].contains("idle delivered"), claude.sentMessages[0])
+            try expectOwnAttachmentsOnly("idle delivered")
+
+            try await dispatch("running delivered")
+            try await eventually(seconds: 15) { claude.sentMessages.count == 2 }
+            XCTAssertTrue(claude.sentMessages[1].contains("running delivered"), claude.sentMessages[1])
+            try expectOwnAttachmentsOnly("running delivered")
+
+            claude.failingSends = [.processNotRunning]
+            try await dispatch("running refused")
+            try await eventually(seconds: 15) { claude.failingSends.isEmpty && session.pendingClaudeSteeringInstructions.isEmpty }
+            XCTAssertEqual(claude.sentMessages.count, 2)
+            try expectOwnAttachmentsOnly("running refused")
+
+            try await settle(on: fixture) { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+            XCTAssertEqual(viewModel.submitUserTurn(text: "typed", tabID: fixture.tabID), .submitted)
+            let typed = try XCTUnwrap(session.unresolvedStartupTicket)
+            fixture.cleanup.tickets.append(typed)
+            try await eventually(seconds: 15) { claude.sentMessages.count == 3 }
+            XCTAssertTrue(claude.sentMessages[2].contains(imageURL), claude.sentMessages[2])
+            XCTAssertTrue(claude.sentMessages[2].contains(taggedContent), claude.sentMessages[2])
+            XCTAssertEqual(session.pendingImageAttachments, [])
+            XCTAssertEqual(session.pendingTaggedFileAttachments, [])
+        }
+
         func testQueuedFollowUpReturnedToTheComposerRestoresWhatTheUserTypedNotItsWorkflowWrapping() async throws {
             let claude = StartupTestClaudeRecorder()
             let fixture = makeFixture(claude: claude)
@@ -1418,6 +1496,28 @@ import XCTest
             )
             addTeardownBlock { @MainActor in await fixture.tearDown() }
             return fixture
+        }
+
+        /// A prompt manager whose workspace has one root with `files`, by relative path.
+        private func makePromptManager(files: [String: String]) async throws -> PromptViewModel {
+            let root = storageRoot.appendingPathComponent("workspace-root", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            for (path, content) in files {
+                try content.write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
+            }
+            let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let prompt = PromptViewModel(
+                fileManager: WorkspaceFilesViewModel(),
+                apiSettingsViewModel: APISettingsViewModel(
+                    aiQueriesService: AIQueriesService(keyManager: keyManager),
+                    keyManager: keyManager,
+                    loadStoredDataOnInit: false
+                ),
+                windowID: -1,
+                settingsManager: WindowSettingsManager(windowID: -1)
+            )
+            _ = try await prompt.workspaceFileContextStore.loadRoot(path: root.path)
+            return prompt
         }
 
         private func awaitTurn(

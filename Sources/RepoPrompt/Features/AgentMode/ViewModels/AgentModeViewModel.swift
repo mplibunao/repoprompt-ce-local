@@ -16819,8 +16819,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         #endif
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let attachmentsToSend = session.pendingImageAttachments
-        let taggedFilesToSend = session.pendingTaggedFileAttachments
+        // Only a message from the composer takes the images and tagged files staged there. An MCP
+        // instruction carries its own attachments or none.
+        let takesComposerAttachments = !origin.isMCPDispatch
+        let attachmentsToSend = takesComposerAttachments ? session.pendingImageAttachments : []
+        let taggedFilesToSend = takesComposerAttachments ? session.pendingTaggedFileAttachments : []
         guard !trimmedText.isEmpty || !attachmentsToSend.isEmpty || !taggedFilesToSend.isEmpty else {
             return .blocked(message: "")
         }
@@ -16955,8 +16958,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // Capture and clear workflow before sending
         session.selectedWorkflow = nil
         selectedWorkflow = nil
-        session.pendingImageAttachments.removeAll()
-        session.pendingTaggedFileAttachments.removeAll()
+        if takesComposerAttachments {
+            session.pendingImageAttachments.removeAll()
+            session.pendingTaggedFileAttachments.removeAll()
+        }
 
         if session.activeAgentSessionID != nil, !session.hasLoadedPersistedState {
             Self.logCodexDebug("[AgentModeVM][RunID] deferring send until hydration completes for tab \(tabID)")
