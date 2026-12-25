@@ -160,6 +160,10 @@ import XCTest
             XCTAssertEqual(fixture.controller.compactCallCount, 1)
             XCTAssertTrue(fixture.controller.startUserTurnTexts.isEmpty)
             XCTAssertTrue(fixture.session.items.allSatisfy { $0.kind != .user })
+
+            // The settled run ends the compaction's attempt, so the chat takes a message again.
+            _ = try fixture.submit("after the settled compaction")
+            try await eventually { fixture.controller.startUserTurnTexts == ["after the settled compaction"] }
         }
 
         /// A failed request can outlive cancellation; it must not rewrite the committed result
@@ -199,8 +203,11 @@ import XCTest
             let compactionCursor = try XCTUnwrap(fixture.viewModel.mcpWaitCursor(sessionID: fixture.sessionID))
             try await settleWithin(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
 
-            let successor = Task { await fixture.viewModel.startAgentRun(tabID: fixture.tabID, initialMessage: "successor") }
-            fixture.cleanup.join(successor)
+            // Stop ends the compaction's attempt, so the chat takes a message while the request is
+            // still outstanding.
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "successor", tabID: fixture.tabID), .submitted)
+            let successorTicket = try XCTUnwrap(fixture.session.unresolvedStartupTicket)
+            fixture.cleanup.tickets.append(successorTicket)
             try await eventually { fixture.readiness.isWaiting(1) }
             let successorOwnership = try XCTUnwrap(fixture.session.activeRunOwnership)
             let successorRunState = fixture.session.runState
@@ -223,6 +230,541 @@ import XCTest
 
             fixture.readiness.release(1, ready: true)
             try await eventually { fixture.controller.startUserTurnTexts == ["successor"] }
+        }
+
+        // MARK: - Sends during a compaction
+
+        private let compactionRefusal = AgentModeViewModel.codexCompactionRefusalMessage
+
+        /// From the moment `/compact` is accepted until its run ends, every send is refused before it
+        /// changes anything, also after a replaced controller cleared the turns the session tracked.
+        /// Once the run ends, the same message reaches Codex.
+        func testSendsDuringACompactionAreRefusedUntilItFinishes() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let resumeHold = StartupTestHeldGate()
+            let compactHold = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(contentsOf: [resumeHold, compactHold])
+            fixture.controller.startupHook = { _ in await resumeHold.wait() }
+            fixture.controller.compactHold = compactHold
+            startupTestInstallRestoredState(
+                on: session,
+                items: [.user("task", sequenceIndex: 0), .assistant("done", sequenceIndex: 1)],
+                persistedRunState: .completed
+            )
+            session.codexConversationID = "startup-ticket-test"
+            try await fixture.activateMCPControl(startPending: false)
+
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+            let draft = RefusedDraft(
+                message: "message sent during the compaction",
+                image: AgentImageAttachment(source: .url("https://example.invalid/kept.png")),
+                taggedFile: AgentTaggedFileAttachment(relativePath: "Sources/Kept.swift", displayName: "Kept.swift"),
+                workflow: AgentWorkflow.build.definition
+            )
+            draft.stage(on: session)
+
+            try await assertSendsAreRefused(draft, on: fixture, at: "right after acceptance")
+            try await eventually { resumeHold.isWaiting }
+            try await assertSendsAreRefused(draft, on: fixture, at: "during the cold resume")
+            resumeHold.release()
+            try await eventually { compactHold.isWaiting }
+            try await assertSendsAreRefused(draft, on: fixture, at: "during the compaction request")
+            compactHold.release()
+            try await eventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "compaction-turn"),
+                session: session,
+                sourceController: fixture.controller
+            )
+            XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnKind, .compact)
+            try await assertSendsAreRefused(draft, on: fixture, at: "after the turn started")
+            // Replacing the controller, as the stall watchdog and transport recovery do during a run,
+            // clears the turns the session tracked.
+            session.codexController = StartupTestCodexController(gatesStartup: false)
+            session.codexController = fixture.controller
+            XCTAssertNil(session.codexAuthoritativeActiveTurn, "the replacement kept the tracked turn")
+            try await assertSendsAreRefused(draft, on: fixture, at: "after the controller was replaced")
+
+            try await fixture.completeActiveTurn(turnID: "compaction-turn")
+            try await fixture.awaitCompletedTurn()
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: draft.message, tabID: fixture.tabID), .submitted)
+            let ticket = try XCTUnwrap(session.unresolvedStartupTicket)
+            fixture.cleanup.tickets.append(ticket)
+            try await eventually { !fixture.controller.startUserTurnTexts.isEmpty }
+            XCTAssertEqual(fixture.controller.startUserTurnTexts.count, 1)
+            XCTAssertTrue(fixture.controller.startUserTurnTexts[0].contains(draft.message))
+        }
+
+        /// A `/compact` whose cold resume fails never begins a compaction, so its refusal ends with
+        /// its command instead of leaving the chat refusing messages for good.
+        func testMessageIsAcceptedAfterACompactionThatCouldNotStart() async throws {
+            let fixture = makeFixture()
+            fixture.session.codexConversationID = "startup-ticket-test"
+            fixture.controller.startupError = NSError(
+                domain: "AgentRunStartupSnapshotTests",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "resume unavailable"]
+            )
+
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+            try await eventually { fixture.session.items.contains { $0.kind == .error } }
+            XCTAssertEqual(fixture.controller.compactCallCount, 0)
+            fixture.controller.startupError = nil
+
+            _ = try fixture.submit("after the failed compaction")
+            try await eventually { fixture.controller.startUserTurnTexts == ["after the failed compaction"] }
+        }
+
+        /// Stop ends a compaction's attempt while its request is outstanding, so a second `/compact`
+        /// is accepted then. The first request failing afterwards must not end the second command's
+        /// refusal.
+        func testLateFailureOfAStoppedCompactionKeepsTheNextOneRefusing() async throws {
+            let fixture = makeFixture()
+            _ = try await fixture.beginHeldFailingCompaction()
+            try await settleWithin(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+            let resumeHold = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(resumeHold)
+            fixture.controller.startupHook = { _ in await resumeHold.wait() }
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+            try await eventually { resumeHold.isWaiting }
+
+            try await fixture.releaseCompactionFailure()
+
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "sent while the second /compact resumes", tabID: fixture.tabID),
+                .blocked(message: compactionRefusal)
+            )
+
+            // The second command holds neither a run nor a ticket while it resumes, so teardown
+            // would not wait for it. It fails with the same request error once it gets there.
+            resumeHold.release()
+            try await eventually {
+                fixture.errorTexts.filter { $0 == "Codex context compaction failed: compaction request failed" }.count == 2
+            }
+        }
+
+        /// A `/compact` acts only on the chat that accepted it. When another chat is put on the session
+        /// while the command waits for Codex, and that chat accepts its own `/compact`, the first
+        /// command compacts nothing and reports nothing, and the other chat's command keeps refusing
+        /// messages until it runs.
+        func testCompactionWhoseChatChangedWhileItWaitedLeavesTheOtherChatAlone() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            session.codexConversationID = "startup-ticket-test"
+            session.testInstallPersistentSessionBinding(sessionID: UUID())
+            let firstResume = StartupTestHeldGate()
+            let otherChatHydration = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(contentsOf: [firstResume, otherChatHydration])
+            fixture.controller.startupHook = { _ in await firstResume.wait() }
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+            try await eventually { firstResume.isWaiting }
+
+            session.testInstallPersistentSessionBinding(sessionID: UUID())
+            session.hasLoadedPersistedState = false
+            session.persistedLoadTask = Task { @MainActor in
+                await otherChatHydration.wait()
+                session.hasLoadedPersistedState = true
+            }
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+
+            // The first command's startup ends with its startup claim, after which it returns.
+            firstResume.release()
+            let coordinator = fixture.viewModel.test_codexCoordinator
+            try await eventually { coordinator.nativeSlashCommandAvailabilityMessage(.compact, session: session) == nil }
+            XCTAssertEqual(fixture.controller.compactCallCount, 0, "the first command compacted the other chat")
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "sent while the other chat's /compact waits", tabID: fixture.tabID),
+                .blocked(message: compactionRefusal)
+            )
+
+            otherChatHydration.release()
+            try await eventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
+            XCTAssertEqual(fixture.controller.compactCallCount, 1)
+            XCTAssertEqual(
+                session.items.filter { $0.kind == .system || $0.kind == .error }.map(\.text),
+                ["Requested Codex context compaction."]
+            )
+        }
+
+        /// A `/compact` whose tab got another session object while it waited for Codex, as closing and
+        /// reopening the tab does, compacts nothing and begins no attempt on the object it left.
+        func testCompactionWhoseTabGotAnotherSessionWhileItWaitedDoesNothing() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            session.codexConversationID = "startup-ticket-test"
+            let resume = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(resume)
+            fixture.controller.startupHook = { _ in await resume.wait() }
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+            try await eventually { resume.isWaiting }
+            fixture.viewModel.test_installLiveSession(startupTestCodexSession(tabID: fixture.tabID))
+
+            resume.release()
+
+            // The accepted command's record is released when the command returns.
+            try await eventually { !session.isCodexCompactionInFlight || session.runState.isActive }
+            XCTAssertEqual(fixture.controller.compactCallCount, 0)
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertFalse(session.runState.isActive)
+        }
+
+        /// `/compact` sent by an agent waits for a start that is still loading its chat, because that
+        /// start was accepted first and passes no further admission.
+        func testCompactWaitsForAStartThatIsLoadingItsChat() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            session.codexConversationID = "startup-ticket-test"
+            try await fixture.activateMCPControl()
+            let hydration = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(hydration)
+            session.hasLoadedPersistedState = false
+            session.persistedLoadTask = Task { @MainActor in
+                await hydration.wait()
+                session.hasLoadedPersistedState = true
+            }
+            let first = try fixture.submit("first")
+
+            XCTAssertEqual(
+                fixture.submitAsMCPDispatch("/compact"),
+                .blocked(message: CodexAgentModeCoordinator.compactDuringTurnMessage)
+            )
+
+            hydration.release()
+            try await startupTestJoin(first.task)
+            try await eventually { fixture.controller.startUserTurnTexts == ["first"] }
+            XCTAssertEqual(fixture.controller.compactCallCount, 0)
+        }
+
+        /// `/compact` waits for a message that was accepted during a turn and still holds its
+        /// dispatch ticket when that turn ends, because the compaction would never run it. The
+        /// message then reaches Codex once, and a `/compact` sent right after its turn ends is
+        /// accepted, because a turn's end leaves no ticket behind.
+        func testCompactWaitsForAMessageHoldingItsDispatchTicket() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let coordinator = fixture.viewModel.test_codexCoordinator
+            try await fixture.activateMCPControl(startPending: false)
+            let first = try fixture.submit("first")
+            try await startupTestJoin(first.task)
+            await coordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "turn-1"),
+                session: session,
+                sourceController: fixture.controller
+            )
+
+            // The steer holds its ticket until its dispatch is authorized.
+            let authorization = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(authorization)
+            fixture.viewModel.test_afterMCPDispatchSubmission = { await authorization.wait() }
+            let steer = WaitOutcome()
+            let viewModel = fixture.viewModel
+            let sessionID = fixture.sessionID
+            let steerTask = Task { @MainActor in
+                do {
+                    _ = try await viewModel.mcpDispatchInstruction(
+                        sessionID: sessionID,
+                        text: "follow-up",
+                        allowStartingRun: false
+                    )
+                } catch {
+                    steer.error = error
+                }
+                steer.finished = true
+            }
+            fixture.cleanup.join(steerTask)
+            try await eventually { authorization.isWaiting }
+            fixture.viewModel.test_afterMCPDispatchSubmission = nil
+            await coordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "turn-1", status: .completed),
+                session: session,
+                sourceController: fixture.controller
+            )
+            try await fixture.awaitCompletedTurn()
+
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .blocked(message: CodexAgentModeCoordinator.compactDuringTurnMessage)
+            )
+
+            authorization.release()
+            try await eventually { steer.finished }
+            XCTAssertNil(steer.error)
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first", "follow-up"])
+            XCTAssertEqual(fixture.controller.steerUserTurnTexts, [])
+            try await fixture.completeActiveTurn(turnID: "turn-2")
+            try await fixture.awaitCompletedTurn()
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+        }
+
+        /// `/compact` waits for a follow-up that is queued behind a finished turn whose result is
+        /// still being published, also once the pending-start flag stopped masking that gap,
+        /// because a compaction would strand the follow-up. The follow-up then reaches Codex once.
+        func testCompactWaitsForAQueuedFollowUp() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let coordinator = fixture.viewModel.test_codexCoordinator
+            try await fixture.activateMCPControl(startPending: false)
+            let first = try fixture.submit("first")
+            try await startupTestJoin(first.task)
+            await coordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "turn-1"),
+                session: session,
+                sourceController: fixture.controller
+            )
+            // Codex can't steer the turn, so the follow-up is queued behind it.
+            fixture.controller.steerError = .activeTurnNotSteerable(
+                turnKind: "review",
+                failure: .init(method: "turn/steer", code: nil, message: "turn is not steerable", data: nil)
+            )
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued follow-up", tabID: fixture.tabID), .submitted)
+            try await eventually { session.codexFallbackQueue.contains { $0.draftText == "queued follow-up" } }
+            let publication = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(publication)
+            fixture.viewModel.test_beforeTerminalPublication = { [weak viewModel = fixture.viewModel] in
+                viewModel?.test_beforeTerminalPublication = nil
+                await publication.wait()
+            }
+            let completion = Task { @MainActor in
+                await coordinator.test_handleCodexNativeEvent(
+                    .turnCompleted(turnID: "turn-1", status: .completed),
+                    session: session,
+                    sourceController: fixture.controller
+                )
+            }
+            fixture.cleanup.join(completion)
+            try await eventually { publication.isWaiting }
+            XCTAssertFalse(session.runState.isActive)
+            XCTAssertFalse(session.codexFallbackQueue.isEmpty)
+            session.mcpFollowUpRunPendingUpdatedAt = Date().addingTimeInterval(-20)
+
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .blocked(message: CodexAgentModeCoordinator.compactDuringTurnMessage)
+            )
+
+            publication.release()
+            try await eventually { fixture.controller.startUserTurnTexts == ["first", "queued follow-up"] }
+            XCTAssertEqual(fixture.controller.compactCallCount, 0)
+        }
+
+        /// `/compact` checks again for a message on its way once Codex is ready, because the message
+        /// would be queued behind the compaction. The command then reports that it couldn't run and
+        /// begins no attempt. A run that begins meanwhile already ends the wait for Codex.
+        func testCompactChecksAgainForAMessageOnceCodexIsReady() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            session.codexConversationID = "startup-ticket-test"
+            let resume = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(resume)
+            fixture.controller.startupHook = { _ in await resume.wait() }
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+            try await eventually { resume.isWaiting }
+            let ticket = session.codexDispatchSerialGate.issueTicket()
+            fixture.cleanup.releases.append { session.codexDispatchSerialGate.cancel(ticket) }
+
+            resume.release()
+
+            try await eventually { !fixture.errorTexts.isEmpty }
+            XCTAssertEqual(fixture.errorTexts, [CodexAgentModeCoordinator.compactDuringTurnMessage])
+            XCTAssertEqual(fixture.controller.compactCallCount, 0)
+            XCTAssertNil(session.activeRunOwnership)
+            XCTAssertNil(session.codexPendingTurnKind)
+        }
+
+        /// A compaction request that fails after its controller was replaced or dropped ends the
+        /// compaction's attempt, so the chat takes messages again. A replacement that already reports
+        /// the compaction's turn keeps the compaction, and its refusal, going, also when the turn had
+        /// started on the first controller and the replacement can't tell its kind.
+        func testFailedRequestAfterItsControllerChangedEndsTheCompactionUnlessTheReplacementRunsIt() async throws {
+            enum ControllerChange: CaseIterable {
+                case replaced
+                case removed
+                case replacedByOneRunningTheCompaction
+            }
+            for change in ControllerChange.allCases {
+                let fixture = makeFixture()
+                let session = fixture.session
+                _ = try await fixture.beginHeldFailingCompaction()
+                switch change {
+                case .replaced:
+                    session.codexController = StartupTestCodexController(gatesStartup: false)
+                case .removed:
+                    session.codexController = nil
+                case .replacedByOneRunningTheCompaction:
+                    let replacement = StartupTestCodexController(gatesStartup: false)
+                    for controller in [fixture.controller, replacement] {
+                        session.codexController = controller
+                        await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                            .turnStarted(turnID: "compaction-turn"),
+                            session: session,
+                            sourceController: controller
+                        )
+                    }
+                    XCTAssertEqual(session.codexAuthoritativeActiveTurn?.turnKind, .unknown)
+                }
+
+                try await fixture.releaseCompactionFailure()
+
+                let result = fixture.viewModel.submitUserTurn(text: "sent after the failed request", tabID: fixture.tabID)
+                if change == .replacedByOneRunningTheCompaction {
+                    XCTAssertEqual(result, .blocked(message: compactionRefusal), "\(change)")
+                    XCTAssertTrue(session.runState.isActive, "\(change)")
+                } else {
+                    XCTAssertEqual(result, .submitted, "\(change)")
+                    if let ticket = session.unresolvedStartupTicket {
+                        fixture.cleanup.tickets.append(ticket)
+                    }
+                }
+            }
+        }
+
+        /// A reconnect that fails while a compaction runs can leave no controller. When it also
+        /// leaves no run ID, Stop in the composer can't target the run, so the failed reconnect ends
+        /// the compaction, reporting its error once. When the run ID survives, Stop is offered and
+        /// ends it. Either way the chat takes messages again.
+        func testFailedReconnectDuringACompactionLeavesAWayToReopenTheChat() async throws {
+            enum ReconnectFailure: CaseIterable {
+                case resumeTimedOut
+                case controllerUnusable
+            }
+            for failure in ReconnectFailure.allCases {
+                let fixture = makeFixture()
+                let session = fixture.session
+                startupTestInstallRestoredState(
+                    on: session,
+                    items: [.user("task", sequenceIndex: 0), .assistant("done", sequenceIndex: 1)],
+                    persistedRunState: .completed
+                )
+                session.codexConversationID = "startup-ticket-test"
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                    .submittedControlPlaneCommand
+                )
+                try await eventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
+                XCTAssertTrue(session.runState.isActive)
+
+                // Opening the chat reconnects the run's Codex session, and that reconnect fails.
+                session.codexNeedsReconnect = true
+                switch failure {
+                case .resumeTimedOut:
+                    fixture.controller.scriptedStarts = [.resumeTimeout]
+                case .controllerUnusable:
+                    fixture.controller.startupError = CodexSessionControllerError.invalidLifecycleState("terminated")
+                }
+                _ = await fixture.viewModel.ensureSessionReady(tabID: fixture.tabID, reconnectActiveProviders: true)
+                fixture.controller.startupError = nil
+                XCTAssertNil(session.codexController, "\(failure)")
+
+                switch failure {
+                case .resumeTimedOut:
+                    try await eventually {
+                        !session.runState.isActive && session.activeRunOwnership == nil && !session.terminalCommitInProgress
+                    }
+                    XCTAssertEqual(session.runState, .failed)
+                    XCTAssertEqual(fixture.errorTexts.count, 1, "\(fixture.errorTexts)")
+                case .controllerUnusable:
+                    let cancelTarget = try XCTUnwrap(
+                        fixture.viewModel.makeComposerProps(tabID: fixture.tabID).cancelTarget,
+                        "Stop was not offered"
+                    )
+                    let cancelled = await fixture.viewModel.cancelAgentRun(target: cancelTarget)
+                    XCTAssertTrue(cancelled)
+                }
+
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "sent after the failed reconnect", tabID: fixture.tabID),
+                    .submitted,
+                    "\(failure)"
+                )
+                if let ticket = session.unresolvedStartupTicket {
+                    fixture.cleanup.tickets.append(ticket)
+                }
+            }
+        }
+
+        /// A composer draft that a refused send must leave in place.
+        private struct RefusedDraft {
+            let message: String
+            let image: AgentImageAttachment
+            let taggedFile: AgentTaggedFileAttachment
+            let workflow: AgentWorkflowDefinition
+
+            @MainActor
+            func stage(on session: AgentModeViewModel.TabSession) {
+                session.pendingImageAttachments = [image]
+                session.pendingTaggedFileAttachments = [taggedFile]
+                session.selectedWorkflow = workflow
+            }
+        }
+
+        /// Sends the draft from the composer and as an MCP dispatch, and `/goal show` and `/compact`
+        /// from the composer. Each must be refused with the compaction text and leave the transcript,
+        /// the composer, the startup ticket, and the fallback queue as they were. The transcript
+        /// matters most: a hydration that finds the item revision changed is dropped.
+        private func assertSendsAreRefused(
+            _ draft: RefusedDraft,
+            on fixture: Fixture,
+            at point: String,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async throws {
+            let session = fixture.session
+            let itemIDs = session.items.map(\.id)
+            let itemsRevision = session.sourceItemsRevision
+            for text in [draft.message, "/goal show", "/compact"] {
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: text, tabID: fixture.tabID),
+                    .blocked(message: compactionRefusal),
+                    "\(point): \(text)",
+                    file: file,
+                    line: line
+                )
+            }
+            do {
+                _ = try await fixture.viewModel.mcpDispatchInstruction(
+                    sessionID: fixture.sessionID,
+                    text: draft.message,
+                    allowStartingRun: true
+                )
+                XCTFail("\(point): the MCP dispatch was accepted", file: file, line: line)
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertEqual(message, compactionRefusal, point, file: file, line: line)
+            }
+            XCTAssertEqual(session.items.map(\.id), itemIDs, point, file: file, line: line)
+            XCTAssertEqual(session.sourceItemsRevision, itemsRevision, point, file: file, line: line)
+            XCTAssertEqual(session.pendingImageAttachments, [draft.image], point, file: file, line: line)
+            XCTAssertEqual(session.pendingTaggedFileAttachments, [draft.taggedFile], point, file: file, line: line)
+            XCTAssertEqual(session.selectedWorkflow?.id, draft.workflow.id, point, file: file, line: line)
+            XCTAssertNil(session.unresolvedStartupTicket, point, file: file, line: line)
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty, point, file: file, line: line)
+            XCTAssertNil(session.codexFallbackDispatchInFlight, point, file: file, line: line)
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, [], point, file: file, line: line)
+            XCTAssertEqual(fixture.controller.steerUserTurnTexts, [], point, file: file, line: line)
         }
 
         /// The `/goal` objective bubble is a local echo of a control-plane command, not a run

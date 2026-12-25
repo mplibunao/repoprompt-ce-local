@@ -1049,6 +1049,8 @@ import XCTest
         var startupHook: ((CodexNativeSessionController.SessionRef?) async throws -> Void)?
         private(set) var startUserTurnTexts: [String] = []
         private(set) var steerUserTurnTexts: [String] = []
+        /// Rejects every later steer when set, the way the app-server does for a turn it can't steer.
+        var steerError: CodexTurnSteerError?
         /// Every server-request response, in the order it reached the controller.
         private(set) var serverRequestResponses: [(id: CodexAppServerRequestID, result: [String: Any])] = []
         var startupError: Error?
@@ -1236,6 +1238,9 @@ import XCTest
             expectedTurnID: String
         ) async throws -> CodexTurnSteerReceipt {
             steerUserTurnTexts.append(text)
+            if let steerError {
+                throw steerError
+            }
             return CodexTurnSteerReceipt(acceptedTurnID: expectedTurnID)
         }
 

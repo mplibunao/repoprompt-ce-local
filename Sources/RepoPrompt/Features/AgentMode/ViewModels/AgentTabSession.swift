@@ -371,6 +371,12 @@ final class AgentTabSession: ObservableObject {
             return nextTicket
         }
 
+        /// Whether a ticket was issued and is neither finished nor cancelled, the one being served
+        /// included.
+        var hasOutstandingTicket: Bool {
+            servingTicket < nextTicket
+        }
+
         func awaitTurn(_ ticket: UInt64) async -> Bool {
             if ticket < servingTicket || cancelledTickets.contains(ticket) {
                 return false
@@ -488,6 +494,64 @@ final class AgentTabSession: ObservableObject {
         let originRunAttemptID: UUID
         var blockingTurn: CodexFallbackBlockingTurn?
         var state: CodexFallbackQueueState
+    }
+
+    /// The `/compact` this session accepted last: pending until `beginCodexCompaction` attaches the
+    /// attempt it runs under.
+    private enum CodexCompaction {
+        case pending(id: UUID, binding: AgentPersistentSessionBindingIdentity?)
+        case running(AgentRunOwnership)
+    }
+
+    private var codexCompaction: CodexCompaction?
+
+    /// Whether a `/compact` owns this session, from its acceptance until its run attempt ends. A
+    /// running compaction reads the attempt and not the tracked turn kinds, because a replaced
+    /// controller clears those while the attempt stays active. A pending one compares the binding,
+    /// because another chat can be put on this session object while the command waits, and that
+    /// chat has no compaction of its own. The provider is read too, because a chat that isn't
+    /// loaded yet hasn't locked it.
+    var isCodexCompactionInFlight: Bool {
+        guard selectedAgent == .codexExec else { return false }
+        return switch codexCompaction {
+        case nil:
+            false
+        case let .pending(_, binding):
+            binding == persistentSessionBindingIdentity
+        case let .running(ownership):
+            ownership == activeRunOwnership
+        }
+    }
+
+    func acceptCodexCompaction() -> UUID {
+        let id = UUID()
+        codexCompaction = .pending(id: id, binding: persistentSessionBindingIdentity)
+        return id
+    }
+
+    /// Whether the accepted `/compact` with this ID may begin its compaction: its record is still
+    /// pending, and the chat that accepted it is still on this session with no rebind under way.
+    func canBeginCodexCompaction(_ id: UUID) -> Bool {
+        guard case let .pending(pendingID, binding) = codexCompaction else { return false }
+        return pendingID == id && binding == persistentSessionBindingIdentity && !bindingTransitionInProgress
+    }
+
+    func attachCodexCompaction(to ownership: AgentRunOwnership) {
+        codexCompaction = .running(ownership)
+    }
+
+    /// Whether a message is on its way to Codex: a start that isn't dispatched yet, or a message
+    /// waiting for its dispatch turn, queued behind a turn, or being sent from that queue.
+    var hasCodexSendInFlight: Bool {
+        hasPendingStartup
+            || codexDispatchSerialGate.hasOutstandingTicket
+            || !codexFallbackQueue.isEmpty
+            || codexFallbackDispatchInFlight != nil
+    }
+
+    func releaseUnstartedCodexCompaction(_ id: UUID) {
+        guard case let .pending(pendingID, _) = codexCompaction, pendingID == id else { return }
+        codexCompaction = nil
     }
 
     var codexPendingTurnKind: CodexTurnKind?

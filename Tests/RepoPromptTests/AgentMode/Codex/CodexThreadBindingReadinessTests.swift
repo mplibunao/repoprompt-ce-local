@@ -323,7 +323,12 @@ import XCTest
                 )
             }
 
-            let result = await coordinator.executeNativeSlashCommand(.compact, argumentsText: "", session: session)
+            let result = await coordinator.executeNativeSlashCommand(
+                .compact,
+                argumentsText: "",
+                session: session,
+                compactionID: session.acceptCodexCompaction()
+            )
 
             XCTAssertNil(session.codexController, "the closed connection's controller was kept")
             XCTAssertEqual(

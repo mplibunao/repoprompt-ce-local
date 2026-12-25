@@ -406,12 +406,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
     }
 
-    func isCodexCompactionInFlight(session: AgentTabSession) -> Bool {
-        session.codexPendingTurnKind == .compact
-            || session.codexAuthoritativeActiveTurn?.turnKind == .compact
-            || session.codexAnonymousActiveTurn?.turnKind == .compact
-    }
-
     private struct CodexRecoveryAttemptKey: Hashable {
         let runID: UUID
         let runAttemptID: UUID
@@ -2590,8 +2584,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         switch command {
         case .compact:
-            guard !runState.isActive else {
-                return "Wait for the current Codex turn to finish before using /compact."
+            // A message on its way to Codex would be queued behind the compaction, which never runs
+            // what is queued behind it.
+            guard !runState.isActive, !session.hasCodexSendInFlight else {
+                return Self.compactDuringTurnMessage
             }
             guard hasKnownCodexThread(session) else {
                 return "Start a Codex conversation before using /compact."
@@ -2633,16 +2629,22 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private static let startupInProgressSlashCommandMessage =
         "Wait for Codex routing confirmation before using a native command."
 
+    static let compactDuringTurnMessage = "Wait for the current Codex turn to finish before using /compact."
+
+    /// Runs a control-plane command. `compactionID` names the `/compact` the session accepted; the
+    /// compaction begins only while that record is still pending for the same chat. Returns nil when
+    /// the command no longer belongs to the session's chat and did nothing.
     func executeNativeSlashCommand(
         _ command: NativeSlashCommand,
         argumentsText: String,
         session: AgentTabSession,
+        compactionID: UUID?,
         selectedWorkflowForGoal: AgentWorkflowDefinition? = nil,
         semanticRunStateForControlCommand: AgentSessionRunState? = nil
-    ) async -> NativeSlashCommandExecutionResult {
+    ) async -> NativeSlashCommandExecutionResult? {
         switch command {
         case .compact:
-            await executeCompactSlashCommand(session: session)
+            await executeCompactSlashCommand(session: session, compactionID: compactionID)
         case .goal:
             await executeGoalSlashCommand(
                 argumentsText: argumentsText,
@@ -2656,8 +2658,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     }
 
     private func executeCompactSlashCommand(
-        session: AgentTabSession
-    ) async -> NativeSlashCommandExecutionResult {
+        session: AgentTabSession,
+        compactionID: UUID?
+    ) async -> NativeSlashCommandExecutionResult? {
         if let message = nativeSlashCommandAvailabilityMessage(.compact, session: session) {
             return .failed(message)
         }
@@ -2684,6 +2687,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         guard controller.hasActiveThread else {
             return .failed("Start a Codex conversation before using /compact.")
         }
+        // While the command waited for Codex, the tab can have closed or taken another chat, and a
+        // run or a message can have started. None of them may be taken over by the compaction.
+        guard let compactionID,
+              viewModel?.sessions[session.tabID] === session,
+              session.canBeginCodexCompaction(compactionID)
+        else {
+            return nil
+        }
+        if let message = nativeSlashCommandAvailabilityMessage(.compact, session: session) {
+            return .failed(message)
+        }
         // Availability requires an inactive session, so this is the previous run's result.
         let runStateBeforeCompaction = session.runState
         let compactionOwnership = beginCodexCompaction(session)
@@ -2694,10 +2708,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             let message = "Codex context compaction failed: \(error.localizedDescription)"
             // The request can fail after the compaction was cancelled or replaced; the attempt that
             // now owns the session, and the result a cancellation committed, are not ours to undo.
-            guard session.isCurrentRunAttemptForCurrentBinding(compactionOwnership),
-                  let currentController = session.codexController,
-                  Self.sameCodexControllerInstance(currentController, controller)
-            else {
+            guard session.isCurrentRunAttemptForCurrentBinding(compactionOwnership) else {
+                return .failed(message)
+            }
+            // A replacement controller that already reports a turn finishes the compaction: no
+            // message is admitted under this attempt, so the turn is the compaction's, also when the
+            // replacement couldn't tell its kind. A replacement without a turn, or no controller at
+            // all, leaves nothing to end the attempt, and it would refuse every message until Stop.
+            if let currentController = session.codexController,
+               !Self.sameCodexControllerInstance(currentController, controller),
+               session.codexAuthoritativeActiveTurn != nil || session.codexAnonymousActiveTurn != nil
+            {
                 return .failed(message)
             }
             resetTrackedCodexTurns(session)
@@ -2882,10 +2903,34 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         )
     }
 
+    /// Fails a compaction whose reconnect left neither a controller nor a process run ID, and returns
+    /// whether it did. The compaction refuses every message, the stall watchdog needs a controller,
+    /// and Stop in the composer needs the run ID, so nothing else would end it.
+    func failCompactionLeftWithoutController(
+        _ session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        errorMessage: String
+    ) async -> Bool {
+        guard session.isCodexCompactionInFlight,
+              session.activeRunOwnership == ownership,
+              session.codexController == nil,
+              session.runID == nil
+        else { return false }
+        await finalizeCodexRun(
+            session,
+            turnStatus: .failed,
+            reason: "compaction-reconnect-failed",
+            errorMessage: errorMessage,
+            expectedOwnership: ownership
+        )
+        return true
+    }
+
     /// Returns the attempt the compaction runs under.
     private func beginCodexCompaction(_ session: AgentTabSession) -> AgentRunOwnership {
         viewModel?.ensureRunServiceMaterializedForRunStart()
         let ownership = session.activeRunOwnership ?? session.beginRunAttempt(source: "codex.compaction")
+        session.attachCodexCompaction(to: ownership)
         session.codexPendingTurnKind = .compact
         session.runState = .running
         let now = Date()
