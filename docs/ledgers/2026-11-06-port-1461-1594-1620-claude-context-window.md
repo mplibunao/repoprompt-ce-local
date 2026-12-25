@@ -10,6 +10,7 @@ Re-implement upstream PRs 1461, 1594 and 1620 on `main` as hand-written edits, s
 | 2. Port upstream PR 1594: unknown windows stay unknown; auto-compact cap | done | pair · Orchestrate 2/4 | `fix(agent-mode): keep unknown Claude context windows unknown` |
 | 3. Port upstream PR 1620: model capacity separate from the cap | done | pair · Orchestrate 3/4; engineer · refactor | `fix(agent-mode): separate Claude model capacity from the auto-compact cap` |
 | 4. Debug-app validation, review, refactor, `pr-ready`, pull request | done | Codex · independent review | `docs(ledgers): record the Claude context window port run` |
+| 5. Recheck after the rebase: context ring on a model or provider switch | done | Claude Code · implementation | `fix(agent-mode): refresh the context ring on a model or provider switch` |
 
 ## Run-wide decisions
 
@@ -60,6 +61,14 @@ Re-implement upstream PRs 1461, 1594 and 1620 on `main` as hand-written edits, s
 - Decision: the independent whole-branch review (Codex GPT-6.1 Sol High, from the repository's engineer review template) found two issues, both left as known limitations in the pull request. (1) A model switch during a run keys the old model's reported capacity to the new selection, because capacity is recorded against `selectedModelRaw` when the result arrives; readings above the old capacity are rejected until the next result corrects it. (2) Switching provider after a compaction clears pending only in memory; the saved fence brings it back on reopen until a turn measures occupancy. Upstream has both. (1) shares a root with the slot-mapping limitation in item 3 (capacity attributed to the current selection instead of the model that reported it), so both go to one follow-up; fixing (2) would add persisted state for a display difference. Source: orchestrator judgment.
 - Evidence: `pr-ready` against `main` at `403c210a8` passed at `2540f7fc4`: Swift lint, root tests (2,061 tests in five bundles, no failures), provider tests (13, no failures), and the RepoPrompt product build. The first run failed only `MCPWorkspaceScopedCursorModelParameterTests/testSettingsPinnedCursorEffortAndSpeedReachRoleLabelRun` with `CancellationError()`, the intermittent failure tracked in #274; the suite passed 24/24 on a focused rerun and the second full run passed.
 - Decision: the per-item review and refactor loops serve as the pull request's independent review and refactor pass (`CONTRIBUTING.md`, step 4), with the whole-branch review above added because each item's correctness review was started by its own implementer. Source: orchestrator judgment.
+
+## 5. Recheck after the rebase: context ring on a model or provider switch
+
+- Finding: when the model or provider changed on an idle session, the context ring kept the old window, or "Pending", until the next send. The `AgentTabSession` observers from items 1 and 3 recompute the session's usage. The ring reads the view model's own copy, `AgentModeViewModel.contextUsage`, and the view model's `selectedAgent` and `selectedModelRaw` observers updated the ring without refreshing that copy. The earlier tests read the session's value, so they missed it. Upstream's model observer has the same gap. Source: code review of the branch after it was rebased onto `1ab0f1490`.
+- Decision: both view model observers now copy the session's `codexContextUsage` and `contextUsageSnapshot` to the view model after they write the selection. Source: the review finding, which proposed this or a call to `requestUIRefresh`.
+- Decision: copy the values directly instead of calling `requestUIRefresh`. That call waits 75 ms and then refreshes every binding, while the observers already update the ring themselves and only lacked current values. Source: implementer's judgment.
+- Evidence: `ClaudeCompactionContextUsageTests/testPickerChangesRefreshVisibleUsageOfIdleSession` changes each picker on an active, idle session and checks the view model's copies and the ring's values. The provider switch keeps the model unchanged, so each observer is tested on its own. Without the source change it fails six assertions, three for each switch. With it, that suite, the other suites that cover context usage, and the suites that change the pickers pass: 141 tests, no failures. `make dev-format` and `make dev-lint` pass.
+- Not checked: the ring in the running debug app after a switch.
 
 ## Run notes
 
