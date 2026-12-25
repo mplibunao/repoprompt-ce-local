@@ -6354,15 +6354,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await signalMCPInstructionDelivered(for: session)
     }
 
-    func restoreCodexFallbackDraft(tabID: UUID, text: String, message: String) {
-        restoreComposerDraft(
-            tabID: tabID,
-            text: text,
-            message: message,
-            strategy: .prependAlways
-        )
-    }
-
     func publishRunInteractionStateChange(
         for session: TabSession,
         reason: RunInteractionStateChangeReason

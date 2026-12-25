@@ -3757,25 +3757,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             {
                 _ = session.removeItem(at: index)
             }
-            if mode == .restoreInput {
-                let pendingImageIDs = Set(session.pendingImageAttachments.map(\.id))
-                session.pendingImageAttachments.append(contentsOf: entry.images.filter {
-                    !pendingImageIDs.contains($0.id)
-                })
-                let pendingTaggedIDs = Set(session.pendingTaggedFileAttachments.map(\.id))
-                session.pendingTaggedFileAttachments.append(contentsOf: entry.taggedFileAttachments.filter {
-                    !pendingTaggedIDs.contains($0.id)
-                })
-                if case .manual = entry.origin,
-                   !entry.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                {
-                    viewModel?.restoreCodexFallbackDraft(
-                        tabID: session.tabID,
-                        text: entry.draftText,
-                        message: reason
-                    )
-                }
+            // The agent that sent it was told that it's queued, so the chat keeps what wasn't sent.
+            if entry.origin.isMCP, mode == .restoreInput {
+                session.appendItem(.error(
+                    "\(reason) This message wasn't sent:\n\(entry.draftText)",
+                    sequenceIndex: session.nextSequenceIndex
+                ))
             }
+        }
+        if mode == .restoreInput {
+            returnQueuedCodexFallbacksToComposer(queued, session: session, reason: reason)
         }
         if let inFlight = session.codexFallbackDispatchInFlight {
             if case let .mcp(attemptID) = inFlight.origin {
@@ -3794,6 +3785,31 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         viewModel?.publishMCPStateChange(for: session)
         viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
         viewModel?.scheduleSave(for: session.tabID)
+    }
+
+    /// Returns every typed entry in one step, in the order they were queued, above newer typing. The
+    /// attachments of all entries go with them.
+    private func returnQueuedCodexFallbacksToComposer(
+        _ entries: [AgentTabSession.CodexFallbackQueueEntry],
+        session: AgentTabSession,
+        reason: String
+    ) {
+        let typedEntries = entries.filter { !$0.origin.isMCP }
+        let images = entries.flatMap(\.images)
+        let taggedFiles = entries.flatMap(\.taggedFileAttachments)
+        guard !typedEntries.isEmpty || !images.isEmpty || !taggedFiles.isEmpty else { return }
+        viewModel?.restoreRejectedManualSubmissionComposerState(
+            tabID: session.tabID,
+            session: session,
+            draftText: typedEntries.reversed().reduce("") { text, entry in
+                AgentComposerDraftRestorationReducer.compose(restoredText: entry.draftText, above: text)
+            },
+            images: images,
+            taggedFiles: taggedFiles,
+            selectedWorkflow: nil,
+            selectedWorkflowMutationGeneration: nil,
+            message: reason
+        )
     }
 
     func handleMCPControlReset(
@@ -3982,25 +3998,13 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         rebindCodexFallbackBlockers(from: nil, to: blockingTurn, session: session)
     }
 
-    /// Resolves follow-ups belonging to an owner turn that ended without ever becoming
-    /// identifiable — a nil-ID lifecycle, or a run terminalized with no correlated
-    /// completion. Successor release matches an exact identity and a terminal run only hands
-    /// work on through that path, so such a turn can never release its queue.
-    ///
-    /// A turn with a blocker is found through that blocker. Otherwise its follow-ups are the
-    /// entries that wait behind no turn: the run that could still have given them one has ended,
-    /// so nothing would ever claim them. A successor that was already claimed keeps the queue,
-    /// because it still runs.
-    private func reconcileCodexFallbackQueueForUnidentifiedOwnerTerminal(
-        session: AgentTabSession,
-        reason: String
-    ) {
-        let pending = session.codexFallbackHookGateOwnerBlocker
+    /// Gives up what is still queued when a run ends, unless a queued follow-up was already claimed to
+    /// run next. A queued follow-up is released only by the identified completion of the turn it waits
+    /// for, and that can't come anymore, whichever turn that is. Returns whether a message that an agent
+    /// was told is queued was among them.
+    private func abandonCodexFallbackQueueAtRunEnd(session: AgentTabSession) -> Bool {
+        let ownerBlocker = session.codexFallbackHookGateOwnerBlocker
         session.codexFallbackHookGateOwnerBlocker = nil
-        let boundToAcceptedOwnerTurn = pending.map { blockingTurn in
-            session.codexFallbackQueue.contains { $0.blockingTurn == blockingTurn }
-                || session.codexFallbackDispatchInFlight?.blockingTurn == blockingTurn
-        } ?? false
         let hasClaimedSuccessor = session.codexFallbackQueue.contains {
             if case .eligibleForSuccessor = $0.state {
                 true
@@ -4008,10 +4012,15 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 false
             }
         }
-        let waitsBehindNoTurn = !hasClaimedSuccessor
-            && session.codexFallbackQueue.contains { $0.state == .queued && $0.blockingTurn == nil }
-        guard boundToAcceptedOwnerTurn || waitsBehindNoTurn else { return }
-        abandonCodexFallbackQueue(session: session, reason: reason)
+        let dispatchFollowsOwner = ownerBlocker != nil
+            && session.codexFallbackDispatchInFlight?.blockingTurn == ownerBlocker
+        guard !hasClaimedSuccessor, !session.codexFallbackQueue.isEmpty || dispatchFollowsOwner else { return false }
+        let hasSteer = session.codexFallbackQueue.contains(where: \.origin.isMCP)
+        abandonCodexFallbackQueue(
+            session: session,
+            reason: "Codex queued follow-ups were cancelled because the run they waited for ended."
+        )
+        return hasSteer
     }
 
     /// Promotes a receipt-derived blocker to the authoritative blocker for the same turn.
@@ -8848,13 +8857,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         clearCodexPendingAuthRetryTurn(session)
         cancelCodexTransportClosedFallback(for: session.tabID)
         resetTrackedCodexTurns(session)
-        // Terminalizing without a correlated completion — a server request issue, a watchdog
-        // teardown — retires the very turn the queue is waiting on. Resetting tracked turns
-        // without resolving the queue here is what would leave the pump nothing to wait for.
-        reconcileCodexFallbackQueueForUnidentifiedOwnerTerminal(
-            session: session,
-            reason: "Codex queued follow-ups were cancelled because the run ended before the turn they followed was identified."
-        )
+        let droppedQueuedSteer = abandonCodexFallbackQueueAtRunEnd(session: session)
         resetCodexWatchdogState(session)
         clearCodexNativeToolLiveness(session)
         session.activeReasoningItemID = nil
@@ -8866,7 +8869,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
         let terminalState: AgentSessionRunState = switch turnStatus {
         case .completed:
-            .completed
+            // An agent that was told its message is queued reads the outcome in the run's result.
+            droppedQueuedSteer ? .failed : .completed
         case .interrupted:
             .cancelled
         case .failed:
@@ -9468,11 +9472,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 status: status,
                 session: session
             )
-            if completedIdentity == nil {
-                reconcileCodexFallbackQueueForUnidentifiedOwnerTerminal(
-                    session: session,
-                    reason: "Codex queued follow-ups were cancelled because the turn they followed ended with \(status) without an identifiable turn."
-                )
+            // A follow-up whose turn never had an ID was sent and has now ended, so what is still queued
+            // behind it is given up without it.
+            if completedIdentity == nil, session.codexFallbackDispatchInFlight?.state == .awaitingLifecycleStart {
+                session.codexFallbackDispatchInFlight = nil
             }
             if turnKind == .compact {
                 if status == .completed {

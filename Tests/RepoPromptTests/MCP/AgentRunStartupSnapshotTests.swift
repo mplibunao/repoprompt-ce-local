@@ -882,6 +882,138 @@ import XCTest
             }
         }
 
+        /// A follow-up queued behind another one, before that one's turn starts, returns to the composer
+        /// when that turn's events carry no ID. The one that was sent isn't sent again or reported as
+        /// cancelled, and nothing stays behind that would block `/compact` or keep the idle chat busy.
+        func testFollowUpQueuedBehindAnotherReturnsWhenThatOnesTurnHasNoID() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let first = try fixture.submit("first")
+            try await startupTestJoin(first.task)
+            try await queueTypedFollowUp("second", on: fixture)
+            try await fixture.completeActiveTurn(turnID: "turn-1")
+            try await eventually {
+                fixture.controller.startUserTurnTexts == ["first", "second"]
+                    && session.codexFallbackDispatchInFlight?.state == .awaitingLifecycleStart
+            }
+            try await queueTypedFollowUp("third", on: fixture)
+
+            try await completeTurnWithoutID(on: fixture)
+            try await fixture.awaitCompletedTurn()
+
+            XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.tabID), "third")
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertNil(session.codexFallbackDispatchInFlight)
+            XCTAssertEqual(fixture.errorTexts, [])
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+            try await eventually { fixture.controller.compactCallCount == 1 }
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first", "second"])
+        }
+
+        /// Queued follow-ups that return to the composer do so in one step, in the order they were sent,
+        /// above what was typed since. Their attachments come back beside newer ones, also in what the
+        /// tab on screen shows. The reason is given for a follow-up that had only an attachment, too.
+        func testReturnedFollowUpsKeepNewerTypingAndTheirAttachments() async throws {
+            enum Return: CaseIterable {
+                case tabOnScreen
+                case tabInBackground
+                case attachmentOnly
+            }
+            let queuedImage = AgentImageAttachment(source: .url("https://example.invalid/queued.png"))
+            let stagedImage = AgentImageAttachment(source: .url("https://example.invalid/staged.png"))
+            for testCase in Return.allCases {
+                let fixture = makeFixture()
+                let session = fixture.session
+                let viewModel = fixture.viewModel
+                viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+                fixture.cleanup.releases.append { [weak viewModel] in viewModel?.test_setCurrentTabIDOverride(nil) }
+                let first = try fixture.submit("first")
+                try await startupTestJoin(first.task)
+                let texts = testCase == .attachmentOnly ? [""] : ["second", "third"]
+                session.pendingImageAttachments = [queuedImage]
+                for text in texts {
+                    try await queueTypedFollowUp(text, on: fixture)
+                }
+                XCTAssertEqual(session.pendingImageAttachments, [], "\(testCase)")
+                viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                session.pendingImageAttachments = [stagedImage]
+                if testCase == .tabInBackground {
+                    viewModel.test_setCurrentTabIDOverride(UUID())
+                }
+
+                try await completeTurnWithoutID(on: fixture)
+                try await fixture.awaitCompletedTurn()
+
+                let draft = (texts.filter { !$0.isEmpty } + ["typed since"]).joined(separator: "\n")
+                XCTAssertEqual(viewModel.retrieveDraftText(for: fixture.tabID), draft, "\(testCase)")
+                XCTAssertEqual(session.pendingImageAttachments, [queuedImage, stagedImage], "\(testCase)")
+                let event = try XCTUnwrap(viewModel.draftRestorationEvent, "\(testCase)")
+                XCTAssertEqual(event.tabID, fixture.tabID, "\(testCase)")
+                XCTAssertEqual(event.text, draft, "\(testCase)")
+                XCTAssertFalse(event.message.isEmpty, "\(testCase)")
+                if testCase != .tabInBackground {
+                    XCTAssertEqual(viewModel.pendingImageAttachments, [queuedImage, stagedImage], "\(testCase)")
+                }
+            }
+        }
+
+        /// An agent whose `steer` was acknowledged as queued learns that it was never sent. The run it
+        /// waited behind reports a failure that has the message, although its own turn completed.
+        func testQueuedSteerThatIsNeverSentFailsTheRunItWaitedBehind() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let recorder = StartupTestPublicationRecorder()
+            recorder.install(on: fixture.viewModel)
+            try await fixture.activateMCPControl(startPending: false)
+            let first = try fixture.submit("first")
+            try await startupTestJoin(first.task)
+            let dispatch = try await fixture.viewModel.mcpDispatchInstruction(
+                sessionID: fixture.sessionID,
+                text: "steered follow-up",
+                allowStartingRun: false
+            )
+            XCTAssertEqual(dispatch, .queuedFollowUp)
+
+            try await completeTurnWithoutID(on: fixture)
+            try await eventually { recorder.revisions.count == 1 && !session.terminalCommitInProgress }
+
+            XCTAssertEqual(recorder.revisions.first?.terminalState, .failed)
+            let result = try XCTUnwrap(fixture.viewModel.mcpSnapshot(sessionID: fixture.sessionID))
+            XCTAssertEqual(result.status, .failed)
+            XCTAssertTrue(result.statusText?.contains("steered follow-up") == true, result.statusText ?? "nil")
+            XCTAssertEqual(fixture.errorTexts.count, 1)
+            XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.tabID), "", "the composer got the agent's text")
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+        }
+
+        /// Sends a typed message before Codex reports the start of the turn it accepted last, so the
+        /// message is queued.
+        private func queueTypedFollowUp(_ text: String, on fixture: Fixture) async throws {
+            let session = fixture.session
+            let queued = session.codexFallbackQueue.count
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: text, tabID: fixture.tabID), .submitted)
+            try await eventually {
+                session.codexFallbackQueue.count == queued + 1 && !session.codexDispatchSerialGate.hasOutstandingTicket
+            }
+        }
+
+        /// Starts and completes the turn that Codex accepted last, in events that carry no ID.
+        private func completeTurnWithoutID(on fixture: Fixture) async throws {
+            for event: CodexNativeSessionController.Event in [
+                .turnStarted(turnID: nil),
+                .turnCompleted(turnID: nil, status: .completed)
+            ] {
+                await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                    event,
+                    session: fixture.session,
+                    sourceController: fixture.controller
+                )
+            }
+        }
+
         /// A queued follow-up whose turn was interrupted is given up with that turn. When its request
         /// fails later, a `/compact` that started since keeps running and refusing messages.
         func testLateFailureOfAnInterruptedFollowUpLeavesTheCompactionAlone() async throws {
