@@ -12,6 +12,7 @@ The run stops a Codex thread whose RepoPrompt MCP routing never confirmed from r
 | 4. Cold `/compact` settlement (1153) | done | Codex GPT-6 Luna xhigh · Orchestrate 4/4: cold /compact settlement (1153) | `fix(codex): settle /compact even when its completion event is lost` |
 | 5. Checks, live debug-app runs, and pull request | done | Codex GPT-6 Luna xhigh · Independent review: port 1119/1153 + #119; Codex GPT-6 Luna xhigh · Review fix: auth-replay race regression test | `fix(codex): fail a managed-auth retry visibly when another startup holds the claim`; `docs(ledgers): add the run ledger for issue 119` |
 | 6. Recheck fixes after the December rebase | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): settle a new run turned away by another startup`; `fix(codex): report a closed connection during an idle command's start` |
+| 7. Second recheck: exited process, replacement process | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): replace a controller whose process exited during its start`; `fix(codex): give a replacement Codex process its own MCP admission` |
 
 ## Run setup
 
@@ -69,6 +70,37 @@ A review on 2026-12-25, after the branch was rebased onto `main` at `1ab0f1490`,
 - Finding: when Codex's connection closed during an idle `/compact` or `/goal` start, the command reported that the session had changed instead of the connection error. A start whose controller was cleared now also accepts a cleared run ID. Source: review finding.
 - Evidence: `CodexStartupSettlementTests/testNewRunTurnedAwayByAnotherStartFailsOnce` covers a claim held before the send and a claim taken during it, and `CodexThreadBindingReadinessTests/testIdleCommandReportsTheErrorOfAStartWhoseConnectionClosed` covers the closed connection. Both fail with only the source changes reverted. With the changes, eight startup, routing, snapshot, and steer suites passed: 141 tests, 0 failures. `make dev-format`, `make dev-lint`, and `make dev-swift-build PRODUCT=RepoPrompt` passed. Neither fix was run in the debug app.
 - Deferred: managed-auth recovery and the transport-closed fallback can cancel their own task and leave the run `running`. `main` behaves the same way, so that is a separate change. Source: coordinator instruction.
+
+## 7. Second recheck fixes
+
+Two more reviews on 2026-12-25 confirmed the fixes in section 6. They also found the defects below. The last one is also on `main` and stays as it is.
+
+### A Codex process that exits during a start
+
+- Finding: when the Codex process exited during the first `thread/start`, the tab kept a controller in the `terminated` state. The next send reused it, so every retry failed with `invalidLifecycleState("terminated")`. Source: review finding, confirmed by the new test.
+- Decision: retire the exact controller that failed, keep the saved identity, let the original send report its own error once, and keep competing recovery suppressed. Source: coordinator instruction.
+- Decision: `CodexStartupFailure.retiresFailedController`, which already retired a controller whose response didn't name a thread, now also covers a lost process, a failed transport write or read setup, and a controller that refuses a start because of its lifecycle state. The existing `invalidateCodexControllerForReconnect` call does the retirement. Source: implementer's judgment, from the errors that a start can throw once its transport is lost.
+- Evidence: `CodexThreadBindingReadinessTests/testSendAfterTheProcessExitsDuringAStartGetsANewController` covers a tab with a saved thread and a tab without one. It fails with only the source change reverted, because the second send reuses the exited controller.
+
+### A Codex process that replaces another during one start
+
+- Finding: one start can launch a second Codex process, after a second resume timeout or after managed authentication is refreshed. The replacement used the first process's MCP bootstrap lease, which consists of an MCP policy that admits one connection and expires after 60 seconds, and a routing waiter that could already hold the first process's result. The replacement's MCP helper was then refused, or the route-owner check rejected the route, and the send failed. Source: both reviews, confirmed by the new test.
+- Decision: port upstream PR 1263 (`2aea5510e`) and renew the lease on both paths. Source: coordinator instruction. Upstream renews it only after a resume timeout.
+- Decision: the lease block in `ensureCodexNativeSession` passes a `renewLeaseForReplacement` closure to its inner call. The closure cancels the old lease, waits for its cleanup, and acquires a new lease for the same run. Around each wait it checks that the run, attempt, controller, startup claim, and managed-session fence are unchanged, and otherwise stops the start as cancelled or superseded. Source: upstream PR 1263, adapted to this branch's typed readiness outcomes.
+- Decision: `cleanupRunRoutingState` in `MCPConnectionManager` reports the lost route before it returns. The report used to run in a detached task, which could fail the routing waiter that the renewal had just registered. In a throwaway measurement on an idle machine, the report was late in 28 of 400 rounds and failed the new waiter in 5. Source: implementer's judgment, from that measurement.
+- Left out of upstream PR 1263: generation numbers on routing waiters, because the change above removes the late report they guard against (implementer's judgment). Also left out: its changes inside `applyPendingPolicyIfAvailable`, because the coordinator's instruction excluded admission rules and the replacement's helper is admitted without them. The `forIdleNativeCompact` guard and upstream's test suites don't exist here, so the tests are written in the existing suites.
+- Evidence: `CodexMCPRoutingReadinessTests/testReplacementProcessIsAdmittedAndRoutedOnItsOwn` covers both paths and fails on both without the source change. `PersistedMCPRoutingIdentityTests/testRevokedRunRoutesAReplacementHelperOnTheSameRun` revokes the route 300 times, because a report from the detached task usually still arrives in time. Without the source change it failed at round 18. It then admits a replacement helper over the real policy path.
+
+### Setup timeouts counted as resume timeouts
+
+- Finding: a timeout in a setup request that precedes `thread/resume`, such as `skills/extraRoots/set`, counts as a resume timeout. Two in a row replace the saved conversation with a fresh thread. Source: review finding.
+- Decision: leave the code alone, because `main` at `1ab0f1490` has the same defect. The fix was conditional on this branch making it worse. Source: coordinator instruction.
+- Evidence: a throwaway test that timed out `skills/extraRoots/set` on two sends gave the same result on this branch and on `main`: two resume attempts, then a fresh thread that replaced the saved one, with the notice "Codex couldn't resume the previous thread after repeated timeout. Started a fresh thread." The functions that classify and count the timeout are identical on both. The test didn't wait for MCP routing. When a run does, the code on `main` saves the fresh thread before the route is confirmed, and this branch saves it only afterwards.
+- Upstream today: its `main` at `694291949` still labels these setup timeouts as resume timeouts, but upstream PR 1457 (`5bc142a27`) removed the automatic fresh start after a timeout, and with it the renewal from upstream PR 1263. The conversation is kept, and the user is told that no new thread was started. The distribution doesn't have upstream PR 1457.
+
+### Checks
+
+- Evidence: with both fixes, 13 startup, routing, snapshot, steer, stop-session, and Claude provider suites passed: 247 tests, 0 failures. `make dev-format`, `make dev-lint`, and `make dev-swift-build PRODUCT=RepoPrompt` passed. Neither fix was run in the debug app.
 
 ## Parked decisions
 
