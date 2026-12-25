@@ -440,17 +440,8 @@ final class CodexDiscoveredEffortTests: XCTestCase {
     func testPreferredLiveResolutionUsesProvidedRecordsInsteadOfAmbientCache() throws {
         let defaults = UserDefaults.standard
         let storageKey = "CodexDynamicModelRecords"
-        let priorData = defaults.data(forKey: storageKey)
-        let priorLiveModels = AgentCodexModelRegistry.shared.currentLiveModels()
-        defer {
-            _ = AgentCodexModelRegistry.shared.updateLiveModels(priorLiveModels)
-            if let priorData {
-                defaults.set(priorData, forKey: storageKey)
-            } else {
-                defaults.removeObject(forKey: storageKey)
-            }
-            _ = CodexDynamicModelStore.load()
-        }
+        let discoveryState = CodexDiscoveryTestState.capture()
+        defer { discoveryState.restore() }
 
         let preferredModels = [remoteModel("gpt-6-astra", effort: "ultra")]
         let preferredRecords = CodexDynamicModelStore.canonicalRecords(from: preferredModels)
@@ -467,7 +458,8 @@ final class CodexDiscoveredEffortTests: XCTestCase {
             _ = CodexDynamicModelStore.load()
             let cacheDataBeforeResolution = defaults.data(forKey: storageKey)
 
-            let options = AgentCodexModelRegistry.shared.resolvedOptions(
+            let registry = AgentCodexModelRegistry()
+            let options = registry.resolvedOptions(
                 staticOptions: [],
                 preferredLiveModels: preferredModels
             )
@@ -476,6 +468,9 @@ final class CodexDiscoveredEffortTests: XCTestCase {
                 ["default", "gpt-6-astra-ultra", "gpt-6-astra-fast-ultra"],
                 cacheCase.name
             )
+            let displayNames = Dictionary(uniqueKeysWithValues: options.map { ($0.rawValue, $0.displayName) })
+            XCTAssertEqual(displayNames["gpt-6-astra-ultra"], "GPT-6 Astra Ultra", cacheCase.name)
+            XCTAssertEqual(displayNames["gpt-6-astra-fast-ultra"], "GPT-6 Astra Fast Ultra", cacheCase.name)
             try assertWire(
                 raw: "gpt-6-astra-ultra",
                 records: preferredRecords,
@@ -491,8 +486,38 @@ final class CodexDiscoveredEffortTests: XCTestCase {
                 serviceTier: "fast"
             )
             XCTAssertEqual(defaults.data(forKey: storageKey), cacheDataBeforeResolution, cacheCase.name)
-            XCTAssertEqual(AgentCodexModelRegistry.shared.currentLiveModels(), priorLiveModels, cacheCase.name)
+            XCTAssertTrue(registry.currentLiveModels().isEmpty, cacheCase.name)
         }
+    }
+
+    func testAdvertisedFastModelKeepsItsOwnIdentityInEveryStep() throws {
+        let discoveryState = CodexDiscoveryTestState.capture()
+        defer { discoveryState.restore() }
+        CodexDiscoveryTestState.setDiscoveredModels([])
+
+        let advertised = [
+            CodexDiscoveryTestState.remoteModel("gpt-5.6-fast", efforts: []),
+            CodexDiscoveryTestState.remoteModel("gpt-5.6-luna", efforts: [])
+        ]
+        let staticOption = AgentModelOption(
+            rawValue: "gpt-5.6-sol-low",
+            displayName: "GPT-5.6 Sol Low",
+            description: nil,
+            isPlaceholderDefault: false,
+            isProviderDefault: false
+        )
+
+        let options = AgentCodexModelRegistry().resolvedOptions(
+            staticOptions: [staticOption],
+            preferredLiveModels: advertised
+        )
+
+        let ids = options.map(\.rawValue)
+        XCTAssertEqual(options.first { $0.rawValue == "gpt-5.6-fast" }?.displayName, "GPT-5.6 Fast")
+        let fastIndex = try XCTUnwrap(ids.firstIndex(of: "gpt-5.6-fast"))
+        let lunaIndex = try XCTUnwrap(ids.firstIndex(of: "gpt-5.6-luna"))
+        XCTAssertLessThan(fastIndex, lunaIndex)
+        XCTAssertTrue(ids.contains("gpt-5.6-sol-low"))
     }
 
     private func assertWire(

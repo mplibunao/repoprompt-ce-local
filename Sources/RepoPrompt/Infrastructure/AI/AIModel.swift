@@ -718,7 +718,7 @@ public enum AIModel: Equatable, Hashable {
                 return "CLI·\(label)"
             }
             // Humanize the ID for synthesized models not in the store (e.g. fast-tier variants)
-            return "CLI·\(Self.humanizedCodexBaseModel(n))"
+            return "CLI·\(Self.humanizedCodexBaseModel(n, discoveredRecords: CodexDynamicModelStore.load()))"
         }
         if case let .openCodeCustom(n) = self {
             if let option = ACPAIModelCatalog.openCodeModelOption(for: n) {
@@ -1909,9 +1909,25 @@ public enum AIModel: Equatable, Hashable {
         }
     }
 
-    static func codexBaseModelPrecedes(_ lhs: String, _ rhs: String) -> Bool {
-        let leftMetadata = semanticSortMetadata(identifier: lhs, fallbackDisplayName: lhs, reasoningEffort: nil)
-        let rightMetadata = semanticSortMetadata(identifier: rhs, fallbackDisplayName: rhs, reasoningEffort: nil)
+    /// `discoveredRecords` is read only when a name needs it, so a caller that already holds the records
+    /// passes them and every other caller keeps the stored list.
+    static func codexBaseModelPrecedes(
+        _ lhs: String,
+        _ rhs: String,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord] = CodexDynamicModelStore.load()
+    ) -> Bool {
+        let leftMetadata = semanticSortMetadata(
+            identifier: lhs,
+            fallbackDisplayName: lhs,
+            reasoningEffort: nil,
+            discoveredRecords: discoveredRecords()
+        )
+        let rightMetadata = semanticSortMetadata(
+            identifier: rhs,
+            fallbackDisplayName: rhs,
+            reasoningEffort: nil,
+            discoveredRecords: discoveredRecords()
+        )
         return semanticMetadataPrecedes(leftMetadata, rightMetadata)
     }
 
@@ -1925,17 +1941,20 @@ public enum AIModel: Equatable, Hashable {
 
         let fallbackLabel = normalizedCodexBaseLabel(fallbackDisplayName)
         if !fallbackLabel.isEmpty {
-            return humanizedCodexBaseModel(fallbackLabel)
+            return humanizedCodexBaseModel(fallbackLabel, discoveredRecords: CodexDynamicModelStore.load())
         }
 
-        return humanizedCodexBaseModel(baseModelID)
+        return humanizedCodexBaseModel(baseModelID, discoveredRecords: CodexDynamicModelStore.load())
     }
 
-    static func codexPreviewDisplayAlias(for raw: String) -> String? {
+    static func codexPreviewDisplayAlias(
+        for raw: String,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord] = CodexDynamicModelStore.load()
+    ) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
-        let specifier = CodexModelSpecifier(raw: trimmed)
+        let specifier = CodexModelSpecifier(raw: trimmed, discoveredRecords: discoveredRecords())
         let base = specifier.baseModel ?? trimmed
         let normalizedBase = normalizedSemanticText(base)
         let canonicalBase: String
@@ -1962,16 +1981,19 @@ public enum AIModel: Equatable, Hashable {
         return label
     }
 
-    static func stripCodexReasoningSuffix(from label: String) -> String {
+    static func stripCodexReasoningSuffix(
+        from label: String,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord] = CodexDynamicModelStore.load()
+    ) -> String {
         let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
 
-        let specifier = codexSpecifierFromSemanticLabel(trimmed)
+        let specifier = codexSpecifierFromSemanticLabel(trimmed, discoveredRecords: discoveredRecords())
         guard specifier.reasoningEffort != nil, let baseModel = specifier.baseModel else {
             return trimmed
         }
 
-        var stripped = humanizedCodexBaseModel(baseModel)
+        var stripped = humanizedCodexBaseModel(baseModel, discoveredRecords: discoveredRecords())
         if let serviceTier = specifier.serviceTier {
             stripped += serviceTier == CodexServiceTierVariantCatalog.fastServiceTier
                 ? " Fast"
@@ -2024,7 +2046,8 @@ public enum AIModel: Equatable, Hashable {
         let metadata = semanticSortMetadata(
             identifier: identifier,
             fallbackDisplayName: model.displayName,
-            reasoningEffort: reasoningEffort
+            reasoningEffort: reasoningEffort,
+            discoveredRecords: CodexDynamicModelStore.load()
         )
 
         return SemanticSortMetadata(
@@ -2040,9 +2063,11 @@ public enum AIModel: Equatable, Hashable {
     private static func semanticSortMetadata(
         identifier: String,
         fallbackDisplayName: String,
-        reasoningEffort: CodexReasoningEffort?
+        reasoningEffort: CodexReasoningEffort?,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord]
     ) -> SemanticSortMetadata {
-        let semanticSource = codexPreviewDisplayAlias(for: identifier) ?? (identifier.isEmpty ? fallbackDisplayName : identifier)
+        let semanticSource = codexPreviewDisplayAlias(for: identifier, discoveredRecords: discoveredRecords())
+            ?? (identifier.isEmpty ? fallbackDisplayName : identifier)
         let normalizedIdentifier = normalizedSemanticText(semanticSource)
         let family = semanticFamily(in: normalizedIdentifier)
         let versionComponents = semanticVersionComponents(in: normalizedIdentifier)
@@ -2097,10 +2122,13 @@ public enum AIModel: Equatable, Hashable {
     }
 
     private static func reasoningEffort(in text: String) -> CodexReasoningEffort? {
-        codexSpecifierFromSemanticLabel(text).reasoningEffort
+        codexSpecifierFromSemanticLabel(text, discoveredRecords: CodexDynamicModelStore.load()).reasoningEffort
     }
 
-    private static func codexSpecifierFromSemanticLabel(_ text: String) -> CodexModelSpecifier {
+    private static func codexSpecifierFromSemanticLabel(
+        _ text: String,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord]
+    ) -> CodexModelSpecifier {
         let parseableText = text
             .replacingOccurrences(of: "CLI·", with: "")
             .replacingOccurrences(of: "(", with: " ")
@@ -2108,12 +2136,12 @@ public enum AIModel: Equatable, Hashable {
         let normalized = normalizedSemanticText(parseableText)
         let candidates = codexSpecifierCandidates(fromNormalizedSemanticText: normalized)
         for candidate in candidates {
-            let specifier = CodexModelSpecifier(raw: candidate)
+            let specifier = CodexModelSpecifier(raw: candidate, discoveredRecords: discoveredRecords())
             if specifier.reasoningEffort != nil {
                 return specifier
             }
         }
-        return CodexModelSpecifier(raw: normalized)
+        return CodexModelSpecifier(raw: normalized, discoveredRecords: discoveredRecords())
     }
 
     private static func codexSpecifierCandidates(fromNormalizedSemanticText normalized: String) -> [String] {
@@ -2140,8 +2168,11 @@ public enum AIModel: Equatable, Hashable {
         return stripCodexReasoningSuffix(from: withoutPrefix)
     }
 
-    private static func humanizedCodexBaseModel(_ raw: String) -> String {
-        if let alias = codexPreviewDisplayAlias(for: raw) {
+    private static func humanizedCodexBaseModel(
+        _ raw: String,
+        discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord]
+    ) -> String {
+        if let alias = codexPreviewDisplayAlias(for: raw, discoveredRecords: discoveredRecords()) {
             return alias
         }
 

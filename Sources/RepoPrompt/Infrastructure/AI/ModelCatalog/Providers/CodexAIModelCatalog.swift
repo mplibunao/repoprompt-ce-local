@@ -105,7 +105,8 @@ enum CodexDynamicModelMapper {
             let baseName = formatBaseDisplayName(
                 record.displayName,
                 fallbackModel: record.model,
-                fallbackID: baseID
+                fallbackID: baseID,
+                discoveredRecords: records
             )
             let baseDescription = record.description.trimmingCharacters(in: .whitespacesAndNewlines)
             // Extended synthetic options must not reuse another advertised model's exact identity.
@@ -148,6 +149,9 @@ enum CodexDynamicModelMapper {
             }
         }
 
+        // A base model that holds the default option ranks ahead of the others as a whole, so the effort
+        // order inside a base never conflicts with the order between bases.
+        let defaultBases = Set(options.filter(\.isDefault).map { CodexModelIdentity.key($0.baseID) })
         return options.sorted { lhs, rhs in
             let leftBase = CodexModelIdentity.key(lhs.baseID)
             let rightBase = CodexModelIdentity.key(rhs.baseID)
@@ -159,13 +163,15 @@ enum CodexDynamicModelMapper {
                 }
                 return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
             }
-            if lhs.isDefault != rhs.isDefault {
-                return lhs.isDefault && !rhs.isDefault
+            let leftHoldsDefault = defaultBases.contains(leftBase)
+            let rightHoldsDefault = defaultBases.contains(rightBase)
+            if leftHoldsDefault != rightHoldsDefault {
+                return leftHoldsDefault
             }
-            if AIModel.codexBaseModelPrecedes(leftBase, rightBase) {
+            if AIModel.codexBaseModelPrecedes(leftBase, rightBase, discoveredRecords: records) {
                 return true
             }
-            if AIModel.codexBaseModelPrecedes(rightBase, leftBase) {
+            if AIModel.codexBaseModelPrecedes(rightBase, leftBase, discoveredRecords: records) {
                 return false
             }
             return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
@@ -182,7 +188,8 @@ enum CodexDynamicModelMapper {
             return formatBaseDisplayName(
                 exactRecord.displayName,
                 fallbackModel: exactRecord.model,
-                fallbackID: exactID
+                fallbackID: exactID,
+                discoveredRecords: records
             )
         }
 
@@ -199,7 +206,8 @@ enum CodexDynamicModelMapper {
                 return formatBaseDisplayName(
                     record.displayName,
                     fallbackModel: record.model,
-                    fallbackID: baseID
+                    fallbackID: baseID,
+                    discoveredRecords: records
                 )
             }
 
@@ -209,7 +217,8 @@ enum CodexDynamicModelMapper {
                 let baseName = formatBaseDisplayName(
                     record.displayName,
                     fallbackModel: record.model,
-                    fallbackID: baseID
+                    fallbackID: baseID,
+                    discoveredRecords: records
                 )
                 return "\(baseName) \(effortEntry.effort.displayName)"
             }
@@ -266,20 +275,25 @@ enum CodexDynamicModelMapper {
         id.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func formatBaseDisplayName(_ preferred: String, fallbackModel: String, fallbackID: String) -> String {
+    private static func formatBaseDisplayName(
+        _ preferred: String,
+        fallbackModel: String,
+        fallbackID: String,
+        discoveredRecords: [CodexDynamicModelRecord]
+    ) -> String {
         let preferredTrimmed = preferred.trimmingCharacters(in: .whitespacesAndNewlines)
         if !preferredTrimmed.isEmpty {
-            return humanizeLabel(preferredTrimmed)
+            return humanizeLabel(preferredTrimmed, discoveredRecords: discoveredRecords)
         }
         let fallbackModelTrimmed = fallbackModel.trimmingCharacters(in: .whitespacesAndNewlines)
         if !fallbackModelTrimmed.isEmpty {
-            return humanizeLabel(fallbackModelTrimmed)
+            return humanizeLabel(fallbackModelTrimmed, discoveredRecords: discoveredRecords)
         }
-        return humanizeLabel(fallbackID)
+        return humanizeLabel(fallbackID, discoveredRecords: discoveredRecords)
     }
 
-    private static func humanizeLabel(_ raw: String) -> String {
-        if let alias = AIModel.codexPreviewDisplayAlias(for: raw) {
+    private static func humanizeLabel(_ raw: String, discoveredRecords: [CodexDynamicModelRecord]) -> String {
+        if let alias = AIModel.codexPreviewDisplayAlias(for: raw, discoveredRecords: discoveredRecords) {
             return alias
         }
 

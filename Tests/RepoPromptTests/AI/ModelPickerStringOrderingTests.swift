@@ -54,6 +54,24 @@ final class ModelPickerStringOrderingTests: XCTestCase {
         ])
     }
 
+    func testDefaultModelStaysTogetherAheadOfNewerModelInEitherInputOrder() {
+        let defaultBase = CodexDiscoveryTestState.remoteModel(
+            "gpt-5.2",
+            efforts: ["low", "high"],
+            defaultEffort: "high",
+            isDefault: true
+        )
+        let newerBase = CodexDiscoveryTestState.remoteModel("gpt-5.4", efforts: ["low"])
+
+        for models in [[defaultBase, newerBase], [newerBase, defaultBase]] {
+            XCTAssertEqual(
+                CodexDynamicModelMapper.options(from: models).map(\.id),
+                ["gpt-5.2-low", "gpt-5.2-high", "gpt-5.4-low"],
+                "model order: \(models.map(\.id))"
+            )
+        }
+    }
+
     func testCodexMaxFamilyTokenIsNotParsedAsReasoningEffort() {
         let base = CodexModelSpecifier(raw: "gpt-5.1-codex-max")
         XCTAssertEqual(base.baseModel, "gpt-5.1-codex-max")
