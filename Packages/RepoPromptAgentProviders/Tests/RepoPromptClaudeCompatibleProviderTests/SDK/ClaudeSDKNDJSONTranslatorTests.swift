@@ -182,6 +182,42 @@ final class ClaudeSDKNDJSONTranslatorTests: XCTestCase {
         XCTAssertEqual(missing.map(\.type), [], "payload without a tasks array")
     }
 
+    func testChildAgentFramesReportNoUsageStopOrCompactionForTheParent() {
+        let usage: [String: Any] = ["input_tokens": 5000, "output_tokens": 10]
+        let message: [String: Any] = ["usage": usage, "content": [["type": "text", "text": "output"]]]
+        func streamEvent(_ event: [String: Any]) -> [String: Any] {
+            ["type": "stream_event", "event": event]
+        }
+        let cases: [(label: String, frame: [String: Any], child: [String], main: [String])] = [
+            ("compaction boundary", ["type": "system", "subtype": "compact_boundary"], [], ["system"]),
+            ("response", ["type": "assistant", "message": message], ["content"], ["usage", "content"]),
+            ("stream start", streamEvent(["type": "message_start", "message": ["usage": usage]]), [], ["usage"]),
+            (
+                "stream delta",
+                streamEvent(["type": "message_delta", "delta": ["stop_reason": "end_turn"], "usage": usage]),
+                [],
+                ["usage", "message_stop"]
+            ),
+            ("stream stop", streamEvent(["type": "message_stop"]), [], ["message_stop"]),
+            (
+                "stream text",
+                streamEvent(["type": "content_block_delta", "delta": ["type": "text_delta", "text": "output"]]),
+                ["content"],
+                ["content"]
+            )
+        ]
+        for testCase in cases {
+            for parentKey in ["parent_tool_use_id", "parentToolUseId"] {
+                var translator = ClaudeSDKNDJSONTranslator()
+                var frame = testCase.frame
+                frame[parentKey] = "toolu_child"
+                XCTAssertEqual(translator.parseNDJSONLine(jsonLine(frame)).map(\.type), testCase.child, "child \(testCase.label), \(parentKey)")
+                frame[parentKey] = NSNull()
+                XCTAssertEqual(translator.parseNDJSONLine(jsonLine(frame)).map(\.type), testCase.main, "main \(testCase.label), \(parentKey)")
+            }
+        }
+    }
+
     private func jsonObject(from jsonString: String?, file: StaticString = #filePath, line: UInt = #line) throws -> [String: String] {
         let value = try XCTUnwrap(jsonString, file: file, line: line)
         let data = Data(value.utf8)

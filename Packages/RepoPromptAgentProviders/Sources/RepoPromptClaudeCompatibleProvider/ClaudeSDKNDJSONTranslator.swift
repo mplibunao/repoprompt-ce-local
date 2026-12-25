@@ -132,6 +132,8 @@ public struct ClaudeSDKNDJSONTranslator {
         }
 
         if subtype == "compact_boundary" {
+            // A sub-agent compacts its own context, which leaves this session's occupancy as it was.
+            guard !isSubagentMessage(json) else { return [] }
             let metadata = (json["compact_metadata"] as? [String: Any]) ?? [:]
             let trigger = firstString(in: metadata, keys: ["trigger"])
             let preTokens = numberToInt(metadata["pre_tokens"])
@@ -203,7 +205,10 @@ public struct ClaudeSDKNDJSONTranslator {
     private mutating func parseAssistantMessage(_ json: [String: Any]) -> [ClaudeProviderStreamResult] {
         let payload = (json["message"] as? [String: Any]) ?? json
         let usageResult: ClaudeProviderStreamResult? = {
-            guard let usage = parseUsage(payload["usage"] as? [String: Any]) else { return nil }
+            // A sub-agent's usage describes its own context, not this session's.
+            guard !isSubagentMessage(json),
+                  let usage = parseUsage(payload["usage"] as? [String: Any])
+            else { return nil }
             return ClaudeProviderStreamResult(
                 type: "usage",
                 text: nil,
@@ -391,7 +396,8 @@ public struct ClaudeSDKNDJSONTranslator {
             return []
 
         case "message_start":
-            guard let message = event["message"] as? [String: Any],
+            guard !isSubagentMessage(json),
+                  let message = event["message"] as? [String: Any],
                   let usage = parseUsage(message["usage"] as? [String: Any])
             else {
                 return []
@@ -407,6 +413,9 @@ public struct ClaudeSDKNDJSONTranslator {
             ]
 
         case "message_delta":
+            // A sub-agent's stop ends its own response. Forwarding it would finalize this session's
+            // turn usage mid-turn.
+            guard !isSubagentMessage(json) else { return [] }
             var results: [ClaudeProviderStreamResult] = []
             if let usage = parseUsage(event["usage"] as? [String: Any]) {
                 results.append(
@@ -428,6 +437,7 @@ public struct ClaudeSDKNDJSONTranslator {
             return results
 
         case "message_stop":
+            guard !isSubagentMessage(json) else { return [] }
             return [ClaudeProviderStreamResult(type: "message_stop", text: nil)]
 
         default:
@@ -894,6 +904,13 @@ public struct ClaudeSDKNDJSONTranslator {
 
     private func extractDictionary(_ value: Any?) -> [String: Any] {
         value as? [String: Any] ?? [:]
+    }
+
+    /// Whether a message comes from a sub-agent instead of this session's main thread. The CLI tags
+    /// those with the ID of the tool use that started the sub-agent.
+    private func isSubagentMessage(_ json: [String: Any]) -> Bool {
+        guard let parent = firstString(in: json, keys: ["parent_tool_use_id", "parentToolUseId"]) else { return false }
+        return !parent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func parseModelContextWindow(_ value: [String: Any]?) -> Int? {
