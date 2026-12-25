@@ -7,6 +7,25 @@ final class AgentCodexModelRegistry {
     private var liveModels: [CodexAppServerClient.RemoteModel] = []
     private var liveModelSignature: [CodexDynamicModelRecord] = []
 
+    /// Everything a list build reads, compared by value. A changed label, description, default flag, or effort is a
+    /// different key, so no entry is ever invalidated by hand.
+    private struct FinishedOptionsKey: Equatable {
+        let records: [CodexDynamicModelRecord]
+        let staticOptions: [AgentModelOption]
+    }
+
+    private struct FinishedOptionsEntry {
+        let key: FinishedOptionsKey
+        let options: [AgentModelOption]
+    }
+
+    private static let finishedOptionsCapacity = 3
+
+    /// Finished lists, newest first. A build sorts and parses every option, and the settings page asks for the list
+    /// many times per redraw on the main thread. The live, stored, and window-supplied lists normally clean to the
+    /// same records, so the spare slots keep a brief disagreement between them from evicting the shared entry.
+    private var finishedOptions: [FinishedOptionsEntry] = []
+
     init() {}
 
     @discardableResult
@@ -42,7 +61,32 @@ final class AgentCodexModelRegistry {
         let liveRecords = preferredLiveModels.map(CodexDynamicModelStore.canonicalRecords(from:))
             ?? currentLiveRecords()
         let records = liveRecords.isEmpty ? CodexDynamicModelStore.load() : liveRecords
-        return resolvedOptions(dynamicRecords: records, staticOptions: staticOptions)
+        let key = FinishedOptionsKey(records: records, staticOptions: staticOptions)
+        if let cached = cachedFinishedOptions(for: key) {
+            return cached
+        }
+        // The lock covers only the search and the insert, so a slow build never holds up `updateLiveModels`.
+        let options = resolvedOptions(dynamicRecords: records, staticOptions: staticOptions)
+        storeFinishedOptions(options, for: key)
+        return options
+    }
+
+    private func cachedFinishedOptions(for key: FinishedOptionsKey) -> [AgentModelOption]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return finishedOptions.first { $0.key == key }?.options
+    }
+
+    /// Two threads can miss on one key and both build. The later one finds the earlier entry and leaves it in place,
+    /// so a key never holds two entries.
+    private func storeFinishedOptions(_ options: [AgentModelOption], for key: FinishedOptionsKey) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !finishedOptions.contains(where: { $0.key == key }) else { return }
+        finishedOptions.insert(FinishedOptionsEntry(key: key, options: options), at: 0)
+        if finishedOptions.count > Self.finishedOptionsCapacity {
+            finishedOptions.removeLast()
+        }
     }
 
     private func currentLiveRecords() -> [CodexDynamicModelRecord] {
