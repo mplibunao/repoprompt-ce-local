@@ -12,9 +12,10 @@ The run stops a Codex thread whose RepoPrompt MCP routing never confirmed from r
 | 4. Cold `/compact` settlement (1153) | done | Codex GPT-6 Luna xhigh · Orchestrate 4/4: cold /compact settlement (1153) | `fix(codex): settle /compact even when its completion event is lost` |
 | 5. Checks, live debug-app runs, and pull request | done | Codex GPT-6 Luna xhigh · Independent review: port 1119/1153 + #119; Codex GPT-6 Luna xhigh · Review fix: auth-replay race regression test | `fix(codex): fail a managed-auth retry visibly when another startup holds the claim`; `docs(ledgers): add the run ledger for issue 119` |
 | 6. Recheck fixes after the December rebase | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): settle a new run turned away by another startup`; `fix(codex): report a closed connection during an idle command's start` |
-| 7. Second recheck: exited process, replacement process | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): replace a controller whose process exited during its start`; `fix(codex): give a replacement Codex process its own MCP admission` |
-| 8. Third recheck: failed sign-in refresh, suspended helper | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): retire an exited controller when sign-in recovery fails`; `fix(mcp): keep a retired helper from settling a renewed routing wait` |
-| 9. Fourth recheck: a retired helper's token | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(mcp): keep a retired helper's token from rejoining a renewed run` |
+| 7. Second recheck: exited process, replacement process | done; the replacement-process fix is removed in item 10 | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): replace a controller whose process exited during its start`; `fix(codex): give a replacement Codex process its own MCP admission` |
+| 8. Third recheck: failed sign-in refresh, suspended helper | done; the suspended-helper fix is removed in item 10 | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): retire an exited controller when sign-in recovery fails`; `fix(mcp): keep a retired helper from settling a renewed routing wait` |
+| 9. Fourth recheck: a retired helper's token | removed in item 10 | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(mcp): keep a retired helper's token from rejoining a renewed run` |
+| 10. The lease renewal leaves this port | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `revert(codex): take the MCP lease renewal out of this port` |
 
 ## Run setup
 
@@ -86,6 +87,8 @@ Two more reviews on 2026-12-25 confirmed the fixes in section 6. They also found
 
 ### A Codex process that replaces another during one start
 
+Superseded by section 10, which removes the code described here. Kept for the record.
+
 - Finding: one start can launch a second Codex process, after a second resume timeout or after managed authentication is refreshed. The replacement used the first process's MCP bootstrap lease, which consists of an MCP policy that admits one connection and expires after 60 seconds, and a routing waiter that could already hold the first process's result. The replacement's MCP helper was then refused, or the route-owner check rejected the route, and the send failed. Source: both reviews, confirmed by the new test.
 - Decision: port upstream PR 1263 (`2aea5510e`) and renew the lease on both paths. Source: coordinator instruction. Upstream renews it only after a resume timeout.
 - Decision: the lease block in `ensureCodexNativeSession` passes a `renewLeaseForReplacement` closure to its inner call. The closure cancels the old lease, waits for its cleanup, and acquires a new lease for the same run. Around each wait it checks that the run, attempt, controller, startup claim, and managed-session fence are unchanged, and otherwise stops the start as cancelled or superseded. Source: upstream PR 1263, adapted to this branch's typed readiness outcomes.
@@ -116,6 +119,8 @@ A review of section 7's commits on 2026-12-25 accepted the teardown change and w
 
 ### A suspended policy application and a renewed lease
 
+Superseded by section 10, which removes the code described here. Kept for the record.
+
 - Finding: while the first helper's policy application was suspended, the lease could be renewed for the same run. When the application resumed, it could fail the new routing wait through its rollback, or resolve it through its late success notification. Source: review finding, confirmed by the new test.
 - Decision: port the rest of upstream PR 1263 (`2aea5510e`): a generation identifier for each routing waiter, passed with the application's observation, success, and rollback signals, and an ownership claim in `applyPendingPolicyIfAvailable`. The identifier is new only when registration creates a new wait. Registering a run that already has one keeps it. The application records its claim after it looks up the connection's current run and before it looks up the waiter, and checks the claim after each later wait until its route is committed. Source: coordinator instruction.
 - Decision: the claim is recorded where upstream records it, after the run lookup and the affinity checks, and not when the policy is reserved, as the review suggested. A connection that those checks refuse would otherwise displace another application of the same run, which would change who is admitted. After the lookup, the application stops if its one-shot reservation is gone. Upstream PR 1263 doesn't have this check. Source: implementer's judgment.
@@ -129,6 +134,8 @@ A review of section 7's commits on 2026-12-25 accepted the teardown change and w
 
 ## 9. Fourth recheck fix
 
+Superseded by section 10, which removes the code described here. Kept for the record.
+
 A review of section 8's commits on 2026-12-25 confirmed both fixes and accepted where the claim is recorded and what is left out of upstream PR 1263. It found one more defect in the same code.
 
 - Finding: a policy application that was suspended at its routed notification added its session token's association with the run after it resumed. If the lease had been renewed meanwhile, revocation had already cleared that association. Once the replacement helper had used its policy, a reconnect with the retired token could take over the run and end the replacement's connection. Upstream PR 1263 has the same ordering. Source: review finding, confirmed by the extended test.
@@ -136,6 +143,44 @@ A review of section 8's commits on 2026-12-25 confirmed both fixes and accepted 
 - Decision: the two later calls that record the connection's window stay where they are. After a revocation the connection has no run, so they can't restore the association. Source: implementer's judgment, from reading `setConnectionWindowMapping` and `updateRoutingRecordForConnection`.
 - Evidence: `PersistedMCPRoutingIdentityTests/testSuspendedPolicyApplicationCannotSettleARenewedLeasesRoutingWait` now reconnects with the retired helper's token after the replacement is routed. Without the source change, the second case fails because the reconnect takes the run. The test also delivers a late failure directly with the retired wait's generation, so it no longer depends on when the detached rollback runs. With the generation check removed from `MCPRoutingWaiter`, that assertion fails.
 - Evidence: the 15 suites listed under section 8's checks passed: 299 tests, 0 failures. `make dev-format`, `make dev-lint`, and `make dev-swift-build PRODUCT=RepoPrompt` passed. The fix wasn't run in the debug app.
+
+## 10. The lease renewal leaves this port
+
+A review of section 9's commit on 2026-12-25 confirmed that fix. It also found further races in the shared MCP routing code when a run's lease is revoked and renewed during an attempt.
+
+- Decision: take the lease renewal out of this port, with the fixes that exist only because of it: the generation identifiers, the ownership claim, the earlier publication of the token association, and their tests. The renewal becomes a separate port of upstream PR 1263 with its own plan. The reconnect and tab-repair paths weren't written for a lease that is renewed during an attempt, and each of four review rounds found a narrower race there. Source: coordinator, 2026-12-25.
+- Decision: the port keeps the fix for a controller whose process or connection was lost during a start, including when a sign-in refresh then fails (sections 7 and 8), and both fixes in section 6. Source: coordinator, 2026-12-25.
+- Decision: the change that made `cleanupRunRoutingState` report a lost route before it returns is removed too, because no remaining fix depends on it. A new send starts a new process run with its own run ID, so a late report for the old run can't reach the next wait. Source: implementer's judgment, from `ensureCodexNativeSession` and from the run IDs in the probe below.
+- Decision: accept that a send fails once when a start replaces the Codex process after the first process's helper had routed. The replacement's helper is refused on both this branch and `main`. `main` sends the turn anyway, so it runs without RepoPrompt tools, and after a second resume timeout it also replaces the saved thread. A visible failure that keeps the conversation is better, and it matches the comment in `main`'s code that a child without RepoPrompt tools must not reach its first turn. Source: coordinator, 2026-12-25, from the table below.
+
+### What the user sees when a start replaces the Codex process
+
+"Main" is `main` at `d50b9c9ab`. Every row is the first send.
+
+| Path | This port | Main |
+| --- | --- | --- |
+| Second resume timeout, first helper had routed, its route signal still stored | Fails: "Codex startup failed: MCP routing was not confirmed for this run." Saved thread kept | Sent without RepoPrompt tools on a fresh thread, which replaces the saved one |
+| Second resume timeout, first helper had routed, its route signal expired | Fails with the same message. Saved thread kept | Fails with the same message. Saved thread replaced |
+| Second resume timeout, first helper never connected, its policy expired | Fails: "Codex startup failed: MCP routing timed out before a child connection was observed." Saved thread kept | Fails with the same message. Saved thread replaced |
+| Sign-in refreshed during the start, first helper had routed | Fails: "Codex startup failed: MCP routing was not confirmed for this run." Saved thread kept | Sent without RepoPrompt tools on the saved thread |
+| Sign-in refreshed during the start, first helper never connected | Sent with RepoPrompt tools | Sent with RepoPrompt tools |
+
+- Evidence: a throwaway probe measured every row on both versions, and the send after it. That next send went out with an admitted helper in every row. On this port it started a fresh thread after a resume timeout and resumed the saved thread after a sign-in refresh. No run stayed `running` after a failure.
+- Limits of the probe: the Codex processes, helper sockets, leases, helper admission, and route-owner query were real. Codex's thread replies were scripted. The two expiries were simulated by removing the stored signal or the policy.
+- Not known: which of the first two rows is typical. The stored signal and the resume request both last 120 seconds, so `main` sends only if the replacement starts before the signal expires.
+- Not known: how often a sign-in refresh replaces the process after its helper has routed.
+- Evidence: `CodexMCPRoutingReadinessTests/testRoutingFailureAfterResumeTimeoutsKeepsTheSavedTupleAndLaterSendStartsFresh` stays and covers a replacement whose route is never confirmed.
+
+### Deferred
+
+- The lease renewal goes to a separate port of upstream PR 1263 (`2aea5510e`), with sections 7 to 9 and these two review findings as its inputs. Upstream PR 1263 has the same orderings. Source: coordinator, 2026-12-25.
+  - A reconnect that is already in progress when the lease is revoked can finish after the renewal and displace the replacement helper, or its delayed success signal can settle the new routing wait.
+  - A tool call that is outstanding on the retired helper's connection can bind that connection to the run again, over the replacement.
+- One finding of that review concerns code on `main` that this port doesn't change, and it is handled outside this pull request.
+
+### Checks
+
+- Evidence: with the renewal removed, these 15 suites passed: 296 tests, 0 failures. `CodexMCPRoutingReadinessTests`, `CodexThreadBindingReadinessTests`, `CodexStartupSettlementTests`, `CodexIntegratedRunExecutionAdapterTests`, `AgentRunStartupSnapshotTests`, `AgentRunStartupTicketTests`, `AgentRunMCPToolServiceSteerResumeTests`, `AgentManageStopSessionTests`, `PersistedMCPRoutingIdentityTests`, `MCPWindowBootstrapReadinessTests`, `MCPExportWatchdogIntegrationTests`, `MCPReadAutoSelectionRecoveryIntegrationTests`, `ACPIntegratedAgentModeRunnerExecutionTests`, `ClaudeIdleShutdownTests`, and `ClaudeProviderStartedTurnTests`. `make dev-format`, `make dev-lint`, and `make dev-swift-build PRODUCT=RepoPrompt` passed. Nothing in this section was run in the debug app.
 
 ## Parked decisions
 
