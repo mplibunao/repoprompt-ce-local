@@ -321,7 +321,15 @@ import XCTest
                     waitDrainCalls.value += 1
                     return true
                 }
-                let send = Task { await coordinator.sendCodexNativeMessage(session: session, text: "duplicate", attachments: []) }
+                // The runner sends into an active run without settling it on rejection.
+                let send = Task {
+                    await coordinator.sendCodexNativeMessage(
+                        session: session,
+                        text: "duplicate",
+                        attachments: [],
+                        terminalizeRejectedSend: false
+                    )
+                }
                 fixture.cleanup.join(send)
                 guard await startupTestJoinBounded(send, "a send waited on the held start") else { return }
                 let sendOutcome = await send.value

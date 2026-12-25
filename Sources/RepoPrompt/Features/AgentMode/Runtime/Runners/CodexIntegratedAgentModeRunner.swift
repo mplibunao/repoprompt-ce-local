@@ -154,9 +154,10 @@ final class CodexIntegratedAgentModeRunner {
         return .failed(message: failure.message)
     }
 
-    /// A rejected initial attempt is normally settled by the coordinator. One that is somehow
-    /// still current and uncommitted fails with the send's own message, so it cannot linger as a
-    /// run nobody settles; cancelled and superseded attempts only release their ownership.
+    /// A rejected initial attempt is normally settled by the coordinator. One that is still
+    /// current and uncommitted, such as a send turned away while another startup holds the tab's
+    /// startup claim, fails with the send's own message, so it cannot linger as a run nobody
+    /// settles; cancelled and superseded attempts only release their ownership.
     private func settleRejectedInitialAttemptIfUnsettled(
         outcome: CodexAgentModeCoordinator.NativeSendOutcome,
         session: AgentTabSession,

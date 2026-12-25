@@ -7371,6 +7371,23 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private static let startupInProgressSendMessage =
         "Codex did not send because thread routing is still being confirmed."
 
+    /// The outcome of a send turned away because another startup holds the tab's startup claim. A
+    /// submission into an active run is only rejected. A new initial attempt fails, and its runner
+    /// commits that failure. `finalizeCodexRun` isn't used, because it also resets the tab-wide
+    /// Codex state the other startup is using and can retire that startup's controller.
+    private func startupInProgressSendOutcome(
+        for session: AgentTabSession,
+        terminalizeRejectedSend: Bool
+    ) -> NativeSendOutcome {
+        guard terminalizeRejectedSend else {
+            return .preDispatchRejected(message: Self.startupInProgressSendMessage)
+        }
+        // The terminal commit requires drained buffers, and a finished turn's background command
+        // can still have output waiting in one.
+        flushCommandExecutionRunningUpdates(session: session)
+        return .failed(message: Self.startupInProgressSendMessage)
+    }
+
     private static let managedAuthReplayBlockedByStartupMessage =
         "Codex authentication was refreshed, but the message was not resent because another Codex startup was still confirming thread routing. Send it again."
 
@@ -7391,7 +7408,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 reservationID: attachmentReservationID,
                 disposition: .restoreToPending
             )
-            return .preDispatchRejected(message: Self.startupInProgressSendMessage)
+            return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
         }
         let wasRunAlreadyActive = session.runState.isActive
         let runAttemptIDAtSendEntry = session.activeRunAttemptID
@@ -7450,7 +7467,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 reservationID: attachmentReservationID,
                 disposition: .restoreToPending
             )
-            return .preDispatchRejected(message: Self.startupInProgressSendMessage)
+            return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
         }
         let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(session.items)
         session.waitingPrompt = nil
@@ -7580,7 +7597,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             )
         case .startupInProgress:
             releaseStaleSend()
-            return .preDispatchRejected(message: Self.startupInProgressSendMessage)
+            return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
         case .cancelled:
             preconditionFailure("Cancelled readiness returns before controller selection")
         }
