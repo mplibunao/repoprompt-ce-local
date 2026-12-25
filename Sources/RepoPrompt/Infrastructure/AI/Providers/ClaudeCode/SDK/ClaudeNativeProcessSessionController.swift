@@ -149,6 +149,18 @@ final actor ClaudeNativeProcessSessionController {
         let request: [String: Any]
     }
 
+    /// The composer's effort for a model raw value, read from the stored preference and the current
+    /// model list.
+    typealias EffortChoice = @Sendable (_ modelRaw: String?) -> ClaudeCodeEffortLevel
+
+    /// What a flag-settings request is built from. It is kept rather than the request, so the
+    /// initial request can be built from the model list the process reports at `initialize`.
+    private struct FlagSettingsChoice {
+        let launchEnvironment: ClaudeCodeLaunchEnvironment
+        let model: String?
+        let suppliedEffortLevel: ClaudeCodeEffortLevel?
+    }
+
     private struct LaunchEnvironmentSignature: Equatable {
         let environmentOverrides: [String: String]
         let removedEnvironmentKeys: Set<String>
@@ -167,7 +179,11 @@ final actor ClaudeNativeProcessSessionController {
     private let workspacePath: String?
     private let config: ClaudeCodeAgentConfig
     private let environmentResolver: any ClaudeCodeLaunchEnvironmentResolving
-    private let configService = MCPConfigExportService.shared
+    private let configService: MCPConfigExportService
+    private let serverReadiness: @Sendable () async -> Bool
+    /// A list can arrive between the caller's choice and the send, so for a bare native model the
+    /// effort is read again when a request is built. Without it the supplied effort is sent.
+    private let effortChoice: EffortChoice?
     private let rawEventFileLoggingEnabled: Bool
     private var rawEventLogFileURL: URL?
     private var rawEventLogFileSessionID: String?
@@ -186,7 +202,13 @@ final actor ClaudeNativeProcessSessionController {
         configLease?.url
     }
 
-    private var initialFlagSettingsRequest: [String: Any]?
+    private var pendingFlagSettingsChoice: FlagSettingsChoice?
+    /// The settings this process was last sent. Nil before the first send, and after a send that
+    /// failed, since the process may not hold what it was sent.
+    private var lastSentFlagSettings: [String: String]?
+    /// Advances on each flag-settings send, so a failed send forgets `lastSentFlagSettings` only
+    /// while no later send has replaced it.
+    private var flagSettingsSendGeneration: UInt64 = 0
     private var latestFlagSettingsIntentGeneration: UInt64 = 0
     private var activeLaunchEnvironmentSignature: LaunchEnvironmentSignature?
     private var launchAutoCompactWindowTokens: Int?
@@ -396,7 +418,10 @@ final actor ClaudeNativeProcessSessionController {
         workspacePath: String?,
         config: ClaudeCodeAgentConfig,
         environmentResolver: any ClaudeCodeLaunchEnvironmentResolving = ClaudeCodeLaunchEnvironmentResolver(),
-        authoritativeTurnIdleFallbackSeconds: TimeInterval = 1.0
+        authoritativeTurnIdleFallbackSeconds: TimeInterval = 1.0,
+        configService: MCPConfigExportService = .shared,
+        serverReadiness: @escaping @Sendable () async -> Bool = { await ServerNetworkManager.shared.isRunning() },
+        effortChoice: EffortChoice? = nil
     ) {
         self.runID = runID
         self.tabID = tabID
@@ -404,6 +429,9 @@ final actor ClaudeNativeProcessSessionController {
         self.workspacePath = workspacePath
         self.config = config
         self.environmentResolver = environmentResolver
+        self.configService = configService
+        self.serverReadiness = serverReadiness
+        self.effortChoice = effortChoice
         self.authoritativeTurnIdleFallbackSeconds = authoritativeTurnIdleFallbackSeconds
         rawEventFileLoggingEnabled = Self.isRawEventFileLoggingEnabled()
         rawEventLogFileURL = nil
@@ -474,36 +502,51 @@ final actor ClaudeNativeProcessSessionController {
     }
 
     func applyModelAndEffort(model: String?, effortLevel: ClaudeCodeEffortLevel?) async throws {
-        guard process != nil else { return }
+        try await applyFlagSettings(model: model, effortLevel: effortLevel, onlyIfChanged: false)
+    }
+
+    /// Sends the settings that `model` and `effortLevel` resolve to only when they differ from the
+    /// ones this process was last sent. Returns whether it sent them.
+    @discardableResult
+    func reconcileModelAndEffort(model: String?, effortLevel: ClaudeCodeEffortLevel?) async throws -> Bool {
+        try await applyFlagSettings(model: model, effortLevel: effortLevel, onlyIfChanged: true)
+    }
+
+    private func applyFlagSettings(
+        model: String?,
+        effortLevel: ClaudeCodeEffortLevel?,
+        onlyIfChanged: Bool
+    ) async throws -> Bool {
+        guard process != nil else { return false }
 
         latestFlagSettingsIntentGeneration &+= 1
         let intentGeneration = latestFlagSettingsIntentGeneration
-        let resolved = try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel)
-        guard intentGeneration == latestFlagSettingsIntentGeneration else { return }
-        if liveFlagSettingsRequiresProcessRestart(for: resolved.launchEnvironment) {
+        let choice = try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel)
+        guard intentGeneration == latestFlagSettingsIntentGeneration else { return false }
+        if liveFlagSettingsRequiresProcessRestart(for: choice.launchEnvironment) {
             writeRawEventLogRecord(kind: "session.flagSettingsDeferred", payload: [
                 "reason": "launch_environment_changed",
                 "model": model ?? NSNull()
             ] as [String: Any])
             throw ControllerError.liveModelSwitchRequiresRestart
         }
-        storeFlagSettingsRequest(resolved.request)
+        storeFlagSettingsChoice(choice)
+        let settings = flagSettings(for: choice)
 
-        guard process != nil else { return }
+        guard process != nil else { return false }
         guard isInitialized || hasCompletedInitialFlagSettings else {
             writeRawEventLogRecord(kind: "session.flagSettingsPending", payload: [
-                "settings": resolved.request?["settings"] ?? NSNull()
+                "settings": settings ?? NSNull()
             ] as [String: Any])
-            return
+            return false
         }
-        guard let request = resolved.request else { return }
+        guard let settings else { return false }
+        if onlyIfChanged, settings == lastSentFlagSettings {
+            return false
+        }
 
-        let flagSettingsResult = try await sendControlRequest(request: request, timeoutSeconds: 5.0)
-        writeRawEventLogRecord(kind: "session.flagSettingsApplied", payload: [
-            "settings": request["settings"] ?? NSNull(),
-            "response": flagSettingsResult,
-            "source": "live_update"
-        ] as [String: Any])
+        try await sendFlagSettings(settings, timeoutSeconds: 5.0, source: onlyIfChanged ? "reconcile" : "live_update")
+        return true
     }
 
     @discardableResult
@@ -614,6 +657,7 @@ final actor ClaudeNativeProcessSessionController {
         activeLaunchEnvironmentSignature = nil
         isInitialized = false
         hasCompletedInitialFlagSettings = false
+        lastSentFlagSettings = nil
         stdoutFramer = LineFramer()
 
         if let configLease {
@@ -631,7 +675,7 @@ final actor ClaudeNativeProcessSessionController {
             return
         }
 
-        let isRunning = await ServerNetworkManager.shared.isRunning()
+        let isRunning = await serverReadiness()
         guard isRunning else {
             throw AIProviderError.invalidConfiguration(detail: "Could not start MCP server. Check MCP settings and try again.")
         }
@@ -648,9 +692,10 @@ final actor ClaudeNativeProcessSessionController {
         latestFlagSettingsIntentGeneration = 0
         flagSettingsRequestGeneration = 0
         hasCompletedInitialFlagSettings = false
+        lastSentFlagSettings = nil
 
-        let resolvedFlags = try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel)
-        let launchEnvironment = resolvedFlags.launchEnvironment
+        let choice = try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel)
+        let launchEnvironment = choice.launchEnvironment
         let environment = await resolvedLaunchEnvironment(
             resolverOverrides: launchEnvironment.environmentOverrides,
             resolverRemovedKeys: launchEnvironment.removedEnvironmentKeys
@@ -662,7 +707,7 @@ final actor ClaudeNativeProcessSessionController {
             logger: config.enableDebugLogging ? { print("[ClaudeNativeSession] \($0)") } : nil,
             preferredBasenames: [config.commandName]
         )
-        storeFlagSettingsRequest(resolvedFlags.request)
+        storeFlagSettingsChoice(choice)
         activeLaunchEnvironmentSignature = LaunchEnvironmentSignature(launchEnvironment)
         launchAutoCompactWindowTokens = ClaudeCompatiblePluginAutoCompactWindow.tokens(in: environment)
         let arguments = buildArguments(
@@ -742,6 +787,12 @@ final actor ClaudeNativeProcessSessionController {
             }
         }
         writeRawEventLogRecord(kind: "session.initialized", payload: initializeResult)
+        // The initial flags are built from the store, so it takes this list first; a newer one that
+        // another session reported stays. The coordinator passes the same snapshot again later,
+        // which the store ignores because its receipt time is no newer.
+        if config.runtimeVariant == .standard, snapshot.modelsJSON != nil {
+            await Self.acceptReportedModels(snapshot, for: config.runtimeVariant.agentKind)
+        }
         try await applyInitialFlagSettingsIfNeeded()
         try await applyInitialPermissionModeIfNeeded()
         isInitialized = true
@@ -749,35 +800,55 @@ final actor ClaudeNativeProcessSessionController {
         publishRuntimeInitIfChanged()
     }
 
+    @MainActor
+    private static func acceptReportedModels(
+        _ snapshot: RuntimeInitStatus.InitializeResponseSnapshot,
+        for agent: AgentProviderKind
+    ) {
+        ClaudeDiscoveredModelStore.current.accept(snapshot, for: agent)
+    }
+
     private func resolveLaunchFlagSettings(
         model: String?,
         effortLevel suppliedEffortLevel: ClaudeCodeEffortLevel?
-    ) async throws -> (launchEnvironment: ClaudeCodeLaunchEnvironment, request: [String: Any]?) {
-        let modelSpecifier = model.map { ClaudeModelSpecifier(raw: $0) }
-        let requestedModel = modelSpecifier != nil
+    ) async throws -> FlagSettingsChoice {
+        let requestedModel = model != nil
             ? model
             : config.modelString
-        let effectiveEffortLevel = modelSpecifier?.explicitEffortLevel
-            ?? suppliedEffortLevel
-            ?? config.effortLevel
         let launchEnvironment = try await environmentResolver.resolve(
             variant: config.runtimeVariant,
             requestedModel: requestedModel
         )
+        return FlagSettingsChoice(
+            launchEnvironment: launchEnvironment,
+            model: model,
+            suppliedEffortLevel: suppliedEffortLevel
+        )
+    }
+
+    /// Reads the model list when called, so settings built later reflect a list that arrived after
+    /// the choice was made.
+    private func flagSettings(for choice: FlagSettingsChoice) -> [String: String]? {
+        let isNative = config.runtimeVariant == .standard
+        let modelSpecifier = choice.model.map { ClaudeModelSpecifier(raw: $0) }
+        let effectiveEffortLevel = modelSpecifier?.explicitEffortLevel
+            ?? (isNative ? effortChoice?(choice.model) : nil)
+            ?? choice.suppliedEffortLevel
+            ?? config.effortLevel
+        let launchEnvironment = choice.launchEnvironment
         // Claude Code tolerates an effort the model doesn't list, but the app's own controls show it
         // as unavailable, so a native model the reported list describes gets only what it advertises.
         let requestEffortLevel: ClaudeCodeEffortLevel? = if Self.shouldSuppressEffortSettings(for: launchEnvironment) {
             nil
-        } else if config.runtimeVariant == .standard {
+        } else if isNative {
             ClaudeDiscoveredModelStore.current.models.supportedEffort(effectiveEffortLevel, for: launchEnvironment.effectiveModel)
         } else {
             effectiveEffortLevel
         }
-        let request = Self.buildApplyFlagSettingsRequest(
+        return Self.buildFlagSettings(
             model: launchEnvironment.effectiveModel,
             effortLevel: requestEffortLevel
         )
-        return (launchEnvironment, request)
     }
 
     private func liveFlagSettingsRequiresProcessRestart(for launchEnvironment: ClaudeCodeLaunchEnvironment) -> Bool {
@@ -787,23 +858,53 @@ final actor ClaudeNativeProcessSessionController {
         return activeLaunchEnvironmentSignature != LaunchEnvironmentSignature(launchEnvironment)
     }
 
-    private func storeFlagSettingsRequest(_ request: [String: Any]?) {
+    private func storeFlagSettingsChoice(_ choice: FlagSettingsChoice) {
         flagSettingsRequestGeneration &+= 1
-        initialFlagSettingsRequest = request
+        pendingFlagSettingsChoice = choice
+    }
+
+    /// Records the settings before the write, so a reconcile that runs while this send waits for
+    /// its answer compares with what the process is about to hold.
+    private func sendFlagSettings(
+        _ settings: [String: String],
+        timeoutSeconds: TimeInterval?,
+        source: String?
+    ) async throws {
+        flagSettingsSendGeneration &+= 1
+        let sendGeneration = flagSettingsSendGeneration
+        lastSentFlagSettings = settings
+        let flagSettingsResult: [String: Any]
+        do {
+            flagSettingsResult = try await sendControlRequest(
+                request: Self.applyFlagSettingsRequest(settings),
+                timeoutSeconds: timeoutSeconds
+            )
+        } catch {
+            if flagSettingsSendGeneration == sendGeneration {
+                lastSentFlagSettings = nil
+            }
+            throw error
+        }
+        var payload: [String: Any] = [
+            "settings": settings,
+            "response": flagSettingsResult
+        ]
+        if let source {
+            payload["source"] = source
+        }
+        writeRawEventLogRecord(kind: "session.flagSettingsApplied", payload: payload)
     }
 
     private func applyInitialFlagSettingsIfNeeded() async throws {
         while true {
             let requestGeneration = flagSettingsRequestGeneration
-            guard let request = initialFlagSettingsRequest else {
+            guard let choice = pendingFlagSettingsChoice,
+                  let settings = flagSettings(for: choice)
+            else {
                 hasCompletedInitialFlagSettings = true
                 return
             }
-            let flagSettingsResult = try await sendControlRequest(request: request)
-            writeRawEventLogRecord(kind: "session.flagSettingsApplied", payload: [
-                "settings": request["settings"] ?? NSNull(),
-                "response": flagSettingsResult
-            ] as [String: Any])
+            try await sendFlagSettings(settings, timeoutSeconds: nil, source: nil)
             guard flagSettingsRequestGeneration != requestGeneration else {
                 hasCompletedInitialFlagSettings = true
                 return
@@ -832,16 +933,20 @@ final actor ClaudeNativeProcessSessionController {
         launchEnvironment.suppressesEffortSettings
     }
 
-    private static func buildApplyFlagSettingsRequest(model: String?, effortLevel: ClaudeCodeEffortLevel?) -> [String: Any]? {
-        var settings: [String: Any] = [:]
+    /// Nil when there is nothing to set, so no request is sent.
+    private static func buildFlagSettings(model: String?, effortLevel: ClaudeCodeEffortLevel?) -> [String: String]? {
+        var settings: [String: String] = [:]
         if let model = normalizedFlagSettingsModel(model) {
             settings["model"] = model
         }
         if let effortLevel {
             settings["effortLevel"] = effortLevel.rawValue
         }
-        guard !settings.isEmpty else { return nil }
-        return [
+        return settings.isEmpty ? nil : settings
+    }
+
+    private static func applyFlagSettingsRequest(_ settings: [String: String]) -> [String: Any] {
+        [
             "subtype": "apply_flag_settings",
             "settings": settings
         ]
@@ -1867,14 +1972,15 @@ final actor ClaudeNativeProcessSessionController {
             model: String? = nil,
             effortLevel: ClaudeCodeEffortLevel? = nil
         ) -> [String: Any]? {
-            Self.buildApplyFlagSettingsRequest(model: model, effortLevel: effortLevel)
+            Self.buildFlagSettings(model: model, effortLevel: effortLevel).map(Self.applyFlagSettingsRequest)
         }
 
         func test_resolveApplyFlagSettingsRequest(
             model: String? = nil,
             effortLevel: ClaudeCodeEffortLevel? = nil
         ) async throws -> [String: Any]? {
-            try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel).request
+            try await flagSettings(for: resolveLaunchFlagSettings(model: model, effortLevel: effortLevel))
+                .map(Self.applyFlagSettingsRequest)
         }
 
         /// Build the initial permission-mode control request payload for testing.

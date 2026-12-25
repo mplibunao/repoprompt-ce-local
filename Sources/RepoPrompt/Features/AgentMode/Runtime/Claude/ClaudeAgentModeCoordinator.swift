@@ -242,7 +242,15 @@ final class ClaudeAgentModeCoordinator {
                 tabID: tabID,
                 windowID: windowID,
                 workspacePath: launchSettings.workspacePath,
-                config: coreConfig
+                config: coreConfig,
+                // The composer's rule on the standard defaults, which the provider binding service
+                // reads too, so the controller and the composer pick the same effort.
+                effortChoice: { modelRaw in
+                    ClaudeAgentToolPreferences.effortLevel(
+                        forModelRaw: modelRaw,
+                        agentKind: launchSettings.runtimeVariant.agentKind
+                    )
+                }
             )
         }
     }
@@ -653,9 +661,12 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
+    /// With `onlyIfChanged`, nothing is sent when the process already holds what the session's
+    /// model and effort resolve to.
     func applyCurrentClaudeModelAndEffortIfPossible(
         for session: AgentTabSession,
-        reason: String
+        reason: String,
+        onlyIfChanged: Bool = false
     ) async {
         guard session.selectedAgent.usesClaudeNativeRuntime,
               let controller = session.claudeController
@@ -665,7 +676,11 @@ final class ClaudeAgentModeCoordinator {
         let model = effectiveClaudeModel(for: session)
         let effortLevel = currentClaudeEffortLevel(for: session)
         do {
-            try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
+            if onlyIfChanged {
+                guard try await controller.reconcileModelAndEffort(model: model, effortLevel: effortLevel) else { return }
+            } else {
+                try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
+            }
             Self.flagSettingsLogger.debug(
                 "Applied Claude flag settings for tab=\(session.tabID.uuidString, privacy: .public) reason=\(reason, privacy: .public) model=\(model ?? "default", privacy: .public) effort=\(effortLevel.rawValue, privacy: .public)"
             )
@@ -1709,6 +1724,18 @@ final class ClaudeAgentModeCoordinator {
                   sessionOwnsClaudeController(controller, for: session)
             else {
                 return .superseded
+            }
+
+            // A running process keeps the effort it was last sent, and a model list another session
+            // reported since then can change the one the composer shows. A failure is logged and
+            // the turn goes out anyway.
+            if session.selectedAgent == .claudeCode {
+                await applyCurrentClaudeModelAndEffortIfPossible(for: session, reason: "before_turn", onlyIfChanged: true)
+                guard intentIsCurrent(intent, for: session),
+                      sessionOwnsClaudeController(controller, for: session)
+                else {
+                    return .superseded
+                }
             }
 
             // This is the final launch-settings validation before dispatch. There is

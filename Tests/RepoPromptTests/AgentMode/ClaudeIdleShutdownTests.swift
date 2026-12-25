@@ -77,6 +77,20 @@ import XCTest
             XCTAssertEqual(fixture.claude.sessionStartTargets, [nil, providerSessionID])
         }
 
+        /// A running process keeps the effort it was last sent, so each turn on it first reconciles
+        /// the model and effort. A reconcile that fails doesn't hold the turn back.
+        func testEachTurnReconcilesModelAndEffortBeforeItsMessage() async throws {
+            let fixture = makeFixture()
+            fixture.claude.failingReconciles = [.processNotRunning]
+
+            try await fixture.runTurn("first message")
+            try await fixture.runTurn("second message")
+
+            XCTAssertEqual(fixture.claude.runtimesCreated, 1, "Both turns ran on one process")
+            XCTAssertEqual(fixture.claude.sentMessages.count, 2)
+            XCTAssertEqual(fixture.claude.reconcileSentMessageCounts, [0, 1])
+        }
+
         func testBusySessionKeepsProcessUntilWorkClears() async throws {
             let protections: [Protection] = [
                 Protection("pending interaction") { fixture in

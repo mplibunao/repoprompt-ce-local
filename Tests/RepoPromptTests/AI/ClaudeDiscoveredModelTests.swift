@@ -40,6 +40,20 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         #"[{"value": "\#(id)", "supportedEffortLevels": ["high"]}]"#
     }
 
+    /// A report on one line that lists only Opus 9.1, with `efforts`.
+    private static func opus91Report(_ efforts: [String]) -> String {
+        "[{\"value\": \"claude-opus-9-1\", \"supportedEffortLevels\": [\(efforts.map { "\"\($0)\"" }.joined(separator: ", "))]}]"
+    }
+
+    /// An empty folder that the test removes when it ends.
+    private func makeFolder() throws -> URL {
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ClaudeDiscoveredModelTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
+        return folder
+    }
+
     private func makeDefaults() throws -> UserDefaults {
         let suiteName = "ClaudeDiscoveredModelTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
@@ -342,6 +356,64 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         }
     }
 
+    func testInitialFlagsFollowTheListTheProcessReports() async throws {
+        // Low is stored for Opus 9.1, which the saved list rules out by offering only High. The
+        // process then reports Low and Medium, so the stored Low applies again.
+        let preferences = try makeDefaults()
+        ClaudeAgentToolPreferences.setEffortLevel(.low, forModelRaw: "claude-opus-9-1", agentKind: .claudeCode, defaults: preferences)
+        let cases: [(raw: String, sent: [String: String])] = [
+            ("claude-opus-9-1", ["model": "claude-opus-9-1", "effortLevel": "low"]),
+            ("claude-opus-9-1:high", ["model": "claude-opus-9-1"])
+        ]
+        for (raw, sent) in cases {
+            try await ClaudeDiscoveredModelStore.$current.withValue(makeStore(Self.opus91Report(["high"]))) {
+                // The coordinator reads the effort before the process starts.
+                let supplied = ClaudeAgentToolPreferences.effortLevel(forModelRaw: raw, agentKind: .claudeCode, defaults: preferences)
+                XCTAssertEqual(supplied, .high, raw)
+                let claude = try ScriptedClaude(folder: makeFolder(), models: Self.opus91Report(["low", "medium"]))
+                let controller = claude.makeController(preferences: preferences)
+                try await claude.start(controller, model: raw, effortLevel: supplied)
+                await controller.shutdown()
+                XCTAssertEqual(try claude.flagSettingsAndMessages(), [.flagSettings(sent)], raw)
+            }
+        }
+    }
+
+    func testTurnOnARunningProcessSendsOnlyWhatANewerListChanges() async throws {
+        // Nothing is stored, so the composer shows High while Opus 9.1 lists it, and Medium after a
+        // list drops High.
+        let preferences = try makeDefaults()
+        let store = try makeStore(nil)
+        try await ClaudeDiscoveredModelStore.$current.withValue(store) {
+            let model = "claude-opus-9-1"
+            let composerEffort = { ClaudeAgentToolPreferences.effortLevel(forModelRaw: model, agentKind: .claudeCode, defaults: preferences) }
+            let claude = try ScriptedClaude(folder: makeFolder(), models: Self.opus91Report(["low", "high"]))
+            let controller = claude.makeController(preferences: preferences)
+            try await claude.start(controller, model: model, effortLevel: composerEffort())
+
+            let firstTurnSent = try await controller.reconcileModelAndEffort(model: model, effortLevel: composerEffort())
+            XCTAssertFalse(firstTurnSent, "The process already holds High")
+            _ = try await controller.sendUserMessage("first")
+
+            // Another session reports a list without High.
+            store.accept(modelsJSON: Self.opus91Report(["low", "medium"]), reportedAt: .now)
+            let secondTurnSent = try await controller.reconcileModelAndEffort(model: model, effortLevel: composerEffort())
+            XCTAssertTrue(secondTurnSent)
+            _ = try await controller.sendUserMessage("second")
+
+            try await startupTestEventually {
+                (try? claude.flagSettingsAndMessages().filter { $0 == .userMessage }.count) == 2
+            }
+            await controller.shutdown()
+            XCTAssertEqual(try claude.flagSettingsAndMessages(), [
+                .flagSettings(["model": model, "effortLevel": "high"]),
+                .userMessage,
+                .flagSettings(["model": model, "effortLevel": "medium"]),
+                .userMessage
+            ])
+        }
+    }
+
     func testChangedListRefreshesOracleListAndAliasLabels() async throws {
         let store = try makeStore(nil)
         await ClaudeDiscoveredModelStore.$current.withValue(store) {
@@ -491,6 +563,102 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             session.selectedAgent = .claudeCode
             coordinator.observeRuntimeInit(status, session: session)
             XCTAssertEqual(ClaudeDiscoveredModelStore.current.models.entries.map(\.id), ["claude-opus-9-1", "claude-fable-9-2"])
+        }
+    }
+}
+
+/// A `claude` stand-in that records each line it receives, answers every control request, and
+/// reports the models it was made with at `initialize`.
+private struct ScriptedClaude {
+    enum Received: Equatable {
+        case flagSettings([String: String])
+        case userMessage
+    }
+
+    private static let script = #"""
+    #!/bin/sh
+    dir=$(/usr/bin/dirname "$0")
+    while IFS= read -r line; do
+      printf '%s\n' "$line" >> "$dir/received.jsonl"
+      case "$line" in
+        *'"type":"control_request"'*) ;;
+        *) continue ;;
+      esac
+      id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+      body=''
+      case "$line" in
+        *'"subtype":"initialize"'*) body=",\"response\":{\"models\":$(/bin/cat "$dir/models.json")}" ;;
+      esac
+      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"%s}}\n' "$id" "$body"
+    done
+    """#
+
+    let folder: URL
+
+    private var executable: URL {
+        folder.appendingPathComponent("claude")
+    }
+
+    /// `models` must be on one line, because each answer is one line.
+    init(folder: URL, models: String) throws {
+        self.folder = folder
+        try models.write(to: folder.appendingPathComponent("models.json"), atomically: true, encoding: .utf8)
+        try Self.script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    }
+
+    /// A native controller that launches this stand-in without the app's MCP server, and reads
+    /// effort preferences from `preferences`.
+    func makeController(preferences: UserDefaults) -> ClaudeNativeProcessSessionController {
+        ClaudeNativeProcessSessionController(
+            runID: UUID(),
+            tabID: UUID(),
+            windowID: 1,
+            workspacePath: folder.path,
+            config: .discovery(commandName: executable.path),
+            environmentResolver: ClaudeCodeLaunchEnvironmentResolver(zaiKeyProvider: { nil }),
+            configService: MCPConfigExportService(
+                identity: .repoPromptCE(.debug),
+                configDirectoryURL: folder.appendingPathComponent("MCP", isDirectory: true),
+                renderServerConfig: { #"{"mcpServers":{}}"# }
+            ),
+            serverReadiness: { true },
+            effortChoice: { modelRaw in
+                ClaudeAgentToolPreferences.effortLevel(forModelRaw: modelRaw, agentKind: .claudeCode, defaults: preferences)
+            }
+        )
+    }
+
+    /// Starts `controller` on this stand-in. A start the stand-in never answers is shut down, which
+    /// fails its pending request, so a broken script fails the test instead of stalling the run.
+    func start(
+        _ controller: ClaudeNativeProcessSessionController,
+        model: String,
+        effortLevel: ClaudeCodeEffortLevel
+    ) async throws {
+        let watchdog = Task {
+            try await Task.sleep(for: .seconds(30))
+            await controller.shutdown()
+        }
+        defer { watchdog.cancel() }
+        _ = try await controller.startOrResume(existingSessionID: nil, model: model, effortLevel: effortLevel)
+    }
+
+    /// The `apply_flag_settings` requests and user messages received so far, in order.
+    func flagSettingsAndMessages() throws -> [Received] {
+        let url = folder.appendingPathComponent("received.jsonl")
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").compactMap { line in
+            let object = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+            if object?["type"] as? String == "user" {
+                return .userMessage
+            }
+            guard let request = object?["request"] as? [String: Any],
+                  request["subtype"] as? String == "apply_flag_settings"
+            else {
+                return nil
+            }
+            return .flagSettings(request["settings"] as? [String: String] ?? [:])
         }
     }
 }
