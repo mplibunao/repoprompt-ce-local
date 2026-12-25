@@ -1265,6 +1265,9 @@ struct AgentRunMCPToolService {
         expectedWorkspaceID: UUID?
     ) async throws -> SteerControlResolution {
         if let controlledSession = agentModeVM.mcpControlledSession(sessionID: sessionID) {
+            // Nothing suspends between here and the pending start the steer raises, which everyone
+            // who polls the chat would see.
+            try agentModeVM.refuseMCPSendDuringCodexCompaction(controlledSession)
             return SteerControlResolution(
                 session: controlledSession,
                 reactivatedTarget: nil,
@@ -1295,21 +1298,21 @@ struct AgentRunMCPToolService {
             expectedWorkspaceID: workspace.id
         )
         let session = await agentModeVM.ensureSessionReady(tabID: target.tabID)
-        guard session.activeAgentSessionID == sessionID else {
-            await agentModeVM.mcpDiscardSessionTarget(target)
-            throw MCPError.invalidParams("The requested agent session is not currently available.")
-        }
-        guard !session.runState.isActive else {
-            await agentModeVM.mcpDiscardSessionTarget(target)
-            throw MCPError.invalidParams(
-                "The requested agent run is active but is not controlled by this MCP handle."
-            )
-        }
-        // Activation would raise the pending-start flag over a start that is already on its way,
-        // including one accepted while activation is suspended, so activation refuses to install
-        // control whenever such a start exists.
         let pendingStartOwner = UUID()
         do {
+            guard session.activeAgentSessionID == sessionID else {
+                throw MCPError.invalidParams("The requested agent session is not currently available.")
+            }
+            try agentModeVM.refuseMCPSendDuringCodexCompaction(session)
+            guard !session.runState.isActive else {
+                throw MCPError.invalidParams(
+                    "The requested agent run is active but is not controlled by this MCP handle."
+                )
+            }
+            // Activation would raise the pending-start flag over a start that is already on its way,
+            // including one accepted while activation is suspended, so activation refuses to install
+            // control whenever such a start exists. The same goes for a `/compact`, which refuses the
+            // steer that control would be installed for.
             try await agentModeVM.mcpActivateControlContext(
                 forTabID: target.tabID,
                 sessionID: sessionID,
@@ -1319,6 +1322,7 @@ struct AgentRunMCPToolService {
                 markSessionAsMCPOriginated: false,
                 requireInactiveRunState: true,
                 admissionGuard: { [self] activatingSession in
+                    try agentModeVM.refuseMCPSendDuringCodexCompaction(activatingSession)
                     try rejectSteerWhileStartupPending(activatingSession, agentModeVM: agentModeVM)
                 }
             )

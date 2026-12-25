@@ -33,6 +33,12 @@ enum AgentComposerDraftRestorationReducer {
     }
 }
 
+/// A message the composer shows for a moment, in the chat it is about, without changing the draft.
+struct AgentComposerNotice: Equatable {
+    let tabID: UUID?
+    let message: String
+}
+
 struct AgentDraftRestorationProps: Equatable {
     let id: UUID
     let tabID: UUID

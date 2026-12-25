@@ -7304,8 +7304,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// dispatch queues behind the start through its dispatch gate. Once a non-Codex runner owns the
     /// run, submissions steer it.
     private func competingStartRefusal(for session: TabSession, origin: UserTurnSubmissionOrigin) -> String? {
-        if session.isCodexCompactionInFlight {
-            return Self.codexCompactionRefusalMessage
+        if let refusal = refuseSendDuringCodexCompaction(session) {
+            return refusal
         }
         switch origin {
         case .user:
@@ -7317,6 +7317,22 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                   isStartupPendingBeforeProviderOwnership(session, exemptingPendingStartOwner: pendingStartOwner)
             else { return nil }
             return Self.mcpDispatchDuringStartupMessage
+        }
+    }
+
+    /// The refusal of a send while a `/compact` owns `session`, or nil when none does. The chat shows
+    /// the same text as the sender gets. It isn't a transcript row, because hydration drops a load
+    /// when the items changed meanwhile, and a sender that keeps retrying would fill the chat.
+    private func refuseSendDuringCodexCompaction(_ session: TabSession) -> String? {
+        guard session.isCodexCompactionInFlight else { return nil }
+        ui.composer.notices.send(.init(tabID: session.tabID, message: Self.codexCompactionRefusalMessage))
+        return Self.codexCompactionRefusalMessage
+    }
+
+    /// Throws the refusal of an MCP send while a `/compact` owns `session`.
+    func refuseMCPSendDuringCodexCompaction(_ session: TabSession) throws {
+        if let refusal = refuseSendDuringCodexCompaction(session) {
+            throw MCPError.invalidParams(refusal)
         }
     }
 
@@ -11309,6 +11325,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard !trimmedText.isEmpty else {
             throw MCPError.invalidParams("message is required.")
         }
+        try refuseMCPSendDuringCodexCompaction(session)
         if let interaction = mcpPendingInteraction(for: session),
            interaction.kind != .instruction
         {

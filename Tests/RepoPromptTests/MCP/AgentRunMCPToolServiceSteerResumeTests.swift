@@ -675,6 +675,125 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         try await startupTestJoin(ticket.task)
     }
 
+    // MARK: - Steering during a compaction
+
+    /// A steer into a controlled chat is refused with the reason, also when the chat's previous turn
+    /// completed and while the `/compact` still waits for a cold Codex. The chat shows the same text
+    /// and is otherwise left as it was.
+    func testSteerDuringACompactionIsRefusedAndTheChatShowsWhy() async throws {
+        let window = try await makeWindow()
+        let fixture = try makeQueuedStartFixture()
+        let session = fixture.session
+        startupTestInstallRestoredState(
+            on: session,
+            items: [.user("task", sequenceIndex: 0), .assistant("done", sequenceIndex: 1)],
+            persistedRunState: .completed
+        )
+        session.codexConversationID = "startup-ticket-test"
+        try await fixture.activateMCPControl(startPending: false)
+        let resume = StartupTestHeldGate()
+        fixture.cleanup.heldGates.append(resume)
+        fixture.controller.startupHook = { _ in await resume.wait() }
+        var notices: [AgentComposerNotice] = []
+        let subscription = fixture.viewModel.ui.composer.notices.sink { notices.append($0) }
+        defer { subscription.cancel() }
+        var service = makeQueuedStartSteerService(window: window, fixture: fixture)
+        service.testBeforeSteerDispatch = {
+            XCTFail("a refused steer reported a queued start to everyone who polls the chat")
+        }
+        XCTAssertEqual(
+            fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+            .submittedControlPlaneCommand
+        )
+        try await queuedStartEventually { resume.isWaiting }
+
+        for phase in ["cold start", "running"] {
+            if phase == "running" {
+                resume.release()
+                try await queuedStartEventually {
+                    session.items.contains { $0.text == "Requested Codex context compaction." }
+                }
+                XCTAssertTrue(session.runState.isActive)
+            }
+            notices = []
+            let before = await QueuedStartObservation(fixture)
+            await assertSteerRefusedForCompaction(service, sessionID: fixture.sessionID, phase)
+            let after = await QueuedStartObservation(fixture)
+            XCTAssertEqual(after, before, phase)
+            XCTAssertEqual(
+                notices,
+                [AgentComposerNotice(tabID: fixture.tabID, message: AgentModeViewModel.codexCompactionRefusalMessage)],
+                phase
+            )
+        }
+        XCTAssertEqual(fixture.controller.steerUserTurnTexts, [])
+        XCTAssertEqual(fixture.controller.startUserTurnTexts, [])
+    }
+
+    /// A steer into a chat that a person is compacting is refused before the chat is put under the
+    /// agent's control, while the command waits and while the compaction runs.
+    func testSteerIntoAChatAPersonIsCompactingDoesNotTakeControl() async throws {
+        let window = try await makeWindow()
+        let sessionID = UUID()
+        let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
+        session.isMCPOriginated = false
+        session.selectedAgent = .codexExec
+        session.runState = .completed
+        _ = session.acceptCodexCompaction()
+        var service = makeService(window: window)
+        service.testDispatchSteerInstruction = { _, _, _, _ in
+            XCTFail("A steer refused for a compaction must not reach dispatch")
+            return .startedRun
+        }
+
+        for phase in ["waiting", "running"] {
+            if phase == "running" {
+                session.attachCodexCompaction(to: session.beginRunAttempt(source: "test.compaction"))
+                session.runState = .running
+            }
+            await assertSteerRefusedForCompaction(service, sessionID: sessionID, phase)
+            XCTAssertNil(session.mcpControlContext, phase)
+            XCTAssertFalse(session.mcpFollowUpRunPending, phase)
+            let hasActiveRegistration = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
+            XCTAssertFalse(hasActiveRegistration, phase)
+        }
+    }
+
+    /// A `/compact` accepted while a steer is putting the chat under the agent's control refuses that
+    /// control, so the chat's permission profile and automatic edits stay the person's.
+    func testCompactionAcceptedWhileSteerActivationIsSuspendedRefusesTheActivation() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let sessionID = UUID()
+        let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
+        session.isMCPOriginated = false
+        session.selectedAgent = .codexExec
+        let permissionProfileBefore = session.permissionProfile
+        let autoEditBefore = session.autoEditEnabled
+        var registered = false
+        viewModel.test_afterMCPControlRegistration = { _ in
+            _ = session.acceptCodexCompaction()
+            registered = true
+        }
+        defer { viewModel.test_afterMCPControlRegistration = nil }
+        var service = makeService(window: window)
+        service.testDispatchSteerInstruction = { _, _, _, _ in
+            XCTFail("A steer refused during its activation must not reach dispatch")
+            return .startedRun
+        }
+
+        await assertSteerRefusedForCompaction(service, sessionID: sessionID, "during activation")
+
+        XCTAssertTrue(registered)
+        XCTAssertNil(session.mcpControlContext, "the refused activation installed MCP control")
+        XCTAssertFalse(session.mcpFollowUpRunPending)
+        XCTAssertNil(session.mcpPendingStartOwner)
+        XCTAssertEqual(session.permissionProfile, permissionProfileBefore)
+        XCTAssertEqual(session.autoEditEnabled, autoEditBefore)
+        let hasActiveRegistration = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
+        XCTAssertFalse(hasActiveRegistration)
+    }
+
     func testSlowExternalStartKeepsItsPendingFlagPastTheMaskExpiry() async throws {
         let window = try await makeWindow()
         let fixture = try makeQueuedStartFixture()
@@ -919,6 +1038,27 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
             )
         }
         XCTAssertEqual(message, AgentRunMCPToolService.startupPendingSteerRejectionMessage, file: file, line: line)
+    }
+
+    private func assertSteerRefusedForCompaction(
+        _ service: AgentRunMCPToolService,
+        sessionID: UUID,
+        _ context: String,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async {
+        var args = Self.steerArgs(sessionID: sessionID)
+        args["wait"] = .bool(true)
+        args["timeout_seconds"] = .double(1)
+        do {
+            let value = try await service.execute(args: args)
+            XCTFail("\(context): the steer was answered with \(value)", file: file, line: line)
+        } catch {
+            guard case let .invalidParams(message)? = error as? MCPError else {
+                return XCTFail("\(context): \(error)", file: file, line: line)
+            }
+            XCTAssertEqual(message, AgentModeViewModel.codexCompactionRefusalMessage, context, file: file, line: line)
+        }
     }
 
     private func queuedStartEventually(

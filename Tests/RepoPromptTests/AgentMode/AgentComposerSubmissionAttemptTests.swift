@@ -176,6 +176,44 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         XCTAssertNil(sourceSession.activeComposerSubmitAttempt)
     }
 
+    /// A composer send refused during a `/compact` after its tab went to the background leaves that
+    /// tab's draft as the user left it, newer typing included, and addresses its notice to that tab.
+    func testSendRefusedDuringACompactionInABackgroundTabKeepsTheNewerDraft() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let tabID = try XCTUnwrap(workspace.activeComposeTabID)
+        let session = viewModel.session(for: tabID)
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+        XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(
+            sessionID: UUID(),
+            on: session,
+            compareAndSetInWorkspaceID: workspace.id
+        ))
+        session.hasLoadedPersistedState = true
+        session.selectedAgent = .codexExec
+        viewModel.storeDraftText(for: tabID, "sent")
+        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: tabID, session: session))
+        XCTAssertEqual(target.route, .existingAgentSession)
+        _ = session.acceptCodexCompaction()
+        viewModel.test_setCurrentTabIDOverride(UUID())
+        defer { viewModel.test_setCurrentTabIDOverride(nil) }
+        viewModel.storeDraftText(for: tabID, "sent, and typed after sending")
+        var notices: [AgentComposerNotice] = []
+        let subscription = viewModel.ui.composer.notices.sink { notices.append($0) }
+        defer { subscription.cancel() }
+
+        let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(text: "sent", target: target)
+
+        let refusal = AgentModeViewModel.codexCompactionRefusalMessage
+        XCTAssertEqual(result, .blocked(message: refusal))
+        XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), "sent, and typed after sending")
+        XCTAssertNil(viewModel.draftRestorationEvent)
+        XCTAssertEqual(notices, [AgentComposerNotice(tabID: tabID, message: refusal)])
+        XCTAssertTrue(session.items.isEmpty)
+        XCTAssertNil(session.unresolvedStartupTicket)
+    }
+
     func testLatchSuppressesRapidSameTabCallbacksButAllowsAnotherTab() throws {
         var latch = AgentComposerSubmissionLatch()
         let firstSession = AgentModeViewModel.TabSession(tabID: UUID())
