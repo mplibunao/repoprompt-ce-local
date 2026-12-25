@@ -792,7 +792,7 @@ import XCTest
         /// because a compaction would strand the follow-up. The follow-up then reaches Codex once.
         /// `/compact` is accepted when the follow-up's turn has ended and its request has returned, also
         /// when the turn's events carry no ID. Until the request returns, its failure would end the
-        /// run that is current then.
+        /// run that is current then. Afterward the idle chat's Codex process can be stopped, too.
         func testCompactWaitsForAQueuedFollowUp() async throws {
             let fixture = makeFixture()
             let session = fixture.session
@@ -843,6 +843,7 @@ import XCTest
             )
             request.release()
             try await eventually { !session.hasCodexSendInFlight }
+            XCTAssertFalse(coordinator.hasCodexWorkInFlight(for: session), "the idle chat can't be stopped")
             XCTAssertEqual(
                 fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
                 .submittedControlPlaneCommand

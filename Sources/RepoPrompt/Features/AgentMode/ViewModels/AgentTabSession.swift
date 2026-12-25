@@ -543,7 +543,7 @@ final class AgentTabSession: ObservableObject {
     /// Whether a message is on its way to Codex: a start that isn't dispatched yet, or a message
     /// waiting for its dispatch turn, queued behind a turn, or being sent from that queue. The last
     /// one counts until its request returns, because a failed request ends the run that is current
-    /// then. After that only the run counts: a turn whose start carries no ID keeps the entry until it ends.
+    /// then. After that only the run counts.
     var hasCodexSendInFlight: Bool {
         if hasPendingStartup || codexDispatchSerialGate.hasOutstandingTicket || !codexFallbackQueue.isEmpty {
             return true

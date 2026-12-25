@@ -4062,32 +4062,36 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     ) {
         upgradeCodexFallbackHookGateOwnerBlocker(to: identity, session: session)
         bindUnboundCodexFallbacksToStartedTurn(identity, session: session)
-        guard var inFlight = session.codexFallbackDispatchInFlight else { return }
+        guard let inFlight = session.codexFallbackDispatchInFlight else { return }
         // Successor dispatches begin a new run attempt, so lineage deliberately
         // excludes runAttemptID.
         guard identity.threadID == inFlight.originThreadID,
               identity.controllerInstanceID == inFlight.originControllerInstanceID,
               identity.controllerGeneration == inFlight.originControllerGeneration,
-              identity.runID == inFlight.originRunID
-        else { return }
-        let previousBlockingTurn = inFlight.blockingTurn
-        let blockingTurn = codexFallbackBlockingTurn(for: identity)
-        switch inFlight.state {
+              identity.runID == inFlight.originRunID,
+              markCodexFallbackDispatchStarted(inFlight, session: session) else { return }
+        rebindCodexFallbackBlockers(
+            from: inFlight.blockingTurn,
+            to: codexFallbackBlockingTurn(for: identity),
+            session: session
+        )
+    }
+
+    /// Records that the turn of the follow-up being sent has started, and returns whether that was
+    /// new. The entry is kept only until its request returns.
+    private func markCodexFallbackDispatchStarted(
+        _ dispatch: AgentTabSession.CodexFallbackQueueEntry,
+        session: AgentTabSession
+    ) -> Bool {
+        switch dispatch.state {
         case .awaitingLifecycleStart:
             session.codexFallbackDispatchInFlight = nil
         case .dispatching:
-            inFlight.state = .lifecycleStarted
-            session.codexFallbackDispatchInFlight = inFlight
-        case .lifecycleStarted:
-            return
-        case .queued, .eligibleForSuccessor:
-            return
+            session.codexFallbackDispatchInFlight?.state = .lifecycleStarted
+        case .lifecycleStarted, .queued, .eligibleForSuccessor:
+            return false
         }
-        rebindCodexFallbackBlockers(
-            from: previousBlockingTurn,
-            to: blockingTurn,
-            session: session
-        )
+        return true
     }
 
     private func codexFallbackSuccessorForCompletion(
@@ -9439,6 +9443,13 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             if let identity = session.codexAuthoritativeActiveTurn {
                 bindCodexFallbackQueueToStartedTurn(identity, session: session)
+            } else if let turn = session.codexAnonymousActiveTurn,
+                      let dispatch = session.codexFallbackDispatchInFlight,
+                      turn.threadID == dispatch.originThreadID,
+                      turn.controllerGeneration == dispatch.originControllerGeneration,
+                      turn.runID == dispatch.originRunID
+            {
+                _ = markCodexFallbackDispatchStarted(dispatch, session: session)
             }
             let statusText = turnKind == .compact ? "Compacting context…" : "Thinking…"
             setRunningStatus(statusText, source: .transport, session: session, urgent: true)
@@ -9493,11 +9504,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 status: status,
                 session: session
             )
-            // A follow-up whose turn never had an ID was sent and has now ended, so what is still queued
-            // behind it is given up without it.
-            if completedIdentity == nil, session.codexFallbackDispatchInFlight?.state == .awaitingLifecycleStart {
-                session.codexFallbackDispatchInFlight = nil
-            }
             if turnKind == .compact {
                 if status == .completed {
                     markCodexContextCompacted(session)
