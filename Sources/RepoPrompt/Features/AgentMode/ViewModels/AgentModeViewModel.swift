@@ -841,8 +841,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// Runs in a persisted session load just before the data service prepares its payload, with
         /// the requested session ID, so a test can count and hold the disk loads that start.
         var test_beforePersistedHydrationPrepare: (@MainActor (UUID) async -> Void)?
-        /// Runs during the last wait of a rebind, before the new chat is put on the tab.
-        var test_duringRebindWorktreeRelease: (@MainActor () async -> Void)?
+        /// Runs after the last wait of a rebind, before the checks that decide it.
+        var test_beforeRebindDecision: (@MainActor () async -> Void)?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every
         /// exit, with the tab ID and that activation's generation.
         var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?
@@ -5436,14 +5436,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             || session.hasBindingBlockingInteraction
     }
 
-    private func bindingHasOwnership(_ session: TabSession, sessionID: UUID?) async -> Bool {
-        if bindingHasSynchronousOwnership(session) {
-            return true
-        }
-        guard let sessionID else { return false }
-        return await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
-    }
-
     @discardableResult
     private func rebindPersistentSession(
         _ requestedSessionID: UUID,
@@ -5464,6 +5456,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         let sourceSession = existingSourceTabID.flatMap { sessions[$0] }
         let targetCurrentSessionID = targetSession.activeAgentSessionID
+
+        // Checked before either transition begins. Beginning one makes the run that owns the tab's
+        // chat look stale, and refusing the change afterward can't undo that.
+        guard !bindingHasSynchronousOwnership(targetSession),
+              !(sourceSession.map(bindingHasSynchronousOwnership) ?? false)
+        else {
+            throw PersistentBindingMutationError.blockedByOwnership
+        }
 
         let targetToken: PersistentBindingTransitionToken
         if let expectedTransition {
@@ -5496,38 +5496,30 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
 
-        if await bindingHasOwnership(targetSession, sessionID: targetCurrentSessionID) {
-            throw PersistentBindingMutationError.blockedByOwnership
-        }
-        if let sourceSession, sourceSession !== targetSession,
-           await bindingHasOwnership(sourceSession, sessionID: requestedSessionID)
-        {
-            throw PersistentBindingMutationError.blockedByOwnership
-        }
-
-        guard persistentBindingTransitionIsCurrent(targetToken) else {
-            throw PersistentBindingMutationError.staleTransition
-        }
-        if let sourceToken, !persistentBindingTransitionIsCurrent(sourceToken) {
-            throw PersistentBindingMutationError.staleTransition
-        }
         let targetHasRegistration = await AgentRunSessionStore.hasActiveRegistration(
             sessionID: targetCurrentSessionID ?? requestedSessionID
         )
-        guard !bindingHasSynchronousOwnership(targetSession),
-              !targetHasRegistration
+        let sourceHasRegistration = if let sourceSession, sourceSession !== targetSession {
+            await AgentRunSessionStore.hasActiveRegistration(sessionID: requestedSessionID)
+        } else {
+            false
+        }
+        #if DEBUG
+            await test_beforeRebindDecision?()
+        #endif
+        // During the waits, a later change of chat can have replaced this one, or work can have
+        // started in either tab. Nothing waits from here to the new binding.
+        guard persistentBindingTransitionIsCurrent(targetToken),
+              sourceToken.map(persistentBindingTransitionIsCurrent) ?? true
+        else {
+            throw PersistentBindingMutationError.staleTransition
+        }
+        guard !targetHasRegistration,
+              !sourceHasRegistration,
+              !bindingHasSynchronousOwnership(targetSession),
+              !(sourceSession.map(bindingHasSynchronousOwnership) ?? false)
         else {
             throw PersistentBindingMutationError.blockedByOwnership
-        }
-        if let sourceSession, sourceSession !== targetSession {
-            let sourceHasRegistration = await AgentRunSessionStore.hasActiveRegistration(
-                sessionID: requestedSessionID
-            )
-            guard !bindingHasSynchronousOwnership(sourceSession),
-                  !sourceHasRegistration
-            else {
-                throw PersistentBindingMutationError.blockedByOwnership
-            }
         }
 
         if let workspaceManager {
@@ -5539,25 +5531,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     throw PersistentBindingMutationError.staleTransition
                 }
             }
-        }
-
-        if let targetCurrentSessionID, targetCurrentSessionID != requestedSessionID {
-            await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID)
-        }
-        #if DEBUG
-            await test_duringRebindWorktreeRelease?()
-        #endif
-        // The release waits, so the checks run again: a later change of chat can have replaced this
-        // one, or work can have started in either tab. Nothing waits from here to the new binding.
-        guard persistentBindingTransitionIsCurrent(targetToken),
-              sourceToken.map(persistentBindingTransitionIsCurrent) ?? true
-        else {
-            throw PersistentBindingMutationError.staleTransition
-        }
-        guard !bindingHasSynchronousOwnership(targetSession),
-              sourceSession.map({ $0 === targetSession || !bindingHasSynchronousOwnership($0) }) ?? true
-        else {
-            throw PersistentBindingMutationError.blockedByOwnership
         }
 
         if let sourceSession, sourceSession !== targetSession {
@@ -5586,6 +5559,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 )
             }
             throw PersistentBindingMutationError.staleTransition
+        }
+        // Released only now that the tab no longer has the replaced chat, because a refused change
+        // keeps it. The caller still has to clear the tab for the new chat, so this doesn't wait.
+        if let targetCurrentSessionID, targetCurrentSessionID != requestedSessionID {
+            Task { await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID) }
         }
         return binding
     }

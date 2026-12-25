@@ -451,6 +451,152 @@ import XCTest
             XCTAssertEqual(binding.sessionID, otherChat)
         }
 
+        /// A tab that asks for a chat whose `/compact` still waits for Codex in another tab is refused,
+        /// and the compaction begins, also when Codex gets ready while the change is being decided.
+        func testRefusedChangeOfChatLeavesAWaitingCompactionAlone() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let otherTab = installOtherTab(besideChatOf: fixture)
+            let resume = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(resume)
+            fixture.controller.startupHook = { _ in await resume.wait() }
+            XCTAssertEqual(
+                fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                .submittedControlPlaneCommand
+            )
+            try await eventually { resume.isWaiting }
+            fixture.viewModel.test_beforeRebindDecision = {
+                resume.release()
+                _ = await startupTestWaitBounded { session.runState.isActive || !session.isCodexCompactionInFlight }
+            }
+
+            await assertOtherTabCannotTakeTheChat(of: fixture, otherTab: otherTab)
+
+            resume.release()
+            try await eventually { fixture.controller.compactCallCount == 1 && session.runState.isActive }
+        }
+
+        /// A tab that asks for a chat that is compacting in another tab is refused, and the refusal
+        /// changes nothing there: the end of the compaction and Stop both reopen the chat, which then
+        /// takes a message and can move.
+        func testRefusedChangeOfChatLeavesARunningCompactionAlone() async throws {
+            enum Ending: CaseIterable {
+                case completed
+                case stopped
+            }
+            for ending in Ending.allCases {
+                let fixture = makeFixture()
+                let session = fixture.session
+                let viewModel = fixture.viewModel
+                let otherTab = installOtherTab(besideChatOf: fixture)
+                let chat = try XCTUnwrap(session.activeAgentSessionID)
+                XCTAssertEqual(viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID), .submittedControlPlaneCommand)
+                try await eventually { fixture.controller.compactCallCount == 1 && session.runState.isActive }
+
+                await assertOtherTabCannotTakeTheChat(of: fixture, otherTab: otherTab)
+
+                switch ending {
+                case .completed:
+                    try await fixture.completeActiveTurn(turnID: "compaction-turn")
+                case .stopped:
+                    try await settleWithin(on: fixture) { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                }
+                try await eventually {
+                    !session.runState.isActive && session.activeRunOwnership == nil && !session.terminalCommitInProgress
+                }
+                XCTAssertEqual(session.runState, ending == .completed ? .completed : .cancelled)
+                _ = try fixture.submit("after the compaction")
+                try await eventually { fixture.controller.startUserTurnTexts == ["after the compaction"] }
+                try await fixture.completeActiveTurn(turnID: "next-turn")
+                try await fixture.awaitCompletedTurn()
+                let binding = try await viewModel.test_rebindPersistentSession(chat, to: otherTab)
+                XCTAssertEqual(binding.sessionID, chat, "\(ending)")
+                XCTAssertNil(session.activeAgentSessionID, "\(ending)")
+            }
+        }
+
+        /// Gives the fixture's session a saved Codex chat and installs an idle second tab with its own.
+        private func installOtherTab(besideChatOf fixture: Fixture) -> AgentModeViewModel.TabSession {
+            fixture.session.codexConversationID = "startup-ticket-test"
+            fixture.session.testInstallPersistentSessionBinding(sessionID: UUID())
+            let otherTab = startupTestCodexSession()
+            otherTab.testInstallPersistentSessionBinding(sessionID: UUID())
+            fixture.viewModel.test_installLiveSession(otherTab)
+            return otherTab
+        }
+
+        private func assertOtherTabCannotTakeTheChat(
+            of fixture: Fixture,
+            otherTab: AgentModeViewModel.TabSession,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async {
+            do {
+                let chat = try XCTUnwrap(fixture.session.activeAgentSessionID, file: file, line: line)
+                _ = try await fixture.viewModel.test_rebindPersistentSession(chat, to: otherTab)
+                XCTFail("the other tab took the chat", file: file, line: line)
+            } catch {
+                XCTAssertEqual(
+                    error as? AgentModeViewModel.PersistentBindingMutationError,
+                    .blockedByOwnership,
+                    file: file,
+                    line: line
+                )
+            }
+        }
+
+        /// A tab whose change of chat is given up keeps its chat, so it also keeps the worktree roots
+        /// loaded for that chat. They are released once the tab has taken the other chat.
+        func testTabKeepsItsWorktreeRootsUntilItTakesAnotherChat() async throws {
+            let store = WorkspaceFileContextStore()
+            let fixture = makeFixture(workspaceFileContextStore: store)
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let project = storageRoot.appendingPathComponent("Project", isDirectory: true)
+            let worktree = storageRoot.appendingPathComponent("ProjectWorktree", isDirectory: true)
+            for directory in [project, worktree] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            let root = try await store.loadRoot(path: project.path)
+            fixture.cleanup.afterStartsSettle.append { await store.unloadRoot(id: root.id) }
+            let chat = UUID()
+            session.testInstallPersistentSessionBinding(sessionID: chat)
+            let projection = await WorkspaceRootBindingProjectionMaterializer(store: store).materialize(
+                sessionID: chat,
+                bindings: [AgentSessionWorktreeBinding(
+                    id: "binding",
+                    repositoryID: "repository",
+                    repoKey: "repository",
+                    logicalRootPath: root.standardizedFullPath,
+                    logicalRootName: root.name,
+                    worktreeID: "worktree",
+                    worktreeRootPath: worktree.path,
+                    source: "test"
+                )]
+            )
+            XCTAssertEqual(projection?.isFullyMaterialized, true)
+
+            viewModel.test_beforeRebindDecision = {
+                let laterChange = session.beginPersistentBindingTransition()
+                session.finishPersistentBindingTransition(generation: laterChange)
+            }
+            do {
+                _ = try await viewModel.test_rebindPersistentSession(UUID(), to: session)
+                XCTFail("a replaced change of chat took the tab")
+            } catch {
+                XCTAssertEqual(error as? AgentModeViewModel.PersistentBindingMutationError, .staleTransition)
+            }
+            XCTAssertEqual(session.activeAgentSessionID, chat)
+            let kept = await store.sessionWorktreeOwnershipDebugSnapshotForTesting()
+            XCTAssertEqual(kept.installedOwnerCount, 1, "the tab lost its chat's worktree roots")
+
+            viewModel.test_beforeRebindDecision = nil
+            _ = try await viewModel.test_rebindPersistentSession(UUID(), to: session)
+            try await eventually {
+                await store.sessionWorktreeOwnershipDebugSnapshotForTesting().installedOwnerCount == 0
+            }
+        }
+
         /// A tab that is taking a chat from another tab gives up when a later change of chat replaced
         /// this one during its last wait. The other tab keeps its chat meanwhile. When the later change
         /// failed too, both tabs stay as they were, and a `/compact` accepted since runs in its chat.
@@ -465,7 +611,7 @@ import XCTest
             let otherTab = startupTestCodexSession()
             otherTab.testInstallPersistentSessionBinding(sessionID: otherChat)
             viewModel.test_installLiveSession(otherTab)
-            viewModel.test_duringRebindWorktreeRelease = { [weak viewModel, tabID = fixture.tabID] in
+            viewModel.test_beforeRebindDecision = { [weak viewModel, tabID = fixture.tabID] in
                 XCTAssertEqual(otherTab.activeAgentSessionID, otherChat, "the other tab lost its chat during the wait")
                 let laterChange = session.beginPersistentBindingTransition()
                 session.finishPersistentBindingTransition(generation: laterChange)
@@ -1723,6 +1869,7 @@ import XCTest
             gatedReadinessCalls: Set<Int> = [],
             selectedAgent: AgentProviderKind = .codexExec,
             claudeController: StartupTestClaudeController? = nil,
+            workspaceFileContextStore: WorkspaceFileContextStore? = nil,
             codexStallWatchdogPollIntervalNanos: UInt64? = nil,
             codexStallWatchdogProbeThreshold: TimeInterval? = nil,
             codexStallWatchdogRecoveryThreshold: TimeInterval? = nil
@@ -1737,6 +1884,7 @@ import XCTest
                     { _, _, _, _ in claude }
                 },
                 mcpServerReadinessRequirement: { try await readiness.require() },
+                testWorkspaceFileContextStore: workspaceFileContextStore,
                 testCodexStallWatchdogPollIntervalNanos: codexStallWatchdogPollIntervalNanos,
                 testCodexStallWatchdogProbeThreshold: codexStallWatchdogProbeThreshold,
                 testCodexStallWatchdogRecoveryThreshold: codexStallWatchdogRecoveryThreshold
