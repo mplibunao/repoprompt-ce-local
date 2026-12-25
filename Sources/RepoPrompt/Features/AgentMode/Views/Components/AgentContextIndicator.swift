@@ -61,24 +61,6 @@ struct AgentContextIndicator: View {
 
     static let unknownWindowText = "Context window unknown until the provider reports it"
 
-    private var tooltipText: String {
-        if awaitingPostCompactionUsage {
-            return "Awaiting post-compaction usage"
-        }
-        guard let used = contextUsedPercent else {
-            if let usedTokens {
-                return "Used tokens: \(Self.formatTokens(usedTokens))\n\(Self.unknownWindowText)"
-            }
-            return "Context usage unavailable"
-        }
-
-        var text = "Context used: \(Int(used.rounded()))%"
-        if let usedTokens, let contextWindowTokens {
-            text += "\n\(Self.formatTokens(usedTokens)) / \(Self.formatTokens(contextWindowTokens)) tokens"
-        }
-        return text
-    }
-
     static func formatTokens(_ count: Int) -> String {
         if count >= 1_000_000 {
             return String(format: "%.1fM", Double(count) / 1_000_000)
@@ -101,7 +83,6 @@ struct AgentContextIndicator: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .hoverTooltip(tooltipText, .top)
             case .labeled:
                 HStack(spacing: 8) {
                     contextRing(size: 24, lineWidth: 3)
