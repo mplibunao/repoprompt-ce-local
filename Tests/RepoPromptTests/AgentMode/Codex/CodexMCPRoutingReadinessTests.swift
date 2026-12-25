@@ -283,6 +283,16 @@ import XCTest
                     if testCase.underMCPControl {
                         registration = try await fixture.activateMCPControl(startPending: false)
                     }
+                    if testCase.method == "thread/resume" {
+                        // The first send's helper connects before its resume times out.
+                        let policies = fixture.policies
+                        fixture.controller.startupHook = { _ in
+                            guard let firstRunID = policies.runIDs.first else {
+                                return XCTFail("\(label): the first send installed no run policy")
+                            }
+                            await MCPRoutingWaiter.notifyRouted(runID: firstRunID)
+                        }
+                    }
 
                     for (index, text) in ["first", "second"].enumerated() {
                         let send = try XCTUnwrap(fixture.submit(text).task)
@@ -334,6 +344,12 @@ import XCTest
                     await MCPRoutingWaiter.notifyRouted(runID: thirdRunID)
                     try await startupTestJoin(third.task)
 
+                    await coordinator.pendingCodexRetirementTask(for: fixture.tabID)?.value
+                    XCTAssertEqual(
+                        controllers.controllers.prefix(2).map(\.shutdownCount),
+                        [1, 1],
+                        "\(label): a timed-out controller wasn't shut down exactly once"
+                    )
                     let targets = controllers.controllers.flatMap(\.startOrResumeTargets)
                     XCTAssertEqual(targets.map { $0?.conversationID }, Array(repeating: savedThreadID, count: 3), label)
                     XCTAssertEqual(targets.map { $0?.rolloutPath }, Array(repeating: savedRolloutPath, count: 3), label)

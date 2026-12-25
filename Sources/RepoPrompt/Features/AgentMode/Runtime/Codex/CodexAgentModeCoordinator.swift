@@ -5894,7 +5894,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
               controller.hasActiveThread,
               let replayTurn = session.codexPendingAuthRetryTurn
         else {
-            if readiness.failure?.isSettled == true {
+            // A failure its own path settled, or a run that took the session during the refresh or
+            // the reconnect, is not this recovery's to mark or finish.
+            if readiness.failure?.isSettled == true || session.activeRunOwnership != ownershipBeforeRefresh {
                 return true
             }
             _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-no-controller")

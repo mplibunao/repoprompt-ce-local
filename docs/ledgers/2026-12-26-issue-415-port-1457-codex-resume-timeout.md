@@ -6,18 +6,20 @@ When Codex timed out twice in a row while opening a saved conversation, the app 
 
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
-| 1. A timeout keeps the conversation and explains itself | done | pair (Claude Opus 5.5) | `fix(agent-mode): keep the Codex conversation when a resume times out` |
+| 1. A timeout keeps the conversation and explains itself | done | pair (Claude Opus 5.5) | `fix(agent-mode): keep the Codex conversation when a resume times out`, `fix(agent-mode): keep a stale sign-in recovery off the run that replaced its own` |
 | 2. Live checks in the debug app | pending | | |
 
 ## Scope and differences from upstream
 
 - Decision: port upstream PR 1457 instead of upstream PR 1263, which the run was first asked for. PR 1263 renews the MCP bootstrap lease (the admission of one RepoPrompt helper for one run) so that the replacement thread gets its tools. Upstream removed the replacement and the renewal with PR 1457, 18 days later. After this port, each send that follows a timeout takes its own run ID and lease, so there is nothing to renew. Source: approved plan, confirmed by the coordinating thread.
 - Decision: the error opens with "Codex native resume failed" only when `thread/resume` or `thread/turns/list` timed out, and with "Codex startup failed" for a request sent before them. Upstream uses the first opening for every timeout. Reason: issue #415 asks that a failed resume is reported only when a resume was tried. Source: approved plan.
-- Decision: the text for repeated timeouts gives no count and doesn't blame the conversation, as upstream's does. "Try again" replaces upstream's "sending your message again", because `/compact` and `/goal` show the same text. Source: approved plan.
+- Decision: from the second timeout in a row, the error says that Codex has timed out repeatedly and recommends Handoff to New Chat, or trying again later. Upstream's text gives the same advice in other words. It adds a sentence for agents, which a user would see in the chat, so the port leaves that out. "Try again" replaces upstream's "sending your message again", because `/compact` and `/goal` show the same text. Source: approved plan.
+- Decision: a fresh thread that times out after a missing history file keeps the app's ordinary text, "Codex native start failed". Upstream adds that a new thread may exist, that the original conversation is kept, and that no message was sent. Reason: the short text is true, and that case isn't part of issue #415. Source: approved plan.
+- Decision: a failed start returns its error to the caller, and the caller shows it. Upstream's start adds the error to the chat itself. A caller that drops the result therefore shows nothing here (#484). Source: approved plan.
 - Decision: a start recognizes a timeout from the error of Codex or its controller, and only when no sign-in guidance replaced that error. Upstream checks the error that the guidance can replace. Source: design review finding.
 - Decision: a request that the client names `<unknown>` is reported without a name. Upstream prints the name. Source: design review finding.
-- Decision: when the sign-in recovery of a running turn finds no usable Codex process, it leaves an already settled failure alone and settles only the run it started for. That is one of the four calls that issue #366 lists. Source: design review finding.
-- Decision: leave out upstream's lane board, transcript diagnostic, startup disposition, CI change, and its sentence for agents in the error. The code they serve doesn't exist here, or the typed startup failure already covers it. Source: approved plan.
+- Decision: when the sign-in recovery of a running turn finds no usable Codex process, it leaves an already settled failure alone, and it neither settles nor marks for reconnection a run that replaced its own. That is one of the four calls that issue #366 lists. Source: design review finding.
+- Decision: leave out upstream's lane board, transcript diagnostic, startup disposition, and CI change. The code they serve doesn't exist here, or the typed startup failure already covers it. Source: approved plan.
 - Known gap, the same as upstream: the request and its error text are cut at 120 characters. If the words that name the timeout come after the cut, a poll after a relaunch reports `agent_error` instead of `resume_timed_out`. The text of a real Codex request timeout is far shorter. Source: refactor review finding, declined.
 
 ## 1. A timeout keeps the conversation and explains itself
@@ -29,6 +31,14 @@ When Codex timed out twice in a row while opening a saved conversation, the app 
 - Evidence: with the wrapper and the sign-in change taken out, `testFailedFreshStartAfterAMissingRolloutIsNotAResumeFailure` failed in its three cases, and `testManagedAuthRecoveryReportsATimedOutReconnect` reported the sign-in text and `agent_error`.
 - Evidence: these suites pass: `CodexMCPRoutingReadinessTests` (14 tests), `CodexThreadBindingReadinessTests` (16), `CodexStartupSettlementTests` (11), `AgentRunStartupSnapshotTests` (22), and `AgentRunMCPToolServiceSteerResumeTests` (17). The `RepoPrompt` and `repoprompt-mcp` builds, format, lint, and guardrails pass too.
 - Evidence: the correctness review and the refactor review ended with no open finding inside the port.
+
+An independent review (GPT-6.3 Astra) compared the branch with upstream PR 1457 and upstream `main`. It found no path that still replaces the saved thread after a timeout. Its findings:
+
+- Should-fix, fixed: a stale sign-in recovery could still mark the run that replaced its own for reconnection, because only the later settlement checked the owner. The recovery now checks the owner first.
+- Should-fix, fixed: no test covered a timed-out process whose helper had already connected. The main test now confirms the first send's route before its timeout, checks that the third send still waits for its own, and checks that both timed-out controllers were shut down. With the shutdown taken out, only that check failed.
+- Nit, declined: no test covers the two checks in the sign-in recovery. Issue #366 covers that race on all four calls and asks for the test.
+- Nit, fixed: this ledger misdescribed upstream's text for repeated timeouts.
+
 - Deferred: #484, a stall or connection-loss recovery whose resume times out leaves its run `running` without an error.
 - Deferred: #485, a sign-in refresh during a start can fail that one send.
 - Deferred: #366, a sign-in recovery can settle a run that replaced its own. Three of its four calls are unchanged.
