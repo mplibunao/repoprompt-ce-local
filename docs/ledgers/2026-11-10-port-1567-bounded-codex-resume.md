@@ -11,6 +11,7 @@ Re-implement upstream PR 1567 (squash commit `d17409d48`, closing upstream issue
 | 3. Reads, native-tool probe, and Stop | done | pair · Orchestrate 3/3: port 1567 reads, probe, and Stop | `fix(codex): bound Codex snapshot reads and page Stop's active-turn check` |
 | 4. Checks and integration hand-off | done | orchestrator | `docs: record the port 1567 run ledger` |
 | 5. Live check and pull request | done | orchestrator | `docs: record the port 1567 live check` |
+| 6. Watchdog killed a running command | fixed, live rerun pending | implementation sub-agent | `fix(codex): keep the watchdog from killing a command Codex is still running` |
 
 ## 1. Wire contract: fixture, schema test, doc note
 
@@ -52,6 +53,20 @@ Re-implement upstream PR 1567 (squash commit `d17409d48`, closing upstream issue
 - Evidence: a follow-up turn made one RepoPrompt `get_file_tree` call and one shell command, and both completed. A turn running `sleep 120` was cancelled through `agent_run`: Codex recorded the turn as aborted with reason `interrupted`, the `sleep` process ended, and the next turn ran a shell command normally. This exercised Stop's lifecycle shortcut, not the paging path.
 - Evidence: `make dev-smoke` against the running debug app passes.
 - Not verified live, covered only by unit tests: Stop's paging when no lifecycle turn is known, malformed pages, cursor cycles, unknown statuses, deadlines and cancellation, the fallback page for a resume response without one, the native-tool probe's item-authority rules during a real stall, runtimes from 0.149.0 to 0.163.x, and a single active turn larger than 8 MB.
+
+## 6. Watchdog killed a running command
+
+- Finding (2026-12-25, debug build `0042e051b`, bundled Codex 0.170.0): a Codex agent ran `sleep 420` inside one silent tool call. The watchdog's probe at about 90 seconds logged `probeDeferred`, and at about 300 seconds the watchdog reattached and the command was killed, in 2 of 2 scripted runs. The same script finished in 2 of 2 runs on production build 73, which is `main` without this port. Source: the live check of pull request 376.
+- Cause: Codex 0.170.0 starts threads with paginated history, which stores an item only when it completes. The probe's full page of the active turn omits a command that is still running, and the coordinator can't confirm it.
+- Cause: `main` can't confirm the command either, because its full-history read omits it too. What saves the command on `main` is a side effect: Codex also sends a `deprecationNotice` when a client reads a paginated thread's full history, and the app counts that notification as progress, so each probe restarts the watchdog's clock. The bounded read doesn't trigger the notice.
+- Decision: when the probe's full page doesn't show a running command, the probe also reads `thread/backgroundTerminals/list` and adds each running command to the snapshot as an in-progress item. Codex reports the item ID that it sent in `item/started`, so the coordinator's existing match confirms the command. The request doesn't load history, and it exists in Codex 0.164.0, the oldest runtime with bounded reads. Source: the task decided that the watchdog must not end a running command because of this port, and that reads must not load full history. Using this request is the implementing agent's judgment.
+- Decision: the fix is local. Upstream has the same probe at `694291949` and hasn't changed what it reads. Upstream commit `4f0ee21dd` only delays the reattach of a silent turn from 300 to 600 seconds. Source: upstream history from `d17409d48` to `694291949`.
+- Evidence: a standalone Codex 0.170.0 app-server with an empty home and a fake local model ran the live check's script with `sleep 50`. While the command ran, the full page and the full-history read both listed only the user message, the full-history read also sent `deprecationNotice`, and `thread/backgroundTerminals/list` returned the command with the item ID from `item/started`. After it exited, that list was empty.
+- Evidence: `testNativeToolProbeReportsRunningCommandThatFullPageOmits`, built from those payloads, fails with only the source change reverted and passes with it. `CodexBoundedThreadSnapshotTests` (16) and `CodexNativeSessionControllerInterruptTests` (2) pass, as do `make dev-lint` and `make conductor-selftest`.
+- Evidence: a throwaway check, since deleted, ran the coordinator's watchdog recovery after 400 seconds without progress. With the fix, a running command restarts the watchdog's clock, and a command missing from Codex's list doesn't. Without the fix, neither does.
+- Evidence: `Scripts/check_codex_app_server_schema.py` against the bundled Codex 0.170.0 prints "Checked: 47 methods, 208 parameter paths, 115 response paths".
+- Not covered: `main`'s accidental protection applied to every silent turn, and this fix restores it only for shell commands. With this port, the watchdog can still reattach after about 300 seconds without any Codex event, for example during a long third-party MCP call or a long model response.
+- Not verified live: the scripted `sleep 420` run on a debug build with this fix.
 
 ## Run decisions
 
