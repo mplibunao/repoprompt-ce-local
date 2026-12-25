@@ -486,19 +486,34 @@ final class ClaudeCodeProvider: AIProvider {
     }
 
     private struct StreamJSONScan {
-        var answerText = ""
+        /// Answer text per message, in arrival order.
+        var answerParts: [(messageID: String?, text: String)] = []
         var terminal: [String: Any]?
         var sawEvent = false
         var malformedLine: Int?
         var lastPlainLine: String?
+
+        var answerText: String {
+            answerParts.map(\.text).joined()
+        }
+
+        /// `messageIDs` is a list of message uuids from an event, or nil when the event names none.
+        mutating func removeAnswerParts(_ messageIDs: Any?) {
+            guard let messageIDs = messageIDs as? [String] else { return }
+            answerParts.removeAll { part in
+                guard let messageID = part.messageID else { return false }
+                return messageIDs.contains(messageID)
+            }
+        }
     }
 
     /// Parses the stdout of a `-p --verbose --output-format stream-json` run into one completion.
     ///
-    /// The answer is the text of every top-level `assistant` event, in order. The terminal event supplies
-    /// usage and cost, and its `result` text only when no assistant text arrived. Output that cannot be
-    /// certified complete (a malformed or truncated JSON line, no terminal event, an error terminal)
-    /// throws instead of returning a partial answer.
+    /// The answer is the text of every top-level `assistant` event, in order, without the messages the
+    /// CLI later replaced or retracted. The terminal event supplies usage and cost, and its `result` text
+    /// only when no assistant text is left. Output that cannot be certified complete (a malformed or
+    /// truncated JSON line, no terminal event, an error terminal) throws instead of returning a partial
+    /// answer.
     static func parseStreamJSONCompletionPayload(_ data: Data) throws -> AICompletionResult {
         let scan = scanStreamJSON(data, mode: .strict)
         if let line = scan.malformedLine {
@@ -517,8 +532,9 @@ final class ClaudeCodeProvider: AIProvider {
             )
         }
         let completion = parseCompletionDictionary(terminal)
+        let answerText = scan.answerText
         return AICompletionResult(
-            text: scan.answerText.isEmpty ? completion.text : scan.answerText,
+            text: answerText.isEmpty ? completion.text : answerText,
             promptTokens: completion.promptTokens,
             completionTokens: completion.completionTokens,
             cost: completion.cost
@@ -566,7 +582,15 @@ final class ClaudeCodeProvider: AIProvider {
             case "result", "error":
                 scan.terminal = event
             case "assistant":
-                scan.answerText += topLevelAssistantText(in: event)
+                // After a refusal fallback or an unusable response, the CLI prints a new attempt that
+                // names the messages it replaces. Those messages were already printed.
+                scan.removeAnswerParts(event["supersedes"])
+                let text = topLevelAssistantText(in: event)
+                if !text.isEmpty {
+                    scan.answerParts.append((event["uuid"] as? String, text))
+                }
+            case "system":
+                scan.removeAnswerParts(event["retracted_message_uuids"])
             default:
                 break
             }

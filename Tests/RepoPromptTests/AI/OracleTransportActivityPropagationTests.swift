@@ -441,6 +441,47 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
         XCTAssertEqual(completion.completionTokens, 2)
     }
 
+    func testClaudeStreamJSONDropsReplacedAndRetractedMessages() throws {
+        let intro = try claudeAssistantLine([["type": "text", "text": "Intro. "]], uuid: "intro")
+        let refused = try claudeAssistantLine([["type": "text", "text": "Partial ans"]], uuid: "refused")
+        let answer: [[String: Any]] = [["type": "text", "text": "Full answer"]]
+        let retraction = try claudeEventLine([
+            "type": "system",
+            "subtype": "model_refusal_fallback",
+            "retracted_message_uuids": ["refused", "unknown"]
+        ])
+        let terminal = #"{"type":"result","subtype":"success","is_error":false,"result":"Full answer"}"#
+        let cases: [(label: String, lines: [String])] = try [
+            (
+                "a later message names the one it replaces",
+                [intro, refused, claudeAssistantLine(answer, uuid: "answer", supersedes: ["refused"])]
+            ),
+            (
+                "the replacing message has no text of its own",
+                [
+                    intro,
+                    refused,
+                    claudeAssistantLine(
+                        [["type": "thinking", "thinking": "again"]],
+                        uuid: "thinking",
+                        supersedes: ["refused"]
+                    ),
+                    claudeAssistantLine(answer, uuid: "answer")
+                ]
+            ),
+            (
+                "a system notice retracts it after the answer",
+                [intro, refused, claudeAssistantLine(answer, uuid: "answer"), retraction]
+            )
+        ]
+
+        for row in cases {
+            let output = (row.lines + [terminal]).joined(separator: "\n")
+            let completion = try ClaudeCodeProvider.parseStreamJSONCompletionPayload(Data(output.utf8))
+            XCTAssertEqual(completion.text, "Intro. Full answer", row.label)
+        }
+    }
+
     func testClaudeStreamJSONRejectsMalformedOrMissingTerminal() throws {
         let assistant = try claudeAssistantLine([["type": "text", "text": "PRIVATE ANSWER TEXT"]])
         let success = #"{"type":"result","subtype":"success","is_error":false,"result":"Done"}"#
@@ -601,13 +642,18 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
     private func claudeAssistantLine(
         _ blocks: [[String: Any]],
         parentToolUseID: Any = NSNull(),
-        stopReason: String = "end_turn"
+        stopReason: String = "end_turn",
+        uuid: String? = nil,
+        supersedes: [String]? = nil
     ) throws -> String {
-        try claudeEventLine([
+        var event: [String: Any] = [
             "type": "assistant",
             "parent_tool_use_id": parentToolUseID,
             "message": ["id": "msg_1", "stop_reason": stopReason, "content": blocks]
-        ])
+        ]
+        event["uuid"] = uuid
+        event["supersedes"] = supersedes
+        return try claudeEventLine(event)
     }
 
     /// The `invalidResponse` detail the codec throws for `output`, or nil when it parses.
