@@ -211,7 +211,7 @@ final actor ClaudeNativeProcessSessionController {
     /// failed, since the process may not hold what it was sent.
     private var lastSentFlagSettings: FlagSettings?
     /// Whether this process was sent an effort, so a request that drops it has to clear it. It stays
-    /// true after a clear: a failed one is then sent again, and an unchanged one is skipped anyway.
+    /// true after a clear: a failed one is then sent again, and an unchanged one is skipped.
     private var mayHoldEffort = false
     /// Advances on each flag-settings send, so a failed send forgets `lastSentFlagSettings` only
     /// while no later send has replaced it.
@@ -548,7 +548,9 @@ final actor ClaudeNativeProcessSessionController {
             return false
         }
         guard let settings else { return false }
-        if onlyIfChanged, settings == lastSentFlagSettings {
+        // A live update reaches every running chat, so it also skips a clear that one already took.
+        let clearsEffort = settings["effortLevel"] == .some(nil)
+        if onlyIfChanged || clearsEffort, settings == lastSentFlagSettings {
             return false
         }
 

@@ -436,6 +436,8 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             try claude.setRefusesFlagSettings(false)
             let retried = try await reconcile()
             let repeated = try await reconcile()
+            // Changing another chat's effort sends this one a live update.
+            try await controller.applyModelAndEffort(model: "\(model):low", effortLevel: .low)
             store.accept(modelsJSON: Self.opus91Report([]), reportedAt: .now)
             let repeatedWithoutEfforts = try await reconcile()
             store.accept(modelsJSON: Self.opus91Report(["low", "medium"]), reportedAt: .now)
