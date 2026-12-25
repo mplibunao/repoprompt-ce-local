@@ -10,8 +10,7 @@ import Foundation
 protocol NativeAgentRuntimeControlling: Actor {
     var hasActiveSession: Bool { get async }
     var hasTurnInFlight: Bool { get async }
-    /// How the running process takes a message while it's answering another one. A runtime with no
-    /// usable process reports `.interruptOnly`.
+    /// How the running process takes a message while it's answering another one.
     var steeringSupport: NativeAgentRuntimeSteeringSupport { get async }
     var events: AsyncStream<NativeAgentRuntimeEvent> { get async }
     /// The current event stream and its generation, read together. A runtime that replaces its
@@ -32,10 +31,10 @@ protocol NativeAgentRuntimeControlling: Actor {
     /// process was last sent. Returns whether it sent them.
     @discardableResult
     func reconcileModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws -> Bool
-    /// Writes a message and registers its input ID before the call returns. A process that isn't
-    /// running throws `.processNotRunning`; on a running one, a `.duringReply` delivery that
-    /// `steeringSupport` doesn't allow throws `.steeringDuringReplyUnsupported`. Neither writes
-    /// anything.
+    /// Writes a message and registers its input ID before the call returns. A cancelled caller
+    /// throws `.cancelledBeforeWrite`, a process that isn't running throws `.processNotRunning`, and
+    /// on a running one a `.duringReply` delivery that `steeringSupport` doesn't allow throws
+    /// `.steeringDuringReplyUnsupported`. None of them writes anything.
     func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID
     /// Sends a reasoned interrupt request to the provider runtime.
     /// - Parameter reason: "interrupt" for steering (graceful), "cancel" for forceful stop.
@@ -55,6 +54,8 @@ enum NativeAgentRuntimeSteeringSupport: Equatable {
     case duringReply
     /// A message sent during a reply has to interrupt it.
     case interruptOnly
+    /// No usable process: it's missing, stopping, or failed. Nothing can be sent to it.
+    case unavailable
 }
 
 /// How a message is written to a native runtime.

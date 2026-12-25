@@ -194,6 +194,7 @@ This is an **app-internal** contract, not the external plugin API. It still uses
 protocol NativeAgentRuntimeControlling: Actor {
     var hasActiveSession: Bool { get async }
     var hasTurnInFlight: Bool { get async }
+    var steeringSupport: NativeAgentRuntimeSteeringSupport { get async }
     var events: AsyncStream<NativeAgentRuntimeEvent> { get async }
 
     func ensureEventsStreamReady() async
@@ -206,12 +207,14 @@ protocol NativeAgentRuntimeControlling: Actor {
     ) async throws -> NativeAgentRuntimeSessionRef
     func currentSessionRef() async -> NativeAgentRuntimeSessionRef
     func applyModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws
-    func sendUserMessage(_ text: String) async throws -> UUID
+    func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID
     func interruptTurn(reason: String) async -> NativeAgentRuntimeInterruptOutcome
     func shutdown() async
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async
 }
 ```
+
+`steeringSupport` says how the running process takes a message while it answers another one. It's `.undetermined` until the process has said, `.duringReply` when a message sent with `delivery: .duringReply` joins the reply in progress, `.interruptOnly` when the sender has to interrupt the reply first, and `.unavailable` when no usable process is left. A send from a cancelled task, to a process that isn't running, or with a `.duringReply` delivery that `steeringSupport` doesn't allow throws without writing anything. Neither requirement has a default implementation, so an adapter that doesn't forward them doesn't compile. `sendUserMessage(_:)` is a protocol extension that sends with `.standard`.
 
 The associated event/session/turn types are currently `typealias`es over the Claude-native runtime DTOs (`NativeAgentRuntimeEvent = ClaudeNativeProcessSessionController.Event`, etc.). When a second native provider arrives, the aliases will become proper neutral DTOs and the Claude controller will conform via its own mapping. Until then the alias layer keeps the seam ergonomic without forcing churn on coordinators, runners, and tab-session storage.
 

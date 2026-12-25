@@ -822,6 +822,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// Runs inside `startAgentRun` just before the initial message is augmented, with that
         /// message, so a test can hold chosen starts at that suspension point.
         var test_beforeStartMessageAugmentation: (@MainActor (String) async -> Void)?
+        /// Runs before a queued steer's text is prepared for its provider, so a test can hold the
+        /// steer after its delivery is chosen and before it is written.
+        var test_beforeSteeringTextPreparation: (@MainActor () async -> Void)?
         /// Runs as a start rejected before provider dispatch begins its settlement, so a test can
         /// hold the rejection while later work is queued behind it.
         var test_beforeStartRejectedSettlement: (@MainActor () async -> Void)?
@@ -3286,6 +3289,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 },
                 augmentUserMessageForProviderSend: { [weak self] text, attachments, taggedFileAttachments, session in
                     guard let self else { return text }
+                    #if DEBUG
+                        await test_beforeSteeringTextPreparation?()
+                    #endif
                     return await augmentUserMessageForProviderSend(
                         text,
                         attachments: attachments,
@@ -11492,7 +11498,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let queueStarted = await runService.submitQueuedClaudeSteeringIfSupported(session: session)
             guard queueStarted else {
                 throw MCPError.internalError(
-                    "Claude steer could not be queued because the run is no longer ready for interruption."
+                    "Claude steer could not be queued because the run is no longer active."
                 )
             }
         case .queuedACPInterrupt:
@@ -21664,10 +21670,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             return AgentTranscriptIO.latestAssistantPreviewText(in: lastTurn)
         case .completed, .failed, .cancelled:
+            // Each Claude row is a whole message, and one run can hold two answers. Other providers
+            // can split one reply into fragments, so their rows are joined as they are.
+            let rows: AgentTranscriptIO.TerminalAssistantRows = session.selectedAgent.usesClaudeNativeRuntime
+                ? .wholeMessages
+                : .fragmentsOfOneReply
             let transcriptPreview = session.transcript.turns.last.flatMap {
-                AgentTranscriptIO.terminalAssistantResponseText(in: $0)
+                AgentTranscriptIO.terminalAssistantResponseText(in: $0, rows: rows)
             }
-            let sourcePreview = AgentTranscriptIO.terminalAssistantResponseText(from: session.items)
+            let sourcePreview = AgentTranscriptIO.terminalAssistantResponseText(from: session.items, rows: rows)
             let projectionProtection = transcriptProjectionProtection(
                 for: session,
                 transcript: session.transcript

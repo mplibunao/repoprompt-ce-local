@@ -327,38 +327,47 @@ import XCTest
         }
 
         /// A steer whose write failed after it was attempted ends the attempt as failed and stops
-        /// the process. Claude Code may have the steer, so the provider turn it protected can't
-        /// settle the attempt as completed.
+        /// the process, on both ways of sending it. Claude Code may have the steer, so the answer
+        /// of the turn it steered, which arrived during the write, can't settle the attempt as
+        /// completed.
         func testSteerWhoseWriteMayHaveReachedClaudeFailsTheAttempt() async throws {
-            let fixture = makeFixture()
-            let publications = StartupTestPublicationRecorder()
-            publications.install(on: fixture.viewModel)
-            try await fixture.runHostTurn("first message", answer: "first answer")
-            let runtime = try fixture.runtime()
-            let wakeUp = UUID()
-            await runtime.emit(.providerTurnStarted(turnID: wakeUp))
-            try await startupTestEventually { fixture.session.claudeExpectedTurnIDs.contains(wakeUp) }
-            let sendHold = StartupTestHeldGate()
-            fixture.cleanup.heldGates.append(sendHold)
-            fixture.claude.sendHold = sendHold
-            fixture.claude.failingSends = [.inputWriteFailed("broken pipe")]
+            let cases: [(label: String, steeringSupport: NativeAgentRuntimeSteeringSupport)] = [
+                ("interrupt path", .interruptOnly),
+                ("during the reply", .duringReply)
+            ]
+            for testCase in cases {
+                let fixture = makeFixture()
+                let publications = StartupTestPublicationRecorder()
+                publications.install(on: fixture.viewModel)
+                fixture.claude.steeringSupport = testCase.steeringSupport
+                try await fixture.runHostTurn("first message", answer: "first answer")
+                let runtime = try fixture.runtime()
+                let wakeUp = UUID()
+                await runtime.emit(.providerTurnStarted(turnID: wakeUp))
+                try await startupTestEventually { fixture.session.claudeExpectedTurnIDs.contains(wakeUp) }
+                let sendHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(sendHold)
+                fixture.claude.sendHold = sendHold
+                fixture.claude.failingSends = [.inputWriteFailed("broken pipe")]
 
-            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
-            try await startupTestEventually { sendHold.isWaiting }
-            await runtime.emit(.turnsCompleted(turnIDs: [wakeUp], status: .completed))
-            sendHold.release()
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, testCase.label)
+                try await startupTestEventually { sendHold.isWaiting }
+                await runtime.emit(.turnsCompleted(turnIDs: [wakeUp], status: .completed))
+                sendHold.release()
 
-            try await startupTestEventually(seconds: 15) {
-                publications.revisions.count == 2 && !fixture.session.terminalCommitInProgress
+                try await startupTestEventually(seconds: 15) {
+                    publications.revisions.count == 2 && !fixture.session.terminalCommitInProgress
+                }
+                XCTAssertEqual(publications.revisions.last?.terminalState, .failed, testCase.label)
+                try await startupTestEventually { fixture.claude.shutdownObservations.count == 1 }
+                XCTAssertNil(fixture.session.claudeController, testCase.label)
             }
-            XCTAssertEqual(publications.revisions.last?.terminalState, .failed)
-            try await startupTestEventually { fixture.claude.shutdownObservations.count == 1 }
-            XCTAssertNil(fixture.session.claudeController)
         }
 
         /// A follow-up queued behind a host run starts once that run's result publishes, and takes
-        /// a provider turn that started meanwhile as its predecessor. The follow-up is sent once
-        /// and spends its estimate once, and no separate attempt is adopted.
+        /// a provider turn that started while the result was still publishing as its predecessor.
+        /// The follow-up is sent once and spends its estimate once, and no separate attempt is
+        /// adopted.
         func testQueuedFollowUpOwnsAProviderTurnThatStartsAtItsBoundary() async throws {
             let fixture = makeFixture()
             let publications = StartupTestPublicationRecorder()
@@ -374,9 +383,14 @@ import XCTest
             )]
             let runtime = try fixture.runtime()
             let wakeUp = UUID()
-            await fixture.answer(first, with: "first answer", on: runtime)
+            let publicationHold = try await fixture.answerHoldingPublication(
+                first,
+                with: "first answer",
+                publications: publications
+            )
             await runtime.emit(.providerTurnStarted(turnID: wakeUp))
             await runtime.emit(Self.content("wake-up output"))
+            publicationHold.release()
 
             try await startupTestEventually(seconds: 15) { fixture.claude.sentMessages.count == 2 }
             try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(fixture.session.runID))
@@ -415,14 +429,429 @@ import XCTest
             XCTAssertEqual(fixture.assistantTexts, ["first answer", "wake-up output"])
         }
 
+        // MARK: - Steering during a reply
+
+        /// A steer sent while the first message is still being written waits, and keeps waiting
+        /// while Claude Code hasn't said how it takes a steer. Once it says it takes one during the
+        /// reply, the steer is written once, after the first message, and nothing is interrupted.
+        func testSteerAcceptedBeforeTheFirstMessageIsSentAfterItWithoutAnInterrupt() async throws {
+            let fixture = makeFixture()
+            let publications = StartupTestPublicationRecorder()
+            publications.install(on: fixture.viewModel)
+            fixture.claude.steeringSupport = .undetermined
+            let sendHold = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(sendHold)
+            fixture.claude.sendHold = sendHold
+            let start = try fixture.submit("first message")
+            try await startupTestJoin(start.task)
+            try await startupTestEventually { sendHold.isWaiting }
+            // The first message's own send has passed its check for a turn to interrupt.
+            fixture.claude.reportsTurnInFlight = true
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually { fixture.session.claudeSteeringFlush != nil }
+
+            sendHold.release()
+            try await startupTestEventually { fixture.claude.sentMessages.count == 1 }
+            try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(fixture.session.runID))
+            let movedWhileUndetermined = await startupTestWaitBounded(seconds: 0.3) {
+                fixture.claude.sentMessages.count > 1 || !fixture.claude.controls.isEmpty
+            }
+            XCTAssertFalse(movedWhileUndetermined, "the steer was sent before Claude Code said how it takes one")
+
+            fixture.claude.steeringSupport = .duringReply
+            try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+            XCTAssertTrue(fixture.claude.sentMessages[0].contains("first message"), fixture.claude.sentMessages[0])
+            XCTAssertTrue(fixture.claude.sentMessages[1].contains("steer"), fixture.claude.sentMessages[1])
+            XCTAssertEqual(fixture.claude.sentDeliveries, [.standard, .duringReply])
+            XCTAssertEqual(fixture.claude.controls, [])
+            let runtime = try fixture.runtime()
+            let firstTurn = fixture.claude.sentTurnIDs[0]
+            let steerTurn = fixture.claude.sentTurnIDs[1]
+            try await fixture.awaitNextPublication {
+                await fixture.answer(firstTurn, with: "first answer", on: runtime)
+                await fixture.answer(steerTurn, with: "steer answer", on: runtime)
+            }
+            XCTAssertEqual(publications.revisions.map(\.terminalState), [.completed])
+        }
+
+        /// The first message ends while a steer is being written into its reply. The steer holds
+        /// the run until it is answered, and the first message's outcome counts: nothing
+        /// interrupted it, so its failure is real.
+        func testDirectSteerInPreparationKeepsTheFirstOutcome() async throws {
+            let cases: [(label: String, firstStatus: NativeAgentRuntimeTurnStatus, terminalState: AgentSessionRunState)] = [
+                ("the first message completes", .completed, .completed),
+                ("the first message fails", .failed, .failed)
+            ]
+            for testCase in cases {
+                let fixture = makeFixture()
+                let publications = StartupTestPublicationRecorder()
+                publications.install(on: fixture.viewModel)
+                fixture.claude.steeringSupport = .duringReply
+                let firstTurn = try await fixture.sendHostTurn("first message")
+                let runtime = try fixture.runtime()
+                let sendHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(sendHold)
+                fixture.claude.sendHold = sendHold
+
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, testCase.label)
+                try await startupTestEventually { sendHold.isWaiting }
+                await runtime.emit(.stream(AIStreamResult(type: "final_content", text: "first answer")))
+                await runtime.emit(.turnsCompleted(turnIDs: [firstTurn], status: testCase.firstStatus))
+                sendHold.release()
+                try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+                let endedBeforeTheSteerWasAnswered = await startupTestWaitBounded(seconds: 0.3) {
+                    !publications.revisions.isEmpty
+                }
+                XCTAssertFalse(endedBeforeTheSteerWasAnswered, testCase.label)
+
+                await fixture.answer(fixture.claude.sentTurnIDs[1], with: "steer answer", on: runtime)
+                try await startupTestEventually(seconds: 15) {
+                    publications.revisions.count == 1
+                        && !fixture.session.terminalCommitInProgress
+                        && !fixture.session.runState.isActive
+                }
+                XCTAssertEqual(publications.revisions.map(\.terminalState), [testCase.terminalState], testCase.label)
+                XCTAssertEqual(fixture.claude.sentDeliveries, [.standard, .duringReply], testCase.label)
+                XCTAssertEqual(fixture.claude.controls, [], testCase.label)
+            }
+        }
+
+        /// A turn Claude Code started by itself after the first message is still running when a
+        /// steer is written into the reply. The steer joins that work instead of replacing it, so
+        /// the turn's failure still fails the run.
+        func testDirectSteerKeepsALiveProviderTurnsFailure() async throws {
+            let fixture = makeFixture()
+            let publications = StartupTestPublicationRecorder()
+            publications.install(on: fixture.viewModel)
+            fixture.claude.steeringSupport = .duringReply
+            let firstTurn = try await fixture.sendHostTurn("first message")
+            let runtime = try fixture.runtime()
+            let wakeUp = UUID()
+            await runtime.emit(.providerTurnStarted(turnID: wakeUp))
+            try await startupTestEventually { fixture.session.claudeLiveSuccessorTurnIDs.contains(wakeUp) }
+
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+            XCTAssertEqual(fixture.claude.sentDeliveries, [.standard, .duringReply])
+            let steerTurn = fixture.claude.sentTurnIDs[1]
+            await runtime.emit(.turnsCompleted(turnIDs: [wakeUp], status: .failed))
+            await fixture.answer(firstTurn, with: "first answer", on: runtime)
+            await fixture.answer(steerTurn, with: "steer answer", on: runtime)
+
+            try await startupTestEventually(seconds: 15) {
+                publications.revisions.count == 1
+                    && !fixture.session.terminalCommitInProgress
+                    && !fixture.session.runState.isActive
+            }
+            XCTAssertEqual(publications.revisions.map(\.terminalState), [.failed])
+        }
+
+        /// An approval that arrives after a steer was accepted stays open when the steer is written
+        /// during the reply: Claude Code gets no answer to the approval and no interrupt.
+        func testDirectSteerLeavesALaterApprovalOpen() async throws {
+            let fixture = makeFixture()
+            fixture.claude.steeringSupport = .duringReply
+            _ = try await fixture.sendHostTurn("first message")
+            fixture.claude.reportsTurnInFlight = true
+            let runtime = try fixture.runtime()
+            // The steer is held while it reads how the process takes a steer.
+            let steeringSupportHold = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(steeringSupportHold)
+            fixture.claude.steeringSupportHold = steeringSupportHold
+
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually { steeringSupportHold.isWaiting }
+            await runtime.emit(.approvalRequest(startupTestClaudeApprovalRequest(id: "tool-permission")))
+            try await startupTestEventually { fixture.session.runState == .waitingForApproval }
+            steeringSupportHold.release()
+
+            try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+            XCTAssertEqual(fixture.claude.sentDeliveries, [.standard, .duringReply])
+            XCTAssertEqual(fixture.claude.controls, [])
+            XCTAssertEqual(fixture.session.pendingApproval?.requestID, .claudeControl("tool-permission"))
+            XCTAssertEqual(fixture.session.runState, .waitingForApproval)
+        }
+
+        /// The process a steer was chosen to join changes after the choice and before the write:
+        /// its launch settings change, its process ends, or another controller is attached. The
+        /// steer comes back unsent, and nothing is interrupted, restarted, or answered: an approval
+        /// that was open stays open, and the run ends once on the first message's outcome.
+        func testDirectSteerWhoseProcessChangedAfterTheChoiceComesBackUnsent() async throws {
+            enum Change: Equatable {
+                case launchSettings, processEnded, otherController
+            }
+            let cases: [(label: String, change: Change, terminalState: AgentSessionRunState)] = [
+                ("launch settings changed", .launchSettings, .completed),
+                ("process ended", .processEnded, .failed),
+                ("another controller attached", .otherController, .completed)
+            ]
+            for testCase in cases {
+                let fixture = makeFixture()
+                let publications = StartupTestPublicationRecorder()
+                publications.install(on: fixture.viewModel)
+                fixture.claude.steeringSupport = .duringReply
+                let firstTurn = try await fixture.sendHostTurn("first message")
+                fixture.claude.reportsTurnInFlight = true
+                let runtime = try fixture.runtime()
+                // The steer is held after its delivery is chosen, while its text is prepared.
+                let preparationHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(preparationHold)
+                fixture.viewModel.test_beforeSteeringTextPreparation = { await preparationHold.wait() }
+
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, testCase.label)
+                try await startupTestEventually { preparationHold.isWaiting }
+                await runtime.emit(.approvalRequest(startupTestClaudeApprovalRequest(id: "tool-permission")))
+                try await startupTestEventually { fixture.session.runState == .waitingForApproval }
+                switch testCase.change {
+                case .launchSettings:
+                    fixture.session.permissionProfile = .providerOverride(.claude(.autoApproveEdits))
+                case .processEnded:
+                    await runtime.finishEventStream()
+                case .otherController:
+                    fixture.session.claudeController = fixture.claude.makeRuntime(runID: UUID())
+                }
+                preparationHold.release()
+
+                try await startupTestEventually { !fixture.restoredDrafts.isEmpty }
+                XCTAssertEqual(fixture.restoredDrafts, ["steer"], testCase.label)
+                XCTAssertEqual(fixture.claude.sentMessages.count, 1, testCase.label)
+                XCTAssertEqual(fixture.claude.controls, [], testCase.label)
+                XCTAssertEqual(fixture.claude.sessionStarts, 1, testCase.label)
+                if testCase.change != .processEnded {
+                    XCTAssertEqual(fixture.session.pendingApproval?.requestID, .claudeControl("tool-permission"), testCase.label)
+                    XCTAssertEqual(fixture.errorTexts, [ClaudeAgentModeCoordinator.steerTargetLostMessage], testCase.label)
+                    await fixture.answer(firstTurn, with: "first answer", on: runtime)
+                }
+                try await startupTestEventually(seconds: 15) {
+                    publications.revisions.count == 1
+                        && !fixture.session.terminalCommitInProgress
+                        && !fixture.session.runState.isActive
+                }
+                XCTAssertEqual(publications.revisions.map(\.terminalState), [testCase.terminalState], testCase.label)
+            }
+        }
+
+        /// The first message is answered while a steer is held in the flush, and then the process
+        /// exits. The answer stands: the run ends once as completed, and the steer comes back once,
+        /// unsent and with no error row, since the run is over when the flush resumes. On the
+        /// interrupt path the held steer protected the first message, so its answer counts once the
+        /// steer is given up.
+        func testFinishedAnswerStandsWhenTheProcessExitsWhileASteerIsHeld() async throws {
+            enum Hold {
+                /// While the process says how it takes a steer.
+                case deliveryChoice
+                /// After the delivery is chosen, while the steer's text is prepared.
+                case textPreparation
+            }
+            let cases: [(label: String, steeringSupport: NativeAgentRuntimeSteeringSupport, hold: Hold)] = [
+                ("during the reply", .duringReply, .textPreparation),
+                ("interrupt path", .interruptOnly, .textPreparation),
+                ("held while the delivery is chosen", .duringReply, .deliveryChoice)
+            ]
+            for testCase in cases {
+                let fixture = makeFixture()
+                let publications = StartupTestPublicationRecorder()
+                publications.install(on: fixture.viewModel)
+                fixture.claude.steeringSupport = testCase.steeringSupport
+                let firstTurn = try await fixture.sendHostTurn("first message")
+                fixture.claude.reportsTurnInFlight = true
+                let runtime = try fixture.runtime()
+                let preparationHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(preparationHold)
+                switch testCase.hold {
+                case .deliveryChoice:
+                    fixture.claude.steeringSupportHold = preparationHold
+                case .textPreparation:
+                    fixture.viewModel.test_beforeSteeringTextPreparation = { await preparationHold.wait() }
+                }
+
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, testCase.label)
+                try await startupTestEventually { preparationHold.isWaiting }
+                let flush = try XCTUnwrap(fixture.session.claudeSteeringFlush?.task, testCase.label)
+                await fixture.answer(firstTurn, with: "first answer", on: runtime)
+                try await startupTestEventually { !fixture.session.claudeExpectedTurnIDs.contains(firstTurn) }
+
+                try await fixture.awaitNextPublication {
+                    await runtime.finishEventStream()
+                }
+                preparationHold.release()
+                try await startupTestJoin(flush)
+
+                XCTAssertEqual(publications.revisions.map(\.terminalState), [.completed], testCase.label)
+                XCTAssertEqual(fixture.restoredDrafts, ["steer"], testCase.label)
+                XCTAssertEqual(fixture.errorTexts, [], testCase.label)
+                XCTAssertEqual(fixture.claude.sentMessages.count, 1, testCase.label)
+                XCTAssertEqual(fixture.assistantTexts, ["first answer"], testCase.label)
+            }
+        }
+
+        /// The process exits as a steer's send interrupts the first message, after the send found
+        /// the process usable and before it writes. The send doesn't open an event stream for the
+        /// exited process, which would take the attempt off the stream that ended. The steer comes
+        /// back unsent once, and the run ends once, as failed, when the old stream ends.
+        func testSteerWhoseProcessExitsAfterTheCheckOpensNoEventStream() async throws {
+            let fixture = makeFixture()
+            let publications = StartupTestPublicationRecorder()
+            publications.install(on: fixture.viewModel)
+            fixture.claude.steeringSupport = .interruptOnly
+            _ = try await fixture.sendHostTurn("first message")
+            fixture.claude.reportsTurnInFlight = true
+            fixture.claude.exitsWhenInterrupted = true
+
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually(seconds: 15) {
+                publications.revisions.count == 1
+                    && !fixture.session.terminalCommitInProgress
+                    && !fixture.session.runState.isActive
+            }
+            // Once the flush is done, any second return of the steer has happened.
+            try await startupTestEventually {
+                fixture.session.claudeSteeringFlush == nil && !fixture.restoredDrafts.isEmpty
+            }
+
+            XCTAssertEqual(publications.revisions.map(\.terminalState), [.failed])
+            XCTAssertEqual(fixture.restoredDrafts, ["steer"])
+            XCTAssertEqual(fixture.claude.eventStreamsReopened, 0)
+            XCTAssertEqual(fixture.claude.sentMessages.count, 1)
+            XCTAssertEqual(fixture.claude.sessionStarts, 1)
+        }
+
+        /// The process ends while an interrupt-path steer's text is prepared. The send starts no
+        /// process for the steer and interrupts nothing: the steer comes back unsent with one error
+        /// row, and the run goes on and ends on the first message's outcome.
+        func testSteerWhoseProcessEndsDuringPreparationStartsNoProcess() async throws {
+            let fixture = makeFixture()
+            let publications = StartupTestPublicationRecorder()
+            publications.install(on: fixture.viewModel)
+            fixture.claude.steeringSupport = .interruptOnly
+            let firstTurn = try await fixture.sendHostTurn("first message")
+            fixture.claude.reportsTurnInFlight = true
+            let runtime = try fixture.runtime()
+            let preparationHold = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(preparationHold)
+            fixture.viewModel.test_beforeSteeringTextPreparation = { await preparationHold.wait() }
+
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually { preparationHold.isWaiting }
+            await runtime.exitKeepingEventStreamOpen()
+            preparationHold.release()
+
+            try await startupTestEventually { !fixture.restoredDrafts.isEmpty }
+            XCTAssertEqual(fixture.restoredDrafts, ["steer"])
+            XCTAssertEqual(fixture.errorTexts, [ClaudeAgentModeCoordinator.steerTargetLostMessage])
+            XCTAssertEqual(fixture.claude.sessionStarts, 1)
+            XCTAssertEqual(fixture.claude.runtimesCreated, 1)
+            XCTAssertEqual(fixture.claude.sentMessages.count, 1)
+            XCTAssertEqual(fixture.claude.controls, [])
+            try await fixture.awaitNextPublication {
+                await fixture.answer(firstTurn, with: "first answer", on: runtime)
+            }
+            XCTAssertEqual(publications.revisions.map(\.terminalState), [.completed])
+        }
+
+        /// A steer that finds the launch settings already changed when its delivery is chosen goes
+        /// the interrupt path, which restarts the live process with the new settings. The steer
+        /// goes once, the standard way, to the new process, and the run ends on its answer.
+        func testSteerAfterAnEarlierSettingsChangeRestartsTheProcess() async throws {
+            let fixture = makeFixture()
+            let publications = StartupTestPublicationRecorder()
+            publications.install(on: fixture.viewModel)
+            fixture.claude.steeringSupport = .duringReply
+            _ = try await fixture.sendHostTurn("first message")
+            fixture.session.permissionProfile = .providerOverride(.claude(.autoApproveEdits))
+
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+            XCTAssertEqual(fixture.claude.runtimesCreated, 2)
+            XCTAssertEqual(fixture.claude.sentDeliveries, [.standard, .standard])
+            XCTAssertEqual(fixture.claude.events.filter { $0 == .messageSent(runtime: 0) }.count, 1)
+            XCTAssertEqual(fixture.claude.events.filter { $0 == .messageSent(runtime: 1) }.count, 1)
+            XCTAssertTrue(fixture.claude.sentMessages[1].contains("steer"), fixture.claude.sentMessages[1])
+            let runtime = try fixture.runtime()
+            let steerTurn = fixture.claude.sentTurnIDs[1]
+            try await fixture.awaitNextPublication {
+                await fixture.answer(steerTurn, with: "steer answer", on: runtime)
+            }
+            XCTAssertEqual(publications.revisions.map(\.terminalState), [.completed])
+        }
+
+        /// A steer restarts the process because the launch settings changed, and the new process
+        /// fails to start. Nothing is left to answer the first message, so the run ends once as
+        /// failed, and the steer comes back once, unsent.
+        func testSteerWhoseRestartFailsToStartEndsTheRun() async throws {
+            let fixture = makeFixture()
+            let publications = StartupTestPublicationRecorder()
+            publications.install(on: fixture.viewModel)
+            fixture.claude.steeringSupport = .duringReply
+            _ = try await fixture.sendHostTurn("first message")
+            fixture.session.permissionProfile = .providerOverride(.claude(.autoApproveEdits))
+            // A new process can't fix this failure, so the start isn't retried.
+            fixture.claude.failingStarts = [.liveModelSwitchRequiresRestart]
+
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually(seconds: 15) {
+                publications.revisions.count == 1
+                    && !fixture.session.terminalCommitInProgress
+                    && !fixture.session.runState.isActive
+            }
+
+            XCTAssertEqual(publications.revisions.map(\.terminalState), [.failed])
+            XCTAssertEqual(fixture.restoredDrafts, ["steer"])
+            XCTAssertEqual(fixture.claude.sentMessages.count, 1)
+            XCTAssertEqual(fixture.claude.sessionStarts, 2)
+        }
+
+        /// The steer's final-only reply arrives before the first message's completion, which waits
+        /// for Claude Code to report idle. Each answer keeps its own row, and `agent_run` returns
+        /// both with a blank line between them.
+        func testSeparateAnswersKeepTheirRowsAndASeparator() async throws {
+            let fixture = makeFixture()
+            try await fixture.activateMCPControl()
+            fixture.claude.steeringSupport = .duringReply
+            let firstTurn = try await fixture.sendHostTurn("first message")
+            let runtime = try fixture.runtime()
+            _ = try await fixture.viewModel.mcpDispatchInstruction(
+                sessionID: fixture.sessionID,
+                text: "steer",
+                allowStartingRun: false
+            )
+            try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+            XCTAssertEqual(fixture.claude.sentDeliveries, [.standard, .duringReply])
+            let steerTurn = fixture.claude.sentTurnIDs[1]
+
+            try await fixture.awaitNextPublication {
+                await runtime.emit(.stream(AIStreamResult(type: "final_content", text: "first answer")))
+                await runtime.emit(.answerEnded)
+                await runtime.emit(.stream(AIStreamResult(type: "final_content", text: "steer answer")))
+                await runtime.emit(.answerEnded)
+                await runtime.emit(.turnsCompleted(turnIDs: [firstTurn], status: .completed))
+                await runtime.emit(.turnsCompleted(turnIDs: [steerTurn], status: .completed))
+            }
+
+            XCTAssertEqual(fixture.assistantTexts, ["first answer", "steer answer"])
+            XCTAssertEqual(
+                fixture.viewModel.mcpSnapshot(for: fixture.session)?.latestAssistantPreview,
+                "first answer\n\nsteer answer"
+            )
+        }
+
         // MARK: - Stop and failures
 
         /// Stop before a steer is written returns its text once, and the steer isn't sent. This
-        /// holds while the steer waits in the queue and after it left the queue.
+        /// holds while the steer waits in the queue, after it left the queue, and while its write
+        /// waits for the process, on both ways of sending it.
         func testStopWhileASteerIsPreparedRestoresItsTextOnce() async throws {
-            let cases: [(label: String, steeringSupport: NativeAgentRuntimeSteeringSupport)] = [
-                ("queued, waiting for the steering support", .undetermined),
-                ("out of the queue, interrupting the first message", .interruptOnly)
+            enum Hold {
+                /// At the steer's first check for a turn in flight.
+                case turnInFlight
+                /// In the process's send, before the write.
+                case write
+            }
+            let cases: [(label: String, steeringSupport: NativeAgentRuntimeSteeringSupport, hold: Hold)] = [
+                ("queued, waiting for the steering support", .undetermined, .turnInFlight),
+                ("out of the queue, interrupting the first message", .interruptOnly, .turnInFlight),
+                ("written during the reply, waiting for the process", .duringReply, .write),
+                ("written after an interrupt, waiting for the process", .interruptOnly, .write)
             ]
             for testCase in cases {
                 let fixture = makeFixture()
@@ -431,18 +860,22 @@ import XCTest
                 fixture.claude.steeringSupport = testCase.steeringSupport
                 _ = try await fixture.sendHostTurn("first message")
                 fixture.claude.reportsTurnInFlight = true
-                // The steer is held at its first check for a turn in flight.
-                let turnInFlightHold = StartupTestHeldGate()
-                fixture.cleanup.heldGates.append(turnInFlightHold)
-                fixture.claude.turnInFlightHold = turnInFlightHold
+                let hold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(hold)
+                switch testCase.hold {
+                case .turnInFlight:
+                    fixture.claude.turnInFlightHold = hold
+                case .write:
+                    fixture.claude.sendHold = hold
+                }
                 XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, testCase.label)
-                try await startupTestEventually { turnInFlightHold.isWaiting }
+                try await startupTestEventually { hold.isWaiting }
                 let flush = try XCTUnwrap(fixture.session.claudeSteeringFlush?.task, testCase.label)
 
                 let stop = Task { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
                 fixture.cleanup.join(stop)
                 try await startupTestEventually { !fixture.session.runState.isActive }
-                turnInFlightHold.release()
+                hold.release()
                 try await startupTestJoin(stop)
                 try await startupTestJoin(flush)
 

@@ -945,8 +945,10 @@ final class AgentTabSession: ObservableObject {
     var codexNativeToolLiveness: AgentModeViewModel.CodexNativeToolLivenessState = .init()
     /// Turn IDs started during the current run attempt, used to filter stale turnCompleted events.
     var claudeExpectedTurnIDs: Set<UUID> = []
-    /// Host inputs Claude accepted during the current attempt, whatever steering protected later.
-    var claudeAcceptedHostTurnIDs: Set<UUID> = []
+    /// Host inputs Claude accepted during the current attempt that supersede the work read before
+    /// them, whatever steering protected later. A steer delivered during a reply joins that reply
+    /// instead, so it isn't one.
+    var claudeSupersedingHostTurnIDs: Set<UUID> = []
     /// Turns Claude Code started by itself that the current attempt read after its own work began.
     /// Each still needs an owner, so a host answer can't end the attempt while one is open.
     var claudeLiveSuccessorTurnIDs: Set<UUID> = []
@@ -961,18 +963,14 @@ final class AgentTabSession: ObservableObject {
     /// because both are empty again once an adopted turn has been answered.
     var claudeAttemptHasRegisteredTurn = false
 
-    /// Records a host input Claude accepted. A later host input supersedes provider turns the
-    /// attempt read before it, so those stop holding the attempt and its queued steering open.
-    func acceptClaudeHostTurn(_ turnID: UUID) {
+    /// Records a host input Claude accepted. A host input that `supersedes` replaces the provider
+    /// turns the attempt read before it, so those stop holding the attempt open. A steer delivered
+    /// during a reply doesn't: it joins the running work, whose outcome still counts.
+    func acceptClaudeHostTurn(_ turnID: UUID, supersedes: Bool = true) {
         claudeExpectedTurnIDs.insert(turnID)
-        claudeAcceptedHostTurnIDs.insert(turnID)
         claudeAttemptHasRegisteredTurn = true
-        let supersededProviderTurnIDs = claudeLiveSuccessorTurnIDs
-        for index in pendingClaudeSteeringInstructions.indices
-            where pendingClaudeSteeringInstructions[index].targetRunAttemptID == activeRunAttemptID
-        {
-            pendingClaudeSteeringInstructions[index].supersedingProtectedTurnIDs.subtract(supersededProviderTurnIDs)
-        }
+        guard supersedes else { return }
+        claudeSupersedingHostTurnIDs.insert(turnID)
         claudeLiveSuccessorTurnIDs.removeAll()
     }
 
@@ -981,7 +979,7 @@ final class AgentTabSession: ObservableObject {
         pendingSupersedingTurnCompletions = 0
         claudeSupersedingProtectedTurnIDs.removeAll()
         claudeExpectedTurnIDs.removeAll()
-        claudeAcceptedHostTurnIDs.removeAll()
+        claudeSupersedingHostTurnIDs.removeAll()
         claudeLiveSuccessorTurnIDs.removeAll()
         claudeAttemptHasRegisteredTurn = false
     }
@@ -1467,7 +1465,7 @@ final class AgentTabSession: ObservableObject {
     func beginRunAttempt(source: String, attemptID: UUID = UUID()) -> AgentRunOwnership {
         claudeProviderOutputBoundary = nil
         claudeLiveSuccessorTurnIDs.removeAll()
-        claudeAcceptedHostTurnIDs.removeAll()
+        claudeSupersedingHostTurnIDs.removeAll()
         // Host-specific responsibilities stay here: Codex routing resets and
         // exactly-once MCP prepared-epoch consumption. The neutral attempt
         // initialization (terminal-state reset + tracker begin) is delegated

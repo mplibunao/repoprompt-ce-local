@@ -79,6 +79,33 @@ final class ClaudeAgentModeCoordinator {
         case superseded
     }
 
+    /// What a steer waiting to be sent can do now.
+    enum SteerReadiness: Equatable {
+        /// The process hasn't said how it takes a steer and is still working.
+        case wait
+        /// No usable process is left, so the steer can't be sent.
+        case refused
+        case ready(SteerDelivery)
+    }
+
+    /// How a steer is sent.
+    enum SteerDelivery: Equatable {
+        /// Into the running reply of the process it was chosen for.
+        case duringReply(DirectSteerTarget)
+        /// By interrupting the running turn, or by restarting a live process whose launch settings
+        /// had changed.
+        case interrupting
+    }
+
+    /// The process and event stream a steer written during a reply was chosen for.
+    struct DirectSteerTarget: Equatable {
+        fileprivate let controllerID: ObjectIdentifier
+        fileprivate let installation: UUID
+    }
+
+    /// The error row for a steer that wasn't sent because its process stopped or changed.
+    static let steerTargetLostMessage = "Your message wasn't sent because the Claude Code process it was meant for stopped or changed. It's back in the message box."
+
     struct HostCapabilities {
         let isSessionCurrent: @MainActor (_ session: AgentTabSession) -> Bool
         let requestUIRefresh: @MainActor (_ session: AgentTabSession, _ urgent: Bool) -> Void
@@ -890,23 +917,35 @@ final class ClaudeAgentModeCoordinator {
         return controllerLaunchSettingsByTabID[session.tabID] != expected
     }
 
-    /// How the attached process takes a steer now, or nil while it hasn't said and is still working.
-    /// Every steer goes through the interrupt path, including on a process that could take it during
-    /// its reply. A missing process, or one whose launch settings no longer match, is replaced by
-    /// the send, so there is nothing to wait for. Claude Code says how it takes a steer only in
-    /// `system/init`, and it can't take one in before that frame, so waiting doesn't delay the steer.
-    func steeringDelivery(for session: AgentTabSession) async -> NativeAgentRuntimeMessageDelivery? {
-        guard let controller = session.claudeController,
-              !hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session)
-        else {
-            return .standard
+    /// What a steer can do now with the attached process. The flush asks only once the attempt has
+    /// a registered turn, so a missing or unusable process is the one that turn ran in, and the
+    /// steer is refused instead of starting another. A live process whose launch settings no longer
+    /// match is restarted by the interrupt path's send. Claude Code says how it takes a steer only
+    /// in `system/init`, and it can't take one in before that frame, so waiting doesn't delay it.
+    func steeringDelivery(for session: AgentTabSession) async -> SteerReadiness {
+        guard let controller = session.claudeController else { return .refused }
+        let support = await controller.steeringSupport
+        // A controller replaced during the read is asked again.
+        guard sessionOwnsClaudeController(controller, for: session) else { return .wait }
+        if support != .unavailable, hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session) {
+            return .ready(.interrupting)
         }
-        switch await controller.steeringSupport {
-        case .duringReply, .interruptOnly:
-            return .standard
+        switch support {
+        case .duringReply:
+            guard let installation = controllerListeners[session.tabID]?.liveInstallation(reading: controller) else {
+                return .refused
+            }
+            return .ready(.duringReply(DirectSteerTarget(
+                controllerID: ObjectIdentifier(controller as AnyObject),
+                installation: installation
+            )))
+        case .interruptOnly:
+            return .ready(.interrupting)
         case .undetermined:
             // With no turn in flight there is nothing to interrupt, and no reason to wait.
-            return await controller.hasTurnInFlight ? nil : .standard
+            return await controller.hasTurnInFlight ? .wait : .ready(.interrupting)
+        case .unavailable:
+            return .refused
         }
     }
 
@@ -1508,7 +1547,8 @@ final class ClaudeAgentModeCoordinator {
              .controlRequestTimedOut:
             return true
         case .liveModelSwitchRequiresRestart,
-             .steeringDuringReplyUnsupported:
+             .steeringDuringReplyUnsupported,
+             .cancelledBeforeWrite:
             return false
         }
     }
@@ -1640,6 +1680,11 @@ final class ClaudeAgentModeCoordinator {
         )
     }
 
+    /// `isSteerForRunningAttempt` marks a steer for an attempt whose turn already runs in the
+    /// attached process. The send then needs that process attached and able to take a message, and
+    /// fails without a write, with `steerTargetLostMessage`, when it isn't. It never starts a
+    /// process; a restart for changed launch settings is the only way it gets another.
+    ///
     /// `inputAttemptChanged` receives `true` right before the input is written. A failure reported
     /// after that is uncertain: Claude Code may have received the input.
     @discardableResult
@@ -1648,20 +1693,38 @@ final class ClaudeAgentModeCoordinator {
         text: String,
         attachments _: [AgentImageAttachment],
         intent: NativeSessionIntent,
+        isSteerForRunningAttempt: Bool = false,
         inputAttemptChanged: (@MainActor (Bool) -> Void)? = nil
     ) async -> NativeSendOutcome {
         guard intentIsCurrent(intent, for: session) else { return .superseded }
         var handler = toolHandler(for: session)
         handler.resetTurnState(for: session)
 
-        for _ in 0 ..< 3 {
-            switch await ensureClaudeNativeSession(session: session, intent: intent) {
-            case .ready:
-                break
-            case let .failed(message):
-                return recordSendFailure(message, session: session, intent: intent)
-            case .superseded:
-                return .superseded
+        for pass in 0 ..< 3 {
+            // Every pass after the first follows a restart that replaced the process on purpose.
+            var joinedController: (any NativeAgentRuntimeControlling)?
+            if isSteerForRunningAttempt, pass == 0 {
+                let runningController = session.claudeController
+                let support = await runningController?.steeringSupport
+                guard intentIsCurrent(intent, for: session) else { return .superseded }
+                guard let runningController, let support, support != .unavailable,
+                      sessionOwnsClaudeController(runningController, for: session)
+                else {
+                    return recordSendFailure(Self.steerTargetLostMessage, session: session, intent: intent)
+                }
+                joinedController = runningController
+            }
+            // A process that matches the launch settings is already started and has its session ID,
+            // and a resume transfer pending for an earlier process doesn't affect it.
+            if joinedController == nil || hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session) {
+                switch await ensureClaudeNativeSession(session: session, intent: intent) {
+                case .ready:
+                    break
+                case let .failed(message):
+                    return recordSendFailure(message, session: session, intent: intent)
+                case .superseded:
+                    return .superseded
+                }
             }
             guard intentIsCurrent(intent, for: session),
                   let controller = session.claudeController
@@ -1739,12 +1802,17 @@ final class ClaudeAgentModeCoordinator {
             }
 
             // The listener reads the stream before the send: an exit or a stream replacement since
-            // the last send may have left it on a stream the controller no longer writes to.
-            await reconcileEventListener(for: session, controller: controller)
-            guard intentIsCurrent(intent, for: session),
-                  sessionOwnsClaudeController(controller, for: session)
-            else {
-                return .superseded
+            // the last send may have left it on a stream the controller no longer writes to. A steer
+            // that joins the process its attempt's own send started skips this. That send installed
+            // the listener, and if the process has exited since, a new stream would take the attempt
+            // off the one that ended. The controller refuses the write instead.
+            if controller !== joinedController {
+                await reconcileEventListener(for: session, controller: controller)
+                guard intentIsCurrent(intent, for: session),
+                      sessionOwnsClaudeController(controller, for: session)
+                else {
+                    return .superseded
+                }
             }
 
             // A running process keeps the effort it was last sent, and a model list another session
@@ -1774,45 +1842,14 @@ final class ClaudeAgentModeCoordinator {
                 continue
             }
 
-            do {
-                let outboundText = hostCapabilities.prependPendingHandoff(text, session)
-                let instructions = agentModeInstructionInjection(for: session)
-                let providerBoundText = providerBoundUserMessage(outboundText, instructions: instructions)
-                // The attempt reads nothing until the input's ID is recorded, so a completion that
-                // arrives during the send can't reach it before the ID it answers.
-                let inputInbox = controllerListeners[session.tabID]?.subscription
-                if let inputInbox {
-                    protectProviderTurnsPrecedingInput(inputInbox, session: session)
-                }
-                inputInbox?.beginInputHandoff()
-                defer { inputInbox?.endInputHandoff() }
-                inputAttemptChanged?(true)
-                let turnID = try await controller.sendUserMessage(providerBoundText)
-                guard intentIsCurrent(intent, for: session),
-                      sessionOwnsClaudeController(controller, for: session)
-                else {
-                    if !sessionOwnsClaudeController(controller, for: session) {
-                        await controller.shutdown()
-                    }
-                    return .superseded
-                }
-                session.acceptClaudeHostTurn(turnID)
-                return .sent
-            } catch {
-                guard intentIsCurrent(intent, for: session),
-                      sessionOwnsClaudeController(controller, for: session)
-                else {
-                    if !sessionOwnsClaudeController(controller, for: session) {
-                        await controller.shutdown()
-                    }
-                    return .superseded
-                }
-                return recordSendFailure(
-                    "Claude native send failed: \(error.localizedDescription)",
-                    session: session,
-                    intent: intent
-                )
-            }
+            return await writeClaudeInput(
+                text,
+                delivery: .standard,
+                controller: controller,
+                session: session,
+                intent: intent,
+                inputAttemptChanged: inputAttemptChanged
+            )
         }
 
         return recordSendFailure(
@@ -1820,6 +1857,107 @@ final class ClaudeAgentModeCoordinator {
             session: session,
             intent: intent
         )
+    }
+
+    /// Writes a steer into the reply of the process it was chosen for, without interrupting it.
+    /// `inputAttemptChanged` receives `true` right before the write, and `false` again when nothing
+    /// was written.
+    ///
+    /// The steer goes to `target` or nowhere. When another controller is attached, the stream it
+    /// was chosen for ended, or the launch settings changed, it fails without a write, so its text
+    /// can come back. It never starts, replaces, or interrupts a process, never answers an open
+    /// approval, and leaves tool tracking and running provider turns as they are, because the steer
+    /// joins that work instead of stopping it.
+    func deliverSteerDuringReply(
+        session: AgentTabSession,
+        text: String,
+        target: DirectSteerTarget,
+        intent: NativeSessionIntent,
+        inputAttemptChanged: (@MainActor (Bool) -> Void)?
+    ) async -> NativeSendOutcome {
+        guard intentIsCurrent(intent, for: session) else { return .superseded }
+        // No suspension separates these checks from the write.
+        guard let controller = session.claudeController,
+              ObjectIdentifier(controller as AnyObject) == target.controllerID,
+              controllerListeners[session.tabID]?.readsLiveStream(target.installation) == true,
+              !hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session)
+        else {
+            return recordSendFailure(Self.steerTargetLostMessage, session: session, intent: intent)
+        }
+        return await writeClaudeInput(
+            text,
+            delivery: .duringReply,
+            controller: controller,
+            session: session,
+            intent: intent,
+            inputAttemptChanged: inputAttemptChanged
+        )
+    }
+
+    /// Writes `text` to `controller` and records the input, for both ways of sending. Only a
+    /// standard input supersedes the work before it, so only it protects the provider turns read
+    /// before it. A failure that wrote nothing reports `false` to `inputAttemptChanged` before
+    /// anything checks who owns the run; any other failure may have reached Claude Code.
+    private func writeClaudeInput(
+        _ text: String,
+        delivery: NativeAgentRuntimeMessageDelivery,
+        controller: any NativeAgentRuntimeControlling,
+        session: AgentTabSession,
+        intent: NativeSessionIntent,
+        inputAttemptChanged: (@MainActor (Bool) -> Void)?
+    ) async -> NativeSendOutcome {
+        do {
+            let outboundText = hostCapabilities.prependPendingHandoff(text, session)
+            let instructions = agentModeInstructionInjection(for: session)
+            let providerBoundText = providerBoundUserMessage(outboundText, instructions: instructions)
+            // The attempt reads nothing until the input's ID is recorded, so a completion that
+            // arrives during the send can't reach it before the ID it answers.
+            let inputInbox = controllerListeners[session.tabID]?.subscription
+            if delivery == .standard, let inputInbox {
+                protectProviderTurnsPrecedingInput(inputInbox, session: session)
+            }
+            inputInbox?.beginInputHandoff()
+            defer { inputInbox?.endInputHandoff() }
+            inputAttemptChanged?(true)
+            let turnID = try await controller.sendUserMessage(providerBoundText, delivery: delivery)
+            guard intentIsCurrent(intent, for: session),
+                  sessionOwnsClaudeController(controller, for: session)
+            else {
+                if !sessionOwnsClaudeController(controller, for: session) {
+                    await controller.shutdown()
+                }
+                return .superseded
+            }
+            session.acceptClaudeHostTurn(turnID, supersedes: delivery == .standard)
+            return .sent
+        } catch {
+            if Self.wroteNothing(error) {
+                inputAttemptChanged?(false)
+            }
+            guard intentIsCurrent(intent, for: session),
+                  sessionOwnsClaudeController(controller, for: session)
+            else {
+                if !sessionOwnsClaudeController(controller, for: session) {
+                    await controller.shutdown()
+                }
+                return .superseded
+            }
+            return recordSendFailure(
+                "Claude native send failed: \(error.localizedDescription)",
+                session: session,
+                intent: intent
+            )
+        }
+    }
+
+    /// The controller refused the input before writing anything.
+    private static func wroteNothing(_ error: Error) -> Bool {
+        switch error as? NativeAgentRuntimeControllerError {
+        case .cancelledBeforeWrite, .processNotRunning, .steeringDuringReplyUnsupported:
+            true
+        default:
+            false
+        }
     }
 
     /// Provider turns the listener has seen by the time this input is sent started before it and

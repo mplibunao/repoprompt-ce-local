@@ -818,7 +818,8 @@ final class AgentModeRunService {
         session.pendingSupersedingTurnCompletions += claimableTurnIDs.count
     }
 
-    /// Steering runs while the run is running or waiting for an approval, which the steer cancels.
+    /// Steering runs while the run is running or waiting for an approval. A steer on the interrupt
+    /// path cancels that approval; one written during the reply leaves it open.
     private static func claudeSteeringRunState(_ runState: AgentSessionRunState) -> Bool {
         runState == .running || runState == .waitingForApproval
     }
@@ -879,7 +880,9 @@ final class AgentModeRunService {
 
     /// How the flush's wait to send a steer ended.
     private enum ClaudeSteeringDeliveryWait {
-        case ready(NativeAgentRuntimeMessageDelivery)
+        case ready(ClaudeAgentModeCoordinator.SteerDelivery)
+        /// No usable process is left for the attempt's registered turn.
+        case refused
         /// The attempt ended, or the flush was cancelled.
         case attemptEnded
         /// `claudeSteeringDeliveryTimeoutSeconds` passed while the wait still needed `missing`.
@@ -894,8 +897,8 @@ final class AgentModeRunService {
     /// Waits until the attempt's first message is registered and the attached process has reported
     /// how it takes a steer, then returns the delivery to use. It checks for the registered turn
     /// first, because no process is attached until the first message's send starts one, and
-    /// `steeringDelivery(for:)` reads a missing process as nothing to wait for. Both parts share
-    /// one limit.
+    /// `steeringDelivery(for:)` reads a missing process as the end of that turn's process. Both
+    /// parts share one limit.
     private func awaitClaudeSteeringDelivery(
         session: AgentTabSession,
         runID: UUID,
@@ -912,16 +915,23 @@ final class AgentModeRunService {
             let missing: ClaudeSteeringDeliveryWait.Missing
             if !session.claudeAttemptHasRegisteredTurn {
                 missing = .registeredTurn
-            } else if let delivery = await dependencies.claudeCoordinator.steeringDelivery(for: session) {
-                return .ready(delivery)
             } else {
-                missing = .steeringSupport
-            }
-            // A Stop during the probe already returned the steer, so it mustn't be reported.
-            guard !Task.isCancelled,
-                  isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
-            else {
-                return .attemptEnded
+                let readiness = await dependencies.claudeCoordinator.steeringDelivery(for: session)
+                // A Stop or the attempt's end during the probe already returned the steer, so no
+                // result of the probe is reported.
+                guard !Task.isCancelled,
+                      isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
+                else {
+                    return .attemptEnded
+                }
+                switch readiness {
+                case let .ready(delivery):
+                    return .ready(delivery)
+                case .refused:
+                    return .refused
+                case .wait:
+                    missing = .steeringSupport
+                }
             }
             guard ContinuousClock.now < deadline else {
                 return .timedOut(missing: missing)
@@ -946,10 +956,12 @@ final class AgentModeRunService {
         Self.claudeSteeringLogger.error(
             "Claude steer returned unsent after \(timeoutSeconds)s tab=\(session.tabID.uuidString, privacy: .public) runID=\(runID.uuidString, privacy: .public) attempt=\(runAttemptID.uuidString, privacy: .public) waitingFor=\(missing.rawValue, privacy: .public) runState=\(session.runState.rawValue, privacy: .public)"
         )
-        session.appendItem(AgentChatItem.error(
-            Self.claudeSteeringDeliveryTimeoutMessage,
-            sequenceIndex: session.nextSequenceIndex
-        ))
+        appendClaudeSteeringError(Self.claudeSteeringDeliveryTimeoutMessage, session: session)
+    }
+
+    /// Shows why steers went back to the message box unsent.
+    private func appendClaudeSteeringError(_ message: String, session: AgentTabSession) {
+        session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
         session.isDirty = true
         hooks.bindingObservation.updateBindings(session)
         hooks.persistence.scheduleSave(session)
@@ -1031,6 +1043,12 @@ final class AgentModeRunService {
                 }
             }
 
+            // The process the attempt's turn ran in is gone: the steers return unsent with one
+            // error row, no process is started for them, and the attempt ends on its own outcome.
+            @MainActor func refuseAttemptSteers() {
+                restoreAttemptSteers()
+                appendClaudeSteeringError(ClaudeAgentModeCoordinator.steerTargetLostMessage, session: session)
+            }
             while true {
                 guard isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID) else {
                     restoreAttemptSteers()
@@ -1047,11 +1065,23 @@ final class AgentModeRunService {
                     )
                     continue
                 }
+                // After each suspension: the flush wasn't cancelled, its attempt is current, and
+                // the steer is still first. Whoever took the head out of the queue restored it, and
+                // the loop's next pass returns the rest when the attempt ended or the flush was
+                // cancelled.
+                @MainActor func flushOwnsHead() -> Bool {
+                    !Task.isCancelled
+                        && isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
+                        && session.pendingClaudeSteeringInstructions.first?.id == head.id
+                }
 
-                let delivery: NativeAgentRuntimeMessageDelivery
+                let delivery: ClaudeAgentModeCoordinator.SteerDelivery
                 switch await awaitClaudeSteeringDelivery(session: session, runID: runID, runAttemptID: runAttemptID) {
                 case let .ready(chosen):
                     delivery = chosen
+                case .refused:
+                    refuseAttemptSteers()
+                    return
                 case .attemptEnded:
                     restoreAttemptSteers()
                     return
@@ -1067,16 +1097,11 @@ final class AgentModeRunService {
                     )
                     return
                 }
-                // Whoever took the head out of the queue during the wait restored it. The loop's
-                // next pass returns the rest when the attempt ended or the flush was cancelled.
-                guard !Task.isCancelled,
-                      isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID),
-                      session.pendingClaudeSteeringInstructions.first?.id == head.id
-                else {
-                    continue
-                }
+                guard flushOwnsHead() else { continue }
 
-                if delivery == .standard {
+                // Only the interrupt path stops the running turn, so only it protects that turn and
+                // waits for RepoPrompt's tools first. A steer written during the reply joins it.
+                if delivery == .interrupting {
                     protectClaudeTurnsForHeadSteer(session: session)
                     guard await awaitClaudeSteeringInterruptSafety(
                         session: session,
@@ -1086,6 +1111,7 @@ final class AgentModeRunService {
                         restoreAttemptSteers()
                         return
                     }
+                    guard flushOwnsHead() else { continue }
                 }
 
                 // The text is prepared while the steer is still queued, so a Stop meanwhile
@@ -1096,12 +1122,7 @@ final class AgentModeRunService {
                     head.taggedFileAttachments,
                     session
                 )
-                guard !Task.isCancelled,
-                      isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID),
-                      session.pendingClaudeSteeringInstructions.first?.id == head.id
-                else {
-                    continue
-                }
+                guard flushOwnsHead() else { continue }
 
                 // `head` was copied before the protection claim, so the send uses the queued
                 // instruction.
@@ -1109,15 +1130,33 @@ final class AgentModeRunService {
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush dequeued steering id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) remaining=\(session.pendingClaudeSteeringInstructions.count)")
                 let dequeuedUserInputTokens = steering.optimisticUserItemID
                     .flatMap(session.takeQueuedUserInputTokenEstimate(forSubmission:))
-                steeringDebugLog("[AgentRunSteeringWake] Claude flush sending native interrupt id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID)")
                 var inputWasAttempted = false
-                let sendOutcome = await dependencies.claudeCoordinator.sendClaudeNativeMessage(
-                    session: session,
-                    text: augmentedSteeringText,
-                    attachments: [],
-                    intent: .runAttempt(ownership: ownership, runID: runID),
-                    inputAttemptChanged: { inputWasAttempted = $0 }
-                )
+                // A restart for changed launch settings replaces this process. If the restart fails,
+                // the new one stays attached and nothing runs the attempt's work.
+                let controllerBeforeSend = session.claudeController
+                let intent = ClaudeAgentModeCoordinator.NativeSessionIntent.runAttempt(ownership: ownership, runID: runID)
+                let sendOutcome: ClaudeAgentModeCoordinator.NativeSendOutcome
+                switch delivery {
+                case let .duringReply(target):
+                    steeringDebugLog("[AgentRunSteeringWake] Claude flush sending native steer during the reply id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID)")
+                    sendOutcome = await dependencies.claudeCoordinator.deliverSteerDuringReply(
+                        session: session,
+                        text: augmentedSteeringText,
+                        target: target,
+                        intent: intent,
+                        inputAttemptChanged: { inputWasAttempted = $0 }
+                    )
+                case .interrupting:
+                    steeringDebugLog("[AgentRunSteeringWake] Claude flush sending native interrupt id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID)")
+                    sendOutcome = await dependencies.claudeCoordinator.sendClaudeNativeMessage(
+                        session: session,
+                        text: augmentedSteeringText,
+                        attachments: [],
+                        intent: intent,
+                        isSteerForRunningAttempt: true,
+                        inputAttemptChanged: { inputWasAttempted = $0 }
+                    )
+                }
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
                 switch sendOutcome {
                 case .sent:
@@ -1126,8 +1165,8 @@ final class AgentModeRunService {
                 case .failed:
                     // The attempt ends instead of settling on the protected work when Claude Code
                     // may have the steer, so an answer can't be told from the work's, or when the
-                    // process the work ran in was stopped and nothing replaced it.
-                    let endsAttempt = inputWasAttempted || session.claudeController == nil
+                    // process the work ran in is no longer the attached one.
+                    let endsAttempt = inputWasAttempted || session.claudeController !== controllerBeforeSend
                     if endsAttempt, session.activeRunOwnership == ownership {
                         dependencies.claudeCoordinator.notifySteeringSettlement(
                             session: session,
@@ -1136,17 +1175,20 @@ final class AgentModeRunService {
                         )
                     }
                     hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
-                    // Re-insert the failed instruction so it's included in the restore.
-                    // The coordinator deliberately leaves the live run state and
-                    // ownership untouched; the owner event loop settles later.
-                    var restoredSteering = steering
-                    if endsAttempt {
-                        // Restoring the draft must not release the protected work as answered.
-                        restoredSteering.supersedingProtectedTurnIDs.removeAll()
-                    }
-                    session.pendingClaudeSteeringInstructions.insert(restoredSteering, at: 0)
-                    if let dequeuedUserInputTokens {
-                        session.pendingNonCodexUserInputTokenQueue.insert(dequeuedUserInputTokens, at: 0)
+                    // Only a steer that wasn't written comes back with the queue. Claude Code may
+                    // have one whose write failed, and sending it again could deliver it twice.
+                    // The coordinator deliberately leaves the live run state and ownership
+                    // untouched; the owner event loop settles later.
+                    if !inputWasAttempted {
+                        var restoredSteering = steering
+                        if endsAttempt {
+                            // Restoring the draft must not release the protected work as answered.
+                            restoredSteering.supersedingProtectedTurnIDs.removeAll()
+                        }
+                        session.pendingClaudeSteeringInstructions.insert(restoredSteering, at: 0)
+                        if let dequeuedUserInputTokens {
+                            session.pendingNonCodexUserInputTokenQueue.insert(dequeuedUserInputTokens, at: 0)
+                        }
                     }
                     restoreAllQueuedClaudeSteeringDrafts(tabID: tabID, session: session, strategy: .prependAlways)
                     return

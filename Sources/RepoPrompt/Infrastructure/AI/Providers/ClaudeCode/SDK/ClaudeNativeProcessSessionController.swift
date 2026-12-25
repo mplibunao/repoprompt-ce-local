@@ -130,6 +130,8 @@ final actor ClaudeNativeProcessSessionController {
         case liveModelSwitchRequiresRestart
         /// A `.duringReply` message was refused before anything was written.
         case steeringDuringReplyUnsupported
+        /// The caller was cancelled before the message was written, so nothing was written.
+        case cancelledBeforeWrite
 
         var errorDescription: String? {
             switch self {
@@ -147,6 +149,8 @@ final actor ClaudeNativeProcessSessionController {
                 "Changing to the selected model requires restarting Claude because its launch environment changes."
             case .steeringDuringReplyUnsupported:
                 "This Claude process can't take a message during its reply. No message was sent."
+            case .cancelledBeforeWrite:
+                "The message was cancelled before it was sent to Claude."
             }
         }
     }
@@ -398,10 +402,10 @@ final actor ClaudeNativeProcessSessionController {
         turnInFlight
     }
 
-    /// `.interruptOnly` when the process is gone, stopping, or failed. A `.duringReply` send checks
+    /// `.unavailable` when the process is gone, stopping, or failed. A `.duringReply` send checks
     /// this same property, so the choice of delivery and the write read the same state.
     var steeringSupport: NativeAgentRuntimeSteeringSupport {
-        guard canSendUserMessage else { return .interruptOnly }
+        guard canSendUserMessage else { return .unavailable }
         return correlation.steeringSupport
     }
 
@@ -576,6 +580,10 @@ final actor ClaudeNativeProcessSessionController {
     }
 
     func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
+        // A Stop that cancelled the caller while this call waited for the actor writes nothing.
+        guard !Task.isCancelled else {
+            throw ControllerError.cancelledBeforeWrite
+        }
         guard canSendUserMessage else {
             throw ControllerError.processNotRunning
         }

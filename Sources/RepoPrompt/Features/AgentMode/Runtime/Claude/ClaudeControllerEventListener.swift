@@ -114,6 +114,15 @@ final class ClaudeAttemptEventSubscription {
         })
     }
 
+    /// An unread steering release that ends the attempt. The attempt reads it after an answer the
+    /// listener delivered first, and must fail on it instead of settling on that answer.
+    var hasBufferedAttemptEnd: Bool {
+        events[head...].contains { event in
+            guard case .steeringReleased(_, endsAttempt: true) = event else { return false }
+            return true
+        }
+    }
+
     /// Claude permission request IDs still unread in this inbox.
     var bufferedApprovalIDs: [String] {
         events[head...].compactMap { event in
@@ -230,6 +239,8 @@ final class ClaudeControllerEventListener {
 
     private var readerTask: Task<Void, Never>?
     private var installationID = UUID()
+    /// The installation whose stream ended, so nothing more can arrive on it.
+    private var endedInstallationID: UUID?
     private var controllerID: ObjectIdentifier?
     private var generation: UInt64?
     private var handoff: [NativeAgentRuntimeEvent] = []
@@ -267,6 +278,17 @@ final class ClaudeControllerEventListener {
         installationID == id
     }
 
+    /// The current installation, while it reads `controller`'s stream and that stream hasn't ended.
+    func liveInstallation(reading controller: any NativeAgentRuntimeControlling) -> UUID? {
+        guard controllerID == ObjectIdentifier(controller) else { return nil }
+        return readsLiveStream(installationID) ? installationID : nil
+    }
+
+    /// Whether `installation` is still current and its stream hasn't ended.
+    func readsLiveStream(_ installation: UUID) -> Bool {
+        !isRetired && installationID == installation && endedInstallationID != installation
+    }
+
     func matches(controller: any NativeAgentRuntimeControlling, handle: NativeAgentRuntimeEventStreamHandle) -> Bool {
         controllerID == ObjectIdentifier(controller) && generation == handle.generation
     }
@@ -298,6 +320,7 @@ final class ClaudeControllerEventListener {
                 receive(event)
             }
             guard let self, reads(installation) else { return }
+            endedInstallationID = installation
             guard isCurrent() else {
                 heldStreamEnd = installation
                 return

@@ -3081,17 +3081,27 @@ enum AgentTranscriptIO {
         return nil
     }
 
+    /// What the trailing assistant rows of a terminal response are, which decides how they join.
+    enum TerminalAssistantRows {
+        /// Fragments of one reply: joined as they are.
+        case fragmentsOfOneReply
+        /// Whole messages: each is trimmed, an empty one is dropped, and they're joined with a
+        /// blank line.
+        case wholeMessages
+    }
+
     /// Assemble the terminal MCP response from the contiguous trailing assistant run.
     ///
     /// This intentionally leaves historical activities and conclusion selection unchanged.
-    static func terminalAssistantResponseText(in turn: AgentTranscriptTurn) -> String? {
+    static func terminalAssistantResponseText(in turn: AgentTranscriptTurn, rows: TerminalAssistantRows) -> String? {
         contiguousTrailingAssistantText(
-            turn.allActivities.map { (kind: $0.itemKind, text: $0.text) }
+            turn.allActivities.map { (kind: $0.itemKind, text: $0.text) },
+            rows: rows
         )
     }
 
     /// Source-item fallback for terminal MCP snapshots whose derived transcript is missing or stale.
-    static func terminalAssistantResponseText(from items: [AgentChatItem]) -> String? {
+    static func terminalAssistantResponseText(from items: [AgentChatItem], rows: TerminalAssistantRows) -> String? {
         let orderedItems = items.sorted { lhs, rhs in
             if lhs.sequenceIndex == rhs.sequenceIndex {
                 return lhs.timestamp < rhs.timestamp
@@ -3099,12 +3109,15 @@ enum AgentTranscriptIO {
             return lhs.sequenceIndex < rhs.sequenceIndex
         }
         return contiguousTrailingAssistantText(
-            orderedItems.map { (kind: $0.kind, text: $0.text) }
+            orderedItems.map { (kind: $0.kind, text: $0.text) },
+            rows: rows
         )
     }
 
+    /// Joins the assistant rows at the end, after the last row of another kind.
     private static func contiguousTrailingAssistantText(
-        _ fragments: [(kind: AgentChatItemKind, text: String)]
+        _ fragments: [(kind: AgentChatItemKind, text: String)],
+        rows: TerminalAssistantRows
     ) -> String? {
         var trailingFragments: [String] = []
         for fragment in fragments.reversed() {
@@ -3114,8 +3127,17 @@ enum AgentTranscriptIO {
             trailingFragments.append(fragment.text)
         }
         guard !trailingFragments.isEmpty else { return nil }
-        let text = trailingFragments.reversed().joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let orderedFragments = trailingFragments.reversed()
+        let joined = switch rows {
+        case .fragmentsOfOneReply:
+            orderedFragments.joined()
+        case .wholeMessages:
+            orderedFragments
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n\n")
+        }
+        let text = joined.trimmingCharacters(in: .whitespacesAndNewlines)
         return AgentDisplayableText.hasDisplayableBody(text) ? text : nil
     }
 
