@@ -11,6 +11,7 @@ Re-implement upstream PRs 1461, 1594 and 1620 on `main` as hand-written edits, s
 | 3. Port upstream PR 1620: model capacity separate from the cap | done | pair · Orchestrate 3/4; engineer · refactor | `fix(agent-mode): separate Claude model capacity from the auto-compact cap` |
 | 4. Debug-app validation, review, refactor, `pr-ready`, pull request | done | Codex · independent review | `docs(ledgers): record the Claude context window port run` |
 | 5. Recheck after the rebase: context ring on a model or provider switch | done | Claude Code · implementation | `fix(agent-mode): refresh the context ring on a model or provider switch` |
+| 6. Second reviews: child frames, the reported window, and the ring's tooltip | done | Claude Code · implementation | `fix(agent-mode): keep child agents out of the parent's context usage`, `fix(agent-mode): read the context window from the session's own model`, `fix(agent-mode): show one tooltip when hovering the context ring` |
 
 ## Run-wide decisions
 
@@ -69,6 +70,23 @@ Re-implement upstream PRs 1461, 1594 and 1620 on `main` as hand-written edits, s
 - Decision: copy the values directly instead of calling `requestUIRefresh`. That call waits 75 ms and then refreshes every binding, while the observers already update the ring themselves and only lacked current values. Source: implementer's judgment.
 - Evidence: `ClaudeCompactionContextUsageTests/testPickerChangesRefreshVisibleUsageOfIdleSession` changes each picker on an active, idle session and checks the view model's copies and the ring's values. The provider switch keeps the model unchanged, so each observer is tested on its own. Without the source change it fails six assertions, three for each switch. With it, that suite, the other suites that cover context usage, and the suites that change the pickers pass: 141 tests, no failures. `make dev-format` and `make dev-lint` pass.
 - Not checked: the ring in the running debug app after a switch.
+
+## 6. Second reviews: child frames, the reported window, and the ring's tooltip
+
+Two more independent reviews of the branch at `02807f02c` confirmed the item 5 fix and found three defects. All three are fixed here. Source for fixing them before the merge: coordinator instruction.
+
+- Finding: a child agent could clear or replace the parent chat's count. A child's `compact_boundary` cleared the parent's reading and saved a compaction row. When Claude Code doesn't support result matching, a child's usage could also end Pending or replace the parent's count.
+- Decision: `ClaudeSDKNDJSONTranslator` drops a child's compaction boundary, usage, and stops, and keeps its text and tool output. It runs before the controller decides whether to match results, so both paths are covered. Source: the boundary guard from upstream PR 1820 (`aeceb85ae`) and the child checks from upstream PR 1077 (`5e36094e0`).
+- Decision: a child's boundary yields no result. Upstream yields a placeholder activity event that a different upstream change introduced and that this distribution doesn't have. Source: implementer's judgment.
+- Finding: the window reported in a result's `modelUsage` could be a helper model's. The translator took the first positive entry in dictionary order, and item 3 saves that number as the selected model's capacity and rejects readings above it.
+- Decision: the window comes from the entry for the model that the main responses name, or the model that `system/init` names before any response. It is unknown when the entries don't identify that model or its variants disagree. A lone entry still counts when only init names a model, because compatible backends may report their own name. Source: upstream PR 1077.
+- Finding: hovering the context ring opened two tooltips. Item 1 added a tooltip to `AgentContextIndicator`'s compact style, and both views that use it already have one.
+- Decision: remove the inner tooltip. The context pill's tooltip already has the pending and unknown-window messages, and the drawer pill's has the unknown-window message. The drawer's ring shows the prompt estimate and never had a pending state. Upstream still has both tooltips. Source: the review finding.
+- Not ported from upstream PR 1077: the context load in session link snapshots and its vouching, the usage estimator for ACP providers, and the MCP tool changes.
+- Not ported from upstream PR 1820: compaction before automatic wakes with its setting and pressure notice, the isolated `/compact` input, and the matching of a boundary to that input.
+- Evidence: two tests in `ClaudeSDKNDJSONTranslatorTests` (provider package). `testChildAgentFramesReportNoUsageStopOrCompactionForTheParent` fails on the earlier translator for all five kinds of child frame under both spellings of the parent ID. `testContextWindowComesFromTheSessionModelsOwnEntry` fails with only the child filter in place, including the case where the result lists only a helper model. With the fixes, `make dev-provider-test` passes 15 tests, the suites for context usage and the Claude controller pass 101, and `make dev-format`, `make dev-lint`, and `make dev-swift-build PRODUCT=RepoPrompt` pass.
+- Not tested: the tooltip change. A test could only check the view's source structure, which `rpce-test-quality` rules out.
+- Not checked: the three fixes in the running debug app, and whether each compatible backend's responses use the same model name as its `modelUsage` entry. If they differ, the reported window is unknown and the ring uses the saved or catalog window.
 
 ## Run notes
 
