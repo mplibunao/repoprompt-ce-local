@@ -806,6 +806,52 @@ import XCTest
             )
         }
 
+        /// A message sent after Codex accepted a turn and before it reports the turn's start is queued
+        /// behind that turn. It reaches Codex once when the turn completes. When the turn's events carry
+        /// no ID, nothing can hand the message on, so it returns to the composer. Either way `/compact`
+        /// is accepted afterward.
+        func testFollowUpSentBeforeItsTurnStartsIsDeliveredOrReturned() async throws {
+            for turnID in ["turn-1", nil] {
+                let label = turnID ?? "no ID"
+                let fixture = makeFixture()
+                let session = fixture.session
+                let coordinator = fixture.viewModel.test_codexCoordinator
+                let first = try fixture.submit("first")
+                try await startupTestJoin(first.task)
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "follow-up", tabID: fixture.tabID), .submitted)
+                try await eventually {
+                    session.codexFallbackQueue.map(\.draftText) == ["follow-up"]
+                        && !session.codexDispatchSerialGate.hasOutstandingTicket
+                }
+
+                for event: CodexNativeSessionController.Event in [
+                    .turnStarted(turnID: turnID),
+                    .turnCompleted(turnID: turnID, status: .completed)
+                ] {
+                    await coordinator.test_handleCodexNativeEvent(event, session: session, sourceController: fixture.controller)
+                }
+
+                if turnID == nil {
+                    try await fixture.awaitCompletedTurn()
+                    XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.tabID), "follow-up", label)
+                    XCTAssertFalse(session.items.contains { $0.kind == .user && $0.text.contains("follow-up") }, label)
+                } else {
+                    try await eventually { fixture.controller.startUserTurnTexts == ["first", "follow-up"] }
+                    try await fixture.completeActiveTurn(turnID: "turn-2")
+                    try await fixture.awaitCompletedTurn()
+                    XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.tabID), "", label)
+                }
+                XCTAssertTrue(session.codexFallbackQueue.isEmpty, label)
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                    .submittedControlPlaneCommand,
+                    label
+                )
+                try await eventually { fixture.controller.compactCallCount == 1 }
+                XCTAssertEqual(fixture.controller.startUserTurnTexts.count, turnID == nil ? 1 : 2, label)
+            }
+        }
+
         /// A queued follow-up whose turn was interrupted is given up with that turn. When its request
         /// fails later, a `/compact` that started since keeps running and refusing messages.
         func testLateFailureOfAnInterruptedFollowUpLeavesTheCompactionAlone() async throws {

@@ -567,10 +567,10 @@ final class AgentTabSession: ObservableObject {
     var codexPendingSteerLifecycleReconciliation: CodexPendingSteerLifecycleReconciliation?
     var codexFallbackQueue: [CodexFallbackQueueEntry] = []
     var codexFallbackDispatchInFlight: CodexFallbackQueueEntry?
-    /// Bridges queued follow-ups to a hook-gate owner's turn for as long as that turn has no
-    /// settled identity of its own. Whichever of the accepted `turn/start` receipt or the
-    /// lifecycle start arrives first supplies the value — they race, and the queue has to be
-    /// bound by then either way. It is transient by design: the turn's terminal event either
+    /// Bridges follow-ups that were queued before their turn had an identity to that turn. For a
+    /// hook-gate owner's turn, whichever of the accepted `turn/start` receipt or the lifecycle
+    /// start arrives first supplies the value, because the two race. For any other turn, the
+    /// lifecycle start does. It is transient by design: the turn's terminal event either
     /// upgrades it to the identity-derived blocker or resolves the queue outright.
     var codexFallbackHookGateOwnerBlocker: CodexFallbackBlockingTurn?
     var codexFallbackPumpTask: Task<Void, Never>?

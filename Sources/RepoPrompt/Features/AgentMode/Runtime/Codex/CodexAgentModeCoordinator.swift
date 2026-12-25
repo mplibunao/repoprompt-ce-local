@@ -3960,17 +3960,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         rebindCodexFallbackBlockers(from: nil, to: blockingTurn, session: session)
     }
 
-    /// Binds queued follow-ups when a hook-gate owner's turn announces its lifecycle start
-    /// before its `turn/start` call returns — the receipt and the event stream are
-    /// independent, so either can arrive first. The gate is still held, so no waiter has
-    /// resumed and the queue is still bindable. Waiting for the receipt instead would risk
-    /// this turn ending first, leaving the completion with no blocker to release.
-    private func bindQueuedCodexFallbacksToStartedHookGateOwnerTurn(
+    /// Binds queued follow-ups that wait behind no turn yet to the turn that announces its
+    /// lifecycle start. The accepted receipt and the event stream are independent, so either can
+    /// arrive first. When the start comes first, waiting for the receipt would risk this turn
+    /// ending first. When the receipt came first, a follow-up queued since then has no other
+    /// chance to be bound. Without a blocker, the completion would release neither.
+    private func bindUnboundCodexFallbacksToStartedTurn(
         _ identity: AgentTabSession.CodexAuthoritativeTurnIdentity,
         session: AgentTabSession
     ) {
-        guard session.codexHookGateDispatchOwnerToken != nil,
-              session.codexFallbackHookGateOwnerBlocker == nil,
+        guard session.codexFallbackHookGateOwnerBlocker == nil,
               session.codexFallbackDispatchInFlight == nil,
               identity.threadID == session.codexConversationID,
               identity.runID == session.runID,
@@ -3989,12 +3988,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     /// completion. Successor release matches an exact identity and a terminal run only hands
     /// work on through that path, so such a turn can never release its queue.
     ///
-    /// Both shapes of ownership are resolved here, because the receipt and the lifecycle race
-    /// each other. An owner that has already had its turn accepted is found through the
-    /// receipt-derived blocker; one still inside `turn/start` has no blocker to match yet, and
-    /// is found through the gate it still holds — its coalesced follow-ups are exactly the
-    /// unblocked entries that gate is holding back. Missing the second shape would leave those
-    /// entries with no owner to wait on and a run lineage they can no longer claim under.
+    /// A turn with a blocker is found through that blocker. Otherwise its follow-ups are the
+    /// entries that wait behind no turn: the run that could still have given them one has ended,
+    /// so nothing would ever claim them. A successor that was already claimed keeps the queue,
+    /// because it still runs.
     private func reconcileCodexFallbackQueueForUnidentifiedOwnerTerminal(
         session: AgentTabSession,
         reason: String
@@ -4005,9 +4002,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             session.codexFallbackQueue.contains { $0.blockingTurn == blockingTurn }
                 || session.codexFallbackDispatchInFlight?.blockingTurn == blockingTurn
         } ?? false
-        let coalescedBehindUnacceptedOwnerTurn = session.codexHookGateDispatchOwnerToken != nil
+        let hasClaimedSuccessor = session.codexFallbackQueue.contains {
+            if case .eligibleForSuccessor = $0.state {
+                true
+            } else {
+                false
+            }
+        }
+        let waitsBehindNoTurn = !hasClaimedSuccessor
             && session.codexFallbackQueue.contains { $0.state == .queued && $0.blockingTurn == nil }
-        guard boundToAcceptedOwnerTurn || coalescedBehindUnacceptedOwnerTurn else { return }
+        guard boundToAcceptedOwnerTurn || waitsBehindNoTurn else { return }
         abandonCodexFallbackQueue(session: session, reason: reason)
     }
 
@@ -4036,7 +4040,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         session: AgentTabSession
     ) {
         upgradeCodexFallbackHookGateOwnerBlocker(to: identity, session: session)
-        bindQueuedCodexFallbacksToStartedHookGateOwnerTurn(identity, session: session)
+        bindUnboundCodexFallbacksToStartedTurn(identity, session: session)
         guard var inFlight = session.codexFallbackDispatchInFlight else { return }
         // Successor dispatches begin a new run attempt, so lineage deliberately
         // excludes runAttemptID.
