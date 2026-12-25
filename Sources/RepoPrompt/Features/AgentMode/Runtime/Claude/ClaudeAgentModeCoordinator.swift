@@ -242,7 +242,15 @@ final class ClaudeAgentModeCoordinator {
                 tabID: tabID,
                 windowID: windowID,
                 workspacePath: launchSettings.workspacePath,
-                config: coreConfig
+                config: coreConfig,
+                // The composer's rule on the standard defaults, which the provider binding service
+                // reads too, so the controller and the composer pick the same effort.
+                effortChoice: { modelRaw in
+                    ClaudeAgentToolPreferences.effortLevel(
+                        forModelRaw: modelRaw,
+                        agentKind: launchSettings.runtimeVariant.agentKind
+                    )
+                }
             )
         }
     }
@@ -403,12 +411,13 @@ final class ClaudeAgentModeCoordinator {
     }
 
     /// Records what a runtime init reports, for a run's events and for events no run reads: the
-    /// provider session ID and the auto-compact window. Every init recomputes the effective window,
-    /// including one repeating the last cap: a reset conversation or replaced process must not keep
-    /// a stale or missing window. Returns `true` when the window changed, so the caller can refresh
-    /// its presentation.
+    /// model list, the provider session ID, and the auto-compact window. Every init recomputes the
+    /// effective window, including one repeating the last cap: a reset conversation or replaced
+    /// process must not keep a stale or missing window. Returns `true` when the window changed, so
+    /// the caller can refresh its presentation.
     @discardableResult
     func observeRuntimeInit(_ status: NativeAgentRuntimeRuntimeInitStatus, session: AgentTabSession) -> Bool {
+        ClaudeDiscoveredModelStore.current.accept(status.initializeResponse, for: session.selectedAgent)
         updateProviderSessionIDIfNeeded(status.sessionID, for: session)
         session.claudeAutoCompactWindowTokens = status.autoCompactWindowTokens
         guard session.selectedAgent.usesClaudeNativeRuntime else { return false }
@@ -652,9 +661,12 @@ final class ClaudeAgentModeCoordinator {
         }
     }
 
+    /// With `onlyIfChanged`, nothing is sent when the process already holds what the session's
+    /// model and effort resolve to.
     func applyCurrentClaudeModelAndEffortIfPossible(
         for session: AgentTabSession,
-        reason: String
+        reason: String,
+        onlyIfChanged: Bool = false
     ) async {
         guard session.selectedAgent.usesClaudeNativeRuntime,
               let controller = session.claudeController
@@ -664,7 +676,11 @@ final class ClaudeAgentModeCoordinator {
         let model = effectiveClaudeModel(for: session)
         let effortLevel = currentClaudeEffortLevel(for: session)
         do {
-            try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
+            if onlyIfChanged {
+                guard try await controller.reconcileModelAndEffort(model: model, effortLevel: effortLevel) else { return }
+            } else {
+                try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
+            }
             Self.flagSettingsLogger.debug(
                 "Applied Claude flag settings for tab=\(session.tabID.uuidString, privacy: .public) reason=\(reason, privacy: .public) model=\(model ?? "default", privacy: .public) effort=\(effortLevel.rawValue, privacy: .public)"
             )
@@ -1708,6 +1724,18 @@ final class ClaudeAgentModeCoordinator {
                   sessionOwnsClaudeController(controller, for: session)
             else {
                 return .superseded
+            }
+
+            // A running process keeps the effort it was last sent, and a model list another session
+            // reported since then can change the one the composer shows. A failure is logged and
+            // the turn goes out anyway.
+            if session.selectedAgent == .claudeCode {
+                await applyCurrentClaudeModelAndEffortIfPossible(for: session, reason: "before_turn", onlyIfChanged: true)
+                guard intentIsCurrent(intent, for: session),
+                      sessionOwnsClaudeController(controller, for: session)
+                else {
+                    return .superseded
+                }
             }
 
             // This is the final launch-settings validation before dispatch. There is

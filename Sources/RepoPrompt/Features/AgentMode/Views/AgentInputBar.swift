@@ -1091,15 +1091,13 @@ struct AgentComposerView: View, Equatable {
 
     @ViewBuilder
     private var claudeEffortPicker: some View {
-        if props.selectedAgent.usesClaudeTooling,
+        // A model with no efforts is launched without one, so a disabled chip that still reads
+        // "High" would be wrong.
+        if !props.claudeEfforts.isEmpty,
            let claudeTools = props.providerControls?.claudeTools
         {
-            let efforts = AgentModelCatalog.supportedClaudeEfforts(
-                forSelectedModelRaw: props.selectedModelRaw,
-                agentKind: props.selectedAgent
-            )
             Menu {
-                ForEach(efforts, id: \.rawValue) { level in
+                ForEach(props.claudeEfforts, id: \.rawValue) { level in
                     Button {
                         actions.setClaudeEffortLevel(level)
                     } label: {
@@ -1124,7 +1122,7 @@ struct AgentComposerView: View, Equatable {
                 .cornerRadius(4)
             }
             .menuStyle(.borderlessButton)
-            .disabled(modelControlsDisabled || efforts.isEmpty)
+            .disabled(modelControlsDisabled)
             .opacity(modelControlsDisabled ? 0.55 : 1.0)
             .fixedSize()
             .hoverTooltip(modelControlsDisabled ? modelControlsDisabledTooltip : "Claude effort level")

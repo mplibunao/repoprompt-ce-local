@@ -369,6 +369,7 @@ public class APISettingsViewModel: ObservableObject {
     private var isLoadingStoredData = false
     private var hasStoredZAIKey = false
     private var agentAvailabilityCancellable: AnyCancellable?
+    private var claudeDiscoveredModelsCancellable: AnyCancellable?
 
     /// Current Claude Code-compatible backend configurations (GLM/Z.ai, Kimi, Custom), keyed by backend ID.
     ///
@@ -431,6 +432,17 @@ public class APISettingsViewModel: ObservableObject {
         .receive(on: DispatchQueue.main)
         .sink { [weak self] _ in
             self?.refreshAgentAvailability()
+        }
+    }
+
+    /// A new alias version changes labels but no `AIModel` identity, so the list is rebuilt and
+    /// published on every change, even when it holds the same models.
+    private func installClaudeDiscoveredModelsObserver() {
+        claudeDiscoveredModelsCancellable = ClaudeDiscoveredModelStore.current.changes.sink { [weak self] in
+            Task { [weak self] in
+                guard let self, !hasPreparedForWindowClose else { return }
+                await updateAvailableModels()
+            }
         }
     }
 
@@ -1063,6 +1075,7 @@ public class APISettingsViewModel: ObservableObject {
         self.modelSeedSettingsStore = modelSeedSettingsStore
         installCLIConnectionObservers()
         installAgentAvailabilityObservers()
+        installClaudeDiscoveredModelsObserver()
         refreshAgentAvailability()
         if loadStoredDataOnInit {
             initialLoadTask = Task { [weak self] in
@@ -1103,6 +1116,8 @@ public class APISettingsViewModel: ObservableObject {
         cliConnectionCancellables.removeAll()
         agentAvailabilityCancellable?.cancel()
         agentAvailabilityCancellable = nil
+        claudeDiscoveredModelsCancellable?.cancel()
+        claudeDiscoveredModelsCancellable = nil
     }
 
     deinit {

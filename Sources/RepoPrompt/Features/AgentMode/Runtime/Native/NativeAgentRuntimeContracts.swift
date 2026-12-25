@@ -25,6 +25,10 @@ protocol NativeAgentRuntimeControlling: Actor {
     ) async throws -> NativeAgentRuntimeSessionRef
     func currentSessionRef() async -> NativeAgentRuntimeSessionRef
     func applyModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws
+    /// Sends the model and effort only when they resolve to settings other than the ones the
+    /// process was last sent. Returns whether it sent them.
+    @discardableResult
+    func reconcileModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws -> Bool
     func sendUserMessage(_ text: String) async throws -> UUID
     /// Sends a reasoned interrupt request to the provider runtime.
     /// - Parameter reason: "interrupt" for steering (graceful), "cancel" for forceful stop.
@@ -60,6 +64,12 @@ extension NativeAgentRuntimeControlling {
 
     func cleanupConversation(_ handle: ProviderConversationCleanupHandle, action: ProviderConversationCleanupAction) async -> ProviderConversationCleanupOutcome {
         .unsupported(message: "Native runtime has no local API for \(action.rawValue) cleanup of conversations.")
+    }
+
+    /// For a runtime that keeps no record of what it was sent, which has nothing to compare with.
+    @discardableResult
+    func reconcileModelAndEffort(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws -> Bool {
+        false
     }
 }
 

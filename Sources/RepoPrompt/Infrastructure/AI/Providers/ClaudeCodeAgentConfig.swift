@@ -166,9 +166,17 @@ struct ClaudeCodeAgentConfig {
         self.toolContext = toolContext
         self.mcpStrictMode = mcpStrictMode
         self.toolSearchEnabled = toolSearchEnabled
-        self.effortLevel = Self.isNoModelCompatibleBackend(runtimeVariant)
-            ? nil
-            : (modelSpecifier.explicitEffortLevel ?? effortLevel)
+        let requestedEffortLevel = modelSpecifier.explicitEffortLevel ?? effortLevel
+        self.effortLevel = if Self.isNoModelCompatibleBackend(runtimeVariant) {
+            nil
+        } else if runtimeVariant == .standard {
+            ClaudeDiscoveredModelStore.current.models.supportedEffort(
+                requestedEffortLevel,
+                for: modelSpecifier.runtimeModelParam
+            )
+        } else {
+            requestedEffortLevel
+        }
         self.disallowedBuiltInTools = Self.normalizedToolList(
             disallowedBuiltInTools
                 ?? MCPIntegrationHelper.claudeDisallowedTools(

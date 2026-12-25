@@ -67,6 +67,11 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling {
         try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
     }
 
+    @discardableResult
+    func reconcileModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws -> Bool {
+        try await controller.reconcileModelAndEffort(model: model, effortLevel: effortLevel)
+    }
+
     func sendUserMessage(_ text: String) async throws -> UUID {
         try await controller.sendUserMessage(text)
     }

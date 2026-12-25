@@ -47,18 +47,49 @@ enum ClaudeCompatibleModelCatalogAdapter {
         availability: AgentModelCatalog.AvailabilityContext = .current,
         includeClaudeEffortVariants: Bool = true
     ) -> [AgentModelOption]? {
-        catalogSnapshot(
+        guard let snapshot = catalogSnapshot(
             for: agentKind,
             availability: availability,
             includeClaudeEffortVariants: includeClaudeEffortVariants
-        ).map { modelOptions(from: $0.options, for: agentKind) }
+        ) else { return nil }
+        let builtIn = modelOptions(from: snapshot.options, for: agentKind)
+        guard agentKind == .claudeCode, !builtIn.isEmpty else { return builtIn }
+        // Last, so no "first option" fallback can land on a discovered model.
+        return builtIn + discoveredOptions(includeEffortVariants: includeClaudeEffortVariants)
     }
 
     static func modelOptions(
         from pluginOptions: [ClaudeCompatiblePluginModelOption],
         for agentKind: AgentProviderKind
     ) -> [AgentModelOption] {
-        pluginOptions.map { modelOption(from: $0, for: agentKind) }
+        let discovered = agentKind == .claudeCode ? ClaudeDiscoveredModelStore.current.models : nil
+        return pluginOptions.map { modelOption(from: $0, for: agentKind, aliasLabels: discovered) }
+    }
+
+    private static func discoveredOptions(includeEffortVariants: Bool) -> [AgentModelOption] {
+        ClaudeDiscoveredModelStore.current.models.entries.flatMap { entry -> [AgentModelOption] in
+            let efforts: [ClaudeCodeEffortLevel?] = includeEffortVariants && !entry.efforts.isEmpty ? entry.efforts : [nil]
+            return efforts.map { effort in
+                AgentModelOption(
+                    rawValue: effort.map { ClaudeModelSpecifier.encodedRaw(baseModelRaw: entry.id, effort: $0) } ?? entry.id,
+                    displayName: effort.map { "\(entry.displayName) \($0.displayName)" } ?? entry.displayName,
+                    description: entry.description,
+                    isPlaceholderDefault: false,
+                    isProviderDefault: false
+                )
+            }
+        }
+    }
+
+    /// `isValid` keeps a well-formed saved ID usable after the list stops reporting it. A new
+    /// explicit request must name a listed model, and an effort in it must be a listed one, so a
+    /// mistyped ID is refused before launch instead of failing inside Claude Code.
+    static func isUnsupportedNativeSelection(_ rawModel: String, for agentKind: AgentProviderKind) -> Bool {
+        guard agentKind == .claudeCode else { return false }
+        let selection = ClaudeModelSpecifier(raw: rawModel)
+        guard let base = selection.baseModel, ClaudeDiscoveredModels.isUnknownConcreteID(base) else { return false }
+        guard let entry = ClaudeDiscoveredModelStore.current.models.entry(for: base) else { return true }
+        return selection.effortLevel.map { !entry.efforts.contains($0) } ?? false
     }
 
     static func pluginModelOption(from option: AgentModelOption) -> ClaudeCompatiblePluginModelOption {
@@ -182,6 +213,16 @@ enum ClaudeCompatibleModelCatalogAdapter {
             }
             return agentKind == .claudeCode
         }
+        // A second effort suffix stays in the base. The built-in lookup below would parse it again
+        // and find the model, while the launch would send the suffix inside the model name.
+        if agentKind == .claudeCode, baseModel.contains(":") {
+            return false
+        }
+        // Checked before the effort, so a saved effort that a newer list drops doesn't turn the
+        // saved model into the default.
+        if agentKind == .claudeCode, ClaudeDiscoveredModels.isUnknownConcreteID(baseModel) {
+            return true
+        }
         if let effort = specifier.effortLevel,
            !claudeEffort(effort, isSupportedForBaseModelRaw: baseModel, agentKind: agentKind)
         {
@@ -199,6 +240,13 @@ enum ClaudeCompatibleModelCatalogAdapter {
         if let agentKind, compatibleBackendModelBehavior(for: agentKind) == .noModel {
             return false
         }
+        if agentKind == .claudeCode, let baseModelRaw,
+           let entry = ClaudeDiscoveredModelStore.current.models.entry(
+               for: baseModelRaw.trimmingCharacters(in: .whitespacesAndNewlines)
+           )
+        {
+            return entry.efforts.contains(effort)
+        }
         guard effort == .xhigh else { return true }
         if let agentKind, compatibleBackendID(for: agentKind) != nil {
             guard let baseModelRaw,
@@ -213,7 +261,9 @@ enum ClaudeCompatibleModelCatalogAdapter {
         }
         guard let baseModelRaw else { return false }
         let normalized = baseModelRaw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        // An unlisted saved model keeps every effort it may have been saved with.
         return claudeXHighEligibleBaseRaws.contains(normalized)
+            || (agentKind == .claudeCode && ClaudeDiscoveredModels.isUnknownConcreteID(normalized))
     }
 
     private static func pluginCatalogSnapshot(
@@ -242,10 +292,15 @@ enum ClaudeCompatibleModelCatalogAdapter {
         )
     }
 
-    private static func modelOption(from option: ClaudeCompatiblePluginModelOption, for agentKind: AgentProviderKind) -> AgentModelOption {
+    private static func modelOption(
+        from option: ClaudeCompatiblePluginModelOption,
+        for agentKind: AgentProviderKind,
+        aliasLabels: ClaudeDiscoveredModels?
+    ) -> AgentModelOption {
         AgentModelOption(
             rawValue: canonicalModelRaw(option.rawValue, for: agentKind),
-            displayName: option.displayName,
+            displayName: aliasLabels?.labeled(option.displayName, alias: ClaudeModelSpecifier(raw: option.rawValue).baseModel)
+                ?? option.displayName,
             description: option.description,
             isPlaceholderDefault: option.isPlaceholderDefault,
             isProviderDefault: option.isProviderDefault
@@ -387,10 +442,12 @@ enum ClaudeCompatibleModelCatalogAdapter {
         AgentModel.claudeFable51.rawValue.lowercased(),
         AgentModel.claudeFable5.rawValue.lowercased(),
         AgentModel.claudeMythos51.rawValue.lowercased(),
+        AgentModel.claudeSonnet56.rawValue.lowercased(),
         AgentModel.claudeSonnet55.rawValue.lowercased(),
         AgentModel.claudeSonnet5.rawValue.lowercased(),
         AgentModel.claudeOpus.rawValue.lowercased(),
         AgentModel.claudeOpus1m.rawValue.lowercased(),
+        AgentModel.claudeOpus56.rawValue.lowercased(),
         AgentModel.claudeOpus55.rawValue.lowercased(),
         AgentModel.claudeOpus5.rawValue.lowercased(),
         AgentModel.claudeOpus48.rawValue.lowercased(),

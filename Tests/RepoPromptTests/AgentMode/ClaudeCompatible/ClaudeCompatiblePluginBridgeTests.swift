@@ -54,6 +54,8 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
         for (model, displayName) in [
             (AgentModel.claudeFable52, "Fable 5.2"),
             (.claudeFable51, "Fable 5.1"),
+            (.claudeOpus56, "Opus 5.6"),
+            (.claudeSonnet56, "Sonnet 5.6"),
             (.claudeSonnet55, "Sonnet 5.5"),
             (.claudeMythos51, "Mythos 5.1 (Restricted)")
         ] {
@@ -76,6 +78,8 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
 
         XCTAssertEqual(AgentModel.claudeFable52.discoveryTags, AgentModel.claudeFable51.discoveryTags)
         XCTAssertEqual(AgentModel.claudeSonnet55.discoveryTags, [.balanced, .engineering, .extendedContext])
+        XCTAssertEqual(AgentModel.claudeOpus56.discoveryTags, AgentModel.claudeOpus55.discoveryTags)
+        XCTAssertEqual(AgentModel.claudeSonnet56.discoveryTags, AgentModel.claudeSonnet55.discoveryTags)
         XCTAssertEqual(AgentModel.claudeSonnet5.discoveryTags, [])
         // The restricted tier is selectable but never a recommendation target or provider default.
         XCTAssertEqual(AgentModel.claudeMythos51.discoveryTags, [])

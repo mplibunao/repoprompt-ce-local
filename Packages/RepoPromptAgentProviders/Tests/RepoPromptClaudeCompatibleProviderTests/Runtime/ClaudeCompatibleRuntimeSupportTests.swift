@@ -174,6 +174,7 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
             "claude-mythos-5-1",
             "opus[1m]",
             "opus",
+            "claude-opus-5-6",
             "claude-opus-5-5",
             "claude-opus-5",
             "claude-opus-4-8",
@@ -181,6 +182,7 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
             "claude-opus-4-6",
             "claude-opus-4-5",
             "sonnet",
+            "claude-sonnet-5-6",
             "claude-sonnet-5-5",
             "claude-sonnet-5",
             "claude-sonnet-4-6",
@@ -193,6 +195,9 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         let fable52 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-fable-5-2" })
         XCTAssertEqual(fable52.displayName, "Fable 5.2")
         XCTAssertEqual(fable52.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
+        let opus56 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-opus-5-6" })
+        XCTAssertEqual(opus56.displayName, "Opus 5.6")
+        XCTAssertEqual(opus56.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
         let opus55 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-opus-5-5" })
         XCTAssertEqual(opus55.displayName, "Opus 5.5")
         XCTAssertEqual(opus55.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
@@ -206,6 +211,9 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         let sonnet5 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-sonnet-5" })
         XCTAssertEqual(sonnet5.displayName, "Sonnet 5")
         XCTAssertEqual(sonnet5.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
+        let sonnet56 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-sonnet-5-6" })
+        XCTAssertEqual(sonnet56.displayName, "Sonnet 5.6")
+        XCTAssertEqual(sonnet56.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
         let sonnet55 = try XCTUnwrap(claude.options.first { $0.rawValue == "claude-sonnet-5-5" })
         XCTAssertEqual(sonnet55.displayName, "Sonnet 5.5")
         XCTAssertEqual(sonnet55.supportedEffortLevels, ["low", "medium", "high", "xhigh", "max"])
@@ -248,7 +256,7 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
         )
         XCTAssertFalse(expandedClaude.options.contains { $0.rawValue == "claude-opus-4-8[1m]" })
         XCTAssertFalse(expandedClaude.options.contains { $0.rawValue.hasPrefix("claude-opus-4-8[1m]:") })
-        for raw in ["claude-fable-5-2", "claude-sonnet-5-5", "claude-mythos-5-1"] {
+        for raw in ["claude-fable-5-2", "claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-mythos-5-1"] {
             XCTAssertEqual(
                 expandedClaude.options.filter { $0.rawValue.hasPrefix("\(raw):") }.map(\.rawValue),
                 ["low", "medium", "high", "xhigh", "max"].map { "\(raw):\($0)" },
@@ -424,6 +432,58 @@ final class ClaudeCompatibleRuntimeSupportTests: XCTestCase {
             XCTFail("Expected no-model backend to reject effort-encoded selections")
         } catch ClaudeCompatibleProviderError.invalidConfiguration {
             // Expected.
+        }
+    }
+
+    func testNativeModelListKeepsOnlyUsableModelMetadata() throws {
+        let concreteRow = """
+        {"value": " Claude-Opus-9-1 ", "displayName": "Opus 9.1", "description": "Concrete row",
+         "supportsEffort": true, "supportedEffortLevels": ["HIGH", "x-high", "turbo", 3]}
+        """
+        let aliasRow = """
+        {"value": "opus", "resolvedModel": "claude-opus-9-1", "displayName": "Opus", "description": "Alias row",
+         "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"],
+         "supportsFastMode": true, "accountUuid": "acct-1"}
+        """
+        let otherRows = [
+            #"{"value": "sonnet[1m]", "resolvedModel": "claude-sonnet-9-1[1m]", "displayName": "Sonnet (1M)", "supportedEffortLevels": ["low"]}"#,
+            #"{"value": "claude-haiku-9-1", "supportsEffort": false, "supportedEffortLevels": ["low"]}"#,
+            #"{"value": "claude-opus-9-9", "disabled": true}"#,
+            #"{"value": "best", "resolvedModel": "claude-opus-9-9", "supportedEffortLevels": ["high"]}"#,
+            #"{"value": "fable", "resolvedModel": "claude-fable-9-1", "disabled": true}"#,
+            #"{"value": "default", "displayName": "Default (recommended)"}"#,
+            #"{"value": "haiku", "resolvedModel": "claude-haiku-9-2[1m][1m]"}"#,
+            #"{"value": "sonnet", "resolvedModel": "claude-sonnet-9-3\n[1m]"}"#,
+            #"{"value": "claude-opus-9-1:high"}"#,
+            #"{"value": "glm-5.1"}"#,
+            #"{"value": 7}"#,
+            #"{"displayName": "No value"}"#,
+            #""not an object""#,
+            "null"
+        ]
+        let expectedModels: [ClaudeNativeModelList.Model] = [
+            .init(id: "claude-opus-9-1", displayName: "Opus 9.1", description: "Concrete row", supportedEffortLevels: ["high", "xhigh"]),
+            .init(id: "claude-sonnet-9-1", displayName: nil, description: nil, supportedEffortLevels: ["low"]),
+            .init(id: "claude-haiku-9-1", displayName: nil, description: nil, supportedEffortLevels: [])
+        ]
+
+        for (label, leadingRows) in [("concrete first", [concreteRow, aliasRow]), ("alias first", [aliasRow, concreteRow])] {
+            let json = "[" + (leadingRows + otherRows).joined(separator: ",") + "]"
+            let list = try XCTUnwrap(ClaudeNativeModelList(modelsJSON: json), label)
+            XCTAssertEqual(list.models, expectedModels, label)
+            XCTAssertEqual(list.aliases, ["opus": "claude-opus-9-1", "sonnet[1m]": "claude-sonnet-9-1"], label)
+
+            let records = try XCTUnwrap(
+                JSONSerialization.jsonObject(with: Data(list.storageJSON.utf8)) as? [[String: Any]],
+                label
+            )
+            XCTAssertEqual(
+                Set(records.flatMap(\.keys)),
+                ["value", "resolvedModel", "displayName", "description", "supportsEffort", "supportedEffortLevels", "disabled"],
+                label
+            )
+            XCTAssertTrue(records.filter { $0["resolvedModel"] != nil }.allSatisfy { $0["displayName"] == nil }, label)
+            XCTAssertEqual(ClaudeNativeModelList(modelsJSON: list.storageJSON), list, "\(label): stored JSON restores the same list")
         }
     }
 }

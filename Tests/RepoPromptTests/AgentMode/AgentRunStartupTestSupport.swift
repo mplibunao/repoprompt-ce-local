@@ -601,6 +601,10 @@ import XCTest
         var sendHold: StartupTestHeldGate?
         /// Errors the next sends throw after `sendHold`, one per send in order, as failed writes.
         var failingSends: [NativeAgentRuntimeControllerError] = []
+        /// For each model and effort reconcile, how many messages had been sent before it.
+        private(set) var reconcileSentMessageCounts: [Int] = []
+        /// Errors the next reconciles throw, one per reconcile in order.
+        var failingReconciles: [NativeAgentRuntimeControllerError] = []
         /// What `hasTurnInFlight` reports, read once `turnInFlightHold` is released.
         var reportsTurnInFlight = false
         /// When set, `hasTurnInFlight` waits for it before answering.
@@ -660,6 +664,13 @@ import XCTest
 
         fileprivate func recordControl(_ control: Control) {
             controls.append(control)
+        }
+
+        fileprivate func recordReconcile() throws {
+            reconcileSentMessageCounts.append(sentMessages.count)
+            if !failingReconciles.isEmpty {
+                throw failingReconciles.removeFirst()
+            }
         }
 
         fileprivate func answerTurnInFlight() async -> Bool {
@@ -752,6 +763,11 @@ import XCTest
         }
 
         func applyModelAndEffort(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws {}
+
+        func reconcileModelAndEffort(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws -> Bool {
+            try await recorder.recordReconcile()
+            return true
+        }
 
         /// Registers the input after the write and announces it, as the real controller does.
         func sendUserMessage(_ text: String) async throws -> UUID {

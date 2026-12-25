@@ -682,6 +682,12 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 self?.handleAgentModelsSettingsDidChange(notification)
             }
             .store(in: &cancellables)
+
+        // The recommendations hold Claude model names, which a new reported model list or alias
+        // version changes.
+        ClaudeDiscoveredModelStore.current.changes
+            .sink { [weak self] in self?.refresh() }
+            .store(in: &cancellables)
     }
 
     private func handleAgentModelsSettingsDidChange(_ notification: Notification) {

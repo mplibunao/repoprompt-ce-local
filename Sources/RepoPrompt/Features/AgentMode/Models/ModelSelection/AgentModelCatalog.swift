@@ -420,6 +420,11 @@ enum AgentModelCatalog {
             : normalized
 
         func baseDisplayName(for raw: String) -> String {
+            // The options often hold only `base:effort` rows, so an alias version or a saved model
+            // missing from the options would otherwise fall through to the static or raw name.
+            if agentKind == .claudeCode, let name = ClaudeDiscoveredModelStore.current.models.displayName(forBaseModelRaw: raw) {
+                return name
+            }
             if let compatibleDisplayName = ClaudeCompatibleModelCatalogAdapter.compatibleBackendDisplayName(forRequestedModelRaw: raw, agentKind: agentKind) {
                 return compatibleDisplayName
             }
@@ -992,7 +997,7 @@ enum AgentModelCatalog {
         }
     }
 
-    private static let claudeMenuEffortOrder: [ClaudeCodeEffortLevel] = [.low, .medium, .high, .xhigh, .max]
+    static let claudeMenuEffortOrder: [ClaudeCodeEffortLevel] = [.low, .medium, .high, .xhigh, .max]
 
     private static func supportedClaudeEfforts(forBaseModelRaw baseModelRaw: String, agentKind: AgentProviderKind?) -> [ClaudeCodeEffortLevel] {
         claudeMenuEffortOrder.filter {
