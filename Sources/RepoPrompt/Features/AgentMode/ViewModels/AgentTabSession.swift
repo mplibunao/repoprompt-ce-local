@@ -935,12 +935,6 @@ final class AgentTabSession: ObservableObject {
     var saveRequestGeneration: UInt64 = 0
     var parentSessionID: UUID?
     var hasLoadedPersistedState: Bool = false
-    /// The tab points at a saved session whose transcript isn't in memory yet, so saving the tab now
-    /// would replace that session's file with an incomplete one.
-    var isWaitingForPersistedState: Bool {
-        activeAgentSessionID != nil && !hasLoadedPersistedState
-    }
-
     private(set) var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
     private(set) var authoritativeHydratedBindingTransitionGeneration: UInt64?
     var persistedLoadTask: Task<Void, Never>?

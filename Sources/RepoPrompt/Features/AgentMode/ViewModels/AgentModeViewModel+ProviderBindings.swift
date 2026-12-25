@@ -105,13 +105,6 @@ extension AgentModeViewModel {
         providerPreferenceDidChange(.claude, bumpProviderBindingRevision: false)
     }
 
-    /// An effort picked in the composer. Until a saved session has loaded, the menu on screen is the
-    /// previous tab's, so a choice made then is ignored.
-    func selectComposerClaudeEffort(_ level: ClaudeCodeEffortLevel) {
-        guard activeSession?.isWaitingForPersistedState != true else { return }
-        setClaudeEffortLevel(level)
-    }
-
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
         if let activeSession, activeSession.selectedAgent.usesClaudeTooling {
             providerBindingService.setClaudeEffortLevel(
@@ -137,14 +130,12 @@ extension AgentModeViewModel {
     /// handoff's destination, would keep its old effort after the user picks another. The composer
     /// selects bare Claude models, so the suffix is dropped and the preference just stored applies.
     /// An MCP-controlled tab keeps the ID its controller chose; activation sets the control context
-    /// before the tab joins `mcpControlledTabIDs`, so both are checked. A tab that is still loading
-    /// keeps its ID too, because the change would save it without its transcript; the effort setting
-    /// can change then, since a tab isn't loaded while Agent Mode is hidden. Returns the tab it
-    /// changed.
+    /// before the tab joins `mcpControlledTabIDs`, so both are checked. The change doesn't mark the
+    /// session for saving, because a save doesn't check that the session's transcript has loaded and
+    /// could replace the file with an empty one. Returns the tab it changed.
     private func dropClaudeEffortSuffixForComposerChoice() -> UUID? {
         guard let session = activeSession,
               session.selectedAgent == .claudeCode,
-              !session.isWaitingForPersistedState,
               session.mcpControlContext == nil,
               !isMCPControlled(tabID: session.tabID)
         else {
@@ -152,9 +143,6 @@ extension AgentModeViewModel {
         }
         let specifier = ClaudeModelSpecifier(raw: session.selectedModelRaw)
         guard specifier.explicitEffortLevel != nil else { return nil }
-        // A session that is already saved and unchanged would skip the scheduled save, and a reload
-        // would bring the suffix back.
-        session.isDirty = true
         selectModelDroppingEffortSuffix(specifier.baseModel ?? AgentModel.defaultModel.rawValue)
         return session.tabID
     }

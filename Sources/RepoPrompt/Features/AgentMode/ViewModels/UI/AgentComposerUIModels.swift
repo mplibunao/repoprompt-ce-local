@@ -292,7 +292,6 @@ struct AgentComposerProps: Equatable {
     let canUseLinkedAgentSession: Bool
     let isCurrentTabMCPControlled: Bool
     let areModelControlsDisabled: Bool
-    let isSavedSessionLoading: Bool
     let providerControls: AgentProviderControlsBinding?
     let isCodexRunActive: Bool
     let hasAvailableAgentProviders: Bool
@@ -330,7 +329,6 @@ struct AgentComposerProps: Equatable {
         canUseLinkedAgentSession: false,
         isCurrentTabMCPControlled: false,
         areModelControlsDisabled: false,
-        isSavedSessionLoading: false,
         providerControls: nil,
         isCodexRunActive: false,
         hasAvailableAgentProviders: false,

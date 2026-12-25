@@ -36,7 +36,6 @@ extension AgentModeViewModel {
             canUseLinkedAgentSession: hasLinkedAgentSession(for: tabID),
             isCurrentTabMCPControlled: isMCPControlled,
             areModelControlsDisabled: isMCPControlled || acpRunLocksModelControls,
-            isSavedSessionLoading: session?.isWaitingForPersistedState ?? false,
             providerControls: activeProviderControlsBinding,
             isCodexRunActive: isCodexRunActive,
             hasAvailableAgentProviders: hasAvailableAgentProviders,
