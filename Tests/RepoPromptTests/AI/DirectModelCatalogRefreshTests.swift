@@ -15,6 +15,11 @@ final class DirectModelCatalogRefreshTests: XCTestCase {
     }
 
     private let openAIRows: [OpenAIRow] = [
+        .init(model: .gpt63Astra, raw: "gpt-6.3-astra", wireModel: "gpt-6.3-astra", effort: "medium", displayName: "GPT-6.3 Astra Med"),
+        .init(model: .gpt63AstraLow, raw: "gpt-6.3-astra-low", wireModel: "gpt-6.3-astra", effort: "low", displayName: "GPT-6.3 Astra Low"),
+        .init(model: .gpt63AstraHigh, raw: "gpt-6.3-astra-high", wireModel: "gpt-6.3-astra", effort: "high", displayName: "GPT-6.3 Astra High"),
+        .init(model: .gpt63AstraXHigh, raw: "gpt-6.3-astra-xhigh", wireModel: "gpt-6.3-astra", effort: "xhigh", displayName: "GPT-6.3 Astra XHigh"),
+        .init(model: .gpt63AstraMax, raw: "gpt-6.3-astra-max", wireModel: "gpt-6.3-astra", effort: "max", displayName: "GPT-6.3 Astra Max"),
         .init(model: .gpt62Sol, raw: "gpt-6.2-sol", wireModel: "gpt-6.2-sol", effort: "medium", displayName: "GPT-6.2 Sol Med"),
         .init(model: .gpt62SolLow, raw: "gpt-6.2-sol-low", wireModel: "gpt-6.2-sol", effort: "low", displayName: "GPT-6.2 Sol Low"),
         .init(model: .gpt62SolHigh, raw: "gpt-6.2-sol-high", wireModel: "gpt-6.2-sol", effort: "high", displayName: "GPT-6.2 Sol High"),
@@ -69,8 +74,9 @@ final class DirectModelCatalogRefreshTests: XCTestCase {
             }
         }
 
-        // The direct effort set has no Medium raw, no Ultra, and no Luna Max.
+        // The direct effort set has no Medium raw, no Ultra or Persistent (Codex-only efforts), and no Luna Max.
         for raw in [
+            "gpt-6.3-astra-ultra", "gpt-6.3-astra-persistent",
             "gpt-6.2-sol-medium", "gpt-6.2-astra-ultra",
             "gpt-6.1-sol-medium", "gpt-6.1-sol-ultra", "gpt-6-astra-ultra", "gpt-6-luna-max", "gpt-6-sol-high"
         ] {
@@ -235,6 +241,7 @@ final class DirectModelCatalogRefreshTests: XCTestCase {
     private let staticModels: [AIModel] = [
         .gpt41, .gpt5, .gpt5Low, .gpt5High, .gpt5XHigh,
         .gpt54, .gpt54Low, .gpt54High, .gpt54XHigh, .gpt54Mini, .gpt54MiniLow, .gpt54MiniHigh, .gpt54MiniXHigh, .gpt54Nano,
+        .gpt63Astra, .gpt63AstraLow, .gpt63AstraHigh, .gpt63AstraXHigh, .gpt63AstraMax,
         .gpt62Sol, .gpt62SolLow, .gpt62SolHigh, .gpt62SolXHigh, .gpt62SolMax,
         .gpt62Astra, .gpt62AstraLow, .gpt62AstraHigh, .gpt62AstraXHigh, .gpt62AstraMax,
         .gpt61Sol, .gpt61SolLow, .gpt61SolHigh, .gpt61SolXHigh, .gpt61SolMax,
@@ -274,6 +281,7 @@ final class DirectModelCatalogRefreshTests: XCTestCase {
             false
         case .gpt41, .gpt5, .gpt5Low, .gpt5High, .gpt5XHigh,
              .gpt54, .gpt54Low, .gpt54High, .gpt54XHigh, .gpt54Mini, .gpt54MiniLow, .gpt54MiniHigh, .gpt54MiniXHigh, .gpt54Nano,
+             .gpt63Astra, .gpt63AstraLow, .gpt63AstraHigh, .gpt63AstraXHigh, .gpt63AstraMax,
              .gpt62Sol, .gpt62SolLow, .gpt62SolHigh, .gpt62SolXHigh, .gpt62SolMax,
              .gpt62Astra, .gpt62AstraLow, .gpt62AstraHigh, .gpt62AstraXHigh, .gpt62AstraMax,
              .gpt61Sol, .gpt61SolLow, .gpt61SolHigh, .gpt61SolXHigh, .gpt61SolMax,
