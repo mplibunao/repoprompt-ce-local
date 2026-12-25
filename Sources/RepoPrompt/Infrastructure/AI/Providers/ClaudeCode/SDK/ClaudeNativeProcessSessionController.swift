@@ -593,7 +593,7 @@ final actor ClaudeNativeProcessSessionController {
         try sendLine(payload)
         // No suspension between the checks, the write, and registration, so the echo can't arrive
         // first and the capability can't change before the write.
-        correlation.register(id)
+        correlation.register(id, delivery: delivery)
         emit(.inputRegistered(turnID: id))
         return id
     }
@@ -604,6 +604,7 @@ final actor ClaudeNativeProcessSessionController {
         // could only cancel the next queued input.
         guard correlation.hasOutstanding || correlation.providerTurnID != nil else { return .noTurnInFlight }
         let target = correlation.enabled ? correlation.beginInterrupt() : nil
+        let positionalTarget = correlation.enabled ? nil : correlation.oldestOutstandingInputID
         do {
             // Wait for interrupt control-response ACK to confirm Claude received the interrupt.
             _ = try await sendControlRequest(
@@ -616,7 +617,7 @@ final actor ClaudeNativeProcessSessionController {
                 guard correlation.isInterruptPending(target) else { return .noTurnInFlight }
                 correlation.acknowledgeInterrupt(target)
             } else if !correlation.enabled {
-                turnWasInterrupted = true
+                guard armPositionalInterrupt(sentFor: positionalTarget) else { return .noTurnInFlight }
             }
             writeRawEventLogRecord(kind: "turn.interrupted", payload: [
                 "reason": reason
@@ -640,6 +641,15 @@ final actor ClaudeNativeProcessSessionController {
             ] as [String: Any])
             return .failed
         }
+    }
+
+    /// Marks the next positional result interrupted, while the input the interrupt was sent for is
+    /// still the oldest outstanding one. A result that settled that input before the acknowledgement
+    /// leaves the flag alone, so it can't mark the next input's result cancelled.
+    private func armPositionalInterrupt(sentFor target: UUID?) -> Bool {
+        guard let target, correlation.oldestOutstandingInputID == target else { return false }
+        turnWasInterrupted = true
+        return true
     }
 
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
@@ -1170,10 +1180,24 @@ final actor ClaudeNativeProcessSessionController {
     }
 
     private func handleStdoutChunk(_ data: Data) async {
-        var lines: [Data] = []
-        stdoutFramer.feed(data, onDiagnostic: { [self] diagnostic in
-            switch diagnostic {
-            case let .overflow(droppedBytes, retainedBytes):
+        // Lines and diagnostics are handled in arrival order, so an overflow sits between the
+        // frames it came between.
+        enum Item {
+            case line(Data)
+            case diagnostic(LineFramer.Diagnostic)
+        }
+        var items: [Item] = []
+        stdoutFramer.feed(data, onDiagnostic: { diagnostic in
+            items.append(.diagnostic(diagnostic))
+        }) { line in
+            items.append(.line(line))
+        }
+        for item in items {
+            switch item {
+            case let .line(line):
+                await handleLine(line)
+            case let .diagnostic(.overflow(droppedBytes, retainedBytes)):
+                correlation.breakHookBlockSequence()
                 writeRawEventLogRecord(kind: "framer.overflow", payload: [
                     "droppedBytes": droppedBytes,
                     "retainedBytes": retainedBytes
@@ -1181,14 +1205,9 @@ final actor ClaudeNativeProcessSessionController {
                 if config.enableDebugLogging {
                     print("[ClaudeNativeSession] LineFramer overflow: dropped \(droppedBytes) bytes, retained \(retainedBytes) bytes")
                 }
-            case .nonJSONCandidateQuoteStateReset:
+            case .diagnostic(.nonJSONCandidateQuoteStateReset):
                 writeRawEventLogRecord(kind: "framer.nonJSONCandidateReset")
             }
-        }) { line in
-            lines.append(line)
-        }
-        for line in lines {
-            await handleLine(line)
         }
     }
 
@@ -1198,6 +1217,7 @@ final actor ClaudeNativeProcessSessionController {
             guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(lineData) else { return }
             routeInboundMessage(inbound)
         } catch let codecError as ClaudeSDKProtocolCodec.CodecError {
+            correlation.breakHookBlockSequence()
             if case .invalidJSON = codecError {
                 if recoverConcatenatedInboundMessagesIfNeeded(from: lineData)
                     || recoverEmbeddedInboundTailIfNeeded(from: lineData)
@@ -1220,6 +1240,7 @@ final actor ClaudeNativeProcessSessionController {
             // doesn't kill an otherwise healthy Claude run.
             return
         } catch {
+            correlation.breakHookBlockSequence()
             let preview = String(data: lineData.prefix(512), encoding: .utf8) ?? "<non-utf8>"
             writeRawEventLogRecord(kind: "protocol.decode.failed", payload: [
                 "preview": preview,
@@ -1233,6 +1254,9 @@ final actor ClaudeNativeProcessSessionController {
     }
 
     private func routeInboundMessage(_ inbound: ClaudeSDKProtocolCodec.InboundMessage) {
+        if !Self.continuesHookBlockSequence(inbound) {
+            correlation.breakHookBlockSequence()
+        }
         switch inbound {
         case let .streamPayload(payload):
             writeRawEventLogRecord(kind: "protocol.inbound.streamPayload", payload: payload)
@@ -1261,6 +1285,16 @@ final actor ClaudeNativeProcessSessionController {
         }
     }
 
+    /// A main-thread lifecycle frame or a hook's block notice. Every other inbound message ends the
+    /// sequence a notice needs to retire a steer.
+    private static func continuesHookBlockSequence(_ inbound: ClaudeSDKProtocolCodec.InboundMessage) -> Bool {
+        guard case let .streamPayload(payload) = inbound else { return false }
+        if payload["type"] as? String == "command_lifecycle" {
+            return !isSubagentActivity(payload)
+        }
+        return hookBlockNotice(in: payload) != nil
+    }
+
     /// Maximum line size (in bytes) for which we attempt concatenated-segment recovery.
     /// Beyond this threshold the String conversion + brace-depth scan is too expensive.
     private static let maxConcatenatedRecoveryBytes = 2 * 1024 * 1024 // 2 MB
@@ -1285,6 +1319,7 @@ final actor ClaudeNativeProcessSessionController {
                 writeRawEventLogRecord(kind: "protocol.inbound.recoveredSegment", payload: lineRecordPayload(from: segment))
                 routeInboundMessage(inbound)
             } catch {
+                correlation.breakHookBlockSequence()
                 let preview = String(data: segment.prefix(256), encoding: .utf8) ?? "<non-utf8>"
                 writeRawEventLogRecord(kind: "protocol.decode.recoveredSegmentSkipped", payload: [
                     "preview": preview,
@@ -1553,7 +1588,7 @@ final actor ClaudeNativeProcessSessionController {
         // won't name it.
         if correlation.enabled,
            let notice = Self.hookBlockNotice(in: payload),
-           let blockedID = correlation.rejectLastCompletedInput()
+           let blockedID = correlation.rejectHookBlockedInput()
         {
             rejectHookBlockedInput(blockedID, notice: notice)
             return
@@ -2103,10 +2138,21 @@ final actor ClaudeNativeProcessSessionController {
 
         /// Registers a host input as `sendUserMessage` does after a successful write.
         @discardableResult
-        func test_beginTurnTracking() -> UUID {
+        func test_beginTurnTracking(delivery: NativeAgentRuntimeMessageDelivery = .standard) -> UUID {
             let id = UUID()
-            correlation.register(id)
+            correlation.register(id, delivery: delivery)
             return id
+        }
+
+        /// The input a positional interrupt sent now is meant for, as `interruptTurn` records it.
+        func test_positionalInterruptTarget() -> UUID? {
+            correlation.oldestOutstandingInputID
+        }
+
+        /// Applies a positional interrupt's acknowledgement as `interruptTurn` does, for the input
+        /// the interrupt was sent for. Returns whether the next result is marked interrupted.
+        func test_acknowledgePositionalInterrupt(sentFor target: UUID?) -> Bool {
+            armPositionalInterrupt(sentFor: target)
         }
 
         func test_storePendingPermissionRequest(id: String, request: [String: Any]) {

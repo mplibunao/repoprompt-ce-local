@@ -65,6 +65,13 @@ struct ClaudeNativeTurnCorrelation {
         var cancellationDisarmed = false
     }
 
+    /// How far the frames that let a prompt hook's notice retire a steer have come: `started X`,
+    /// then `completed X`, with no other inbound message between them or before the notice.
+    private enum HookBlockWitness: Equatable {
+        case started(UUID)
+        case completed(UUID)
+    }
+
     private(set) var enabled = false
     /// How this process takes a message while it answers another, read from `system/init`. It can
     /// rise from `.interruptOnly` to `.duringReply` and never falls.
@@ -78,13 +85,17 @@ struct ClaudeNativeTurnCorrelation {
     /// execution's owner after a foreign message.
     private var messageHasHostOwner = false
     private var interrupt: Interrupt?
-    /// The input named by the last main-thread `completed` lifecycle frame, which
-    /// `rejectLastCompletedInput()` retires while no `started` frame, main-thread activity, or result
-    /// has followed it.
-    private var completedInputID: UUID?
+    /// Outstanding inputs sent with `.duringReply`. Only these can be retired by a hook's notice.
+    private var directInputIDs: Set<UUID> = []
+    private var hookBlockWitness: HookBlockWitness?
 
     var hasOutstanding: Bool {
         !outstanding.isEmpty
+    }
+
+    /// The input a positional result answers next.
+    var oldestOutstandingInputID: UUID? {
+        order[head...].first(where: { outstanding.contains($0) })
     }
 
     /// Whether output from the current main-thread message belongs to an outstanding host input.
@@ -136,9 +147,12 @@ struct ClaudeNativeTurnCorrelation {
     }
 
     /// Inputs registered before `system/init` turns matching on are answered by identity afterward.
-    mutating func register(_ id: UUID) {
+    mutating func register(_ id: UUID, delivery: NativeAgentRuntimeMessageDelivery = .standard) {
         outstanding.insert(id)
         order.append(id)
+        if delivery == .duringReply {
+            directInputIDs.insert(id)
+        }
     }
 
     /// Records main-thread execution evidence and returns whose run the frame's output belongs to.
@@ -146,7 +160,6 @@ struct ClaudeNativeTurnCorrelation {
     @discardableResult
     mutating func observeActivity(_ payload: [String: Any]) throws -> OutputOwner? {
         guard enabled else { return .host }
-        completedInputID = nil
         let ids = try Self.inputIDs(payload)
         if let ids {
             let known = Set(ids).intersection(outstanding)
@@ -235,7 +248,6 @@ struct ClaudeNativeTurnCorrelation {
         }
         let interrupted = interrupt?.executionID == executionID
         let closedProviderTurnID = closesExecution ? providerTurnID : nil
-        completedInputID = nil
         if closesExecution {
             execution = nil
             messageHasHostOwner = false
@@ -243,6 +255,7 @@ struct ClaudeNativeTurnCorrelation {
         }
         for id in matched {
             outstanding.remove(id)
+            directInputIDs.remove(id)
         }
         compact()
         return Resolution(
@@ -253,31 +266,46 @@ struct ClaudeNativeTurnCorrelation {
         )
     }
 
-    /// Records a main-thread `command_lifecycle` frame. A `completed` frame for an outstanding input
-    /// makes it the input `rejectLastCompletedInput()` retires; any other `started` or `completed`
-    /// frame clears it, so a notice that follows names no earlier input.
+    /// Records a main-thread `command_lifecycle` frame. `started X` and then `completed X`, for an
+    /// outstanding input sent with `.duringReply`, are the first two of the three frames that let a
+    /// hook's notice retire X. Any other lifecycle frame ends that sequence.
     mutating func observeLifecycle(state: String?, inputID: UUID?) {
-        guard enabled else { return }
+        guard enabled, let inputID, directInputIDs.contains(inputID), outstanding.contains(inputID) else {
+            hookBlockWitness = nil
+            return
+        }
         switch state {
         case "started":
-            completedInputID = nil
-        case "completed":
-            completedInputID = inputID.flatMap { outstanding.contains($0) ? $0 : nil }
+            hookBlockWitness = .started(inputID)
+        case "completed" where hookBlockWitness == .started(inputID):
+            hookBlockWitness = .completed(inputID)
         default:
-            break
+            hookBlockWitness = nil
         }
     }
 
-    /// Retires the outstanding input named by the last main-thread `completed` lifecycle frame, while
-    /// no `started` frame, main-thread activity, or result has followed it, and returns its ID. It
-    /// returns nil and changes nothing when there is no such input. A prompt hook's block notice in
-    /// this position blocked this input alone: Claude Code dropped it without a result, such as a
-    /// steer a prompt hook blocked after Claude Code took it into another input's turn, and no result
-    /// will name it. A host execution with no input left closes. A provider turn's execution stays
-    /// open, because its own result is still to come.
-    mutating func rejectLastCompletedInput() -> UUID? {
-        guard let id = completedInputID, outstanding.remove(id) != nil else { return nil }
-        completedInputID = nil
+    /// Another inbound message arrived: a stream payload other than a main-thread lifecycle frame, a
+    /// control message, a keep-alive, a line that couldn't be decoded, or a framer overflow. A notice
+    /// that follows names no input.
+    mutating func breakHookBlockSequence() {
+        hookBlockWitness = nil
+    }
+
+    /// Retires the input a prompt hook's block notice names, and returns its ID: the notice directly
+    /// follows `started X` and `completed X` for an outstanding input X sent with `.duringReply`. It
+    /// returns nil and retires nothing for a notice in any other position. A notice in this position
+    /// blocked X alone: Claude Code dropped it without a result after taking it into a running turn,
+    /// and no result will name it. A host execution with no input left closes. A provider turn's
+    /// execution stays open, because its own result is still to come.
+    mutating func rejectHookBlockedInput() -> UUID? {
+        let witness = hookBlockWitness
+        hookBlockWitness = nil
+        guard case let .completed(id) = witness,
+              directInputIDs.remove(id) != nil,
+              outstanding.remove(id) != nil
+        else {
+            return nil
+        }
         if var running = execution, running.inputIDs.remove(id) != nil {
             if !running.providerInitiated, running.inputIDs.isEmpty {
                 if interrupt?.executionID == running.id {
@@ -295,8 +323,9 @@ struct ClaudeNativeTurnCorrelation {
 
     /// Positional settlement: removes and returns the oldest outstanding input.
     mutating func takeFirst() -> UUID? {
-        guard let id = order[head...].first(where: { outstanding.contains($0) }) else { return nil }
+        guard let id = oldestOutstandingInputID else { return nil }
         outstanding.remove(id)
+        directInputIDs.remove(id)
         compact()
         return id
     }

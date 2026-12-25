@@ -442,27 +442,33 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
     }
 
     func testHookBlockRetiresOnlyTheInputNoResultWillName() async throws {
-        // Frame orders recorded from Claude Code 2.1.358. A notice right after `completed X` blocked
-        // X alone. Any other notice is followed by a result that names every blocked input.
+        // Frame orders recorded from Claude Code 2.1.358. A notice right after `started X` and
+        // `completed X` blocked X alone, when X is a steer sent during the reply. Any other notice
+        // is followed by a result that names every blocked input, or the result's missing name is
+        // reported as a correlation failure.
         enum Sequence: CaseIterable {
             case blockedMidTurn
             case earlierOfTwoBlockedMidTurn
             case laterOfTwoBlockedMidTurn
             case twoMergedInTheirOwnTurn
             case blockedDuringProviderTurn
+            case standardInputMidTurn
+            case frameBeforeTheNotice
         }
         let notice = "UserPromptSubmit operation blocked by hook: not now"
+        let correlationFailure = "Claude input correlation failed; the process must be restarted."
         for sequence in Sequence.allCases {
             let label = "\(sequence)"
             let controller = makeController()
             try await feed(initPayload(version: "2.1.358"), to: controller)
             var expected: [Settlement]
             var expectedErrorRows = [notice]
+            var expectedProcessFailures: [String] = []
             switch sequence {
             case .blockedMidTurn:
                 let first = await controller.test_beginTurnTracking()
                 try await feed(assistant(first, text: "calling a tool"), to: controller)
-                let steer = await controller.test_beginTurnTracking()
+                let steer = await controller.test_beginTurnTracking(delivery: .duringReply)
                 for frame in [
                     lifecycle("started", steer), lifecycle("completed", steer), hookBlockNotice(notice),
                     assistant(first, text: "the tool finished"), result([first])
@@ -470,12 +476,30 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
                     try await feed(frame, to: controller)
                 }
                 expected = [Settlement(turnIDs: [steer], status: .failed), Settlement(turnIDs: [first], status: .completed)]
+            case .standardInputMidTurn, .frameBeforeTheNotice:
+                // The notice retires nothing: the input wasn't sent during the reply, or another
+                // frame came between its `completed` frame and the notice. The result doesn't name
+                // the input its execution took in, which fails the process as before.
+                let first = await controller.test_beginTurnTracking()
+                try await feed(assistant(first, text: "calling a tool"), to: controller)
+                let steer = await controller.test_beginTurnTracking(
+                    delivery: sequence == .standardInputMidTurn ? .standard : .duringReply
+                )
+                let between: [[String: Any]] = sequence == .frameBeforeTheNotice ? [["type": "keep_alive"]] : []
+                for frame in [lifecycle("started", steer), lifecycle("completed", steer)] + between + [
+                    hookBlockNotice(notice), assistant(first, text: "the tool finished"), result([first])
+                ] {
+                    try await feed(frame, to: controller)
+                }
+                expected = [Settlement(turnIDs: [first], status: .failed), Settlement(turnIDs: [steer], status: .failed)]
+                expectedErrorRows = []
+                expectedProcessFailures = [correlationFailure]
             case .earlierOfTwoBlockedMidTurn, .laterOfTwoBlockedMidTurn:
                 // Both recorded orders take the blocked steer in first, whichever was sent first.
                 let first = await controller.test_beginTurnTracking()
                 try await feed(assistant(first, text: "calling a tool"), to: controller)
-                let earlier = await controller.test_beginTurnTracking()
-                let later = await controller.test_beginTurnTracking()
+                let earlier = await controller.test_beginTurnTracking(delivery: .duringReply)
+                let later = await controller.test_beginTurnTracking(delivery: .duringReply)
                 let (blocked, accepted) = sequence == .earlierOfTwoBlockedMidTurn ? (earlier, later) : (later, earlier)
                 for frame in [
                     lifecycle("started", blocked), lifecycle("completed", blocked), hookBlockNotice(notice),
@@ -489,8 +513,8 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
                     Settlement(turnIDs: [first, accepted], status: .completed)
                 ]
             case .twoMergedInTheirOwnTurn:
-                let blocked = await controller.test_beginTurnTracking()
-                let accepted = await controller.test_beginTurnTracking()
+                let blocked = await controller.test_beginTurnTracking(delivery: .duringReply)
+                let accepted = await controller.test_beginTurnTracking(delivery: .duringReply)
                 for frame in [
                     lifecycle("started", blocked), lifecycle("started", accepted), initPayload(version: "2.1.358"),
                     hookBlockNotice(notice), result([blocked, accepted], text: notice)
@@ -501,7 +525,7 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
                 expectedErrorRows = []
             case .blockedDuringProviderTurn:
                 try await feed(assistant(text: "wake-up turn calling a tool"), to: controller)
-                let steer = await controller.test_beginTurnTracking()
+                let steer = await controller.test_beginTurnTracking(delivery: .duringReply)
                 for frame in [
                     lifecycle("started", steer), lifecycle("completed", steer), hookBlockNotice(notice),
                     assistant(text: "the wake-up turn goes on"), result(text: "wake-up answer")
@@ -523,7 +547,37 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
                 guard case let .error(message) = event else { return nil }
                 return message
             }
-            XCTAssertEqual(processFailures, [], "The process stays healthy: \(label)")
+            XCTAssertEqual(processFailures, expectedProcessFailures, label)
+        }
+    }
+
+    func testPositionalInterruptCancelsOnlyTheInputItWasSentFor() async throws {
+        // Without the lifecycle, results settle by position. The interrupt is sent for the oldest
+        // outstanding input, whose result can arrive before or after the acknowledgement. The steer
+        // is written after the acknowledgement.
+        for resultFirst in [true, false] {
+            let label = resultFirst ? "result before the acknowledgement" : "acknowledgement before the result"
+            let controller = makeController()
+            try await feed(initPayload(version: "2.1.291", capabilities: [String]()), to: controller)
+            let first = await controller.test_beginTurnTracking()
+            let target = await controller.test_positionalInterruptTarget()
+            XCTAssertEqual(target, first, label)
+            if resultFirst {
+                try await feed(result(), to: controller)
+            }
+            let marksNextResult = await controller.test_acknowledgePositionalInterrupt(sentFor: target)
+            XCTAssertEqual(marksNextResult, !resultFirst, label)
+            if !resultFirst {
+                try await feed(result(), to: controller)
+            }
+            let steer = await controller.test_beginTurnTracking()
+            try await feed(result(text: "steer answer"), to: controller)
+
+            let events = await eventsAfterShutdown(of: controller)
+            XCTAssertEqual(settlements(in: events), [
+                Settlement(turnIDs: [first], status: resultFirst ? .completed : .cancelled),
+                Settlement(turnIDs: [steer], status: .completed)
+            ], label)
         }
     }
 
