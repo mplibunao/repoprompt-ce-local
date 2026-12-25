@@ -83,8 +83,8 @@ These fields exist in Codex 0.159.0 and newer. The 0.164.0 gate is a runtime act
 
 `thread/read` also returns `historyMode`. A `paginated` thread, the default for a new thread in Codex
 0.170.0, stores an item only when it completes, so no history read shows a running command, a tool
-call in flight, or a model response. When a probe of a paginated thread reports an active turn, the
-watchdog counts the answer as progress instead of reattaching.
+call in flight, or a model response. When the watchdog's `thread/read` reports an active turn on a
+paginated thread, the watchdog counts the reply as progress and doesn't request the turn's page.
 
 ## First baseline findings (2026-07-19)
 

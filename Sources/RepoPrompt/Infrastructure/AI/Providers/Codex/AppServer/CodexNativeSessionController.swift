@@ -148,6 +148,9 @@ protocol CodexSessionControlling: AnyObject {
         includeTurns: Bool,
         timeout: TimeInterval?
     ) async throws -> CodexNativeSessionController.ThreadSnapshot
+    func readWatchdogProbeSnapshot(
+        timeout: TimeInterval?
+    ) async throws -> CodexNativeSessionController.ThreadSnapshot
     func readNativeToolProbeSnapshot(
         expectedTurnID: String,
         timeout: TimeInterval?
@@ -2120,7 +2123,23 @@ final class CodexNativeSessionController {
         includeTurns: Bool,
         timeout: TimeInterval?
     ) async throws -> ThreadSnapshot {
-        try await readThreadSnapshot(includeTurns: includeTurns, nativeToolTurnID: nil, timeout: timeout)
+        try await readThreadSnapshot(
+            includeTurns: includeTurns,
+            isWatchdogProbe: false,
+            nativeToolTurnID: nil,
+            timeout: timeout
+        )
+    }
+
+    /// Reads what `readThreadSnapshot(includeTurns: true, timeout:)` reads, except that an active
+    /// turn on a paginated thread comes back without its turn page.
+    func readWatchdogProbeSnapshot(timeout: TimeInterval?) async throws -> ThreadSnapshot {
+        try await readThreadSnapshot(
+            includeTurns: true,
+            isWatchdogProbe: true,
+            nativeToolTurnID: nil,
+            timeout: timeout
+        )
     }
 
     /// The watchdog calls this only while a local native tool is in flight, to read the items of
@@ -2133,11 +2152,17 @@ final class CodexNativeSessionController {
         guard let turnID = Self.nonEmptyString(expectedTurnID) else {
             throw CodexAppServerClient.ClientError.invalidResponse
         }
-        return try await readThreadSnapshot(includeTurns: true, nativeToolTurnID: turnID, timeout: timeout)
+        return try await readThreadSnapshot(
+            includeTurns: true,
+            isWatchdogProbe: true,
+            nativeToolTurnID: turnID,
+            timeout: timeout
+        )
     }
 
     private func readThreadSnapshot(
         includeTurns: Bool,
+        isWatchdogProbe: Bool,
         nativeToolTurnID: String?,
         timeout: TimeInterval?
     ) async throws -> ThreadSnapshot {
@@ -2158,10 +2183,15 @@ final class CodexNativeSessionController {
         )
         try Self.validateThreadSnapshotResponse(result, expectedThreadID: threadID, requiresPage: false)
         let thread = result["thread"] as? [String: Any] ?? [:]
-        let hydrateCurrentTurn = bounded && nativeToolTurnID != nil
-            && Self.parseThreadRuntimeStatus(from: thread["status"]).isActive
+        let isActive = Self.parseThreadRuntimeStatus(from: thread["status"]).isActive
+        let hydrateCurrentTurn = bounded && nativeToolTurnID != nil && isActive
         if bounded {
             try Task.checkCancellation()
+            if isWatchdogProbe, isActive, Self.hasPaginatedHistory(thread) {
+                // This reply already tells the watchdog to keep waiting. The page can't change that,
+                // and an active turn larger than the transport's line limit would make it time out.
+                return Self.parseThreadSnapshot(from: result, fallbackEffort: nil)
+            }
             let remaining = try deadline.map {
                 try Self.remainingControlPlaneTimeout(deadline: $0, method: "thread/turns/list")
             }
@@ -3006,8 +3036,12 @@ final class CodexNativeSessionController {
             latestTurnFailure: latestTurnFailure,
             activeToolItems: activeToolItems,
             hasAuthoritativeActiveTurnItems: hasAuthoritativeActiveTurnItems,
-            hasPaginatedHistory: thread["historyMode"] as? String == "paginated"
+            hasPaginatedHistory: hasPaginatedHistory(thread)
         )
+    }
+
+    private static func hasPaginatedHistory(_ thread: [String: Any]) -> Bool {
+        thread["historyMode"] as? String == "paginated"
     }
 
     /// Reads only the thread object's own identity keys. The recursive lookup other fields use
@@ -9864,6 +9898,12 @@ extension CodexSessionControlling {
     ) async throws -> CodexNativeSessionController.ThreadSnapshot {
         assertionFailure("\(type(of: self)) must implement readThreadSnapshot(includeTurns:timeout:)")
         throw CodexAppServerClient.ClientError.invalidResponse
+    }
+
+    func readWatchdogProbeSnapshot(
+        timeout: TimeInterval?
+    ) async throws -> CodexNativeSessionController.ThreadSnapshot {
+        try await readThreadSnapshot(includeTurns: true, timeout: timeout)
     }
 
     func readNativeToolProbeSnapshot(

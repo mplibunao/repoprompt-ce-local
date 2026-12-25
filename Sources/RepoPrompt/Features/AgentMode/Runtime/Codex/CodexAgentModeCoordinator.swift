@@ -5023,10 +5023,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                         timeout: codexRecoveryProbeTimeout
                     )
                 } else {
-                    try await probeController.readThreadSnapshot(
-                        includeTurns: true,
-                        timeout: codexRecoveryProbeTimeout
-                    )
+                    try await probeController.readWatchdogProbeSnapshot(timeout: codexRecoveryProbeTimeout)
                 }
                 guard codexWatchdogAttemptRemainsCurrent(
                     session: session,

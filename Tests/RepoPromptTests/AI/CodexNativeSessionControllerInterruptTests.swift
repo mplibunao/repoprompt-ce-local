@@ -556,9 +556,14 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
             }
         }
 
-        /// Codex sends nothing for longer than the recovery threshold, twice, and answers each
-        /// watchdog probe with an active turn. A paginated thread never lists work in progress, so the
-        /// probe sees the same history in every case.
+        /// How Codex answers the watchdog's first request, `thread/read`.
+        private enum ProbeReply {
+            case activePaginated, activeLegacy, timedOut
+        }
+
+        /// Codex sends nothing for longer than the recovery threshold, twice. An active reply for a
+        /// paginated thread keeps the turn, and the turn page isn't requested, because the page of an
+        /// oversized turn times out.
         @MainActor
         func testAnsweredProbeKeepsSilentActiveTurnOnPaginatedThread() async throws {
             func toolCall(_ name: String) -> CodexNativeSessionController.Event {
@@ -570,37 +575,38 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
                 lastEvent: CodexNativeSessionController.Event?,
                 tracksTool: Bool,
                 tracksWait: Bool,
-                historyMode: String,
+                reply: ProbeReply,
                 reattaches: Bool
             )] = [
-                ("shell command", toolCall("bash"), false, false, "paginated", false),
-                ("tracked RepoPrompt call", contextBuilder, true, false, "paginated", false),
-                ("tracked agent_run wait", toolCall("mcp__RepoPromptCE__agent_run"), false, true, "paginated", false),
-                ("RepoPrompt call the app hasn't registered", contextBuilder, false, false, "paginated", false),
-                ("third-party MCP call", toolCall("mcp__executor__execute"), false, false, "paginated", false),
-                ("silent model response", nil, false, false, "paginated", false),
-                ("silent model response in legacy history", nil, false, false, "legacy", true)
+                ("shell command", toolCall("bash"), false, false, .activePaginated, false),
+                ("tracked RepoPrompt call", contextBuilder, true, false, .activePaginated, false),
+                ("tracked agent_run wait", toolCall("mcp__RepoPromptCE__agent_run"), false, true, .activePaginated, false),
+                ("RepoPrompt call the app hasn't registered", contextBuilder, false, false, .activePaginated, false),
+                ("third-party MCP call", toolCall("mcp__executor__execute"), false, false, .activePaginated, false),
+                ("silent model response", nil, false, false, .activePaginated, false),
+                ("silent model response in legacy history", nil, false, false, .activeLegacy, true),
+                ("unanswered probe", nil, false, false, .timedOut, true)
             ]
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("CodexBoundedThreadSnapshotTests-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             defer { try? FileManager.default.removeItem(at: root) }
             for testCase in cases {
-                let historyMode = testCase.historyMode
-                let controller = makeController { method, params, _ in
-                    switch method {
-                    case "thread/read":
-                        return ["thread": [
-                            "id": "thread-fixture", "historyMode": historyMode, "status": ["type": "active"], "turns": []
+                let reply = testCase.reply
+                let log = RequestLog()
+                let controller = makeController(log: log) { method, _, _ in
+                    switch (method, reply) {
+                    case ("thread/read", .activePaginated), ("thread/read", .activeLegacy):
+                        ["thread": [
+                            "id": "thread-fixture", "historyMode": reply == .activePaginated ? "paginated" : "legacy",
+                            "status": ["type": "active"], "turns": []
                         ]]
-                    case "thread/turns/list":
-                        let itemsView = params?["itemsView"] as? String ?? "summary"
-                        let items: [[String: Any]] = itemsView == "full" ? [["type": "userMessage", "id": "message-1"]] : []
-                        return Self.page(turns: [[
-                            "id": "active-turn", "status": "inProgress", "itemsView": itemsView, "items": items
-                        ]])
+                    case ("thread/turns/list", .activeLegacy):
+                        Self.page(turns: [["id": "active-turn", "status": "inProgress", "itemsView": "notLoaded"]])
                     default:
-                        throw CodexAppServerClient.ClientError.invalidResponse
+                        throw CodexAppServerClient.ClientError.requestFailed(.init(
+                            method: method, code: nil, message: "Request timed out after 2.0s", data: nil
+                        ))
                     }
                 }
                 controller.test_configureSnapshotRuntime(version: .init(major: 0, minor: 170, patch: 0))
@@ -638,6 +644,7 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
                 }
 
                 XCTAssertEqual(session.codexController !== controller, testCase.reattaches, testCase.label)
+                XCTAssertEqual(log.methods.contains("thread/turns/list"), reply == .activeLegacy, testCase.label)
                 session.runState = .idle
                 session.codexController = nil
             }
