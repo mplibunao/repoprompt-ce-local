@@ -457,6 +457,45 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         }
     }
 
+    func testStartingProcessIsToldOnlyOnceToGiveUpAnEffort() async throws {
+        let store = try makeStore(nil)
+        try await ClaudeDiscoveredModelStore.$current.withValue(store) {
+            let model = "claude-opus-9-1"
+            let claude = try ScriptedClaude(folder: makeFolder(), models: Self.opus91Report(["low", "high"]))
+            let controller = try claude.makeController(preferences: makeDefaults())
+            func waitForRequests(_ count: Int) async throws {
+                try await startupTestEventually { (try? claude.flagSettingsAndMessages().count) == count }
+            }
+            // Changing another chat's effort sends this one a live update, which waits while it starts.
+            func changeAnotherChatsEffort() async throws {
+                try await controller.applyModelAndEffort(model: "\(model):low", effortLevel: .low)
+            }
+            // A third request would be a second clear. It gets its answer, so it fails the comparison
+            // below instead of stalling the start.
+            try claude.holdFlagSettingsReplies()
+            try claude.answerFlagSettings(3)
+            let start = Task { try await claude.start(controller, model: "\(model):low", effortLevel: .low) }
+            try await waitForRequests(1)
+
+            store.accept(modelsJSON: Self.opus91Report([]), reportedAt: .now)
+            try await changeAnotherChatsEffort()
+            try claude.answerFlagSettings(1)
+            try await waitForRequests(2)
+            try await changeAnotherChatsEffort()
+            try claude.answerFlagSettings(2)
+            try await start.value
+            _ = try await controller.sendUserMessage("first")
+            try await startupTestEventually { (try? claude.flagSettingsAndMessages().last) == .userMessage }
+            await controller.shutdown()
+
+            XCTAssertEqual(try claude.flagSettingsAndMessages(), [
+                .flagSettings(["model": model, "effortLevel": "low"]),
+                .flagSettings(["model": model, "effortLevel": NSNull()]),
+                .userMessage
+            ])
+        }
+    }
+
     func testChangedListRefreshesOracleListAndAliasLabels() async throws {
         let store = try makeStore(nil)
         await ClaudeDiscoveredModelStore.$current.withValue(store) {
@@ -640,7 +679,8 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
 }
 
 /// A `claude` stand-in that records each line it receives, answers every control request, and
-/// reports the models it was made with at `initialize`. It can refuse flag settings.
+/// reports the models it was made with at `initialize`. It can refuse flag settings, and hold its
+/// replies to them.
 private struct ScriptedClaude {
     enum Received: Equatable {
         case flagSettings([String: AnyHashable])
@@ -650,6 +690,7 @@ private struct ScriptedClaude {
     private static let script = #"""
     #!/bin/sh
     dir=$(/usr/bin/dirname "$0")
+    settings=0
     while IFS= read -r line; do
       printf '%s\n' "$line" >> "$dir/received.jsonl"
       case "$line" in
@@ -661,7 +702,10 @@ private struct ScriptedClaude {
       subtype=success
       case "$line" in
         *'"subtype":"initialize"'*) body=",\"response\":{\"models\":$(/bin/cat "$dir/models.json")}" ;;
-        *'"subtype":"apply_flag_settings"'*) [ -e "$dir/refuse" ] && subtype=error && body=',"error":"refused"' ;;
+        *'"subtype":"apply_flag_settings"'*)
+          settings=$((settings + 1))
+          while [ -e "$dir/hold" ] && [ ! -e "$dir/answer-$settings" ]; do /bin/sleep 0.02; done
+          [ -e "$dir/refuse" ] && subtype=error && body=',"error":"refused"' ;;
       esac
       printf '{"type":"control_response","response":{"subtype":"%s","request_id":"%s"%s}}\n' "$subtype" "$id" "$body"
     done
@@ -688,6 +732,16 @@ private struct ScriptedClaude {
         } else {
             try FileManager.default.removeItem(at: marker)
         }
+    }
+
+    /// Holds the reply to each flag settings request until `answerFlagSettings` is called with its
+    /// number, counted from 1.
+    func holdFlagSettingsReplies() throws {
+        try Data().write(to: folder.appendingPathComponent("hold"))
+    }
+
+    func answerFlagSettings(_ number: Int) throws {
+        try Data().write(to: folder.appendingPathComponent("answer-\(number)"))
     }
 
     /// A native controller that launches this stand-in without the app's MCP server, and reads

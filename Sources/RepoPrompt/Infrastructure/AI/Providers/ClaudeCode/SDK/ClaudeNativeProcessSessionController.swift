@@ -548,9 +548,7 @@ final actor ClaudeNativeProcessSessionController {
             return false
         }
         guard let settings else { return false }
-        // A live update reaches every running chat, so it also skips a clear that one already took.
-        let clearsEffort = settings["effortLevel"] == .some(nil)
-        if onlyIfChanged || clearsEffort, settings == lastSentFlagSettings {
+        if repeatsLastClear(settings) || (onlyIfChanged && settings == lastSentFlagSettings) {
             return false
         }
 
@@ -875,6 +873,12 @@ final actor ClaudeNativeProcessSessionController {
         pendingFlagSettingsChoice = choice
     }
 
+    /// Whether `settings` only repeats the last request, and that request cleared the effort. A live
+    /// update reaches every running chat, so it can ask one for a clear it already took.
+    private func repeatsLastClear(_ settings: FlagSettings) -> Bool {
+        settings["effortLevel"] == .some(nil) && settings == lastSentFlagSettings
+    }
+
     /// Records the settings before the write, so a reconcile that runs while this send waits for
     /// its answer compares with what the process is about to hold.
     private func sendFlagSettings(
@@ -914,7 +918,8 @@ final actor ClaudeNativeProcessSessionController {
         while true {
             let requestGeneration = flagSettingsRequestGeneration
             guard let choice = pendingFlagSettingsChoice,
-                  let settings = flagSettings(for: choice)
+                  let settings = flagSettings(for: choice),
+                  !repeatsLastClear(settings)
             else {
                 hasCompletedInitialFlagSettings = true
                 return
