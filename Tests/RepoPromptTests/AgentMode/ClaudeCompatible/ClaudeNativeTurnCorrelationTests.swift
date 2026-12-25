@@ -36,8 +36,11 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
 
         try correlation.observeActivity(assistant(second))
         XCTAssertEqual(try correlation.resolve(result([second])).inputIDs, [second], "A later input answered first settles alone")
+        // Claude Code 2.1.358 names the input that opened the turn in the singular field.
+        var grouped = result([third, foreign, first])
+        grouped["user_message_uuid"] = third.uuidString
         XCTAssertEqual(
-            try correlation.resolve(result([third, foreign, first])).inputIDs,
+            try correlation.resolve(grouped).inputIDs,
             [third, first],
             "A grouped answer settles its host inputs in its own order, including one sent before matching turned on, and skips a foreign identity"
         )
@@ -61,8 +64,8 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
                 .invalidInputIdentity
             ),
             (
-                "singular contradicts the plural's last identity",
-                ["type": "result", "user_message_uuids": [running.uuidString, queued.uuidString], "user_message_uuid": running.uuidString],
+                "singular names an input outside a plural group that answers the execution",
+                ["type": "result", "user_message_uuids": [running.uuidString], "user_message_uuid": queued.uuidString],
                 .invalidInputIdentity
             ),
             ("singular with an empty plural", ["type": "result", "user_message_uuids": [String](), "user_message_uuid": queued.uuidString], .invalidInputIdentity),

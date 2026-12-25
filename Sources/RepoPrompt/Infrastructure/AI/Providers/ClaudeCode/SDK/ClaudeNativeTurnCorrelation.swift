@@ -11,7 +11,7 @@ import Foundation
 struct ClaudeNativeTurnCorrelation {
     enum CorrelationError: Error {
         /// An identity field has the wrong type or a malformed UUID, a plural list exceeds
-        /// `maxGroupSize`, or the singular identity contradicts the plural list.
+        /// `maxGroupSize`, or the singular identity isn't a member of the plural list.
         case invalidInputIdentity
         /// A result can't be matched to the host inputs it has to answer.
         case missingAnswerIdentity
@@ -279,9 +279,9 @@ struct ClaudeNativeTurnCorrelation {
                 ids.append(id)
             }
         }
-        // The singular field names the last input of the group, so it can't stand in for a
-        // different or malformed plural list.
-        if let singular, singular != ids.last {
+        // The singular field names a member of the group, not always the last: Claude Code 2.1.358
+        // names the input that opened the turn. It can't stand in for a malformed plural list.
+        if let singular, !seen.contains(singular) {
             throw CorrelationError.invalidInputIdentity
         }
         return ids
