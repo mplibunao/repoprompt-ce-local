@@ -11,6 +11,7 @@ The run stops a Codex thread whose RepoPrompt MCP routing never confirmed from r
 | 3. Staged start publication and startup claim | done | pair · Orchestrate 3/4 (stopped at usage limit); Codex GPT-6 Luna xhigh · Orchestrate 3/4 (cont.); Codex GPT-6 Luna high · Refactor: item 3 shared startup-identity predicate | `fix(codex): publish a started thread only after its routing is confirmed` |
 | 4. Cold `/compact` settlement (1153) | done | Codex GPT-6 Luna xhigh · Orchestrate 4/4: cold /compact settlement (1153) | `fix(codex): settle /compact even when its completion event is lost` |
 | 5. Checks, live debug-app runs, and pull request | done | Codex GPT-6 Luna xhigh · Independent review: port 1119/1153 + #119; Codex GPT-6 Luna xhigh · Review fix: auth-replay race regression test | `fix(codex): fail a managed-auth retry visibly when another startup holds the claim`; `docs(ledgers): add the run ledger for issue 119` |
+| 6. Recheck fixes after the December rebase | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): settle a new run turned away by another startup`; `fix(codex): report a closed connection during an idle command's start` |
 
 ## Run setup
 
@@ -56,6 +57,18 @@ The run stops a Codex thread whose RepoPrompt MCP routing never confirmed from r
 - Decision: the independent review (engineer review template, Codex, against `c4b5abfed..6a17ae901`) found that another startup could take the claim while managed-auth recovery's refresh was suspended, so the pending turn was reported handled and dropped. That rare race now fails the run with a "Send it again" error instead of adding recovery logic, and settles only the run that started the recovery (a second review round caught the successor-run case). `testManagedAuthRetryFailsWhenCompetingStartupClaimsBeforeReplay` covers it and fails with the old behavior. The classifier table gained a -32601 case. The final review round found nothing. Source: review finding.
 - Decision: the per-item refactor gates are the branch's refactor pass. Source: `CONTRIBUTING.md`, step 4.
 - Deferred: the other refresh-failure branches in `attemptManagedCodexAuthRecovery` (`requiresUserLogin`, `executableUnavailable`, no controller after refresh) finalize without `expectedOwnership`, so a run that replaced the recovering one during the refresh could be settled by them. They predate this branch. See Parked decisions.
+
+## 6. Recheck fixes after the December rebase
+
+A review on 2026-12-25, after the branch was rebased onto `main` at `1ab0f1490`, found two defects in this port.
+
+- Finding: a new run turned away because another startup held the tab's startup claim ended without a result. In a test, an MCP caller's poll then reported the previous run's `Run cancelled.`, and the session store stayed at `running`. When the claim was taken after the send had marked the session running, the tab also stayed `running`. Source: review finding, confirmed by the new test.
+- Decision: such a run reaches exactly one failed result with the startup-in-progress message, and a send into an active run is still rejected without ending that run. Source: coordinator instruction.
+- Decision: `sendCodexNativeMessage` returns `.failed` for a new attempt, and the runner's existing `settleRejectedInitialAttemptIfUnsettled` commits it. The message stays in the transcript with its error, and attachments return to the composer, as for every other failed start. Rejected: committing on `.preDispatchRejected`, which left a failed turn that contained only the error, because the view model then moved the message to the composer, including an MCP caller's. Also rejected: settling through `rejectCodexStartup`, whose `finalizeCodexRun` call resets tab-wide Codex state the other startup is using and can retire its controller. Source: implementer's judgment, from a throwaway probe of the first alternative and from reading the code for the second.
+- Decision: the send flushes buffered command output before it returns `.failed`, because the terminal commit is refused while a finished turn's background command has output waiting. Source: implementer's judgment.
+- Finding: when Codex's connection closed during an idle `/compact` or `/goal` start, the command reported that the session had changed instead of the connection error. A start whose controller was cleared now also accepts a cleared run ID. Source: review finding.
+- Evidence: `CodexStartupSettlementTests/testNewRunTurnedAwayByAnotherStartFailsOnce` covers a claim held before the send and a claim taken during it, and `CodexThreadBindingReadinessTests/testIdleCommandReportsTheErrorOfAStartWhoseConnectionClosed` covers the closed connection. Both fail with only the source changes reverted. With the changes, eight startup, routing, snapshot, and steer suites passed: 141 tests, 0 failures. `make dev-format`, `make dev-lint`, and `make dev-swift-build PRODUCT=RepoPrompt` passed. Neither fix was run in the debug app.
+- Deferred: managed-auth recovery and the transport-closed fallback can cancel their own task and leave the run `running`. `main` behaves the same way, so that is a separate change. Source: coordinator instruction.
 
 ## Parked decisions
 
