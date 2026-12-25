@@ -843,6 +843,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_beforePersistedHydrationPrepare: (@MainActor (UUID) async -> Void)?
         /// Runs after the last wait of a rebind, before the checks that decide it.
         var test_beforeRebindDecision: (@MainActor () async -> Void)?
+        /// Runs once a rebind has released the replaced chat's worktree roots or decided to keep them.
+        var test_afterReplacedChatRootsDecision: (@MainActor () -> Void)?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every
         /// exit, with the tab ID and that activation's generation.
         var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?
@@ -5565,11 +5567,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // another tab can have opened the replaced chat by the time it runs.
         if let targetCurrentSessionID, targetCurrentSessionID != requestedSessionID {
             Task {
-                guard case .notFound = persistentBindingResolution(
+                if case .notFound = persistentBindingResolution(
                     for: targetCurrentSessionID,
                     includeIndexFallback: false
-                ) else { return }
-                await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID)
+                ) {
+                    await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID)
+                }
+                #if DEBUG
+                    test_afterReplacedChatRootsDecision?()
+                #endif
             }
         }
         return binding

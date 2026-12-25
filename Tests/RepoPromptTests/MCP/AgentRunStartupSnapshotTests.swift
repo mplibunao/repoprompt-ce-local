@@ -625,12 +625,13 @@ import XCTest
 
             // Another tab that takes the chat right after the change keeps the roots, too.
             viewModel.test_beforeRebindDecision = nil
+            let rootsDecision = StartupTestCompletionFlag()
+            viewModel.test_afterReplacedChatRootsDecision = { rootsDecision.value = true }
             _ = try await viewModel.test_rebindPersistentSession(UUID(), to: session)
             let otherTab = startupTestCodexSession()
             otherTab.testInstallPersistentSessionBinding(sessionID: chat)
             viewModel.test_installLiveSession(otherTab)
-            // Runs after the release that the change scheduled on the main actor.
-            await Task {}.value
+            try await eventually { rootsDecision.value }
             let reopened = await store.sessionWorktreeOwnershipDebugSnapshotForTesting()
             XCTAssertEqual(reopened.installedOwnerCount, 1, "the other tab lost the worktree roots of the chat it took")
 
