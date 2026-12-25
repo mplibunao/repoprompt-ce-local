@@ -2144,7 +2144,8 @@ final class CodexNativeSessionController {
 
     /// The watchdog calls this only while a local native tool is in flight, to read the items of
     /// that tool's turn. Older runtimes keep their full-history read; newer ones never load the
-    /// items of earlier turns.
+    /// items of earlier turns. An active turn on a paginated thread comes back without its items or
+    /// its turn page, as in `readWatchdogProbeSnapshot`.
     func readNativeToolProbeSnapshot(
         expectedTurnID: String,
         timeout: TimeInterval?

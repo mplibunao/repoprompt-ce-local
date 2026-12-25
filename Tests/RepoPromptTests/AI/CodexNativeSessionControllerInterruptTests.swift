@@ -84,7 +84,7 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
         }
 
         func testRichReadUsesOneBoundedMetadataPageAndLegacyKeepsExistingRead() async throws {
-            for bounded in [false, true] {
+            for (bounded, historyMode) in [(false, "legacy"), (true, "legacy"), (true, "paginated")] {
                 let log = RequestLog()
                 let controller = makeController(log: log) { method, params, timeout in
                     XCTAssertEqual(params?["threadId"] as? String, "thread-fixture")
@@ -93,6 +93,7 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
                         XCTAssertEqual(params?["includeTurns"] as? Bool, !bounded)
                         return Self.response(
                             active: true,
+                            historyMode: historyMode,
                             turns: bounded ? [] : [["id": "active-from-read", "status": "inProgress", "items": []]]
                         )
                     case "thread/turns/list":
@@ -108,7 +109,7 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
                 controller.test_configureSnapshotRuntime(version: .init(major: 0, minor: bounded ? 164 : 149, patch: 0))
                 controller.test_installThreadState(threadID: "thread-fixture", routingTurnID: "cached-old-turn")
                 let snapshot = try await controller.readThreadSnapshot(includeTurns: true, timeout: 2)
-                XCTAssertEqual(log.methods, bounded ? ["thread/read", "thread/turns/list"] : ["thread/read"])
+                XCTAssertEqual(log.methods, bounded ? ["thread/read", "thread/turns/list"] : ["thread/read"], historyMode)
                 XCTAssertEqual(snapshot.conversationID, "thread-fixture")
                 XCTAssertEqual(snapshot.currentTurnID, "active-from-read")
                 XCTAssertEqual(snapshot.activeTurnIDs, ["active-from-read"])
@@ -558,12 +559,14 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
 
         /// How Codex answers the watchdog's first request, `thread/read`.
         private enum ProbeReply {
-            case activePaginated, activeLegacy, timedOut
+            case activePaginated, activeLegacy, idlePaginated, timedOut
+            /// The thread is idle, but its page still lists a turn in progress.
+            case idlePaginatedWithStaleTurn
         }
 
         /// Codex sends nothing for longer than the recovery threshold, twice. An active reply for a
-        /// paginated thread keeps the turn, and the turn page isn't requested, because the page of an
-        /// oversized turn times out.
+        /// paginated thread counts as progress and keeps the turn, and the turn page isn't requested,
+        /// because the page of an oversized turn times out. Every other reply leads to recovery.
         @MainActor
         func testAnsweredProbeKeepsSilentActiveTurnOnPaginatedThread() async throws {
             func toolCall(_ name: String) -> CodexNativeSessionController.Event {
@@ -585,6 +588,8 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
                 ("third-party MCP call", toolCall("mcp__executor__execute"), false, false, .activePaginated, false),
                 ("silent model response", nil, false, false, .activePaginated, false),
                 ("silent model response in legacy history", nil, false, false, .activeLegacy, true),
+                ("idle paginated thread", nil, false, false, .idlePaginated, true),
+                ("idle paginated thread with a stale turn", nil, false, false, .idlePaginatedWithStaleTurn, true),
                 ("unanswered probe", nil, false, false, .timedOut, true)
             ]
             let root = FileManager.default.temporaryDirectory
@@ -596,13 +601,16 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
                 let log = RequestLog()
                 let controller = makeController(log: log) { method, _, _ in
                     switch (method, reply) {
-                    case ("thread/read", .activePaginated), ("thread/read", .activeLegacy):
-                        ["thread": [
-                            "id": "thread-fixture", "historyMode": reply == .activePaginated ? "paginated" : "legacy",
-                            "status": ["type": "active"], "turns": []
-                        ]]
-                    case ("thread/turns/list", .activeLegacy):
+                    case ("thread/read", .activePaginated):
+                        Self.response(active: true, historyMode: "paginated")
+                    case ("thread/read", .activeLegacy):
+                        Self.response(active: true)
+                    case ("thread/read", .idlePaginated), ("thread/read", .idlePaginatedWithStaleTurn):
+                        Self.response(historyMode: "paginated")
+                    case ("thread/turns/list", .activeLegacy), ("thread/turns/list", .idlePaginatedWithStaleTurn):
                         Self.page(turns: [["id": "active-turn", "status": "inProgress", "itemsView": "notLoaded"]])
+                    case ("thread/turns/list", .idlePaginated):
+                        Self.page(turns: [["id": "active-turn", "status": "completed", "itemsView": "notLoaded"]])
                     default:
                         throw CodexAppServerClient.ClientError.requestFailed(.init(
                             method: method, code: nil, message: "Request timed out after 2.0s", data: nil
@@ -638,13 +646,23 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
                     )
                 }
 
+                let silentSince = Date().addingTimeInterval(-400)
                 for _ in 0 ..< 2 where session.codexController === controller {
-                    session.codexWatchdogState.lastProgressAt = Date().addingTimeInterval(-400)
+                    session.codexWatchdogState.lastProgressAt = silentSince
                     _ = await viewModel.test_codexCoordinator.test_attemptCodexStallRecovery(session: session)
                 }
 
                 XCTAssertEqual(session.codexController !== controller, testCase.reattaches, testCase.label)
-                XCTAssertEqual(log.methods.contains("thread/turns/list"), reply == .activeLegacy, testCase.label)
+                XCTAssertEqual(
+                    log.methods.contains("thread/turns/list"),
+                    reply != .activePaginated && reply != .timedOut,
+                    testCase.label
+                )
+                if reply == .activePaginated {
+                    XCTAssertGreaterThan(
+                        try XCTUnwrap(session.codexWatchdogState.lastProgressAt), silentSince, testCase.label
+                    )
+                }
                 session.runState = .idle
                 session.codexController = nil
             }
@@ -709,11 +727,13 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
         private static func response(
             page: [String: Any]? = nil,
             active: Bool = false,
+            historyMode: String = "legacy",
             turns: [[String: Any]] = []
         ) -> [String: Any] {
-            var result: [String: Any] = [
-                "thread": ["id": "thread-fixture", "status": ["type": active ? "active" : "idle"], "turns": turns]
-            ]
+            var result: [String: Any] = ["thread": [
+                "id": "thread-fixture", "historyMode": historyMode,
+                "status": ["type": active ? "active" : "idle"], "turns": turns
+            ]]
             result["initialTurnsPage"] = page
             return result
         }
