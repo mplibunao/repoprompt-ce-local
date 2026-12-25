@@ -5,9 +5,10 @@ import XCTest
 
 #if DEBUG
     /// Cancelling a task that is waiting on a child must not turn the SIGTERM to SIGKILL escalation
-    /// into a busy poll. Both tests count reaper sleeps through the DEBUG task-local observer, which
-    /// reaches only the task that sets it. They call `ProcessTermination` directly because
-    /// `CLIProcessRunner.run` waits in a detached task that doesn't inherit task-local values.
+    /// into a busy poll, and cleanup must reap a child that exits before its grace period ends. The
+    /// tests watch reaper sleeps through the DEBUG task-local observer. They call `ProcessTermination`
+    /// directly because `CLIProcessRunner.run` waits in a detached task, which doesn't inherit
+    /// task-local values.
     ///
     /// The test methods are main-actor isolated because XCTest silently drops some failures that an
     /// async test records off the main thread.
@@ -172,6 +173,49 @@ import XCTest
             groupMayRemain = !vanished
         }
 
+        @MainActor
+        func testChildThatExitsDuringTheLastCleanupSleepIsReaped() async throws {
+            let marker = try makeTestDirectory().appendingPathComponent("ready")
+            // The child ignores SIGTERM, so it is alive at the first poll and exits only when the
+            // observer kills it.
+            let child = try ProcessLauncher.spawn(
+                command: "/bin/sh",
+                arguments: ["-c", "trap '' TERM; : > \"$1\"; exec /bin/sleep 30", "fixture", marker.path],
+                environment: ProcessInfo.processInfo.environment,
+                workingDirectory: nil
+            )
+            let pid = child.pid
+            Self.closeHandles(child)
+            addTeardownBlock { Self.killAndReapIfStillOwned(pid) }
+            try await Self.waitForMarker(marker)
+
+            // The observer runs after a poll found the child alive and before the sleep that follows.
+            // It ends the child there and returns after the grace period, and the SIGKILL phase has no
+            // grace period, so only a poll after a deadline can reap the child.
+            let sigtermGrace: TimeInterval = 0.5
+            let exitsDuringSleep = PollCounter()
+            _ = await ProcessTermination.$reaperPollObserverForTesting.withValue({
+                let graceEnd = ProcessInfo.processInfo.systemUptime + sigtermGrace
+                Self.signalIfStillOwned(pid, SIGKILL)
+                if Self.blockUntilTerminal(pid) {
+                    exitsDuringSleep.increment()
+                }
+                while ProcessInfo.processInfo.systemUptime < graceEnd {
+                    usleep(1000)
+                }
+            }) {
+                await ProcessTermination.terminateAndReap(
+                    pid: pid,
+                    processGroupID: child.processGroupID,
+                    sigtermGrace: sigtermGrace,
+                    sigkillGrace: 0
+                )
+            }
+
+            XCTAssertEqual(exitsDuringSleep.count, 1, "the child must exit during the only cleanup sleep")
+            Self.assertChildReaped(pid)
+        }
+
         // MARK: - Helpers
 
         private static func closeHandles(_ child: SpawnedProcess) {
@@ -187,6 +231,17 @@ import XCTest
                 guard clock.now < deadline else { throw ReadinessTimeout() }
                 try await Task.sleep(nanoseconds: 10_000_000)
             }
+        }
+
+        /// Blocks the calling thread, because the poll observer is synchronous. Returns whether the
+        /// child exited within `timeout`.
+        private static func blockUntilTerminal(_ pid: pid_t, timeout: TimeInterval = 5) -> Bool {
+            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            while !ProcessTermination.childIsTerminalOrAlreadyReaped(pid) {
+                guard ProcessInfo.processInfo.systemUptime < deadline else { return false }
+                usleep(1000)
+            }
+            return true
         }
 
         /// Returns whether the group vanished within `timeout`, and records a failure when it didn't.

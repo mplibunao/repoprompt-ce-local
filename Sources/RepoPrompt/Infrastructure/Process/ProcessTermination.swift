@@ -298,7 +298,7 @@ enum ProcessTermination {
 
     #if DEBUG
         /// Invoked once per cleanup poll sleep, inside the task that performs the cleanup, so a test
-        /// can count laps. A task-local value reaches only the task that sets it and its children.
+        /// can count laps. A detached task doesn't inherit the value.
         @TaskLocal static var reaperPollObserverForTesting: (@Sendable () -> Void)?
     #endif
 
@@ -430,7 +430,10 @@ enum ProcessTermination {
         waitForProcessGroupExit: Bool,
         logger: (String) -> Void
     ) async -> Bool {
-        while ProcessInfo.processInfo.systemUptime < deadline {
+        while true {
+            // Read before the poll, so the last poll comes after the deadline. A child that exits
+            // during the last sleep is then still reaped, and nothing else would reap it later.
+            let deadlinePassed = ProcessInfo.processInfo.systemUptime >= deadline
             if !rootExited {
                 let r = waitpid(pid, &status, WNOHANG)
                 if r == pid {
@@ -450,9 +453,11 @@ enum ProcessTermination {
                     return true
                 }
             }
+            if deadlinePassed {
+                return false
+            }
             await sleepBetweenCleanupPolls(nanoseconds: pollIntervalNs)
         }
-        return false
     }
 
     private static func terminateAndReap(
