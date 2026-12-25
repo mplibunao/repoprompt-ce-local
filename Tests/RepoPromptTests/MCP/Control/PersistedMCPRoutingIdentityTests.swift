@@ -93,6 +93,63 @@ import XCTest
             }
         }
 
+        /// A run's lease can be renewed while the retired helper's policy application is suspended.
+        /// Once resumed, that application neither reports a connection to the renewed lease's routing
+        /// wait nor settles it. The replacement helper is admitted, and its route settles the wait.
+        func testSuspendedPolicyApplicationCannotSettleARenewedLeasesRoutingWait() async throws {
+            let manager = ServerNetworkManager.shared
+            let cases: [(
+                label: String,
+                suspendNext: () async -> Void,
+                isSuspended: () async -> Bool,
+                resume: () async -> Void,
+                outcome: String
+            )] = [
+                (
+                    "suspended before its route is installed",
+                    { await manager.debugSuspendNextPendingPolicyObservation() },
+                    { await manager.debugIsPendingPolicyObservationSuspended() },
+                    { await manager.debugResumePendingPolicyObservation() },
+                    "rejected:stale_connection"
+                ),
+                (
+                    "suspended after its route is committed",
+                    { await manager.debugSuspendNextPendingPolicyRoutedNotification() },
+                    { await manager.debugIsPendingPolicyRoutedNotificationSuspended() },
+                    { await manager.debugResumePendingPolicyRoutedNotification() },
+                    "applied"
+                )
+            ]
+            for (label, suspendNext, isSuspended, resume, outcome) in cases {
+                try await withEstablishedRun { run in
+                    let retiredLease = run.makeLease()
+                    try await retiredLease.requireAcquired()
+                    await suspendNext()
+                    let retired = Task { await run.apply(run.c2, sessionKey: run.c2Token) }
+                    let suspended = await MCPWindowTestSupport.waitUntil { await isSuspended() }
+                    XCTAssertTrue(suspended, "\(label): the application never suspended")
+
+                    await retiredLease.cancelAndCleanup()
+                    let renewedLease = run.makeLease()
+                    try await renewedLease.requireAcquired()
+                    await resume()
+                    let retiredOutcome = await retired.value.outcome
+                    XCTAssertEqual(retiredOutcome, outcome, label)
+                    let observed = await MCPRoutingWaiter.connectionWasObserved(runID: run.runID)
+                    XCTAssertFalse(observed, "\(label): the retired helper was reported to the renewed wait")
+                    let settled = await MCPRoutingWaiter.currentTerminalOutcome(runID: run.runID)
+                    XCTAssertNil(settled, "\(label): the retired helper settled the renewed wait")
+
+                    let replacement = await run.apply(run.c4, sessionKey: run.c4Token)
+                    XCTAssertEqual(replacement.outcome, "applied", label)
+                    let routed = await MCPRoutingWaiter.currentTerminalOutcome(runID: run.runID)
+                    XCTAssertEqual(routed, .routed, label)
+                    await run.assertOwner(run.c4)
+                    await renewedLease.cancelAndCleanup()
+                }
+            }
+        }
+
         func testPeerTicketRoutesToItsRunPastAnotherRunsWaitingPolicy() async throws {
             try await withEstablishedRun { run in
                 let peer = try await run.establishPeerRun()
@@ -837,6 +894,21 @@ import XCTest
                 purpose: .agentModeRun,
                 requiresExpectedAgentPID: true
             )
+        }
+
+        /// An unacquired lease that installs this run's policy and registers its routing wait.
+        func makeLease() -> MCPBootstrapLease {
+            MCPBootstrapLease(spec: .headless(
+                runID: runID,
+                gateID: UUID(),
+                clientName: clientName,
+                windowID: window.windowID,
+                restrictedTools: restrictedTools,
+                ttl: 60,
+                tabID: tabID,
+                purpose: .agentModeRun,
+                requiresExpectedAgentPID: true
+            ))
         }
 
         func apply(

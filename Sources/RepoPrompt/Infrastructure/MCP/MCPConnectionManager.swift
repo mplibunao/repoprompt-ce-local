@@ -10649,6 +10649,18 @@ actor ServerNetworkManager {
         return true
     }
 
+    /// Whether `connectionID` still holds its reservation of a one-shot policy. Clearing or revoking
+    /// the policy removes it.
+    private func holdsOneShotPendingPolicyReservation(
+        id: UUID,
+        key: String,
+        connectionID: UUID
+    ) -> Bool {
+        pendingPoliciesByClient[key]?.contains {
+            $0.id == id && $0.reservationConnectionID == connectionID
+        } ?? false
+    }
+
     private func rollbackOneShotPendingPolicyReservation(
         id: UUID,
         key: String,
@@ -10933,15 +10945,75 @@ actor ServerNetworkManager {
             return .rejected(runID: policyRunID, reason: "session_token_bound_to_other_run")
         }
 
+        // The reservation is this application's only claim until it passes the affinity checks above,
+        // so a connection they refuse never displaces the run's current application. If the policy was
+        // revoked during the lookup, this application must not claim a run that may have a new one.
+        if policy.oneShot,
+           !holdsOneShotPendingPolicyReservation(
+               id: policy.id,
+               key: matchedQueueEntry.key,
+               connectionID: connectionID
+           )
+        {
+            return .rejected(runID: policy.runID, reason: "policy_removed")
+        }
+
+        let pendingPolicyApplicationID = UUID()
+        let routingAuthorityGeneration = policy.runID.map {
+            runRoutingAuthorityGenerationByRunID[$0, default: 0]
+        }
+        pendingPolicyApplicationIDByConnectionID[connectionID] = pendingPolicyApplicationID
+        if let runID = policy.runID {
+            pendingPolicyApplicationIDByRunID[runID] = pendingPolicyApplicationID
+        }
+
+        // Turns this application away if it lost the run while it was suspended. It has staged
+        // nothing yet, so its reservation and its claim are all it gives back.
+        func rejectionIfOwnershipWasLost() -> PendingPolicyApplicationOutcome? {
+            guard !isPendingPolicyApplicationOwner(
+                pendingPolicyApplicationID,
+                connectionID: connectionID,
+                runID: policy.runID,
+                routingAuthorityGeneration: routingAuthorityGeneration
+            ) else { return nil }
+            if policy.oneShot {
+                _ = rollbackOneShotPendingPolicyReservation(
+                    id: policy.id,
+                    key: matchedQueueEntry.key,
+                    connectionID: connectionID
+                )
+            }
+            finishPendingPolicyApplication(
+                pendingPolicyApplicationID,
+                connectionID: connectionID,
+                runID: policy.runID
+            )
+            return .rejected(runID: policy.runID, reason: "stale_connection")
+        }
+
+        // The run can get a new lease, and with it a new routing wait, while this application is
+        // suspended. Every signal below names the wait that was registered when it began.
+        let routingWaitGeneration: UUID? = if requireRunRouting, let runID = policy.runID {
+            await MCPRoutingWaiter.generation(runID: runID)
+        } else {
+            nil
+        }
+        if let rejection = rejectionIfOwnershipWasLost() {
+            return rejection
+        }
+
         // This is the authoritative child-observation boundary: the connection has
         // matched and reserved the exact run-owned name/PID policy and passed existing
         // run-affinity checks, but run-route installation has not started. Observation
         // remains sticky if a later route installation is rolled back.
-        if requireRunRouting, let runID = policy.runID {
+        if requireRunRouting, let runID = policy.runID, let routingWaitGeneration {
             #if DEBUG
                 await debugSuspendPendingPolicyObservationIfNeeded()
             #endif
-            let wasFirstObservation = await MCPRoutingWaiter.notifyConnectionObserved(runID: runID)
+            let wasFirstObservation = await MCPRoutingWaiter.notifyConnectionObserved(
+                runID: runID,
+                generation: routingWaitGeneration
+            )
             #if DEBUG
                 if wasFirstObservation {
                     debugRecordRunRoutingEvent(
@@ -10957,6 +11029,9 @@ actor ServerNetworkManager {
                 }
             #endif
         }
+        if let rejection = rejectionIfOwnershipWasLost() {
+            return rejection
+        }
 
         let restorePoint = PendingPolicyRestorePoint(
             restrictedTools: restrictedToolsByConnection[connectionID],
@@ -10970,14 +11045,6 @@ actor ServerNetworkManager {
             runPolicyState: policy.runID.flatMap { runPolicyStateByRunID[$0] },
             runWindowID: policy.runID.flatMap { presentationWindowByRun[$0] }
         )
-        let pendingPolicyApplicationID = UUID()
-        let routingAuthorityGeneration = policy.runID.map {
-            runRoutingAuthorityGenerationByRunID[$0, default: 0]
-        }
-        pendingPolicyApplicationIDByConnectionID[connectionID] = pendingPolicyApplicationID
-        if let runID = policy.runID {
-            pendingPolicyApplicationIDByRunID[runID] = pendingPolicyApplicationID
-        }
 
         // Stage the complete policy before registering the run mapping. The mapping
         // signals MCPRoutingWaiter, so restrictions and run identity must already be
@@ -11027,6 +11094,7 @@ actor ServerNetworkManager {
                 connectionID: connectionID,
                 restorePoint: restorePoint,
                 applicationID: pendingPolicyApplicationID,
+                routingWaitGeneration: routingWaitGeneration,
                 signalRoutingFailure: false
             )
             return .rejected(runID: policy.runID, reason: "stale_connection")
@@ -11080,6 +11148,7 @@ actor ServerNetworkManager {
                     connectionID: connectionID,
                     restorePoint: restorePoint,
                     applicationID: pendingPolicyApplicationID,
+                    routingWaitGeneration: routingWaitGeneration,
                     pendingPolicyRunIDMappingToken: pendingPolicyRunIDMappingToken
                 )
                 return .rejected(
@@ -11127,6 +11196,7 @@ actor ServerNetworkManager {
                     connectionID: connectionID,
                     restorePoint: restorePoint,
                     applicationID: pendingPolicyApplicationID,
+                    routingWaitGeneration: routingWaitGeneration,
                     pendingPolicyRunIDMappingToken: pendingPolicyRunIDMappingToken,
                     signalRoutingFailure: false
                 )
@@ -11147,6 +11217,7 @@ actor ServerNetworkManager {
                 connectionID: connectionID,
                 restorePoint: restorePoint,
                 applicationID: pendingPolicyApplicationID,
+                routingWaitGeneration: routingWaitGeneration,
                 pendingPolicyRunIDMappingToken: pendingPolicyRunIDMappingToken
             )
             return .rejected(runID: policy.runID, reason: "policy_removed")
@@ -11163,11 +11234,11 @@ actor ServerNetworkManager {
                 windowID: policy.windowID
             )
         }
-        if requireRunRouting, let runID = policy.runID {
+        if requireRunRouting, let runID = policy.runID, let routingWaitGeneration {
             #if DEBUG
                 await debugSuspendPendingPolicyRoutedNotificationIfNeeded()
             #endif
-            await MCPRoutingWaiter.notifyRouted(runID: runID)
+            await MCPRoutingWaiter.notifyRouted(runID: runID, generation: routingWaitGeneration)
         }
 
         let grantDescription = Self.describeGrantedTools(restricted: policy.restrictedTools)
@@ -11267,6 +11338,7 @@ actor ServerNetworkManager {
         connectionID: UUID,
         restorePoint: PendingPolicyRestorePoint,
         applicationID: UUID,
+        routingWaitGeneration: UUID?,
         pendingPolicyRunIDMappingToken: MCPServerViewModel.PendingPolicyRunIDMappingToken? = nil,
         signalRoutingFailure: Bool = true
     ) async {
@@ -11279,7 +11351,8 @@ actor ServerNetworkManager {
                         pendingPolicyRunIDMappingToken,
                         clientName: clientName,
                         windowID: policy.windowID,
-                        signalRoutingFailure: signalRoutingFailure
+                        signalRoutingFailure: signalRoutingFailure && routingWaitGeneration != nil,
+                        routingWaitGeneration: routingWaitGeneration
                     )
                 }
                 window.mcpServer.removeTabContext(
@@ -11291,7 +11364,8 @@ actor ServerNetworkManager {
                 window.mcpServer.cleanupRunIDMapping(
                     runID: runID,
                     connectionID: connectionID,
-                    signalRoutingFailure: signalRoutingFailure
+                    signalRoutingFailure: signalRoutingFailure && routingWaitGeneration != nil,
+                    routingWaitGeneration: routingWaitGeneration
                 )
                 return .restored
             }
