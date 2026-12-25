@@ -278,6 +278,91 @@ import XCTest
             try await eventually { fixture.controller.startUserTurnTexts == ["successor"] }
         }
 
+        /// A new run turned away because another start holds the tab's startup claim fails once with
+        /// that reason and keeps its message in the transcript. The claim can be held when the send
+        /// begins, or be taken after the send has marked the session running.
+        func testNewRunTurnedAwayByAnotherStartFailsOnce() async throws {
+            let expected = "Codex did not send because thread routing is still being confirmed."
+
+            // An MCP caller stops a start and sends again before the stopped start has unwound.
+            let mcp = makeFixture()
+            let registration = try await mcp.activateMCPControl()
+            let stoppedHold = StartupTestHeldGate()
+            mcp.cleanup.heldGates.append(stoppedHold)
+            mcp.controller.startupHook = { _ in await stoppedHold.wait() }
+            let stopped = try mcp.submit("stopped")
+            try await eventually { stoppedHold.isWaiting }
+            try await settle(on: mcp) { await mcp.viewModel.cancelAgentRun(tabID: mcp.tabID) }
+
+            let steered = try mcp.submit("steered")
+            try await startupTestJoin(steered.task)
+            stoppedHold.release()
+            try await startupTestJoin(stopped.task)
+
+            assertFailedOnce(mcp, steered, text: "steered", error: expected, after: .cancelled)
+            XCTAssertEqual(mcp.controller.startUserTurnTexts, [])
+            let live = try XCTUnwrap(mcp.viewModel.mcpSnapshot(sessionID: mcp.sessionID))
+            XCTAssertEqual(live.status, .failed)
+            XCTAssertEqual(live.statusText, expected)
+            let stored = await AgentRunSessionStore.snapshot(for: registration)
+            XCTAssertEqual(stored?.status, .failed)
+            XCTAssertEqual(stored?.statusText, expected)
+
+            // A typed message waits for the tab's ready session while a reconnect takes the claim.
+            let typed = makeFixture()
+            let coordinator = typed.viewModel.test_codexCoordinator
+            let first = try typed.submit("first")
+            try await startupTestJoin(first.task)
+            try await typed.completeActiveTurn(turnID: "first-turn")
+            try await typed.awaitCompletedTurn()
+            let readinessHold = StartupTestHeldGate()
+            let reconnectHold = StartupTestHeldGate()
+            typed.cleanup.heldGates += [readinessHold, reconnectHold]
+            coordinator.test_setReadySessionToolTrackingGate { await readinessHold.wait() }
+            let attachment = AgentImageAttachment(source: .url("https://example.invalid/diagram.png"))
+            typed.session.pendingImageAttachments = [attachment]
+            let next = try typed.submit("next")
+            try await eventually { readinessHold.isWaiting }
+            XCTAssertEqual(typed.session.runState, .running)
+
+            typed.controller.startupHook = { _ in await reconnectHold.wait() }
+            typed.session.codexNeedsReconnect = true
+            let reconnect = Task {
+                await coordinator.ensureCodexNativeSession(session: typed.session, semanticRunState: .idle)
+            }
+            typed.cleanup.join(reconnect)
+            try await eventually { reconnectHold.isWaiting }
+            readinessHold.release()
+            try await startupTestJoin(next.task)
+            reconnectHold.release()
+            try await startupTestJoin(reconnect)
+
+            assertFailedOnce(typed, next, text: "next", error: expected, after: .completed)
+            XCTAssertEqual(typed.controller.startUserTurnTexts, ["first"])
+            XCTAssertEqual(typed.session.pendingImageAttachments, [attachment])
+        }
+
+        /// Checks that `start` is the run that failed, that nothing else settled after the earlier
+        /// run's `earlier` result, and that the message and its error end the transcript.
+        private func assertFailedOnce(
+            _ fixture: Fixture,
+            _ start: AgentRunStartupTicket,
+            text: String,
+            error: String,
+            after earlier: AgentSessionRunState,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) {
+            let revisions = fixture.publishedRevisions.revisions
+            XCTAssertEqual(revisions.map(\.terminalState), [earlier, .failed], text, file: file, line: line)
+            XCTAssertEqual(revisions.last?.ownership, start.ownership, text, file: file, line: line)
+            XCTAssertEqual(fixture.session.runState, .failed, text, file: file, line: line)
+            XCTAssertNil(fixture.session.activeRunOwnership, text, file: file, line: line)
+            XCTAssertEqual(fixture.session.items.suffix(2).map(\.kind), [.user, .error], text, file: file, line: line)
+            XCTAssertEqual(fixture.session.items.suffix(2).map(\.text), [text, error], text, file: file, line: line)
+            XCTAssertEqual(fixture.errorTexts, [error], text, file: file, line: line)
+        }
+
         /// Reconnecting an active run's native session reports a failure on that run without
         /// inventing or settling one.
         func testReconnectFailureOfAnActiveRunIsShownWithoutSettlingIt() async {

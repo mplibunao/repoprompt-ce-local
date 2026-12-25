@@ -7,7 +7,8 @@ import XCTest
     /// The controller rejects a `thread/start` or `thread/resume` response without a thread ID
     /// before applying thread state, draining events buffered while binding, or becoming active;
     /// the coordinator then fails the start at its thread-identity phase without a first dispatch.
-    /// A saved thread without an ID fails as a resume with no fresh-start fallback.
+    /// A saved rollout path without a thread ID fails as a resume with no fresh-start fallback, and a
+    /// session with no saved thread identity starts fresh.
     @MainActor
     final class CodexThreadBindingReadinessTests: XCTestCase {
         private var storageRoot: URL!
@@ -297,6 +298,40 @@ import XCTest
             }
         }
 
+        /// When Codex's connection closes during an idle command's start, the tab's controller and
+        /// run ID can be cleared before the start throws. Nothing replaced them, so the command still
+        /// reports the connection error.
+        func testIdleCommandReportsTheErrorOfAStartWhoseConnectionClosed() async {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let coordinator = fixture.viewModel.test_codexCoordinator
+            startupTestInstallSavedCodexHistory(
+                on: session,
+                conversationID: "saved-thread",
+                rolloutPath: "/tmp/saved-rollout.jsonl"
+            )
+            fixture.controller.startupHook = { [weak controller = fixture.controller] _ in
+                await coordinator.test_handleCodexNativeEvent(
+                    .error("transport closed"),
+                    session: session,
+                    sourceController: controller
+                )
+                throw NSError(
+                    domain: "CodexThreadBindingReadinessTests",
+                    code: 5,
+                    userInfo: [NSLocalizedDescriptionKey: "transport closed"]
+                )
+            }
+
+            let result = await coordinator.executeNativeSlashCommand(.compact, argumentsText: "", session: session)
+
+            XCTAssertNil(session.codexController, "the closed connection's controller was kept")
+            XCTAssertEqual(
+                result,
+                .failed("Codex context compaction failed: Codex native resume failed: transport closed")
+            )
+        }
+
         /// A start whose managed-auth refresh was still running when its controller was replaced
         /// reports superseded; neither refresh outcome reconnects or retires the replacement.
         func testManagedAuthRefreshAfterTheControllerWasReplacedLeavesTheReplacementAlone() async {
@@ -340,38 +375,302 @@ import XCTest
             }
         }
 
-        /// History whose saved thread has a rollout path but no ID, or nothing at all, cannot be
-        /// resumed; the start fails as a resume and never falls back to a fresh thread.
-        func testSavedThreadWithoutAnIDFailsAsAResumeWithoutAFreshStart() async throws {
-            for rolloutPath in ["/tmp/saved-rollout.jsonl", nil] {
-                let context = rolloutPath == nil ? "no saved identity" : "a path-only saved thread"
-                let fixture = makeFixture()
-                startupTestInstallSavedCodexHistory(on: fixture.session, conversationID: nil, rolloutPath: rolloutPath)
-                // The real controller's own check decides; a fresh start here would be a fallback.
-                let realController = makeController()
-                fixture.controller.startupHook = { target in
-                    guard let target else { throw FreshStartAttempted() }
-                    _ = try await realController.startOrResume(existing: target, baseInstructions: "")
+        /// History whose saved thread has a rollout path but no ID cannot be resumed; the start fails
+        /// as a resume and never falls back to a fresh thread that would replace that history.
+        func testPathOnlySavedThreadFailsAsAResumeWithoutAFreshStart() async throws {
+            let rolloutPath = "/tmp/saved-rollout.jsonl"
+            let fixture = makeFixture()
+            startupTestInstallSavedCodexHistory(on: fixture.session, conversationID: nil, rolloutPath: rolloutPath)
+            // The real controller's own check decides; a fresh start here would be a fallback.
+            let realController = makeController()
+            fixture.controller.startupHook = { target in
+                guard let target else { throw FreshStartAttempted() }
+                _ = try await realController.startOrResume(existing: target, baseInstructions: "")
+            }
+
+            let ticket = try fixture.submit("next")
+            try await startupTestJoin(ticket.task)
+
+            XCTAssertEqual(
+                fixture.controller.startOrResumeTargets,
+                [.init(conversationID: "", rolloutPath: rolloutPath, model: nil, reasoningEffort: nil)]
+            )
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, [])
+            XCTAssertEqual(fixture.errorTexts, ["Codex native resume failed: the saved thread ID is missing."])
+            XCTAssertEqual(fixture.session.runState, .failed)
+            XCTAssertEqual(fixture.session.lastTerminalCommitRevision?.terminalState, .failed)
+            XCTAssertEqual(fixture.session.codexRolloutPath, rolloutPath)
+            XCTAssertFalse(
+                fixture.session.items.contains { $0.kind == .system },
+                "a path-only saved thread announced a fresh-thread recovery"
+            )
+        }
+
+        /// A first start that fails before Codex names a thread leaves no saved identity and a
+        /// reconnect request. The next submission starts a fresh thread instead of resuming an
+        /// empty thread ID.
+        func testFailedFirstStartWithoutIdentityAllowsALaterFreshSend() async throws {
+            let fixture = makeFixture()
+            // The real controller's own check decides any resume; the recording controller answers
+            // fresh starts.
+            let realController = makeController()
+            fixture.controller.startupHook = { target in
+                guard let target else { return }
+                _ = try await realController.startOrResume(existing: target, baseInstructions: "")
+            }
+            fixture.controller.startupError = NSError(
+                domain: "CodexThreadBindingReadinessTests",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "the app-server exited before the thread started"]
+            )
+            let first = try fixture.submit("first")
+            try await startupTestJoin(first.task)
+            XCTAssertEqual(fixture.session.runState, .failed)
+            XCTAssertNil(fixture.session.codexConversationID)
+            XCTAssertNil(fixture.session.codexRolloutPath)
+            XCTAssertTrue(fixture.session.codexNeedsReconnect, "the failed first start did not request a reconnect")
+
+            fixture.controller.startupError = nil
+            let second = try fixture.submit("second")
+            try await startupTestJoin(second.task)
+
+            XCTAssertEqual(fixture.controller.startOrResumeTargets, [nil, nil])
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["second"])
+            XCTAssertEqual(fixture.errorTexts, [
+                "Codex native start failed: the app-server exited before the thread started"
+            ])
+            XCTAssertEqual(fixture.session.codexConversationID, "startup-ticket-test")
+            XCTAssertEqual(fixture.session.codexNativeStartupDisposition, .fresh)
+            XCTAssertFalse(
+                fixture.session.items.contains { $0.kind == .system },
+                "the fresh start announced a fresh-thread recovery"
+            )
+        }
+
+        /// A Codex process that exits during a start leaves a controller that refuses every later
+        /// start. The start reports the exit once and keeps the saved thread, and the next send gets a
+        /// new controller aimed at that thread, or at a fresh one when none is saved. When the exit
+        /// looks like an authentication failure and the refresh can't fix it, the user sees the
+        /// refresh's guidance instead of the exit, and the next send still gets a new controller.
+        func testSendAfterTheProcessExitsDuringAStartGetsANewController() async throws {
+            typealias ClientError = CodexAppServerClient.ClientError
+            let authExit = ClientError.processExited(.init(
+                executablePath: "/usr/local/bin/codex",
+                launchDirectory: "/tmp",
+                pid: 4242,
+                status: .exited(code: 1),
+                stderrTail: Data("external auth is active".utf8),
+                stderrWasTruncated: false,
+                stderrWasSettled: true
+            ))
+            let signIn = "Sign in to Codex again."
+            let missing = "The Codex executable is unavailable."
+            let cases: [(label: String, savedThreadID: String?, exit: ClientError, refresh: CodexManagedAuthRefreshResult?, reported: Error)] = [
+                ("no saved thread", nil, .processNotRunning, nil, ClientError.processNotRunning),
+                ("saved thread", "saved-thread", .processNotRunning, nil, ClientError.processNotRunning),
+                (
+                    "sign-in required",
+                    "saved-thread",
+                    authExit,
+                    .requiresUserLogin(message: signIn),
+                    AIProviderError.invalidConfiguration(detail: signIn)
+                ),
+                (
+                    "executable unavailable",
+                    nil,
+                    authExit,
+                    .executableUnavailable(message: missing),
+                    AIProviderError.invalidConfiguration(detail: missing)
+                )
+            ]
+            for (label, savedThreadID, exit, refresh, reported) in cases {
+                let controllers = StartupTestCodexControllerRecorder()
+                let authRecovery = refresh.map { GatedAuthRecovery(result: $0) }
+                authRecovery?.gate.release()
+                let fixture = makeFixture(authRecovery: authRecovery, controllers: controllers)
+                let session = fixture.session
+                let exited = fixture.controller
+                if let savedThreadID {
+                    startupTestInstallSavedCodexHistory(
+                        on: session,
+                        conversationID: savedThreadID,
+                        rolloutPath: "/tmp/saved-rollout.jsonl"
+                    )
+                }
+                exited.liveEvents = AsyncStream.makeStream()
+                exited.startupHook = { [weak exited, weak session] _ in
+                    // The listener handles the closed transport and the ended stream while the start
+                    // still holds the tab's startup claim, so it starts no recovery of its own.
+                    exited?.loseTransport()
+                    await session?.codexEventTask?.value
+                    throw exit
                 }
 
-                let ticket = try fixture.submit("next")
-                try await startupTestJoin(ticket.task)
+                let first = try fixture.submit("first")
+                try await startupTestJoin(first.task)
+                let phase = savedThreadID == nil ? "start" : "resume"
+                let startError = "Codex native \(phase) failed: \(reported.localizedDescription)"
+                XCTAssertEqual(fixture.errorTexts, [startError], label)
+                XCTAssertEqual(session.runState, .failed, label)
+                XCTAssertEqual(session.codexConversationID, savedThreadID, label)
 
+                let second = try fixture.submit("second")
+                try await startupTestJoin(second.task)
+                XCTAssertEqual(controllers.controllers.count, 2, "\(label): the exited controller was reused")
                 XCTAssertEqual(
-                    fixture.controller.startOrResumeTargets,
-                    [.init(conversationID: "", rolloutPath: rolloutPath, model: nil, reasoningEffort: nil)],
-                    context
+                    controllers.controllers.last?.startOrResumeTargets.map { $0?.conversationID },
+                    [savedThreadID],
+                    label
                 )
-                XCTAssertEqual(fixture.controller.startUserTurnTexts, [], context)
-                XCTAssertEqual(fixture.errorTexts, ["Codex native resume failed: the saved thread ID is missing."], context)
-                XCTAssertEqual(fixture.session.runState, .failed, context)
-                XCTAssertEqual(fixture.session.lastTerminalCommitRevision?.terminalState, .failed, context)
-                XCTAssertEqual(fixture.session.codexRolloutPath, rolloutPath, context)
-                XCTAssertFalse(
-                    fixture.session.items.contains { $0.kind == .system },
-                    "\(context) announced a fresh-thread recovery"
+                XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["second"], label)
+                XCTAssertEqual(fixture.errorTexts, [startError], label)
+            }
+        }
+
+        /// A saved thread stays the resume target while no controller holds an active thread, even
+        /// when nothing requested a reconnect.
+        func testSavedThreadResumesWithoutActiveControllerWhenReconnectIsFalse() async throws {
+            let fixture = makeFixture()
+            startupTestInstallSavedCodexHistory(
+                on: fixture.session,
+                conversationID: "saved-thread",
+                rolloutPath: "/tmp/saved-rollout.jsonl"
+            )
+            fixture.session.codexNeedsReconnect = false
+            XCTAssertNil(fixture.session.codexController)
+
+            let ticket = try fixture.submit("next")
+            try await startupTestJoin(ticket.task)
+
+            XCTAssertEqual(
+                fixture.controller.startOrResumeTargets,
+                [.init(conversationID: "saved-thread", rolloutPath: "/tmp/saved-rollout.jsonl", model: nil, reasoningEffort: nil)]
+            )
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["next"])
+            XCTAssertEqual(fixture.errorTexts, [])
+            XCTAssertEqual(fixture.session.codexNativeStartupDisposition, .resumed)
+        }
+
+        /// A start cancelled while its resume is in flight does not start a fresh thread, even when
+        /// the resume then fails with the missing-rollout diagnostic for the saved thread.
+        func testCancelledStartupDoesNotRetryMissingRollout() async throws {
+            let rolloutPath = "/tmp/saved-rollout.jsonl"
+            let fixture = makeFixture(gatesStartup: true)
+            startupTestInstallSavedCodexHistory(on: fixture.session, conversationID: "saved-thread", rolloutPath: rolloutPath)
+            fixture.controller.startupError = CodexAppServerClient.ClientError.requestFailed(.init(
+                method: "thread/resume",
+                code: -32600,
+                message: "failed to resolve rollout path \(rolloutPath): file does not exist",
+                data: nil
+            ))
+
+            let ticket = try fixture.submit("cancelled during resume")
+            try await startupTestEventually { fixture.controller.isStartupWaiting }
+            try await startupTestSettle(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+            fixture.controller.releaseStartup()
+            try await startupTestJoin(ticket.task)
+
+            XCTAssertEqual(ticket.phase, .cancelled)
+            XCTAssertEqual(fixture.controller.startOrResumeCount, 1, "the cancelled resume retried as a fresh start")
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, [])
+            XCTAssertEqual(fixture.session.codexConversationID, "saved-thread")
+            XCTAssertEqual(fixture.session.codexRolloutPath, rolloutPath)
+            XCTAssertFalse(
+                fixture.session.items.contains { $0.kind == .system },
+                "the cancelled start announced a fresh-thread recovery"
+            )
+        }
+
+        /// A failed resume becomes a fresh start only for Codex's rollout-path diagnostic naming the
+        /// saved thread's own rollout, or for the legacy missing-thread messages. Other missing-file
+        /// errors, other paths, and other requests keep failing as the resume they are. Hook-trust
+        /// restoration of a pre-turn thread applies the same rule.
+        func testMissingRolloutFallbackIsNarrow() {
+            typealias SessionRef = CodexNativeSessionController.SessionRef
+            let savedPath = "/tmp/saved-rollout.jsonl"
+            let otherPath = "/tmp/other-rollout.jsonl"
+            let saved = SessionRef(conversationID: "saved-thread", rolloutPath: savedPath, model: nil, reasoningEffort: nil)
+            let mixedCase = SessionRef(conversationID: "saved-thread", rolloutPath: "/tmp/CaseSensitive.jsonl", model: nil, reasoningEffort: nil)
+            let idOnly = SessionRef(conversationID: "saved-thread", rolloutPath: nil, model: nil, reasoningEffort: nil)
+            func missing(_ path: String) -> String {
+                "failed to resolve rollout path \(path): file does not exist"
+            }
+
+            let textCases: [(label: String, ref: SessionRef?, message: String, retries: Bool)] = [
+                ("the saved rollout", saved, missing(savedPath), true),
+                ("upper case, padding, and a final period", saved, "  FAILED TO RESOLVE ROLLOUT PATH \(savedPath): FILE DOES NOT EXIST.  ", true),
+                ("another rollout", saved, missing(otherPath), false),
+                ("the saved rollout in its own case", mixedCase, missing("/tmp/CaseSensitive.jsonl"), true),
+                ("a path differing only in case", mixedCase, missing("/tmp/casesensitive.jsonl"), false),
+                ("any absolute path for an ID-only saved thread", idOnly, missing(otherPath), true),
+                ("a relative path for an ID-only saved thread", idOnly, missing("other-rollout.jsonl"), false),
+                ("the legacy missing-thread message", saved, "no rollout found for thread id saved-thread", true),
+                ("no saved thread", nil, missing(savedPath), false),
+                ("a workspace path", saved, "failed to resolve workspace path \(savedPath): file does not exist", false),
+                ("another reason", saved, "failed to resolve rollout path \(savedPath): permission denied", false),
+                ("a leading word", saved, "warning: \(missing(savedPath))", false),
+                ("a trailing explanation", saved, "\(missing(savedPath)); check permissions", false)
+            ]
+            for testCase in textCases {
+                XCTAssertEqual(
+                    CodexAgentModeCoordinator.test_shouldRetryCodexStartWithoutResume(
+                        existingRef: testCase.ref,
+                        errorDescription: testCase.message
+                    ),
+                    testCase.retries,
+                    "text: \(testCase.label)"
                 )
-                await fixture.tearDown()
+            }
+
+            // A typed request failure is judged by its request, code, and path alone; one that
+            // names another path or request is not rescued by the text rules above.
+            let typedCases: [(label: String, ref: SessionRef, method: String, code: Int, message: String, retries: Bool)] = [
+                ("thread/resume naming the saved rollout", saved, "thread/resume", -32600, missing(savedPath), true),
+                ("thread/memoryMode/set naming the saved rollout", saved, "thread/memoryMode/set", -32600, missing(savedPath), true),
+                ("thread/resume naming another rollout", saved, "thread/resume", -32600, missing(otherPath), false),
+                ("thread/resume naming a path differing only in case", mixedCase, "thread/resume", -32600, missing("/tmp/casesensitive.jsonl"), false),
+                ("another request naming the saved rollout", saved, "config/read", -32600, missing(savedPath), false),
+                ("another request with the legacy missing-thread message", saved, "thread/turns/list", -32600, "no rollout found for thread id saved-thread", false),
+                ("thread/resume rejected for its parameters", saved, "thread/resume", -32602, missing(savedPath), false),
+                ("thread/resume rejected as an unknown method", saved, "thread/resume", -32601, missing(savedPath), false)
+            ]
+            for testCase in typedCases {
+                XCTAssertEqual(
+                    CodexAgentModeCoordinator.test_shouldRetryCodexStartWithoutResume(
+                        existingRef: testCase.ref,
+                        method: testCase.method,
+                        code: testCase.code,
+                        message: testCase.message
+                    ),
+                    testCase.retries,
+                    "typed: \(testCase.label)"
+                )
+            }
+
+            let hookTrustCases: [(label: String, rolloutPath: String?, method: String, code: Int, message: String, startsFresh: Bool)] = [
+                ("the saved rollout", savedPath, "thread/resume", -32600, missing(savedPath), true),
+                ("another rollout", savedPath, "thread/resume", -32600, missing(otherPath), false),
+                ("any absolute path with no saved rollout", nil, "thread/resume", -32600, missing(otherPath), true),
+                ("the legacy unknown-thread message", savedPath, "thread/resume", -32600, "thread not found: saved-thread", true),
+                ("another request", savedPath, "thread/start", -32600, missing(savedPath), false),
+                ("another error code", savedPath, "thread/resume", -32602, missing(savedPath), false)
+            ]
+            for testCase in hookTrustCases {
+                let error = CodexAppServerClient.ClientError.requestFailed(.init(
+                    method: testCase.method,
+                    code: testCase.code,
+                    message: testCase.message,
+                    data: nil
+                ))
+                XCTAssertEqual(
+                    CodexNativeSessionController.test_isMissingFreshThreadResumeError(
+                        error,
+                        threadID: "saved-thread",
+                        rolloutPath: testCase.rolloutPath
+                    ),
+                    testCase.startsFresh,
+                    "hook trust: \(testCase.label)"
+                )
             }
         }
 
@@ -482,14 +781,24 @@ import XCTest
 
         private func makeFixture(
             gatesStartup: Bool = false,
-            authRecovery: (any CodexManagedAuthRecovering)? = nil
+            authRecovery: (any CodexManagedAuthRecovering)? = nil,
+            controllers: StartupTestCodexControllerRecorder? = nil
         ) -> StartupTestSessionFixture {
             let readiness = StartupTestGatedReadiness(gatedCalls: [])
             let controller = StartupTestCodexController(gatesStartup: gatesStartup)
             let viewModel = AgentModeViewModel(
                 testWorkspacePath: storageRoot.path,
                 testWorkspaceDirectory: storageRoot,
-                codexControllerFactory: { _, _, _, _, _, _ in controller },
+                codexControllerFactory: { runID, _, _, _, _, _ in
+                    controllers.map { recorder in
+                        MainActor.assumeIsolated {
+                            recorder.makeController(
+                                runID: runID,
+                                using: recorder.controllers.isEmpty ? controller : nil
+                            )
+                        }
+                    } ?? controller
+                },
                 mcpServerReadinessRequirement: { try await readiness.require() },
                 testCodexManagedAuthRecovery: authRecovery
             )
