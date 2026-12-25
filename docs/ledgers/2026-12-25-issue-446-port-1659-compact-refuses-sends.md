@@ -13,9 +13,12 @@ The run ports the visible refusal of upstream PR 1659 and upstream PR 1878: a me
 | 5. The refusal lasts as long as the compaction | done | implementation sub-agent | `fix(agent-mode): keep refusing messages until a compaction really ends` |
 | 6. A message queued before its turn starts is delivered. Fixes #479 | done | implementation sub-agent | `fix(agent-mode): deliver a message queued before its turn starts` |
 | 7. `/compact` acts only on the chat's own thread | done | implementation sub-agent | `fix(agent-mode): don't compact the thread of the tab's previous chat` |
-| 8. A compaction's result is never taken from an earlier turn or an outdated thread read | done | implementation sub-agent | `fix(agent-mode): report a compaction only from its own turn` |
-| 9. A queued message that can't be sent comes back whole. Completes the fix of #479 | done | implementation sub-agent | `fix(agent-mode): return every queued message that can't be sent` |
+| 8. A compaction whose turn Codex reported takes only that turn's result | done | implementation sub-agent | `fix(agent-mode): report a compaction only from its own turn` |
+| 9. A queued message that can't be sent comes back whole | done | implementation sub-agent | `fix(agent-mode): return every queued message that can't be sent` |
 | 10. Another tab that takes the replaced chat keeps its worktree roots | done | implementation sub-agent | `fix(agent-mode): keep the roots of a chat that another tab took` |
+| 11. A timed-out compaction leaves no Codex process behind | done | implementation sub-agent | `fix(agent-mode): retire Codex after an unconfirmed compaction` |
+| 12. Two more cases say why a queued message wasn't sent. Completes the fix of #479 | done | implementation sub-agent | `fix(agent-mode): say why a queued message wasn't sent` |
+| 13. An idle chat can be stopped after a follow-up without a turn ID | done | implementation sub-agent | `fix(agent-mode): let a chat stop after a follow-up without a turn ID` |
 
 The sub-agent that ran this port wrote most of the code itself instead of starting one agent for each item, because Claude usage was limited that day.
 
@@ -112,7 +115,7 @@ The reviewers disagreed on two findings. One accepted the timeout and the undeli
 
 ### 6. A message queued before its turn starts is delivered
 
-- Fixes #479, together with item 9.
+- Fixes #479, together with items 9, 12 and 13.
 - Decision: of the two fixes the review offered, a turn that starts now takes over every queued message that has no turn yet, as it already did while the app checked the project's hooks. That was the smaller one, because it only drops a condition, and the message reaches Codex instead of coming back. Source: the review.
 - Decision: a queued message that still has no turn when the run ends returns to the composer with the reason. That happens when the turn's events carry no ID, or when the run ends before Codex reports the start. A follow-up that was already chosen to run next keeps its queue. This part comes from the other fix the review offered. Without it, the message would never leave the queue in those cases, and `/compact` would still be refused. Source: the implementing agent's judgment.
 
@@ -144,13 +147,13 @@ Both reviewers read the fixes of items 4 to 7. They confirmed six of the seven f
 
 One rule applied to this round: use the routines that exist, and add no new way to recover. Where a reviewer's fix needed more, the run fails with a visible error instead, and messages are refused only while a compaction is known to run. Source: the task.
 
-### 8. A compaction's result is never taken from an earlier turn or an outdated thread read
+### 8. A compaction whose turn Codex reported takes only that turn's result
 
 - Fact: each chat starts its own Codex process, so a compaction can't outlive the process that runs it.
 - Decision: after a Codex exit, the app doesn't read the thread for a compaction anymore. Once the new process is connected, the run fails with an error, unless that process has already reported a running turn. Without a read, there's no answer that can be out of date. Source: the rule above and that fact.
 - Gap: a compaction that finished just before the process ended is shown as failed.
-- Decision: after a timeout, the app reads the thread with its turns, as the recovery after a reconnect does. Only a running turn with an ID keeps the refusal. In every other case the chat shows the error and takes messages again, and the next message starts a new Codex process, so it can't reach one that still compacts. Source: both reviews for the read, and the rule above for the rest.
-- Gap: a compaction that still runs after such a timeout, without the app seeing it, is cut off by the next message.
+- Decision: after a timeout, the app reads the thread with its turns, as the recovery after a reconnect does. Only a running turn with an ID keeps the refusal. In every other case the chat shows the error and takes messages again, and the next message starts a new Codex process, so it can't reach one that still compacts. Item 11 changes when the old process ends. Source: both reviews for the read, and the rule above for the rest.
+- Gap: a compaction that still runs after such a timeout, without the app seeing it, is cut off.
 - Decision: when the stall watchdog finds an idle thread, a compaction whose turn Codex had reported takes only that turn's result. It fails with an error when the thread's latest finished turn is another one or when the reported turn had no ID. Source: the review.
 - Gap: when Codex accepts the request but never reports a turn, the watchdog still takes the result of the thread's latest turn, as on `main`. The reviewer asked to keep that case.
 
@@ -160,7 +163,7 @@ One rule applied to this round: use the routines that exist, and add no new way 
 - Decision: typed messages come back through the routine that already returns rejected messages. It puts all of them above newer typing in one step, in the order they were sent, restores their attachments, and shows the reason. Source: both reviews.
 - Decision: a queued `steer` that is given up leaves an error in the chat with the reason and its text. A run that would have counted as completed then ends as failed, because its result is what the sending agent reads. Source: the rule above.
 - Gap: that run shows as failed although its own turn completed.
-- Gap: when the queue is given up in the middle of a run, for example because the stall watchdog reconnects, the chat shows the unsent text, but the run can still end as completed.
+- Gap: when the queue is given up in the middle of a run, the chat shows the unsent text, but the run can still end as completed. Item 12 closes a part of this.
 
 ### 10. Another tab that takes the replaced chat keeps its worktree roots
 
@@ -169,6 +172,43 @@ One rule applied to this round: use the routines that exist, and add no new way 
 ### Evidence for items 8 to 10
 
 - Evidence: on the sources before this round, every new or extended test failed at the assertion for its finding, and with the fixes they pass. A throwaway change let each test go on to its next case after a failure, so each case was seen on its own.
+- Evidence: on the final code, the thirteen suites that cover these paths pass, as do `make dev-lint` and `make guardrails`. All of them use a simulated Codex, so none of this has been seen with a real one yet.
+
+## 11 to 13. Second recheck
+
+Both reviewers read items 8 to 10. One had no new findings. The other accepted the rule and the gaps of item 8, and reported these problems. None of them blocks the port, and each needs a rare order of events:
+
+| Finding | Outcome |
+|---|---|
+| When the stall watchdog reconnects, a queued `steer` is given up before the run ends, so the run still reports success. | Fixed in item 12 for a run that this recovery ends. The rest is a known limit. |
+| After a timeout, the old Codex process keeps reporting. A late start can take over the next message's run, and the message then waits behind the old process. | Fixed in item 11 |
+| A compaction that ends while the thread is being read is brought back by the outdated answer, and the chat keeps refusing messages. | Fixed in item 11 |
+| A follow-up whose turn starts and ends without an ID before its request returns leaves a record behind. `agent_manage` `stop_session` then refuses to stop the idle chat. | Fixed in item 13 |
+| In a background tab, a returned message comes back without the reason. | Fixed in item 12 |
+| The chat's context is marked as compacted although the finished turn can be an earlier one. | Fixed in item 11 |
+| The test for item 10 can check the worktree roots before the app has decided about them. | Fixed in the test |
+
+The rule of the previous round applied here too.
+
+### 11. A timed-out compaction leaves no Codex process behind
+
+- Decision: when a timeout can't be resolved, the app retires that Codex process at once, through the routine that every reconnect uses. Before, it waited for the next message. Source: the review.
+- Decision: any event that arrives while the thread is being read makes the answer out of date. If Codex reported no running turn by then, the timeout counts as not resolved. The app compares the counter that the stall watchdog already keeps for this. Source: the review.
+- Gap: an event that has nothing to do with the end of the compaction also discards the answer, so a compaction that still runs can be cut off.
+- Decision: the watchdog marks the context as compacted only when the finished turn is the compaction's own. Source: the review.
+
+### 12. Two more cases say why a queued message wasn't sent
+
+- Decision: when the stall watchdog's reconnect gives up a queued `steer` and the same recovery then finds the turn completed, the run ends as failed, as in item 9. Source: the review.
+- Decision: when a typed message returns to a tab in the background, its chat gets one error with the reason. The composer shows the reason only while its tab is on screen. Source: the review.
+
+### 13. An idle chat can be stopped after a follow-up without a turn ID
+
+- Decision: the start of a turn without an ID now also marks the follow-up being sent as started, as a start with an ID does. The record then goes away when the request returns. This replaces the cleanup at the end of such a turn from item 9. Source: the review, and the implementing agent's judgment for the replacement.
+
+### Evidence for items 11 to 13
+
+- Evidence: on the sources before this round, every extended test failed at the assertion for its finding, and with the fixes they pass.
 - Evidence: on the final code, the thirteen suites that cover these paths pass, as do `make dev-lint` and `make guardrails`. All of them use a simulated Codex, so none of this has been seen with a real one yet.
 
 ## What happens to a refused message
@@ -199,6 +239,7 @@ One rule applied to this round: use the routines that exist, and add no new way 
 
 ## Known limits
 
-- The gaps in items 8 and 9.
+- The gaps in items 8, 9 and 11.
+- When a reconnect gives up a queued `steer` and finds the turn still running, that turn can later complete, and the run then reports success. The chat shows the unsent text. Telling the sender would need a record that outlasts the reconnect, and this port adds none.
 - When the compaction begins while a `steer` is taking control of the chat, the `steer` fails with "became active before MCP control activation" instead of the refusal's text. The message isn't sent.
 - An agent doesn't get a signal when the compaction has finished, and `agent_run` `cancel` can answer that the run isn't active. Both are #365. Stop in the composer ends a compaction.
