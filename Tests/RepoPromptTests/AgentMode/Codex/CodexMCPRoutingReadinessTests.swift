@@ -590,6 +590,50 @@ import XCTest
             }
         }
 
+        /// When Codex's process ends during a compaction and the reconnect's resume times out, the run
+        /// keeps its ID through the failed start, so the recovery ends it with the timeout. The chat
+        /// then takes the next message, which resumes the saved thread under a run of its own.
+        func testTimedOutReconnectDuringACompactionEndsTheRun() async throws {
+            let controllers = StartupTestCodexControllerRecorder()
+            controllers.scriptedStartsByController = [
+                [.succeed(threadID: savedThreadID, rolloutPath: savedRolloutPath)],
+                [.requestTimeout(method: "thread/resume")],
+                [.succeed(threadID: savedThreadID, rolloutPath: savedRolloutPath)]
+            ]
+            try await withRoutingFixture(routesOnPolicyInstall: true, controllers: controllers) { fixture in
+                let session = fixture.session
+                installSavedThread(on: session)
+                fixture.controller.liveEvents = AsyncStream.makeStream()
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                    .submittedControlPlaneCommand
+                )
+                try await startupTestEventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
+                let compactionRunID = try XCTUnwrap(session.runID)
+
+                fixture.controller.loseTransport()
+                let runEnded = await startupTestWaitBounded {
+                    controllers.controllers.count == 2 && !session.runState.isActive && !session.terminalCommitInProgress
+                }
+                XCTAssertTrue(runEnded, "the run didn't end after the reconnect timed out")
+                XCTAssertEqual(fixture.publishedStates, [.failed])
+                XCTAssertEqual(fixture.errorTexts.count, 1, "\(fixture.errorTexts)")
+                XCTAssertEqual(session.lastTerminalCommitRevision?.failureReason, .resumeTimedOut)
+                XCTAssertNil(session.activeRunOwnership)
+
+                let next = try fixture.submit("after the reconnect timed out")
+                try await startupTestJoin(next.task)
+                XCTAssertEqual(controllers.controllers.count, 3)
+                let nextTarget = controllers.controllers.last?.startOrResumeTargets.first ?? nil
+                XCTAssertEqual(nextTarget?.conversationID, savedThreadID)
+                XCTAssertEqual(nextTarget?.rolloutPath, savedRolloutPath)
+                XCTAssertEqual(controllers.controllers.last?.startUserTurnTexts, ["after the reconnect timed out"])
+                let nextRunID = try XCTUnwrap(fixture.policies.runIDs.last)
+                XCTAssertNotEqual(nextRunID, compactionRunID, "the next send reused the compaction's run ID")
+                XCTAssertEqual(session.runID, nextRunID)
+            }
+        }
+
         /// A warm readiness check that resumes while a replacement start is still waiting for routing
         /// must not report the replacement controller as ready.
         func testWarmReadinessDoesNotAdoptReplacementWhileItsRouteIsPending() async throws {

@@ -6884,13 +6884,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             session.codexNativeStartupDisposition = nil
             // Only a start whose routing wait runs is staged. An inactive caller awaits no routing and
             // publishes its start as it always has; its run state is passed down unchanged so the
-            // recursion cannot take it for an active one and install a second lease.
+            // recursion cannot take it for an active one and install a second lease. Without the
+            // caller's run ID, recovery takes a reconnect that timed out for a stale one and never
+            // ends the run.
             let defersPublication = effectiveRunState.isActive
             let nativeStartup = await ensureCodexNativeSession(
                 session: session,
                 policyAlreadyInstalled: true,
                 deferPublicationUntilRouting: defersPublication,
                 allowMissingRolloutFallback: allowMissingRolloutFallback,
+                preserveExistingRunID: preserveExistingRunID,
                 skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
                 semanticRunState: effectiveRunState,
                 startupClaimToken: claimToken
