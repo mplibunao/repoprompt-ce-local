@@ -709,6 +709,9 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             _ = try await set("models.planning_model", "codex_custom_gpt-6.3-astra-high")
             XCTAssertEqual(store.globalAgentModelsProfile().contextBuilderModelsByAgent?[codexRaw], "gpt-6.3-astra-fast-high")
             XCTAssertEqual(store.planningModelRaw(), "codex_custom_gpt-6.3-astra-high")
+            let otherProviderRaw = "openrouter_custom_acme/reasoner-persistent"
+            _ = try await set("models.planning_model", otherProviderRaw)
+            XCTAssertEqual(store.planningModelRaw(), otherProviderRaw)
 
             let builderOptions = try await optionValues("context_builder.model")
             XCTAssertTrue(builderOptions.contains("gpt-6.3-astra-high"), "\(builderOptions)")

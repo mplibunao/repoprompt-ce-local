@@ -645,7 +645,7 @@ The known-good production rollback for the 0.177.3 rotation is Codex 0.170.0
 `82a2ee4d43e4695af909c2bb64b84d4f7c6f7823b9f058f0a0619da959c2cd08`, arm64 package archive
 SHA-256 `975524bf13aedd1b122d8d0e00c09ee67091b8f688c0b374943dbb3cf22c7893`, x86_64 package
 archive SHA-256 `2e971524460a570b913dbdc9b49e5e9c14556e44e7f62f00b95b4a8f1e2cdf25`), the
-runtime in production build 74. The older verified fallback is Codex 0.159.0
+runtime in production build 75. The older verified fallback is Codex 0.159.0
 (`rust-v0.159.0`; manifest SHA-256
 `e4f0751ca1be87f05920b76fd867d349759dc468e4e4e2f0db8e321be8197246`, arm64 package archive
 SHA-256 `7748d07d7921a67b91d015e9d0f43177c675977e67f955b2f8fb96dc880dd5d7`, x86_64 package

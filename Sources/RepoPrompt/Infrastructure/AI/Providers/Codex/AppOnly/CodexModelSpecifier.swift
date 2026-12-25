@@ -26,21 +26,21 @@ struct CodexModelSpecifier: Equatable {
         self.init(baseModel: parts.baseModel, reasoningEffort: parts.reasoningEffort, serviceTier: parts.serviceTier)
     }
 
-    /// Whether `raw`, a Codex model ID or a Built-in Chat `codex_custom_` raw, selects an effort
-    /// that `CodexReasoningEffort.isScopedToOneChat` keeps to one chat. A suffix that no model
-    /// advertises yet counts too, because a later model list can turn it into that effort.
+    /// Whether `raw`, a Codex model ID or a Built-in Chat raw, selects an effort that
+    /// `CodexReasoningEffort.isScopedToOneChat` keeps to one chat. Another provider's Built-in Chat
+    /// model never does. A suffix that no model advertises yet counts, because a later model list
+    /// can turn it into that effort, but a model with exactly this ID is an ordinary model.
     static func isScopedToOneChat(modelRaw raw: String) -> Bool {
         var modelID = raw
-        if case let .codexCustom(name)? = AIModel.fromModelName(raw) {
+        if let chatModel = AIModel.fromModelName(raw) {
+            guard case let .codexCustom(name) = chatModel else { return false }
             modelID = name
         }
-        let records = CodexDynamicModelStore.load()
-        if let effort = CodexModelSpecifier(raw: modelID, discoveredRecords: records).reasoningEffort {
-            return effort.isScopedToOneChat
-        }
         let key = CodexModelIdentity.key(modelID)
-        return CodexReasoningEffort.allCases.contains { $0.isScopedToOneChat && key.hasSuffix("-\($0.rawValue)") }
-            && !records.contains { CodexModelIdentity.key($0.id) == key }
+        guard CodexReasoningEffort.allCases.contains(where: {
+            $0.isScopedToOneChat && key.hasSuffix("-\($0.rawValue)")
+        }) else { return false }
+        return !CodexDynamicModelStore.load().contains { CodexModelIdentity.key($0.id) == key }
     }
 
     static func splitLegacyModelID(

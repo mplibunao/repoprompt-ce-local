@@ -258,6 +258,9 @@ enum MCPAgentRoleDefaultsService {
         guard agent == .codexExec
             || AgentModelCatalog.isValid(rawModel: parsed.modelRaw, for: agent, availability: availability)
         else { return nil }
+        // An older or imported pin can hold an effort scoped to one chat, which only a run that names
+        // it may use.
+        guard agent != .codexExec || !CodexModelSpecifier.isScopedToOneChat(modelRaw: parsed.modelRaw) else { return nil }
 
         let selection = AgentModelCatalog.NormalizedAgentSelection(agent: agent, modelRaw: parsed.modelRaw)
         // A stored bucket applies only to selections matching the pinned provider and canonical model.

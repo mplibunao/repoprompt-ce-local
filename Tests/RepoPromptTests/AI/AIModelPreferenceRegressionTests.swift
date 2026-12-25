@@ -72,6 +72,13 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
             "MCP Oracle model raw value 'legacy-oracle-model' is invalid. Select a valid Oracle model in the Models settings before using ask_oracle."
         )
 
+        // An older or imported setting can hold Persistent, which only one chat may choose.
+        let persistent = PromptViewModel.mcpOraclePlanningModelResolution(
+            rawValue: "codex_custom_gpt-6.3-astra-persistent",
+            isModelAvailable: { _ in true }
+        )
+        XCTAssertEqual(persistent, .invalid(rawValue: "codex_custom_gpt-6.3-astra-persistent"))
+
         let unavailableModel = AIModel.codexCustom(name: "gpt-5.5-low")
         let unavailable = PromptViewModel.mcpOraclePlanningModelResolution(
             rawValue: unavailableModel.rawValue,
@@ -98,7 +105,7 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
     //
     // Reproduces the durable "Oracle resets to nothing after restart" bug: when the
     // sync-chat-with-Oracle toggle is on, a blank built-in-chat (preferredCompose) write
-    // — produced by the transient fallback in PromptViewModel.pickDiffCapableFallback when
+    // — produced by the transient fallback in PromptViewModel.validatePreferredModel when
     // the model list is unhydrated — is mirrored into the GLOBAL Oracle planningModel and
     // eagerly persisted. planningModel is deliberately never auto-healed, so the blank
     // survives relaunch.
@@ -130,7 +137,7 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
         XCTAssertEqual(store.preferredComposeModelRaw(), model)
         XCTAssertTrue(store.syncChatModelWithOracle())
 
-        // Transient blank of the chat model (pickDiffCapableFallback's empty branch) routes
+        // Transient blank of the chat model (diffCapableFallbackRaw's empty result) routes
         // through here with honorSync=true while sync is on.
         store.setPreferredComposeModelRaw("", commit: true, honorSync: true)
 
@@ -181,7 +188,8 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
         /// chat created in the background takes the configured model and leaves the visible one alone.
         /// New Chat in the same tab saves the outgoing chat with its own model, and switching to a tab
         /// without a chat starts a blank chat on the configured model, which is also the model a
-        /// Context Builder follow-up uses.
+        /// Context Builder follow-up uses. Another provider's model with such a name is copied. A
+        /// saved chat model that already holds such an effort is replaced in use, but not in settings.
         @MainActor
         func testRestoredPersistentChatModelStaysWithItsChat() async throws {
             let discovery = CodexDiscoveryTestState.capture()
@@ -275,6 +283,16 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
             XCTAssertEqual(blankChat.composeTabID, tabIDs[1])
             XCTAssertEqual(blankChat.preferredAIModel, configured)
             XCTAssertEqual(prompt.preferredModel, configured)
+
+            let otherProviderRaw = "openrouter_custom_acme/reasoner-persistent"
+            XCTAssertEqual(prompt.newChatModelRaw(copying: otherProviderRaw), otherProviderRaw)
+
+            // What a setting saved by an earlier build, or an imported one, does.
+            settings.setPreferredComposeModelRaw(persistent, commit: false)
+            prompt.refreshModelSelectionState()
+            XCTAssertNotEqual(prompt.preferredModel, persistent)
+            XCTAssertNotEqual(prompt.newChatModelRaw(copying: persistent), persistent)
+            XCTAssertEqual(settings.preferredComposeModelRaw(), persistent, "the setting stays as it is")
         }
     #endif
 

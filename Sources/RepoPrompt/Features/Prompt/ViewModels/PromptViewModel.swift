@@ -448,7 +448,10 @@ class PromptViewModel: ObservableObject {
         guard !trimmedRawValue.isEmpty else {
             return .unconfigured
         }
-        guard let model = AIModel.fromModelName(trimmedRawValue) else {
+        // An older or imported setting can hold an effort scoped to one chat.
+        guard let model = AIModel.fromModelName(trimmedRawValue),
+              !CodexModelSpecifier.isScopedToOneChat(modelRaw: trimmedRawValue)
+        else {
             return .invalid(rawValue: trimmedRawValue)
         }
         guard isModelAvailable(model) else {
@@ -505,7 +508,7 @@ class PromptViewModel: ObservableObject {
         }
         profile.preferredComposeModelRaw = rawValue
         // Mirror the store-level Oracle guard in memory too: a blank/whitespace chat model
-        // (pickDiffCapableFallback's empty branch) must not blank the in-memory Oracle, or the
+        // (diffCapableFallbackRaw's empty result) must not blank the in-memory Oracle, or the
         // Oracle dropdown briefly shows empty until the next settings sync re-reads it.
         if shouldSync, !rawValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             profile.planningModelRaw = rawValue
@@ -708,11 +711,17 @@ class PromptViewModel: ObservableObject {
     /// The model a new chat starts with when it copies `sourceModelRaw`. A model whose effort is
     /// scoped to one chat stays with its chat, and the new chat takes the configured chat model.
     func newChatModelRaw(copying sourceModelRaw: String) -> String {
-        guard CodexModelSpecifier.isScopedToOneChat(modelRaw: sourceModelRaw) else { return sourceModelRaw }
-        return Self.modelRawAfterSettingsSync(
+        CodexModelSpecifier.isScopedToOneChat(modelRaw: sourceModelRaw) ? configuredChatModelRaw() : sourceModelRaw
+    }
+
+    /// The configured chat model. An older or imported setting can hold an effort scoped to one chat.
+    /// The best available model then stands in for it, and the setting stays as it is.
+    private func configuredChatModelRaw() -> String {
+        let savedRaw = Self.modelRawAfterSettingsSync(
             currentRaw: _preferredModel,
             persistedRaw: currentAgentModelsProfile().preferredComposeModelRaw
         )
+        return CodexModelSpecifier.isScopedToOneChat(modelRaw: savedRaw) ? diffCapableFallbackRaw() : savedRaw
     }
 
     /// The model a new chat or a Context Builder follow-up starts with, copied from the visible chat.
@@ -1060,10 +1069,7 @@ class PromptViewModel: ObservableObject {
             persistedRaw: profile.planningModelRaw
         )
         if sessionPreferredModelOverrideRaw == nil {
-            _preferredModel = Self.modelRawAfterSettingsSync(
-                currentRaw: _preferredModel,
-                persistedRaw: profile.preferredComposeModelRaw
-            )
+            _preferredModel = configuredChatModelRaw()
         }
     }
 
@@ -6662,8 +6668,12 @@ class PromptViewModel: ObservableObject {
     @MainActor
     private func validatePreferredModel() {
         // Validate the persisted compose default using preservability, not transient runtime availability.
-        if sessionPreferredModelOverrideRaw == nil, !isModelPreferencePreservable(preferredModel) {
-            pickDiffCapableFallback()
+        // A setting that `configuredChatModelRaw` replaces for now isn't overwritten.
+        if sessionPreferredModelOverrideRaw == nil,
+           !isModelPreferencePreservable(preferredModel),
+           !CodexModelSpecifier.isScopedToOneChat(modelRaw: currentAgentModelsProfile().preferredComposeModelRaw ?? "")
+        {
+            setPreferredModelRaw(diffCapableFallbackRaw(), markDirty: false, reason: "prompt.validate_preferred_model.fallback")
         }
 
         // Validate context builder model
@@ -6677,42 +6687,19 @@ class PromptViewModel: ObservableObject {
         // silently replaced by a preferred/default fallback during model refresh.
     }
 
+    /// The best available model for Built-in Chat, or an empty raw when none is available.
     @MainActor
-    private func pickDiffCapableFallback() {
-        // 1) High
-        if let model = AIModel.findBestAvailableModel(
-            in: availableModels,
-            desiredFormat: .diff,
-            priorities: AIModel.highDiffPriority
-        ) {
-            setPreferredModelRaw(model.rawValue, markDirty: false, reason: "prompt.validate_preferred_model.fallback.diff.high")
-            return
+    private func diffCapableFallbackRaw() -> String {
+        for priorities in [AIModel.highDiffPriority, AIModel.mediumDiffPriority, AIModel.simpleDiffPriority] {
+            if let model = AIModel.findBestAvailableModel(
+                in: availableModels,
+                desiredFormat: .diff,
+                priorities: priorities
+            ) {
+                return model.rawValue
+            }
         }
-        // 2) Medium
-        if let model = AIModel.findBestAvailableModel(
-            in: availableModels,
-            desiredFormat: .diff,
-            priorities: AIModel.mediumDiffPriority
-        ) {
-            setPreferredModelRaw(model.rawValue, markDirty: false, reason: "prompt.validate_preferred_model.fallback.diff.medium")
-            return
-        }
-        // 3) Simple
-        if let model = AIModel.findBestAvailableModel(
-            in: availableModels,
-            desiredFormat: .diff,
-            priorities: AIModel.simpleDiffPriority
-        ) {
-            setPreferredModelRaw(model.rawValue, markDirty: false, reason: "prompt.validate_preferred_model.fallback.diff.simple")
-            return
-        }
-
-        // 4) Otherwise fallback to the first automatically eligible model or empty
-        if let model = AIModel.firstAutomaticallyEligibleModel(in: availableModels) {
-            setPreferredModelRaw(model.rawValue, markDirty: false, reason: "prompt.validate_preferred_model.fallback.first_available")
-        } else {
-            setPreferredModelRaw("", markDirty: false, reason: "prompt.validate_preferred_model.fallback.empty")
-        }
+        return AIModel.firstAutomaticallyEligibleModel(in: availableModels)?.rawValue ?? ""
     }
 
     @MainActor
