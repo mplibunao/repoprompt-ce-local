@@ -73,12 +73,14 @@ extension AgentModeRunService {
     struct QueuedWorkRecoveryHooks {
         let restoreDraftText: (_ tabID: UUID, _ text: String, _ message: String, _ strategy: DraftRestorationStrategy) -> Void
         /// Returns unsent submissions to the composer: their text above the current draft and their
-        /// attachments ahead of any staged since, skipping attachments already staged.
+        /// attachments ahead of any staged since, skipping attachments already staged. The workflow,
+        /// when one is given, comes back unless the user has chosen again since the send.
         let restoreUnsentSubmissions: (
             _ session: AgentTabSession,
             _ draftText: String,
             _ images: [AgentImageAttachment],
             _ taggedFiles: [AgentTaggedFileAttachment],
+            _ workflowSelection: AgentTabSession.SentWorkflowSelection?,
             _ message: String
         ) -> Void
         /// Removes the transcript item of a submission that was queued but never sent.
@@ -362,6 +364,7 @@ extension AgentModeRunService.Hooks {
                 draftText,
                 images,
                 taggedFiles,
+                nil,
                 "Restored queued messages that could not start after the run ended"
             )
         }

@@ -3215,15 +3215,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 restoreDraftText: { [weak self] tabID, text, message, strategy in
                     self?.restoreComposerDraft(tabID: tabID, text: text, message: message, strategy: strategy)
                 },
-                restoreUnsentSubmissions: { [weak self] session, draftText, images, taggedFiles, message in
+                restoreUnsentSubmissions: { [weak self] session, draftText, images, taggedFiles, workflowSelection, message in
                     self?.restoreRejectedManualSubmissionComposerState(
                         tabID: session.tabID,
                         session: session,
                         draftText: draftText,
                         images: images,
                         taggedFiles: taggedFiles,
-                        selectedWorkflow: nil,
-                        selectedWorkflowMutationGeneration: nil,
+                        selectedWorkflow: workflowSelection?.workflow,
+                        selectedWorkflowMutationGeneration: workflowSelection?.mutationGeneration,
                         message: message
                     )
                 },
@@ -7210,10 +7210,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 return nil
             }
         }()
-        // A message `agent_run` sent to this run that was accepted and then not delivered.
-        let resolvedStatusText = session.claudeUndeliveredAgentRunSteerNote.map { note in
-            runStatusText.map { "\($0) \(note)" } ?? note
-        } ?? runStatusText
+        // Messages `agent_run` sent to this run that were accepted and then not delivered.
+        let statusParts = [runStatusText].compactMap(\.self) + session.claudeUndeliveredAgentRunSteerNotes
+        let resolvedStatusText = statusParts.isEmpty ? nil : statusParts.joined(separator: " ")
         let resolvedSessionID = context.sessionID
         let resolvedSessionName: String? = {
             if let name = workspaceManager?.composeTabName(with: session.tabID) {
@@ -18190,6 +18189,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             startupTicket?.attachTask(startTask)
         } else if let route = activeProviderSteeringRoute(for: session, attachments: attachmentsToSend) {
+            let restorationWorkflowSelection = restorationSelectedWorkflow.flatMap { workflow in
+                restorationSelectedWorkflowMutationGeneration.map {
+                    TabSession.SentWorkflowSelection(workflow: workflow, mutationGeneration: $0)
+                }
+            }
             submitActiveProviderSteering(
                 route,
                 session: session,
@@ -18199,6 +18203,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 taggedFilesToSend: taggedFilesToSend,
                 trimmedText: trimmedText,
                 restorationDraftText: restorationDraftText,
+                restorationWorkflowSelection: restorationWorkflowSelection,
                 userItem: userItem,
                 userInputTokenEstimate: userInputTokenEstimate
             )
@@ -18278,6 +18283,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         taggedFilesToSend: [AgentTaggedFileAttachment],
         trimmedText: String,
         restorationDraftText: String,
+        restorationWorkflowSelection: TabSession.SentWorkflowSelection?,
         userItem: AgentChatItem,
         userInputTokenEstimate: Int
     ) {
@@ -18350,7 +18356,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 createdAt: Date(),
                 isFromAgentRun: origin.isMCPDispatch,
                 binding: session.persistentSessionBindingIdentity,
-                supersedingProtectedTurnIDs: []
+                workflowSelection: restorationWorkflowSelection
             )
             session.pendingClaudeSteeringInstructions.append(steering)
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(origin.isMCPDispatch)")

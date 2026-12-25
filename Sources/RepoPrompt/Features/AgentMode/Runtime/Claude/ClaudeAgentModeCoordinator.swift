@@ -87,6 +87,10 @@ final class ClaudeAgentModeCoordinator {
         case wait
         /// No usable process is left, so the steer can't be sent.
         case refused
+        /// The launch settings changed, so sending the steer means replacing the process, and that
+        /// process hasn't answered or rejected an earlier steer yet. Replacing it could lose the
+        /// earlier steer without a trace.
+        case blockedByEarlierSteer
         case ready(SteerDelivery)
     }
 
@@ -107,6 +111,10 @@ final class ClaudeAgentModeCoordinator {
 
     /// The error row for a steer that wasn't sent because its process stopped or changed.
     static let steerTargetLostMessage = "Your message wasn't sent because the Claude Code process it was meant for stopped or changed. It's back in the message box."
+
+    /// The error row for a steer that wasn't sent because an earlier one is unanswered and the
+    /// process would have to be replaced for changed settings.
+    static let steerBlockedByEarlierSteerMessage = "Your message wasn't sent because the permission or launch settings changed while Claude Code still works on an earlier message. It's back in the message box. Send it again once Claude Code has answered."
 
     struct HostCapabilities {
         let isSessionCurrent: @MainActor (_ session: AgentTabSession) -> Bool
@@ -922,15 +930,16 @@ final class ClaudeAgentModeCoordinator {
     /// What a steer can do now with the attached process. The flush asks only once the attempt has
     /// a registered turn, so a missing or unusable process is the one that turn ran in, and the
     /// steer is refused instead of starting another. A live process whose launch settings no longer
-    /// match is restarted by the interrupt path's send. Claude Code says how it takes a steer only
-    /// in `system/init`, and it can't take one in before that frame, so waiting doesn't delay it.
+    /// match is restarted by the interrupt path's send, unless it still works on an earlier steer.
+    /// Claude Code says how it takes a steer only in `system/init`, and it can't take one in before
+    /// that frame, so waiting doesn't delay it.
     func steeringDelivery(for session: AgentTabSession) async -> SteerReadiness {
         guard let controller = session.claudeController else { return .refused }
         let support = await controller.steeringSupport
         // A controller replaced during the read is asked again.
         guard sessionOwnsClaudeController(controller, for: session) else { return .wait }
         if support != .unavailable, hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session) {
-            return .ready(.interrupting)
+            return hasUnresolvedDirectSteer(session) ? .blockedByEarlierSteer : .ready(.interrupting)
         }
         switch support {
         case .duringReply:
@@ -949,6 +958,16 @@ final class ClaudeAgentModeCoordinator {
         case .unavailable:
             return .refused
         }
+    }
+
+    /// Whether a steer written into a running reply still waits for its answer or its rejection.
+    /// Every other turn the attempt expects is a host input that supersedes the work before it, or
+    /// one that Claude Code started by itself.
+    private func hasUnresolvedDirectSteer(_ session: AgentTabSession) -> Bool {
+        let providerTurnIDs = controllerListeners[session.tabID]?.transportProviderTurnIDs ?? []
+        return !session.claudeExpectedTurnIDs
+            .subtracting(session.claudeSupersedingHostTurnIDs)
+            .isSubset(of: providerTurnIDs)
     }
 
     private func effectiveClaudeRuntimeVariantChanged(
