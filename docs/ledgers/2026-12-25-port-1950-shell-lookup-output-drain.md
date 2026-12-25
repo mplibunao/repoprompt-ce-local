@@ -9,7 +9,7 @@ Base: `main` at `4e38c8e04`. The run started from `5a8238b5e` and moved to the n
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. The shell lookup returns everything the shell wrote (1950) | done | pair · Orchestrate 1/2: shell lookup output drain (port 1950) | `fix(process): keep everything the login shell wrote during a command lookup` |
-| 2. The environment capture parses complete output (1492) | pending | | |
+| 2. The environment capture parses complete output (1492) | done | orchestrator | `fix(process): parse the login shell's environment only once it's complete` |
 | 3. Independent review of the branch | pending | | |
 | 4. Live checks and pull request | pending | | |
 
@@ -35,3 +35,13 @@ Base: `main` at `4e38c8e04`. The run started from `5a8238b5e` and moved to the n
 - Decision: declined, a test that a failed launch doesn't wait for a held reader. Only a test holds a reader, so the app can't meet that case. Source: orchestrator judgment.
 - Decision: the refactor review's three points were applied: shorter handling of a failed pipe setup, two `PipeEndpoint` methods made private, and one descriptor less in the lingering-writer test. Source: refactor review.
 - Evidence: `ShellOutputCaptureTests` (3), `PipeEndpointTests` (1), `CommandPathResolverShellLookupModeTests` (2) and `CLIProcessRunnerPipeLifecycleTests` (7) pass, as do `make dev-format`, `make dev-lint`, `make guardrails` and `make dev-swift-build PRODUCT=RepoPrompt`.
+
+## 2. The environment capture parses complete output (1492)
+
+- Decision: `captureEnvironment` drains both pipes as the lookup does, with one deadline for the shell and the drain. Every failure still returns nil, so the cache falls back as before. The parsing, the retry without `-i`, the cache generations and the choice of fallback don't change. Source: approved plan.
+- Decision: SIGKILL is sent only while the shell is still running. Upstream PR 1492 sends it unconditionally, and upstream PR 1950 added the check to the lookup only. Source: approved plan.
+- Decision: the orchestrator wrote this item instead of a fresh agent, because it repeats the reviewed edit from item 1 and agent usage was limited that day. The branch review in item 3 is by an agent that wrote none of the code. Source: orchestrator judgment.
+- Evidence: on the old code, `testEnvironmentCaptureParsesOutputReadAfterShellExit` got an empty environment, reported as a successful capture, instead of three variables. It passes with the fix.
+- Decision: declined, an `#if DEBUG` guard around that test. The tests are only built in debug, and other test files use such helpers without a guard. Source: orchestrator judgment.
+- Evidence: the review found no defect in the production code, and the refactor review found nothing to change.
+- Evidence: `ShellOutputCaptureTests` (4), `make dev-format`, `make dev-lint`, `make guardrails` and `make dev-swift-build PRODUCT=RepoPrompt` pass.

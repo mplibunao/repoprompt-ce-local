@@ -22,6 +22,20 @@ final class ShellOutputCaptureTests: XCTestCase {
         XCTAssertEqual(result.stderr, Data("diagnostic\n".utf8))
     }
 
+    func testEnvironmentCaptureParsesOutputReadAfterShellExit() {
+        let stdoutReaderMayStart = DispatchSemaphore(value: 0)
+        // Releases the reader even if the capture returns before its first check.
+        defer { stdoutReaderMayStart.signal() }
+
+        let captured = CLIEnvironmentCache.test_captureEnvironment(
+            arguments: ["-c", "printf 'FIRST=one\\nVALUE=two=three\\nLAST=complete'; printf 'diagnostic\\n' >&2"],
+            beforeStdoutRead: { stdoutReaderMayStart.wait() },
+            afterFirstStdoutCheck: { stdoutReaderMayStart.signal() }
+        )
+
+        XCTAssertEqual(captured, ["FIRST": "one", "VALUE": "two=three", "LAST": "complete"])
+    }
+
     func testDrainReturnsOutputWhileAnotherWriterKeepsPipeOpen() throws {
         // In the second case the deadline passes while the reader, having emptied the pipe, waits
         // for EOF.
