@@ -83,8 +83,8 @@ final class ModelPickerStringOrderingTests: XCTestCase {
         let groupRaws = menu.groups.map(\.baseModelRaw)
         let opusRunStart = try XCTUnwrap(groupRaws.firstIndex(of: "opus[1m]"))
         XCTAssertEqual(
-            Array(groupRaws[opusRunStart...].prefix(5)),
-            ["opus[1m]", "opus", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]
+            Array(groupRaws[opusRunStart...].prefix(6)),
+            ["opus[1m]", "opus", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8"]
         )
         let group = try XCTUnwrap(menu.groups.first { $0.baseModelRaw == "claude-opus-5-5" })
         XCTAssertEqual(group.displayName, "Opus 5.5")
@@ -96,19 +96,24 @@ final class ModelPickerStringOrderingTests: XCTestCase {
             "claude-opus-5-5:max"
         ])
 
-        // Sonnet 5.5 leads the pinned Sonnet run; restricted Mythos sits after the Fable pins rather
+        // Sonnet 5.6 leads the pinned Sonnet run; restricted Mythos sits after the Fable pins rather
         // than leading the menu, labeled so users know it needs an entitled account.
         let sonnetRunStart = try XCTUnwrap(groupRaws.firstIndex(of: "sonnet"))
         XCTAssertEqual(
-            Array(groupRaws[sonnetRunStart...].prefix(3)),
-            ["sonnet", "claude-sonnet-5-5", "claude-sonnet-5"]
+            Array(groupRaws[sonnetRunStart...].prefix(4)),
+            ["sonnet", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-sonnet-5"]
         )
         let fableRunStart = try XCTUnwrap(groupRaws.firstIndex(of: "fable"))
         XCTAssertEqual(
             Array(groupRaws[fableRunStart...].prefix(6)),
             ["fable", "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-mythos-5-1", "opus[1m]"]
         )
-        for (raw, displayName) in [("claude-sonnet-5-5", "Sonnet 5.5"), ("claude-mythos-5-1", "Mythos 5.1 (Restricted)")] {
+        for (raw, displayName) in [
+            ("claude-opus-5-6", "Opus 5.6"),
+            ("claude-sonnet-5-6", "Sonnet 5.6"),
+            ("claude-sonnet-5-5", "Sonnet 5.5"),
+            ("claude-mythos-5-1", "Mythos 5.1 (Restricted)")
+        ] {
             let newGroup = try XCTUnwrap(menu.groups.first { $0.baseModelRaw == raw }, raw)
             XCTAssertEqual(newGroup.displayName, displayName)
             XCTAssertEqual(newGroup.options.map(\.displayName), ["Low", "Medium", "High", "XHigh", "Max"], raw)
