@@ -3671,6 +3671,7 @@ enum AgentTranscriptIO {
     static func buildForkTranscriptXML(
         from transcript: AgentTranscript,
         upToRowID: UUID? = nil,
+        excludingRowIDs: Set<UUID> = [],
         maxTranscriptItems: Int = 200,
         maxToolArgsCharacters: Int = 2000,
         preserveIntermediateAssistantNarration: Bool = false
@@ -3679,7 +3680,7 @@ enum AgentTranscriptIO {
             from: transcript,
             upToRowID: upToRowID,
             preserveIntermediateAssistantNarration: preserveIntermediateAssistantNarration
-        )
+        ).filter { entry in entry.sourceRowID.map { !excludingRowIDs.contains($0) } ?? true }
         logHandoffDebug("buildForkTranscriptXML entries=\(entries.count) transcriptTurns=\(transcript.turns.count) upToRowID=\(upToRowID?.uuidString ?? "nil") preserveIntermediateAssistantNarration=\(preserveIntermediateAssistantNarration)")
 
         // --- Phase 1: Flatten entries into prioritized fork items ---

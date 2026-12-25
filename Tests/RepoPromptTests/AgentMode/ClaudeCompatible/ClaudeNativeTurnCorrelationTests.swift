@@ -454,6 +454,7 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
             case blockedDuringProviderTurn
             case standardInputMidTurn
             case frameBeforeTheNotice
+            case damagedLineBeforeTheNotice
         }
         let notice = "UserPromptSubmit operation blocked by hook: not now"
         let correlationFailure = "Claude input correlation failed; the process must be restarted."
@@ -476,19 +477,29 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
                     try await feed(frame, to: controller)
                 }
                 expected = [Settlement(turnIDs: [steer], status: .failed), Settlement(turnIDs: [first], status: .completed)]
-            case .standardInputMidTurn, .frameBeforeTheNotice:
-                // The notice retires nothing: the input wasn't sent during the reply, or another
-                // frame came between its `completed` frame and the notice. The result doesn't name
-                // the input its execution took in, which fails the process as before.
+            case .standardInputMidTurn, .frameBeforeTheNotice, .damagedLineBeforeTheNotice:
+                // The notice retires nothing: the input wasn't sent during the reply, or something
+                // came between its `completed` frame and the notice. That can be another frame, or
+                // unreadable text in one damaged line that holds all three frames. The result doesn't
+                // name the input its execution took in, which fails the process as before.
                 let first = await controller.test_beginTurnTracking()
                 try await feed(assistant(first, text: "calling a tool"), to: controller)
                 let steer = await controller.test_beginTurnTracking(
                     delivery: sequence == .standardInputMidTurn ? .standard : .duringReply
                 )
                 let between: [[String: Any]] = sequence == .frameBeforeTheNotice ? [["type": "keep_alive"]] : []
-                for frame in [lifecycle("started", steer), lifecycle("completed", steer)] + between + [
-                    hookBlockNotice(notice), assistant(first, text: "the tool finished"), result([first])
-                ] {
+                if sequence == .damagedLineBeforeTheNotice {
+                    var line = try JSONSerialization.data(withJSONObject: lifecycle("started", steer))
+                    try line.append(JSONSerialization.data(withJSONObject: lifecycle("completed", steer)))
+                    line.append(Data("lost frame".utf8))
+                    try line.append(JSONSerialization.data(withJSONObject: hookBlockNotice(notice)))
+                    await controller.test_handleInboundLine(line)
+                } else {
+                    for frame in [lifecycle("started", steer), lifecycle("completed", steer)] + between + [hookBlockNotice(notice)] {
+                        try await feed(frame, to: controller)
+                    }
+                }
+                for frame in [assistant(first, text: "the tool finished"), result([first])] {
                     try await feed(frame, to: controller)
                 }
                 expected = [Settlement(turnIDs: [first], status: .failed), Settlement(turnIDs: [steer], status: .failed)]
@@ -551,6 +562,27 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         }
     }
 
+    func testSendFromACancelledTaskIsRefusedBeforeTheWrite() async {
+        let controller = makeController()
+        let send = Task { () -> Error? in
+            while !Task.isCancelled {
+                await Task.yield()
+            }
+            do {
+                _ = try await controller.sendUserMessage("message", delivery: .standard)
+                return nil
+            } catch {
+                return error
+            }
+        }
+        send.cancel()
+        let error = await send.value
+        guard case .cancelledBeforeWrite = error as? ClaudeNativeProcessSessionController.ControllerError else {
+            return XCTFail("Expected a refusal before the write, got \(String(describing: error))")
+        }
+    }
+
+    /// Covers the check that `interruptTurn` makes when its acknowledgement arrives, not the request.
     func testPositionalInterruptCancelsOnlyTheInputItWasSentFor() async throws {
         // Without the lifecycle, results settle by position. The interrupt is sent for the oldest
         // outstanding input, whose result can arrive before or after the acknowledgement. The steer

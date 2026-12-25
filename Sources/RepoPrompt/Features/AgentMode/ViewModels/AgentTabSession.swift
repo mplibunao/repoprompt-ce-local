@@ -274,6 +274,18 @@ final class AgentTabSession: ObservableObject {
 
     var claudeSteeringFlush: ClaudeSteeringFlush?
 
+    /// The transcript rows of Claude steers whose send hasn't returned yet. A send that Stop or the
+    /// end of its run overtook keeps its row here until it returns, after `claudeSteeringFlush` is
+    /// cleared.
+    var claudeSteerItemIDsBeingSent: Set<UUID> = []
+
+    /// The transcript rows of Claude steers that are queued or being sent. Text that recounts the
+    /// conversation to a new process leaves them out, because each is still sent by itself or comes
+    /// back unsent.
+    var unsentClaudeSteerItemIDs: Set<UUID> {
+        claudeSteerItemIDsBeingSent.union(pendingClaudeSteeringInstructions.compactMap(\.optimisticUserItemID))
+    }
+
     /// What `agent_run` reports about a message it sent to the current or last Claude attempt that
     /// was accepted and then not delivered. The next attempt clears it.
     var claudeUndeliveredAgentRunSteerNote: String?

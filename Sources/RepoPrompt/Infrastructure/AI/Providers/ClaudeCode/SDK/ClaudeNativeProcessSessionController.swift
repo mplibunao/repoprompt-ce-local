@@ -1316,11 +1316,15 @@ final actor ClaudeNativeProcessSessionController {
             ])
             return false
         }
-        let segments = Self.splitConcatenatedJSONObjectPayloads(lineData)
+        let (segments, endsInGap) = Self.splitConcatenatedJSONObjectPayloads(lineData)
         guard segments.count > 1 else { return false }
 
         var recoveredCount = 0
-        for segment in segments {
+        for (segment, followsGap) in segments {
+            // The text that was skipped may have held a frame.
+            if followsGap {
+                correlation.breakHookBlockSequence()
+            }
             do {
                 guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(segment) else { continue }
                 recoveredCount += 1
@@ -1336,6 +1340,9 @@ final actor ClaudeNativeProcessSessionController {
             }
         }
 
+        if endsInGap {
+            correlation.breakHookBlockSequence()
+        }
         if recoveredCount > 0 {
             writeRawEventLogRecord(kind: "protocol.decode.recovered", payload: [
                 "segments": segments.count,
@@ -1509,9 +1516,14 @@ final actor ClaudeNativeProcessSessionController {
         return text
     }
 
-    private static func splitConcatenatedJSONObjectPayloads(_ data: Data) -> [Data] {
-        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return [] }
-        var results: [Data] = []
+    /// Splits a line into its complete JSON objects. Other text between them, or an object cut off at
+    /// the end, is skipped and reported as a gap.
+    private static func splitConcatenatedJSONObjectPayloads(
+        _ data: Data
+    ) -> (segments: [(payload: Data, followsGap: Bool)], endsInGap: Bool) {
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return ([], false) }
+        var results: [(payload: Data, followsGap: Bool)] = []
+        var skippedText = false
         var start: String.Index?
         var depth = 0
         var inString = false
@@ -1526,6 +1538,8 @@ final actor ClaudeNativeProcessSessionController {
                     depth = 1
                     inString = false
                     escaping = false
+                } else if !character.isWhitespace {
+                    skippedText = true
                 }
                 index = text.index(after: index)
                 continue
@@ -1549,14 +1563,15 @@ final actor ClaudeNativeProcessSessionController {
                     let segmentEnd = text.index(after: index)
                     let segment = String(text[segmentStart ..< segmentEnd])
                     if let segmentData = segment.data(using: .utf8), !segmentData.isEmpty {
-                        results.append(segmentData)
+                        results.append((segmentData, skippedText))
+                        skippedText = false
                     }
                     start = nil
                 }
             }
             index = text.index(after: index)
         }
-        return results
+        return (results, skippedText || start != nil)
     }
 
     private func handleStreamPayload(_ payload: [String: Any]) {
@@ -1760,10 +1775,10 @@ final actor ClaudeNativeProcessSessionController {
         guard payload["type"] as? String == "system",
               (payload["subtype"] as? String)?.lowercased() == "informational",
               !isSubagentActivity(payload),
-              payload["prevent_continuation"] as? Bool == true,
+              jsonBool(payload["prevent_continuation"]) == true,
               let outcome = payload["prompt_submit_outcome"] as? [String: Any],
               outcome["kind"] as? String == "blocked_by_hook",
-              outcome["prompt_kept"] as? Bool == false
+              jsonBool(outcome["prompt_kept"]) == false
         else { return nil }
         for candidate in [payload["content"], outcome["reason"]] {
             if let text = (candidate as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
@@ -1771,6 +1786,12 @@ final actor ClaudeNativeProcessSessionController {
             }
         }
         return "A prompt hook blocked this message."
+    }
+
+    /// The value of a JSON `true` or `false`. A cast to `Bool` also accepts the numbers 0 and 1.
+    private static func jsonBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
     }
 
     /// Reports an input that a prompt hook blocked after Claude Code took it into another input's

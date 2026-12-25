@@ -77,6 +77,8 @@ final class AgentModeRunService {
     enum ClaudeUnsentSteerReason: Equatable {
         /// Stop, a newer attempt, or the end of the run came first.
         case runEnded
+        /// The run began to wait for the user or for `agent_run`, which takes no steer.
+        case runAwaitsInput
         /// Claude Code didn't say how it takes a steer within `claudeSteeringDeliveryTimeoutSeconds`.
         case timedOut
         /// The process the steer was meant for stopped or changed.
@@ -89,6 +91,7 @@ final class AgentModeRunService {
         var agentRunNote: String {
             let why = switch self {
             case .runEnded: "the run ended before it was sent."
+            case .runAwaitsInput: "the run began to wait for an answer before it was sent."
             case .timedOut: "Claude Code didn't get ready to take it in time."
             case .targetLost: "the Claude Code process it was meant for stopped or changed."
             case .notInterrupted: "the running reply couldn't be interrupted safely to send it."
@@ -913,8 +916,8 @@ final class AgentModeRunService {
         case ready(ClaudeAgentModeCoordinator.SteerDelivery)
         /// No usable process is left for the attempt's registered turn.
         case refused
-        /// The attempt ended, or the flush was cancelled.
-        case attemptEnded
+        /// The attempt ended or waits for an answer, or the flush was cancelled.
+        case attemptUnavailable
         /// `claudeSteeringDeliveryTimeoutSeconds` passed while the wait still needed `missing`.
         case timedOut(missing: Missing)
 
@@ -940,7 +943,7 @@ final class AgentModeRunService {
             guard !Task.isCancelled,
                   isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
             else {
-                return .attemptEnded
+                return .attemptUnavailable
             }
             let missing: ClaudeSteeringDeliveryWait.Missing
             if !session.claudeAttemptHasRegisteredTurn {
@@ -952,7 +955,7 @@ final class AgentModeRunService {
                 guard !Task.isCancelled,
                       isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID)
                 else {
-                    return .attemptEnded
+                    return .attemptUnavailable
                 }
                 switch readiness {
                 case let .ready(delivery):
@@ -969,7 +972,7 @@ final class AgentModeRunService {
             do {
                 try await Task.sleep(nanoseconds: 25_000_000)
             } catch {
-                return .attemptEnded
+                return .attemptUnavailable
             }
         }
     }
@@ -1095,6 +1098,10 @@ final class AgentModeRunService {
         let task = Task { [weak self, weak session] in
             guard let self, let session else { return }
             // Steers queued since for a later attempt belong to that attempt's flush.
+            // Why the attempt takes no steer any more: it's over, or it waits for an answer.
+            @MainActor func attemptUnavailableReason() -> ClaudeUnsentSteerReason {
+                session.activeRunAttemptID == runAttemptID && session.runState.isActive ? .runAwaitsInput : .runEnded
+            }
             @MainActor @discardableResult
             func returnAttemptSteers(
                 _ reason: ClaudeUnsentSteerReason
@@ -1136,7 +1143,7 @@ final class AgentModeRunService {
             }
             while true {
                 guard isCurrentClaudeSteeringAttempt(session: session, runID: runID, runAttemptID: runAttemptID) else {
-                    returnAttemptSteers(.runEnded)
+                    returnAttemptSteers(attemptUnavailableReason())
                     return
                 }
                 guard let head = session.pendingClaudeSteeringInstructions.first else { return }
@@ -1162,8 +1169,8 @@ final class AgentModeRunService {
                 case .refused:
                     refuseAttemptSteers()
                     return
-                case .attemptEnded:
-                    returnAttemptSteers(.runEnded)
+                case .attemptUnavailable:
+                    returnAttemptSteers(attemptUnavailableReason())
                     return
                 case let .timedOut(missing):
                     // The flush wrote nothing. The steers behind this one would wait on the same
@@ -1193,7 +1200,7 @@ final class AgentModeRunService {
                             runID: runID,
                             runAttemptID: runAttemptID
                         )
-                        returnAttemptSteers(attemptIsCurrent ? .notInterrupted : .runEnded)
+                        returnAttemptSteers(attemptIsCurrent ? .notInterrupted : attemptUnavailableReason())
                         return
                     }
                     guard flushOwnsHead() else { continue }
@@ -1223,6 +1230,7 @@ final class AgentModeRunService {
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush dequeued steering id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) remaining=\(session.pendingClaudeSteeringInstructions.count)")
                 // The steer's estimate leaves the queue with it, whether it's sent or comes back.
                 if let itemID = steering.optimisticUserItemID {
+                    session.claudeSteerItemIDsBeingSent.insert(itemID)
                     session.removeQueuedUserInputTokenEstimates(forSubmissions: [itemID])
                 }
                 var inputWasAttempted = false
@@ -1251,6 +1259,9 @@ final class AgentModeRunService {
                         isSteerForRunningAttempt: true,
                         inputAttemptChanged: { inputWasAttempted = $0 }
                     )
+                }
+                if let itemID = steering.optimisticUserItemID {
+                    session.claudeSteerItemIDsBeingSent.remove(itemID)
                 }
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
                 // Why the steer wasn't sent, and the error row's text for a steer typed in the app.

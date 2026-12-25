@@ -19279,7 +19279,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             return
         }
-        let cutoffItemID = session.items.last(where: { $0.kind != .thinking })?.id
+        let unsentSteerItemIDs = session.unsentClaudeSteerItemIDs
+        let cutoffItemID = session.items
+            .last(where: { $0.kind != .thinking && !unsentSteerItemIDs.contains($0.id) })?.id
         let sourceTabName = normalizedSessionTitle(workspaceManager?.composeTabName(with: session.tabID))
         let escapedSourceTabName = sourceTabName
             .replacingOccurrences(of: "&", with: "&amp;")
@@ -19287,7 +19289,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
         let sourceAgentName = session.selectedAgent.displayName
-        let transcriptXML = buildForkTranscriptXML(from: session, upToItemID: cutoffItemID)
+        let transcriptXML = buildForkTranscriptXML(
+            from: session,
+            upToItemID: cutoffItemID,
+            excludingItemIDs: unsentSteerItemIDs
+        )
         // delivery_id makes crash/restart retries best-effort idempotent at the prompt level.
         let deliveryID = UUID().uuidString
         let payload = await Self.composeClaudeResumeRecoveryHandoffPayload(
@@ -19992,7 +19998,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 // Search backward for a trailing assistant bubble. It may not be the
                 // very last item if system events (e.g. rate-limit telemetry) were
                 // interleaved, which can prematurely finalize the streaming segment.
-                // Walk past system items but stop at tool calls, user messages, etc.
+                // Walk past system items, and past error rows that say a steer wasn't sent, but stop
+                // at tool calls, user messages, etc.
                 // A Claude attempt never replaces a row older than its own output, so a turn
                 // Claude Code started by itself can't overwrite the previous answer.
                 let replaceableFrom = session.claudeProviderOutputBoundary.flatMap {
@@ -20002,7 +20009,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     replaceableFrom.map { session.items[index].sequenceIndex >= $0 } ?? true
                 }
                 let tailAssistantIndex: Int? = {
-                    if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session),
+                    if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingInterjections(in: session),
                        isReplaceable(streamingAssistantIndex)
                     {
                         return streamingAssistantIndex
@@ -20012,6 +20019,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         case .assistant:
                             return isReplaceable(i) ? i : nil
                         case .system:
+                            continue
+                        case .error where session.claudeUnsentSteerErrorItemIDs.contains(session.items[i].id):
                             continue
                         default:
                             return nil
@@ -20441,13 +20450,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private func resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in session: TabSession) -> Int? {
+    private func resumableStreamingAssistantIndexAcrossTrailingInterjections(in session: TabSession) -> Int? {
         for index in session.items.indices.reversed() {
             let item = session.items[index]
             if item.kind == .assistant, item.isStreaming {
                 return index
             }
-            guard item.kind == .user else {
+            guard item.kind == .user || session.claudeUnsentSteerErrorItemIDs.contains(item.id) else {
                 return nil
             }
         }
@@ -20456,7 +20465,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     @discardableResult
     func applyAssistantDelta(_ delta: String, session: TabSession) -> Bool {
-        if let streamingAssistantIndex = resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session) {
+        if let streamingAssistantIndex = resumableStreamingAssistantIndexAcrossTrailingInterjections(in: session) {
             session.mutateItem(at: streamingAssistantIndex) { item in
                 item.text += delta
             }
@@ -22598,12 +22607,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func buildForkTranscriptXML(
         from transcript: AgentTranscript,
         upToItemID: UUID? = nil,
+        excludingItemIDs: Set<UUID> = [],
         maxTranscriptItems: Int = 200,
         maxToolArgsCharacters: Int = 2000
     ) -> String {
         AgentTranscriptIO.buildForkTranscriptXML(
             from: transcript,
             upToRowID: upToItemID,
+            excludingRowIDs: excludingItemIDs,
             maxTranscriptItems: maxTranscriptItems,
             maxToolArgsCharacters: maxToolArgsCharacters
         )
@@ -22614,6 +22625,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func buildForkTranscriptXML(
         from source: TabSession,
         upToItemID: UUID? = nil,
+        excludingItemIDs: Set<UUID> = [],
         maxTranscriptItems: Int = 200,
         maxToolArgsCharacters: Int = 2000
     ) -> String {
@@ -22628,6 +22640,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return buildForkTranscriptXML(
             from: transcript,
             upToItemID: upToItemID,
+            excludingItemIDs: excludingItemIDs,
             maxTranscriptItems: maxTranscriptItems,
             maxToolArgsCharacters: maxToolArgsCharacters
         )
