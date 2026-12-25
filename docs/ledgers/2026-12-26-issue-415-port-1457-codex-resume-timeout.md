@@ -20,6 +20,7 @@ When Codex timed out twice in a row while opening a saved conversation, the app 
 - Decision: a request that the client names `<unknown>` is reported without a name. Upstream prints the name. Source: design review finding.
 - Decision: when the sign-in recovery of a running turn finds no usable Codex process, it leaves an already settled failure alone, and it neither settles nor marks for reconnection a run that replaced its own. That is one of the four calls that issue #366 lists. Source: design review finding.
 - Decision: leave out upstream's lane board, transcript diagnostic, startup disposition, and CI change. The code they serve doesn't exist here, or the typed startup failure already covers it. Source: approved plan.
+- Decision: the branch doesn't wait for pull request #502, the port of upstream PR 1659 that refuses messages during `/compact`. Both change `CodexAgentModeCoordinator.swift` and the same two test files. They merge without a conflict at `076693f6b`. If #502 reaches `main` first, this branch is rebased onto it and its tests run again. The branch was rebased onto `main` at `d5ece74bb` without a conflict. Source: coordinating thread.
 - Known gap, the same as upstream: the request and its error text are cut at 120 characters. If the words that name the timeout come after the cut, a poll after a relaunch reports `agent_error` instead of `resume_timed_out`. The text of a real Codex request timeout is far shorter. Source: refactor review finding, declined.
 
 ## 1. A timeout keeps the conversation and explains itself
