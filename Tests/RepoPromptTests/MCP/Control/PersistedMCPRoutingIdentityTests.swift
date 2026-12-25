@@ -95,7 +95,8 @@ import XCTest
 
         /// A run's lease can be renewed while the retired helper's policy application is suspended.
         /// Once resumed, that application neither reports a connection to the renewed lease's routing
-        /// wait nor settles it. The replacement helper is admitted, and its route settles the wait.
+        /// wait nor settles it. The replacement helper is admitted, and its route settles the wait. A
+        /// reconnect with the retired helper's token is then refused, so the replacement keeps the run.
         func testSuspendedPolicyApplicationCannotSettleARenewedLeasesRoutingWait() async throws {
             let manager = ServerNetworkManager.shared
             let cases: [(
@@ -128,6 +129,7 @@ import XCTest
                     let retired = Task { await run.apply(run.c2, sessionKey: run.c2Token) }
                     let suspended = await MCPWindowTestSupport.waitUntil { await isSuspended() }
                     XCTAssertTrue(suspended, "\(label): the application never suspended")
+                    let retiredGeneration = await MCPRoutingWaiter.generation(runID: run.runID)
 
                     await retiredLease.cancelAndCleanup()
                     let renewedLease = run.makeLease()
@@ -137,6 +139,8 @@ import XCTest
                     XCTAssertEqual(retiredOutcome, outcome, label)
                     let observed = await MCPRoutingWaiter.connectionWasObserved(runID: run.runID)
                     XCTAssertFalse(observed, "\(label): the retired helper was reported to the renewed wait")
+                    // A rollback sends its failure from a detached task, so a late one is delivered here.
+                    try await MCPRoutingWaiter.notifyFailed(runID: run.runID, generation: XCTUnwrap(retiredGeneration))
                     let settled = await MCPRoutingWaiter.currentTerminalOutcome(runID: run.runID)
                     XCTAssertNil(settled, "\(label): the retired helper settled the renewed wait")
 
@@ -144,6 +148,14 @@ import XCTest
                     XCTAssertEqual(replacement.outcome, "applied", label)
                     let routed = await MCPRoutingWaiter.currentTerminalOutcome(runID: run.runID)
                     XCTAssertEqual(routed, .routed, label)
+
+                    let reconnect = await run.apply(run.c3, sessionKey: run.c2Token)
+                    XCTAssertEqual(
+                        reconnect.outcome,
+                        "rejected:\(BootstrapHandshakeAdmission.expectedPIDWithoutPendingPolicyReason)",
+                        "\(label): the retired helper's token still joins the run"
+                    )
+                    await run.assertUnrouted(run.c3)
                     await run.assertOwner(run.c4)
                     await renewedLease.cancelAndCleanup()
                 }

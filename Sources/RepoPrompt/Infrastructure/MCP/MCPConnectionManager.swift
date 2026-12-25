@@ -11228,6 +11228,17 @@ actor ServerNetworkManager {
             connectionID: connectionID,
             runID: policy.runID
         )
+        // Published before anything below can suspend, so that a revocation which lands meanwhile clears
+        // it and this session token can't rejoin a run that has since moved to another helper.
+        if let runID = policy.runID {
+            updateLiveRunAffinity(
+                clientName: clientName,
+                sessionKey: connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID],
+                runID: runID,
+                windowID: policy.windowID,
+                purpose: policy.purpose
+            )
+        }
         if let pendingPolicyRunIDMappingToken {
             schedulePendingPolicyConnectionReplacement(
                 pendingPolicyRunIDMappingToken,
@@ -11286,16 +11297,6 @@ actor ServerNetworkManager {
                 "queueAfterStore": String(remainingAfterRequeue)
             ])
         #endif
-        if let runID = policy.runID {
-            updateLiveRunAffinity(
-                clientName: clientName,
-                sessionKey: connections[connectionID]?.capabilityToken ?? capabilityTokenByConnection[connectionID],
-                runID: runID,
-                windowID: policy.windowID,
-                purpose: policy.purpose
-            )
-        }
-
         setConnectionWindowMapping(connectionID, windowID: policy.windowID)
         mcpRoutingLog("Set window mapping connectionID=\(connectionID) → window=\(policy.windowID)")
 
