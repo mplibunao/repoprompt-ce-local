@@ -10,7 +10,7 @@ Base: `main` at `4e38c8e04`. The run started from `5a8238b5e` and moved to the n
 |------|---------|---------------|---------|
 | 1. The shell lookup returns everything the shell wrote (1950) | done | pair · Orchestrate 1/2: shell lookup output drain (port 1950) | `fix(process): keep everything the login shell wrote during a command lookup` |
 | 2. The environment capture parses complete output (1492) | done | orchestrator | `fix(process): parse the login shell's environment only once it's complete` |
-| 3. Independent review of the branch | pending | | |
+| 3. Independent review of the branch | done | GPT-6.3 Astra · Branch review: port 1950 shell output drain | `test(process): fail instead of hanging when a shell drain never ends` |
 | 4. Live checks and pull request | pending | | |
 
 ## Decisions made before the run
@@ -31,7 +31,7 @@ Base: `main` at `4e38c8e04`. The run started from `5a8238b5e` and moved to the n
 - Evidence: deliberate breaks, each reverted. Retiring the pipe on the first check failed the first two tests. Never retiring an empty pipe failed the lingering-writer test, while the lookup test still passed, which shows that end-of-file still arrives. Returning the buffer at the deadline failed `testDrainPastDeadlineWithUnreadOutputReturnsNothing`.
 - Decision: the review found that the lingering-writer test would still pass if every drain waited out its deadline. The test now also asserts that the drain finished before a deadline 5 seconds away, and it fails when the empty-pipe rule is removed. Source: review finding.
 - Decision: declined, a cap on output that a background process keeps writing after the shell has exited. The reader already keeps everything written while the shell runs, no such process exists on the development Mac, and the deadline ends the capture. Source: approved plan and design review.
-- Decision: declined, a separate time limit that frees a held reader in the tests. A regression there would hang the run at the named test, which already shows as a failure. Source: orchestrator judgment.
+- Decision: a time limit that frees a held reader in the tests was declined here at first. Item 3 adds it.
 - Decision: declined, a test that a failed launch doesn't wait for a held reader. Only a test holds a reader, so the app can't meet that case. Source: orchestrator judgment.
 - Decision: the refactor review's three points were applied: shorter handling of a failed pipe setup, two `PipeEndpoint` methods made private, and one descriptor less in the lingering-writer test. Source: refactor review.
 - Evidence: `ShellOutputCaptureTests` (3), `PipeEndpointTests` (1), `CommandPathResolverShellLookupModeTests` (2) and `CLIProcessRunnerPipeLifecycleTests` (7) pass, as do `make dev-format`, `make dev-lint`, `make guardrails` and `make dev-swift-build PRODUCT=RepoPrompt`.
@@ -45,3 +45,24 @@ Base: `main` at `4e38c8e04`. The run started from `5a8238b5e` and moved to the n
 - Decision: declined, an `#if DEBUG` guard around that test. The tests are only built in debug, and other test files use such helpers without a guard. Source: orchestrator judgment.
 - Evidence: the review found no defect in the production code, and the refactor review found nothing to change.
 - Evidence: `ShellOutputCaptureTests` (4), `make dev-format`, `make dev-lint`, `make guardrails` and `make dev-swift-build PRODUCT=RepoPrompt` pass.
+
+## 3. Independent review of the branch
+
+A Codex-backed reviewer that wrote none of the code compared the branch with both upstream diffs. It found no defect in the production code and confirmed that `CLIProcessRunner` behaves as before the read loop moved. Nine differences from upstream were checked, and each one holds up:
+
+1. `PipeEndpoint` and a blocking read thread replace `DispatchIO`, and an empty pipe after the exit is enough where upstream needs end-of-file.
+2. `ShellOutputCapture.init` can throw. The lookup then returns 127 and the environment capture nil.
+3. `ShellOutputCapture` has its own file.
+4. `Process` gets the pipes' writing `FileHandle`s, and the app closes them right after launch.
+5. A drain whose pipe is empty at the deadline gets one last join of up to 1 second.
+6. `CLIProcessRunner`'s read loop moved into `PipeEndpoint`.
+7. The environment capture checks that the shell is still running before SIGKILL.
+8. The test hooks are `beforeStdoutRead` and `afterFirstStdoutCheck`. Upstream's hooks for stderr, for the start of the drain and for the pipe closing are left out.
+9. PR 1492's cancellation checks are left out.
+
+- Finding, fixed: a drain that waited without a limit would have hung the test run instead of failing it. Each test that holds a reader now frees it after 10 seconds and fails. The follow-up review found one test whose release was incomplete, and that is fixed too.
+- Finding, fixed: a comment said that `CLIProcessRunner` waits for end-of-file. It keeps an empty pipe open for longer, and then retires it.
+- Finding, recorded: the environment capture's 5 seconds start once the shell has launched, as on `main` and as upstream PR 1950 does for the lookup. Upstream PR 1492 starts them before the launch. Source: orchestrator judgment, accepted by the reviewer.
+- Finding, withdrawn by the reviewer: a drain that starts after its deadline still gets one join of up to 10 ms. It can only return complete output.
+- Finding, withdrawn by the reviewer: no test covers an unfinished stderr in the environment capture. Stderr is used only for a debug log line there, so no caller would get a wrong result.
+- Evidence: with an unlimited wait added to the drain, all four `ShellOutputCaptureTests` fail after about 10 seconds each time a reader is held, and the run ends. The change was reverted.

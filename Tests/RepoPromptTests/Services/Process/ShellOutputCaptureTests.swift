@@ -9,13 +9,15 @@ final class ShellOutputCaptureTests: XCTestCase {
         // Releases the reader even if the query returns before its first check.
         defer { stdoutReaderMayStart.signal() }
 
-        let result = CommandPathResolver.runShellQuery(
-            shellPath: "/bin/sh",
-            arguments: ["-c", "printf 'lookup result\\n'; printf 'diagnostic\\n' >&2"],
-            environment: [:],
-            beforeStdoutRead: { stdoutReaderMayStart.wait() },
-            afterFirstStdoutCheck: { stdoutReaderMayStart.signal() }
-        )
+        let result = returningInTime(orElse: { stdoutReaderMayStart.signal() }) {
+            CommandPathResolver.runShellQuery(
+                shellPath: "/bin/sh",
+                arguments: ["-c", "printf 'lookup result\\n'; printf 'diagnostic\\n' >&2"],
+                environment: [:],
+                beforeStdoutRead: { stdoutReaderMayStart.wait() },
+                afterFirstStdoutCheck: { stdoutReaderMayStart.signal() }
+            )
+        }
 
         XCTAssertEqual(result.status, 0)
         XCTAssertEqual(result.stdout, Data("lookup result\n".utf8))
@@ -27,11 +29,13 @@ final class ShellOutputCaptureTests: XCTestCase {
         // Releases the reader even if the capture returns before its first check.
         defer { stdoutReaderMayStart.signal() }
 
-        let captured = CLIEnvironmentCache.test_captureEnvironment(
-            arguments: ["-c", "printf 'FIRST=one\\nVALUE=two=three\\nLAST=complete'; printf 'diagnostic\\n' >&2"],
-            beforeStdoutRead: { stdoutReaderMayStart.wait() },
-            afterFirstStdoutCheck: { stdoutReaderMayStart.signal() }
-        )
+        let captured = returningInTime(orElse: { stdoutReaderMayStart.signal() }) {
+            CLIEnvironmentCache.test_captureEnvironment(
+                arguments: ["-c", "printf 'FIRST=one\\nVALUE=two=three\\nLAST=complete'; printf 'diagnostic\\n' >&2"],
+                beforeStdoutRead: { stdoutReaderMayStart.wait() },
+                afterFirstStdoutCheck: { stdoutReaderMayStart.signal() }
+            )
+        }
 
         XCTAssertEqual(captured, ["FIRST": "one", "VALUE": "two=three", "LAST": "complete"])
     }
@@ -67,10 +71,15 @@ final class ShellOutputCaptureTests: XCTestCase {
 
             // The first check finds the payload still in the pipe. The reader then empties it and
             // waits for EOF before the drain checks again.
-            let drained = capture.drainedData(deadline: deadline, afterFirstCheck: {
+            let drained = returningInTime(orElse: {
                 readerMayStart.signal()
-                XCTAssertTrue(Self.waitUntilEmpty(observer), "\(label): the reader never emptied the pipe")
-            })
+                try? pipe.fileHandleForWriting.close()
+            }) {
+                capture.drainedData(deadline: deadline, afterFirstCheck: {
+                    readerMayStart.signal()
+                    XCTAssertTrue(Self.waitUntilEmpty(observer), "\(label): the reader never emptied the pipe")
+                })
+            }
 
             XCTAssertEqual(drained, payload, label)
             if secondsUntilDeadline > 0 {
@@ -87,7 +96,26 @@ final class ShellOutputCaptureTests: XCTestCase {
         defer { try? pipe.fileHandleForWriting.close() }
         try pipe.fileHandleForWriting.write(contentsOf: Data("unread output\n".utf8))
 
-        XCTAssertNil(capture.drainedData(deadline: .now()))
+        let drained = returningInTime(orElse: {
+            readerMayStart.signal()
+            try? pipe.fileHandleForWriting.close()
+        }) {
+            capture.drainedData(deadline: .now())
+        }
+        XCTAssertNil(drained)
+    }
+
+    /// Runs `body`, which must return within 10 seconds. After that, `release` frees whatever the
+    /// test holds back. A drain that waits without a limit then fails the test instead of hanging
+    /// the run.
+    private func returningInTime<Result>(orElse release: @escaping () -> Void, _ body: () -> Result) -> Result {
+        let limit = DispatchTime.now() + 10
+        let escape = DispatchWorkItem(block: release)
+        DispatchQueue.global().asyncAfter(deadline: limit, execute: escape)
+        defer { escape.cancel() }
+        let result = body()
+        XCTAssertLessThan(DispatchTime.now(), limit, "the drain waited without a limit")
+        return result
     }
 
     /// Polls until the pipe is empty, for at most 5 seconds.

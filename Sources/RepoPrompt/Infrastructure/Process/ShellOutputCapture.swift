@@ -9,8 +9,8 @@ import os
 /// has exited. The exit means that every write the shell made has completed, and an empty pipe then
 /// holds none of its bytes. EOF isn't required because a background process started by the shell's
 /// startup files can inherit the pipe and keep it open long after the shell exits.
-/// `CLIProcessRunner` waits for EOF, because a tool's descendants can still be writing results
-/// after the tool exits. A shell lookup needs only what the shell itself wrote.
+/// `CLIProcessRunner` keeps an empty pipe open for longer, because a tool's descendants can still
+/// be writing results after the tool exits. A shell lookup needs only what the shell itself wrote.
 ///
 /// Only the reader writes `data` and `readFailure`. The caller reads them only after a join that
 /// succeeded, which orders the reader's writes before the caller's reads.
