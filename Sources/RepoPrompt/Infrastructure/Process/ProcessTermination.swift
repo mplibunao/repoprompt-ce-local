@@ -296,6 +296,33 @@ enum ProcessTermination {
         )
     }
 
+    #if DEBUG
+        /// Invoked once per cleanup poll sleep, inside the task that performs the cleanup, so a test
+        /// can count laps. A detached task doesn't inherit the value.
+        @TaskLocal static var reaperPollObserverForTesting: (@Sendable () -> Void)?
+    #endif
+
+    private static let cleanupPollTimerQueue = DispatchQueue.global(qos: .userInitiated)
+
+    /// Suspends for one cleanup poll interval whether or not the calling task is cancelled.
+    ///
+    /// Cleanup runs in a task that is often already cancelled, because cancellation is what starts
+    /// it. `Task.sleep` returns at once there, which would turn each grace period into a loop of
+    /// `waitpid` and `killpg` probes that spins until its deadline. A one-shot Dispatch timer
+    /// ignores task cancellation, so the poll cadence holds, and the timer resumes the
+    /// continuation exactly once.
+    private static func sleepBetweenCleanupPolls(nanoseconds: UInt64) async {
+        #if DEBUG
+            reaperPollObserverForTesting?()
+        #endif
+        let delay = Int(min(nanoseconds, UInt64(Int.max)))
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            cleanupPollTimerQueue.asyncAfter(deadline: .now() + .nanoseconds(delay)) {
+                continuation.resume()
+            }
+        }
+    }
+
     @inline(__always)
     private static func waitStatusExited(_ status: Int32) -> Bool {
         (status & 0x7F) == 0
@@ -403,7 +430,10 @@ enum ProcessTermination {
         waitForProcessGroupExit: Bool,
         logger: (String) -> Void
     ) async -> Bool {
-        while ProcessInfo.processInfo.systemUptime < deadline {
+        while true {
+            // Read before the poll, so the last poll comes after the deadline. A child that exits
+            // during the last sleep is then still reaped, and nothing else would reap it later.
+            let deadlinePassed = ProcessInfo.processInfo.systemUptime >= deadline
             if !rootExited {
                 let r = waitpid(pid, &status, WNOHANG)
                 if r == pid {
@@ -423,9 +453,11 @@ enum ProcessTermination {
                     return true
                 }
             }
-            try? await Task.sleep(nanoseconds: pollIntervalNs)
+            if deadlinePassed {
+                return false
+            }
+            await sleepBetweenCleanupPolls(nanoseconds: pollIntervalNs)
         }
-        return false
     }
 
     private static func terminateAndReap(
@@ -600,7 +632,7 @@ enum ProcessTermination {
         let termDeadline = ProcessInfo.processInfo.systemUptime + max(sigtermGrace ?? timing.sigtermGrace, 0)
         while ProcessInfo.processInfo.systemUptime < termDeadline {
             guard processGroupExists(processGroupID) else { return }
-            try? await Task.sleep(nanoseconds: shortPollNs)
+            await sleepBetweenCleanupPolls(nanoseconds: shortPollNs)
         }
         guard processGroupExists(processGroupID) else { return }
 
@@ -612,7 +644,7 @@ enum ProcessTermination {
         let killDeadline = ProcessInfo.processInfo.systemUptime + max(sigkillGrace ?? timing.sigkillGrace, 0)
         while ProcessInfo.processInfo.systemUptime < killDeadline {
             guard processGroupExists(processGroupID) else { return }
-            try? await Task.sleep(nanoseconds: shortPollNs)
+            await sleepBetweenCleanupPolls(nanoseconds: shortPollNs)
         }
         if processGroupExists(processGroupID) {
             logger("Process group \(processGroupID) remained after bounded SIGKILL cleanup")

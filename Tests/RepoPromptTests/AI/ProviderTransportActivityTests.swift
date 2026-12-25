@@ -3,7 +3,8 @@ import Foundation
 import XCTest
 
 /// Issue #4: a provider lane that is receiving data reports transport activity, which renews the
-/// Context Builder inactivity budget, only while its completion is pending.
+/// Context Builder inactivity budget, only while its completion is pending. Cancelling a pending
+/// Claude Code completion also stops the child process it started.
 @MainActor
 final class ProviderTransportActivityTests: XCTestCase {
     func testPendingCompletionOrdersReportedActivityBeforeTerminalOutput() async throws {
@@ -192,9 +193,135 @@ final class ProviderTransportActivityTests: XCTestCase {
         XCTAssertEqual(answer.map(\.type), ["content", "message_stop"])
         XCTAssertEqual(answer.first?.text, "answer")
     }
+
+    func testClaudeCancellationBeforeRegistrationStopsChildAfterDisposalMissesIt() async throws {
+        let child = ClaudeChildFixture()
+        let observed = Locked<(cancelledBeforeRegistration: Bool, runningAfterDisposal: Bool)?>(nil)
+        // Cancels and disposes of the request while its child exists but isn't registered yet.
+        // Disposal then finds nothing to stop, as when a request is cancelled during its launch.
+        let provider = try makeSleepingClaudeProvider(for: child) { pid in
+            child.consumer.withValue { $0 }?.cancel()
+            let cancelled = await Self.waitUntil { Task.isCancelled }
+            // Production disposes from a task that isn't cancelled.
+            await Task { await child.provider.withValue { $0 }?.dispose() }.value
+            observed.withValue { $0 = (cancelled, Self.childIsRunning(pid)) }
+        }
+        let stream = try await provider.streamMessage(
+            AIMessage(systemPrompt: "system", userMessage: "question"),
+            model: .claudeCode,
+            maxTokens: nil
+        )
+        let consumer = Task { _ = await ConsumedStream.consume(stream) }
+        child.consumer.withValue { $0 = consumer }
+
+        _ = await Self.waitUntil(timeout: Self.launchTimeout) { observed.withValue { $0 } != nil }
+        let pid = try XCTUnwrap(child.recordedProcessID, "the registration hook never ran")
+        let facts = try XCTUnwrap(observed.withValue { $0 }, "the registration hook never finished")
+        XCTAssertTrue(facts.cancelledBeforeRegistration, "the consumer's cancel didn't reach the completion before registration")
+        XCTAssertTrue(facts.runningAfterDisposal, "the child wasn't running after disposal, so disposal's miss isn't shown")
+        let gone = await Self.waitUntil { Self.childIsGone(pid) }
+        XCTAssertTrue(gone, "a child registered after its request was cancelled and disposed of kept running")
+    }
+
+    func testClaudeCancellationDuringAnswerStopsChildWithoutDisposal() async throws {
+        let child = ClaudeChildFixture()
+        let provider = try makeSleepingClaudeProvider(for: child)
+        let stream = try await provider.streamMessage(
+            AIMessage(systemPrompt: "system", userMessage: "question"),
+            model: .claudeCode,
+            maxTokens: nil
+        )
+        let received = Locked<[String]>([])
+        let consumer = Task {
+            do {
+                for try await event in stream {
+                    received.withValue { $0.append(event.type) }
+                }
+            } catch {}
+        }
+        child.consumer.withValue { $0 = consumer }
+
+        // Activity comes only from the registered child's stdout.
+        let reported = await Self.waitUntil(timeout: Self.launchTimeout) {
+            received.withValue { $0.contains(AIStreamResult.transportActivityType) }
+        }
+        XCTAssertTrue(reported, "the child's output never reported activity")
+        let pid = try XCTUnwrap(child.recordedProcessID, "the registration hook never ran")
+        XCTAssertTrue(Self.childIsRunning(pid), "the child exited before the cancel")
+
+        consumer.cancel()
+        let gone = await Self.waitUntil { Self.childIsGone(pid) }
+        XCTAssertTrue(gone, "cancelling the request left its child running")
+    }
 }
 
 private extension ProviderTransportActivityTests {
+    /// The first launch in a test process may run the login shell to capture its environment.
+    static let launchTimeout: Duration = .seconds(30)
+
+    /// Builds a real Claude Code provider whose runner starts `/bin/sh` in place of `claude`, and
+    /// stores it in `child.provider`. The script prints one stream-json line, then replaces itself
+    /// with `sleep 30`. The process ID stays the same, and a child that nothing stops still exits
+    /// within 30 seconds. Neither reads stdin, so retiring stdin alone can't end the child. The
+    /// runner's registration hook records the child's process ID, then runs `beforeRegistration`.
+    func makeSleepingClaudeProvider(
+        for child: ClaudeChildFixture,
+        beforeRegistration: @escaping @Sendable (pid_t) async -> Void = { _ in }
+    ) throws -> ClaudeCodeProvider {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ProviderTransportActivityTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+
+        var config = CLIProcessConfiguration(
+            command: "/bin/sh",
+            workingDirectory: root.path,
+            additionalPaths: [],
+            // `sh -c` takes the provider's arguments as positional parameters, which the script ignores.
+            commandSuffix: ["-c", #"printf '%s\n' '{"type":"system","subtype":"init"}'; exec /bin/sleep 30"#, "sh"],
+            shellLookupMode: .disabled
+        )
+        config.testHooks = CLIProcessRunnerTestHooks(beforeProcessRegistration: { pid in
+            child.processID.withValue { $0 = pid }
+            await beforeRegistration(pid)
+        })
+        let provider = ClaudeCodeProvider(
+            defaultRequestTimeout: 60,
+            runner: CLIProcessRunner(config: config),
+            configService: MCPConfigExportService(
+                identity: .repoPromptCE(.debug),
+                configDirectoryURL: root.appendingPathComponent("MCP", isDirectory: true)
+            )
+        )
+        child.provider.withValue { $0 = provider }
+
+        // The runner reaps the child, so teardown only asks for it to stop and waits.
+        addTeardownBlock { @MainActor in
+            child.consumer.withValue { $0 }?.cancel()
+            await child.provider.withValue { $0 }?.dispose()
+            if let pid = child.recordedProcessID {
+                _ = await Self.waitUntil { Self.childIsGone(pid) }
+            }
+            // The provider's runner stores the hook, and the hook captures this fixture. Clearing
+            // the boxes breaks that cycle.
+            child.provider.withValue { $0 = nil }
+            child.consumer.withValue { $0 = nil }
+        }
+        return provider
+    }
+
+    /// The child hasn't exited. `kill(pid, 0)` can't show this, because it also succeeds for a
+    /// child that has exited and hasn't been reaped. This check leaves the exit status to the
+    /// runner's wait task.
+    nonisolated static func childIsRunning(_ pid: pid_t) -> Bool {
+        !ProcessTermination.childIsTerminalOrAlreadyReaped(pid)
+    }
+
+    /// The child is dead and reaped.
+    nonisolated static func childIsGone(_ pid: pid_t) -> Bool {
+        kill(pid, 0) == -1 && errno == ESRCH
+    }
+
     /// Polls a condition another task makes true; the timeout bounds a broken stream.
     static func waitUntil(timeout: Duration = .seconds(5), _ condition: () -> Bool) async -> Bool {
         let clock = ContinuousClock()
@@ -206,6 +333,19 @@ private extension ProviderTransportActivityTests {
             try? await clock.sleep(for: .milliseconds(5))
         }
         return condition()
+    }
+}
+
+/// The provider, consumer, and child of one Claude Code request. The runner's registration hook is
+/// configured before the provider and consumer exist, so it reads them from here.
+private final class ClaudeChildFixture: Sendable {
+    let provider = Locked<ClaudeCodeProvider?>(nil)
+    let consumer = Locked<Task<Void, Never>?>(nil)
+    let processID = Locked<pid_t?>(nil)
+
+    /// `nil` until the hook has recorded a positive process ID, because `kill(0, 0)` always succeeds.
+    var recordedProcessID: pid_t? {
+        processID.withValue { $0 }.flatMap { $0 > 0 ? $0 : nil }
     }
 }
 

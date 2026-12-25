@@ -71,7 +71,7 @@ struct ClaudeCLIOptions {
 final class ClaudeCodeProvider: AIProvider {
     private let runner: CLIProcessRunner
     private let decoder: JSONDecoder
-    private let configService = MCPConfigExportService.shared
+    private let configService: MCPConfigExportService
     private let disallowedTools: [String] = [
         "Bash",
         "BashOutput",
@@ -110,13 +110,18 @@ final class ClaudeCodeProvider: AIProvider {
     private let initialBackoff: TimeInterval = 1.0
     private let maxBackoff: TimeInterval = 8.0
 
+    /// `workingDirectory`, `enableDebugLogging`, and `logCollector` configure the runner the provider
+    /// builds when `runner` is nil. An injected runner runs as configured, without the provider's
+    /// path hints or capture limits.
     init(
         workingDirectory: String? = nil,
         enableDebugLogging: Bool = false,
         defaultRequestTimeout: TimeInterval? = nil,
         testRequestTimeout: TimeInterval? = nil,
         maxRetries: Int? = nil,
-        logCollector: CLIProcessLogCollector? = nil
+        logCollector: CLIProcessLogCollector? = nil,
+        runner: CLIProcessRunner? = nil,
+        configService: MCPConfigExportService = .shared
     ) {
         var config = CLIProcessConfiguration(
             workingDirectory: workingDirectory,
@@ -126,7 +131,8 @@ final class ClaudeCodeProvider: AIProvider {
         config.enableDebugLogging = enableDebugLogging
         config.logCollector = logCollector
         config.ensureAdditionalPaths(CLIPathHints.claudeCode)
-        runner = CLIProcessRunner(config: config)
+        self.runner = runner ?? CLIProcessRunner(config: config)
+        self.configService = configService
         decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
 
@@ -156,8 +162,8 @@ final class ClaudeCodeProvider: AIProvider {
     /// waiting for the runner, preparing the launch, and backing off before a retry prove nothing
     /// about a running child.
     ///
-    /// Cancellation ends the request without stopping a child that is already running, so a
-    /// cancelled request's output is neither parsed nor retried.
+    /// Cancelling the request stops the attempt's child, even when the cancel arrives before the
+    /// runner has registered it. A cancelled attempt's output is neither parsed nor retried.
     private func completeMessage(
         _ aiMessage: AIMessage,
         model: AIModel,
@@ -201,6 +207,7 @@ final class ClaudeCodeProvider: AIProvider {
                     timeout: options.timeout,
                     additionalEnvironment: options.additionalEnvironment,
                     additionalRemovedKeys: options.removedEnvironmentKeys,
+                    cancelChildOnTaskCancellation: true,
                     onStdoutChunk: onStdoutChunk
                 )
             } catch {
