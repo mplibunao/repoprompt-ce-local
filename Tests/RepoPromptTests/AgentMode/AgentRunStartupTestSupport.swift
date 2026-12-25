@@ -1046,6 +1046,9 @@ import XCTest
         var snapshotLatestTerminalTurnID: String?
         /// The turn that a thread snapshot reports as running; nil reports an idle thread.
         var snapshotActiveTurnID: String?
+        /// Reports a running thread without naming the turn, as when the turn ends between the two
+        /// requests of one read.
+        var snapshotIsActiveWithoutTurnID = false
         /// Fails every later thread snapshot.
         var snapshotError: Error?
         /// How many times the test requested thread compaction.
@@ -1200,18 +1203,31 @@ import XCTest
             includeTurns _: Bool,
             timeout _: TimeInterval?
         ) async throws -> CodexNativeSessionController.ThreadSnapshot {
+            try readSnapshot(omittingActiveTurnID: snapshotIsActiveWithoutTurnID)
+        }
+
+        /// Leaves out the ID of a running turn, as the real probe does on a paginated thread.
+        func readWatchdogProbeSnapshot(
+            timeout _: TimeInterval?
+        ) async throws -> CodexNativeSessionController.ThreadSnapshot {
+            try readSnapshot(omittingActiveTurnID: true)
+        }
+
+        private func readSnapshot(omittingActiveTurnID: Bool) throws -> CodexNativeSessionController.ThreadSnapshot {
             snapshotReadCount += 1
             if let snapshotError {
                 throw snapshotError
             }
+            let isActive = snapshotActiveTurnID != nil || snapshotIsActiveWithoutTurnID
+            let activeTurnID = omittingActiveTurnID ? nil : snapshotActiveTurnID
             return CodexNativeSessionController.ThreadSnapshot(
                 conversationID: "startup-ticket-test",
                 rolloutPath: nil,
                 model: nil,
                 reasoningEffort: nil,
-                runtimeStatus: snapshotActiveTurnID == nil ? .idle : .active(activeFlags: []),
-                currentTurnID: snapshotActiveTurnID,
-                activeTurnIDs: snapshotActiveTurnID.map { [$0] } ?? [],
+                runtimeStatus: isActive ? .active(activeFlags: []) : .idle,
+                currentTurnID: activeTurnID,
+                activeTurnIDs: activeTurnID.map { [$0] } ?? [],
                 latestTerminalTurnID: snapshotLatestTerminalTurnID,
                 latestTurnStatus: snapshotLatestTurnStatus
             )
