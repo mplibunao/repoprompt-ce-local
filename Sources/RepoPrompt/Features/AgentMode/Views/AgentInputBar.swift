@@ -159,7 +159,7 @@ struct AgentInputBar: View {
             applyClaudeToolSettingMutation: { mutation in
                 agentModeVM.applyClaudeToolSettingMutation(mutation)
             },
-            setClaudeEffortLevel: { level in agentModeVM.setClaudeEffortLevel(level) },
+            setClaudeEffortLevel: { level in agentModeVM.selectComposerClaudeEffort(level) },
             openCLIProvidersSettings: {
                 NotificationCenter.default.post(
                     name: .showCLIProvidersTab,
@@ -367,6 +367,11 @@ struct AgentComposerView: View, Equatable {
 
     private var modelControlsDisabled: Bool {
         props.areModelControlsDisabled
+    }
+
+    /// The props of the previous tab stay on screen until a saved session has loaded.
+    private var claudeEffortDisabled: Bool {
+        modelControlsDisabled || props.isSavedSessionLoading || props.currentTabID != currentTabID
     }
 
     private var agentPickerDisabled: Bool {
@@ -1122,10 +1127,10 @@ struct AgentComposerView: View, Equatable {
                 .cornerRadius(4)
             }
             .menuStyle(.borderlessButton)
-            .disabled(modelControlsDisabled)
-            .opacity(modelControlsDisabled ? 0.55 : 1.0)
+            .disabled(claudeEffortDisabled)
+            .opacity(claudeEffortDisabled ? 0.55 : 1.0)
             .fixedSize()
-            .hoverTooltip(modelControlsDisabled ? modelControlsDisabledTooltip : "Claude effort level")
+            .hoverTooltip(claudeEffortDisabled ? modelControlsDisabledTooltip : "Claude effort level")
         }
     }
 

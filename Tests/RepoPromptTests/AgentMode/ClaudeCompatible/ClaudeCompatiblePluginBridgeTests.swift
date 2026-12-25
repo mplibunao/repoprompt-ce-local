@@ -782,44 +782,18 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
         /// A handoff saves its destination with an encoded ID. An effort chosen there before the
         /// first send must reach the saved session, or reopening it brings the old effort back.
         func testEffortChoiceOnASavedHandoffSurvivesReopening() async throws {
-            // The window's composer stores effort preferences and the last-used model in the
-            // standard defaults.
-            let touchedKeys = ["claudeCodeEffortLevel", "claudeCodeEffortLevelsByModelSlug", "agentMode.lastUsedModelsByAgent"]
-            let previousValues = touchedKeys.map { UserDefaults.standard.object(forKey: $0) }
-            defer {
-                for (key, value) in zip(touchedKeys, previousValues) {
-                    UserDefaults.standard.set(value, forKey: key)
-                }
-            }
-            let fixture = try await TemporaryAgentSessionWindow.make(name: "ClaudeEffortSuffixPersistence")
+            let fixture = try await makeConnectedWindow()
             defer { fixture.tearDown() }
-            fixture.window.apiSettingsViewModel.isClaudeCodeConnected = true
             let viewModel = fixture.viewModel
             let tabID = fixture.tabID
-            let request = AgentChatItem.user("Continue from the handoff")
-            let transcript = AgentTranscript(turns: [AgentTranscriptTurn(
-                request: AgentTranscriptRequestAnchor(from: request),
-                terminalState: .completed,
-                startedAt: request.timestamp,
-                completedAt: request.timestamp
-            )], nextSequenceIndex: 1)
-            func save(model: String) async throws -> UUID {
-                let id = UUID()
-                try await fixture.save(AgentSession(
-                    id: id, workspaceID: fixture.workspace.id, composeTabID: tabID, name: "Handoff",
-                    transcript: transcript, agentKind: AgentProviderKind.claudeCode.rawValue,
-                    agentModel: model, lastRunState: "completed"
-                ))
-                return id
-            }
             func route(to sessionID: UUID) async throws -> AgentTabSession {
                 let routed = await viewModel.activateRoutedAgentSession(tabID: tabID, sessionID: sessionID, workspace: fixture.workspace)
                 XCTAssertEqual(routed, .ready)
                 return try XCTUnwrap(viewModel.sessions[tabID])
             }
 
-            let handoffID = try await save(model: "claude-sonnet-5-6:high")
-            let otherID = try await save(model: "opus")
+            let handoffID = try await saveHandoff(model: "claude-sonnet-5-6:high", in: fixture)
+            let otherID = try await saveHandoff(model: "opus", in: fixture)
             let initial = viewModel.session(for: tabID)
             _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: handoffID, on: initial, updateWorkspaceMetadata: true))
             initial.hasLoadedPersistedState = false
@@ -853,6 +827,92 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
                 )
             )
             XCTAssertEqual(firstRequest?["settings"] as? [String: String], ["model": "claude-sonnet-5-6", "effortLevel": "low"])
+        }
+
+        /// While a saved session loads, the previous tab's effort menu can still be open, and the
+        /// setting can change. The session has its model by then, but no transcript, so an edit that
+        /// saved it would empty its file.
+        func testEffortChoiceWhileASavedSessionLoadsKeepsItsTranscript() async throws {
+            let encoded = "claude-sonnet-5-6:high"
+            let fixture = try await makeConnectedWindow()
+            defer { fixture.tearDown() }
+            let viewModel = fixture.viewModel
+            let tabID = fixture.tabID
+            let sessionID = try await saveHandoff(model: encoded, in: fixture)
+            func savedSession() async throws -> AgentSession {
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+                return try XCTUnwrap(saved)
+            }
+            let session = viewModel.session(for: tabID)
+            _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
+            session.hasLoadedPersistedState = false
+            session.selectedModelRaw = encoded
+            viewModel.providerBindingService.setClaudeEffortLevel(.medium, forModelRaw: "claude-sonnet-5-6", agentKind: .claudeCode)
+
+            let loadGate = StartupTestHeldGate()
+            viewModel.test_beforePersistedHydrationPrepare = { _ in await loadGate.wait() }
+            let load = Task { await viewModel.ensureSessionReady(tabID: tabID) }
+            try await startupTestEventually { loadGate.isWaiting }
+
+            let storedEffort = {
+                viewModel.providerBindingService.claudeEffortLevel(forModelRaw: "claude-sonnet-5-6", agentKind: .claudeCode)
+            }
+            viewModel.selectComposerClaudeEffort(.low)
+            XCTAssertEqual(storedEffort(), .medium, "The composer's choice is ignored")
+            viewModel.setClaudeEffortLevel(.max)
+            XCTAssertEqual(storedEffort(), .max, "The setting still changes")
+            await viewModel.flushSave(for: tabID)
+            viewModel.syncComposerUIState()
+            let savedDuringLoad = try await savedSession()
+            XCTAssertEqual(savedDuringLoad.transcript?.turns.count, 1, "The saved conversation is still there")
+            XCTAssertEqual(savedDuringLoad.agentModel, encoded)
+            XCTAssertTrue(viewModel.ui.composer.props.isSavedSessionLoading)
+
+            loadGate.release()
+            _ = await load.value
+            XCTAssertEqual(session.transcript.turns.count, 1)
+            XCTAssertFalse(viewModel.ui.composer.props.isSavedSessionLoading)
+            viewModel.selectComposerClaudeEffort(.low)
+            await viewModel.flushSave(for: tabID)
+            let savedAfterLoad = try await savedSession()
+            XCTAssertEqual(savedAfterLoad.transcript?.turns.count, 1)
+            XCTAssertEqual(savedAfterLoad.agentModel, "claude-sonnet-5-6")
+        }
+    }
+
+    @MainActor
+    private extension ClaudeEffortSuffixPersistenceTests {
+        /// The window's composer stores effort preferences and the last-used model in the standard
+        /// defaults, so their previous values come back after the test.
+        func makeConnectedWindow() async throws -> TemporaryAgentSessionWindow {
+            let touchedKeys = ["claudeCodeEffortLevel", "claudeCodeEffortLevelsByModelSlug", "agentMode.lastUsedModelsByAgent"]
+            let previousValues = touchedKeys.map { UserDefaults.standard.object(forKey: $0) }
+            addTeardownBlock {
+                for (key, value) in zip(touchedKeys, previousValues) {
+                    UserDefaults.standard.set(value, forKey: key)
+                }
+            }
+            let fixture = try await TemporaryAgentSessionWindow.make(name: "ClaudeEffortSuffixPersistence")
+            fixture.window.apiSettingsViewModel.isClaudeCodeConnected = true
+            return fixture
+        }
+
+        /// Saves a Claude session with one finished turn for the window's tab.
+        func saveHandoff(model: String, in fixture: TemporaryAgentSessionWindow) async throws -> UUID {
+            let id = UUID()
+            let request = AgentChatItem.user("Continue from the handoff")
+            let transcript = AgentTranscript(turns: [AgentTranscriptTurn(
+                request: AgentTranscriptRequestAnchor(from: request),
+                terminalState: .completed,
+                startedAt: request.timestamp,
+                completedAt: request.timestamp
+            )], nextSequenceIndex: 1)
+            try await fixture.save(AgentSession(
+                id: id, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Handoff",
+                transcript: transcript, agentKind: AgentProviderKind.claudeCode.rawValue,
+                agentModel: model, lastRunState: "completed"
+            ))
+            return id
         }
     }
 
