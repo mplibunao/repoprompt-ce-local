@@ -10,7 +10,7 @@ Make Claude Opus 5.6 and Claude Sonnet 5.6 selectable by name, with their effort
 | 2. Parser and store for the reported model list, not yet fed | done | pair · Orchestrate 2/4: model list parser and store | `feat(models): parse and store the model list Claude Code reports` |
 | 3. Agent Mode and Oracle catalogs, saved model IDs, and the strict MCP check | done | pair · Orchestrate 3/4: catalogs, saved IDs, strict MCP check | `feat(models): list the Claude models that Claude Code reports` |
 | 4. Effort filters, refresh, and feeding the store | done | pair · Orchestrate 4/4: effort filters, refresh, feed the store | `feat(models): discover Claude models from Claude Code sessions` |
-| 5. Review against upstream, live checks, and pull request | pending | | |
+| 5. Review against upstream, live checks, and pull request | pending | Codex reviewer · Review: port 2270 against upstream | `fix(models): keep the effort label current and saved model IDs with a suffix`, `test(models): make the refresh test independent of stored effort preferences`, `docs(ledgers): record the upstream review of the Claude model discovery port` |
 
 ## 1. Opus 5.6 and Sonnet 5.6 as named models
 
@@ -58,3 +58,47 @@ Make Claude Opus 5.6 and Claude Sonnet 5.6 selectable by name, with their effort
 - Review: the agent's review found the effort control described above, a refresh that could still run after its window closed, and a test that wouldn't notice a dropped model. All three are fixed, and the last round had no findings.
 - Not covered: no test checks that the effort control is hidden, because that is in the view.
 - Deferred: the refactor review proposed one value for the reported list and its receipt time. They stay two fields of the initialize snapshot, as upstream has them.
+
+## 5. Review against upstream, live checks, and pull request
+
+A Codex-backed session that didn't write the code compared the whole branch with upstream's commit and reviewed it for defects. It found no blocker.
+
+Differences from upstream. The reviewer judged each one justified or harmless once the findings below were settled:
+
+| Difference | Reason |
+|------------|--------|
+| Sonnet 5.6 is built in | Upstream leaves it to discovery, which hides it until the first session |
+| No Model Router, Auto Effort, or routing profiles | This repository excludes them |
+| The parser is in the provider package and keeps efforts as strings | The package owns the Claude protocol and can't import app types |
+| The parser checks an alias's target before it removes `[1m]`, and rejects an ID that ends in a newline | Upstream accepts such an ID, which then changes when the list is saved and loaded |
+| The store uses `@TaskLocal` and Combine, and compares the new list with the saved one | See item 2 |
+| Four view models subscribe to the store | Upstream's Observation and event bus code doesn't exist here |
+| The composer's props carry the model's efforts | See item 4 |
+| The effort filter is in the session controller | See item 4 |
+| `CLAUDE_CODE_EFFORT_LEVEL` from the user's shell isn't removed | See finding 2 |
+| A saved ID is compared exactly with the built-in models | See finding 4 |
+| Upstream's unrelated steering cleanup in the coordinator is left out | Discovery doesn't need it |
+
+Findings, all rated should-fix:
+
+1. The first request of a session uses the model list from before that session started. Withdrawn. Upstream has the same order. It affects one launch after a model's efforts change.
+2. A model without efforts can still inherit `CLAUDE_CODE_EFFORT_LEVEL` from the user's shell. Withdrawn. The approved plan keeps the user's own variable, and it does no harm: on Claude Code 2.1.358, `claude-haiku-4-5-20251001`, which supports no effort, answered the same with the variable set to `xhigh` and without it.
+3. The composer's effort label could keep an effort that a new list had dropped. Fixed: the provider controls are rebuilt before the composer syncs.
+4. A saved built-in model with `[1m]` or a date added, such as `claude-opus-5-6[1m]`, still became `opus`. Upstream does the same. Fixed: a selection is compared by its exact ID, and only the check for duplicate rows ignores the suffix.
+5. An MCP `model_id` can name a discovered model without an effort, although `list_agents` shows only the IDs with one. Withdrawn. Built-in models accept such an ID too, and the effort then comes from the user's preference, limited to what the model lists.
+
+The second look confirmed both fixes and added one nit: the refresh test relied on no effort preference being stored on the machine. Fixed: the test now starts from a list that offers only High.
+
+- Evidence: on `05e275149`, rebased onto `8f23d4d00`, 43 app suites that cover the changed files pass (575 tests), and so does `ClaudeCompatibleRuntimeSupportTests` (5). `ClaudeDiscoveredModelTests` (10) passes again after the last test edit.
+- Review: a second agent read the ledger, the change to `provider-plugins.md`, and the new code comments, and found nothing to change.
+- Decision: the branch was then rebased onto the release candidate `aaca8cb70`, which holds #364. Both changes edit `observeRuntimeInit`. The function keeps #364's auto-compact window and return value, and passes the model list to the store first, above the check that returns early for other runtimes. Source: approved plan.
+- Evidence: after that rebase, 11 suites that cover the coordinator and the catalogs pass (120 tests).
+- Pending: the debug-app checks, `pr-ready`, and the pull request.
+
+### Found outside the port, not fixed
+
+- Sonnet Latest and Haiku Latest offer fewer efforts than the models they now point to. The Oracle lists Low to High for Sonnet Latest and none for Haiku Latest, and Agent Mode rejects `sonnet:xhigh`, while Claude Code reports all five for both. Upstream has the same gap.
+- The catalog's 200K context window for `sonnet`, `opus`, and `haiku` is out of date.
+- A refused live model switch is only logged, so a compatible backend may keep running the old model. Read from the code, not reproduced.
+- `AgentModeViewModel` replaces a restored session's model with the default when its provider is unavailable at that moment. Read from the code, not reproduced.
+- `make dev-test FILTER=…` passes the filter unquoted, so a filter with `|` or parentheses fails in the shell. `./conductor test --filter '…'` works.
