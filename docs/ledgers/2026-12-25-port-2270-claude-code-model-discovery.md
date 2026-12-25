@@ -10,7 +10,7 @@ Make Claude Opus 5.6 and Claude Sonnet 5.6 selectable by name, with their effort
 | 2. Parser and store for the reported model list, not yet fed | done | pair · Orchestrate 2/4: model list parser and store | `feat(models): parse and store the model list Claude Code reports` |
 | 3. Agent Mode and Oracle catalogs, saved model IDs, and the strict MCP check | done | pair · Orchestrate 3/4: catalogs, saved IDs, strict MCP check | `feat(models): list the Claude models that Claude Code reports` |
 | 4. Effort filters, refresh, and feeding the store | done | pair · Orchestrate 4/4: effort filters, refresh, feed the store | `feat(models): discover Claude models from Claude Code sessions` |
-| 5. Review against upstream, live checks, and pull request | pending | Codex reviewer · Review: port 2270 against upstream | `fix(models): keep the effort label current and saved model IDs with a suffix`, `test(models): make the refresh test independent of stored effort preferences`, `docs(ledgers): record the upstream review of the Claude model discovery port`, `fix(mcp): refuse a Claude model ID with two efforts`, `fix(agent-mode): let a composer effort choice replace a saved suffix`, `fix(claude): send the effort the newest model list allows`, `docs(ledgers): record the second review of the Claude model discovery port`, `fix(agent-mode): save an effort choice that drops a saved suffix`, `fix(agent-mode): keep the model of an effort edit while Claude is disconnected`, `fix(claude): check the effort again when a list arrives before a message`, `docs(ledgers): record the recheck of the Claude model discovery port`, `fix(agent-mode): ignore an effort edit while a saved session loads`, `fix(claude): clear an effort that the model no longer lists`, `fix(claude): hold back a message whose effort is out of date`, `docs(ledgers): record the final recheck of the Claude model discovery port` |
+| 5. Review against upstream, live checks, and pull request | pending | Codex reviewer · Review: port 2270 against upstream | `fix(models): keep the effort label current and saved model IDs with a suffix`, `test(models): make the refresh test independent of stored effort preferences`, `docs(ledgers): record the upstream review of the Claude model discovery port`, `fix(mcp): refuse a Claude model ID with two efforts`, `fix(agent-mode): let a composer effort choice replace a saved suffix`, `fix(claude): send the effort the newest model list allows`, `docs(ledgers): record the second review of the Claude model discovery port`, `fix(agent-mode): save an effort choice that drops a saved suffix`, `fix(agent-mode): keep the model of an effort edit while Claude is disconnected`, `fix(claude): check the effort again when a list arrives before a message`, `docs(ledgers): record the recheck of the Claude model discovery port`, `fix(agent-mode): ignore an effort edit while a saved session loads`, `fix(claude): clear an effort that the model no longer lists`, `fix(claude): hold back a message whose effort is out of date`, `docs(ledgers): record the final recheck of the Claude model discovery port`, `revert(claude): go back to one settings check before a message`, `revert(agent-mode): stop saving an effort choice on a saved session`, `fix(claude): skip a live update that repeats a clear`, `docs(ledgers): record how the Claude model discovery port was narrowed` |
 
 ## 1. Opus 5.6 and Sonnet 5.6 as named models
 
@@ -56,7 +56,7 @@ Make Claude Opus 5.6 and Claude Sonnet 5.6 selectable by name, with their effort
 - Evidence: `ClaudeDiscoveredModelTests` (10) pass, and so do the three catalog tests from item 1. `make dev-format` left every file unchanged, and `make dev-lint` passes.
 - Evidence: four deliberate breaks each made the matching test fail: no effort filter in Agent Mode, an Oracle list published only when its content changes, the list kept for compatible backends, and the coordinator ignoring the session's agent.
 - Review: the agent's review found the effort control described above, a refresh that could still run after its window closed, and a test that wouldn't notice a dropped model. All three are fixed, and the last round had no findings.
-- Not covered: no test checks that the effort control is hidden, because that is in the view. The same goes for the menu being disabled while a session loads; a test covers the value it reads.
+- Not covered: no test checks that the effort control is hidden, because that is in the view.
 - Deferred: the refactor review proposed one value for the reported list and its receipt time. They stay two fields of the initialize snapshot, as upstream has them.
 
 ## 5. Review against upstream, live checks, and pull request
@@ -76,8 +76,9 @@ Differences from upstream. The reviewer judged each one justified or harmless on
 | The composer's props carry the model's efforts | See item 4 |
 | The effort filter is in the session controller | See item 4 |
 | `CLAUDE_CODE_EFFORT_LEVEL` from the user's shell isn't removed | See finding 2 |
-| A dropped effort is cleared in a running process | Upstream sends the model alone, which leaves the old effort in place. See "Final recheck" |
-| A message isn't sent when its model or effort is out of date after two checks | Upstream checks the selection before each message in code that this repository doesn't have |
+| A dropped effort is cleared in a running process | Upstream never sends null, so the old effort can stay. See "Third round" |
+| An effort choice on a saved, unchanged session isn't saved by itself | See "Accepted limitations" |
+| Nothing is checked again after the settings reply | See "Accepted limitations" |
 | A saved ID is compared exactly with the built-in models | See finding 4 |
 | Upstream's unrelated steering cleanup in the coordinator is left out | Discovery doesn't need it |
 
@@ -95,44 +96,40 @@ The second look confirmed both fixes and added one nit: the refresh test relied 
 - Review: a second agent read the ledger, the change to `provider-plugins.md`, and the new code comments, and found nothing to change.
 - Decision: the branch was then rebased onto the release candidate `aaca8cb70`, which holds #364. Both changes edit `observeRuntimeInit`. The function keeps #364's auto-compact window and return value, and passes the model list to the store first, above the check that returns early for other runtimes. Source: approved plan.
 - Evidence: after that rebase, 11 suites that cover the coordinator and the catalogs pass (120 tests).
-- Evidence: `pr-ready` passed on `09cf7c61a` for `origin/main..HEAD`, before the fixes under "Recheck".
+- Evidence: `pr-ready` passed on `09cf7c61a` for `origin/main..HEAD`, before the later rounds.
 - Pending: `pr-ready` on the final branch, whose result goes in the pull request, the debug-app checks, and the pull request itself.
 
 ### Second review
 
-Two more reviewers from other model families read the branch before the rebase onto the release candidate. One had no findings. The other found three should-fix defects. The first fixes solved each case as reported, and that reviewer's recheck then found three more cases next to them, listed under "Recheck":
+Two more reviewers from other model families read the branch before the rebase onto the release candidate. One had no findings. The other found three should-fix defects. The first fixes solved each case as reported, and that reviewer's recheck then found three more cases next to them, listed under "Second round":
 
-1. Agent Mode built its first request before Claude Code reported the new list, and a running process wasn't told when a later list changed the effort. A change the user made did reach it. The composer could show Low while the process ran with High. The controller now passes the reported list to the store first and builds the request from it. Before every message, including the first, it compares the current choice with its last request, whose reply may still be on the way, and sends the choice only when it differs. Upstream already checks the composer's choice before each turn, in code that this repository doesn't have, so there the difference ends with the next message.
+1. Agent Mode built its first request before Claude Code reported the new list, and a running process wasn't told when a later list changed the effort. A change the user made did reach it. The composer could show Low while the process ran with High. The controller now passes the reported list to the store first and builds the request from it. Before every message, including the first, it compares the current choice with its last request, whose reply may still be on the way, and sends the choice only when it differs. Upstream already applies the composer's choice before each turn, in code that this repository doesn't have.
 2. After a handoff to a model ID with an effort, such as `claude-opus-9-1:high`, that effort won over one the user picked later in the composer. Picking an effort now drops the suffix from the tab's model ID. A new list alone never changes a saved ID, and a tab controlled through MCP keeps the ID it was given.
 3. MCP accepted a model ID with two efforts, such as `claudeCode:claude-sonnet-5-6:high:low`, and the launch sent `claude-sonnet-5-6:high` as the model name. It is now refused.
 
 - Decision: picking an effort drops the suffix instead of replacing it, because the composer's own model menu selects IDs without one. The stored preference then applies, and falls back to a listed effort when a later list drops it. Source: orchestrator judgment.
-- Decision: the settings last sent are recorded before the reply arrives. If the request is refused or times out, that record is cleared, unless a newer request has replaced it. The failure is logged, the message is attempted once without an immediate retry, and the next turn sends the settings again if they are still needed. Source: orchestrator judgment.
+- Decision: the settings last sent are recorded before the reply arrives. If the request is refused or times out, that record is cleared, unless a newer request has replaced it. The failure is logged, the message is attempted once without an immediate retry, and the next check sends the settings again if they are still needed. Source: orchestrator judgment.
 - Evidence: each fix has a test that fails without it. For the first, a scripted stand-in for `claude` records the requests and two user messages written to one process. It answers only control requests, so it shows the order and content of what the app sends, not two completed turns. A separate fake runtime shows that the coordinator runs the check before each message and still sends the message after a failure.
-- Corrected later: a request that names only the model doesn't clear an effort the process already holds, so comparing requests alone wasn't enough. See "Final recheck".
+- Corrected later: a request that names only the model doesn't clear an effort the process already holds, so comparing requests alone wasn't enough. See "Third round".
 
-### Recheck
+### Second round
 
-The reviewer that found the three defects checked the fixes, confirmed them, and found three more should-fix cases next to them. Each now has a fix and a test:
+The reviewer that found the three defects checked the fixes, confirmed them, and found three more should-fix cases next to them:
 
-1. Picking an effort on a saved handoff that has loaded dropped the suffix only until the tab was reopened, because the session wasn't marked as changed and its save was skipped. It is now marked. That mark was unsafe while a session was still loading, which "Final recheck" covers.
+1. Picking an effort on a saved handoff dropped the suffix only until the tab was reopened, because the session wasn't marked as changed and its save was skipped. Fixed by marking it, and removed again under "Narrowing".
 2. Picking an effort while Claude Code was disconnected turned `claude-sonnet-5-6:high` into `opus`, because the model menu's check rejects every model of a disconnected provider. An edit that only drops the suffix now keeps its model.
-3. A list that arrived while the check before a message waited for its reply left that message at the earlier effort. When the first check succeeds and the list, the model, or the preferred effort changed during the wait, the check now runs once more. Upstream also checks again after the reply.
+3. A list that arrived while the check before a message waited for its reply left that message at the earlier effort. Fixed by repeating the check once, and removed again under "Narrowing".
 
 - Decision: the effort menu stays enabled on an open tab while Claude Code is disconnected. The edit keeps the model, and sending stays unavailable. The model menu has no entries for a disconnected provider. Source: orchestrator judgment.
-- Decision: the check runs at most twice for each attempt to send, and replacing the process starts a new attempt. A change during the second wait went out with the next turn at first, which "Final recheck" replaced. Source: orchestrator judgment.
-- Decision: the store counts its changes, and the check compares that count. The model and the effort are compared by value. A list that changes and changes back during one wait has the same content, while the process may have been sent the value in between. Source: review finding.
-- Evidence: each fix has a test that fails without it. The first saves and reopens a session in a temporary workspace. The third holds a reply in the fake runtime and shows the second check before the message. The ten suites that cover the changed files pass (119 tests).
-- Deferred: a live update can still overlap the check when the user changes the effort in one tab and changes it back from another window during one reply. The next turn sends the difference.
-- Deferred: the refactor review proposed three cleanups, and none was made: pass the compared values into the request instead of reading them twice, name the two kinds of settings update with an enum, and move the disconnected case into the save-and-reopen test, which would remove two debug-only hooks from `AgentModeViewModel`.
+- Evidence: `testEffortChoiceKeepsTheModelWhileClaudeIsDisconnected` fails without the second fix.
 
-### Final recheck
+### Third round
 
-The same reviewer read the fixes under "Recheck", confirmed that each solves its case, and found one blocker and two should-fix defects:
+The same reviewer confirmed that the fixes solve their cases, and found one blocker and two should-fix defects:
 
-1. Blocker: picking an effort while a saved session was still loading could replace its file with an empty transcript. The session has its model by then, but not its transcript, and the previous tab's effort menu stays on screen. The mark added for the first fix under "Recheck" let the save through. Until the session has loaded, the composer's effort menu is disabled, and a choice made there is ignored before the preference is stored.
+1. Blocker: the mark from the second round could replace a session's file with an empty transcript when the user picked an effort while the session was loading. A test reproduced it. Fixed by ignoring the choice during a load, and removed together with the mark under "Narrowing".
 2. When the app dropped an effort that the model no longer lists, it sent only the model, and the process kept the old effort. The request now sets `effortLevel` to null.
-3. A list that arrived during each of the two checks left the message at an effort the newest list doesn't have. The message now isn't sent, and the chat shows an error. A list that changes only other models doesn't count.
+3. A list that arrived during each of the two checks left the message at an effort the newest list doesn't have. Fixed by not sending the message, and removed under "Narrowing".
 
 What Claude Code 2.1.358 does with the effort, measured with the real CLI and a local server that recorded its requests, without calling a model. Each row follows the one above in the same process, on Sonnet 5.6:
 
@@ -145,21 +142,45 @@ What Claude Code 2.1.358 does with the effort, measured with the real CLI and a 
 | None | medium |
 
 - Evidence: a new process given the null right away also used medium, so null and the model alone mean the same there. With `CLAUDE_CODE_EFFORT_LEVEL` set, the variable decided the effort in every case. The Agent SDK reference describes the same rules: settings requests merge, and null returns the session to the model's default.
-- Decision: a request that drops an effort sends null only if the process was sent an effort before. On a new process the field is left out, so a request there doesn't override what the user configured for Claude Code. A clear that fails is sent again before the next message, and one that succeeded isn't repeated. Compatible backends' requests don't change. Source: review finding.
-- Decision: upstream's `main` at `9e23fd6c7` has the same gap. It leaves the effort out for a model without efforts, never sends null, and sends an effort that the model doesn't list. The table is the reason to differ. Source: review finding.
-- Decision: the effort picker in Settings still stores its choice while a session loads, and only leaves that session's model ID alone. The app doesn't load a tab's session while Agent Mode is hidden, so ignoring the choice there would have made the picker do nothing. Source: orchestrator judgment.
-- Decision: the message fails after the second check instead of a third one, through the path that already reports a failed send. Source: review finding.
-- Evidence: each fix has a test that fails without it: `testEffortChoiceWhileASavedSessionLoadsKeepsItsTranscript` holds the load and reads the saved file after an edit from the composer and one from Settings, `testRunningProcessGivesUpAnEffortItsModelNoLongerLists` covers the clear, a refused clear, the repeat, and the effort's return on one scripted process, and `testMessageIsNotSentWhenTheSecondStepIsAlsoOutOfDate` holds both replies.
-- Evidence: the effort edit is the only place where this port marks a session as changed. Other edits that already did so on `main` have the same gap, listed under "Found outside the port".
+- Decision: a request that drops an effort sends null only if the process was sent an effort before. A new process that has no effort to send gets the model alone, so the request doesn't override what the user configured for Claude Code. After a refused clear, the current message still goes out, and the next check sends the clear again. Compatible backends' requests don't change. Source: review finding.
+- Decision: this differs from upstream, whose `main` at `9e23fd6c7` checks whether the model supports an effort when it chooses one, but never sends null. The table is the reason. Source: review finding.
+- Evidence: `testRunningProcessGivesUpAnEffortItsModelNoLongerLists` fails without the clear. It covers a refused clear, its retry, no repeat, and the effort's return on one scripted process.
 - Not covered: how the real CLI treats the same settings sent again after a refusal. The test uses the scripted stand-in.
+
+### Fourth round
+
+The reviewer found two blockers and two should-fix defects in the third round's fixes:
+
+1. Blocker: a session whose load failed also counts as loaded, so an effort choice could still save it over its file.
+2. Blocker: refusing to send used the existing recovery for unsent messages. In a background tab, that recovery can replace newer typing with the old message.
+3. The comparison after the second check could let a message through when a list changed and changed back, and could refuse one when two forms of a model ID meant the same model and effort.
+4. A live update repeated a clear that had already succeeded.
+
+### Narrowing
+
+Three rounds of fixes had each led to a defect that `main` already has: a save doesn't check whether the session has loaded (#444, #456), and a model pick on a saved, unchanged session isn't saved (#453). The port now leaves those parts to these issues.
+
+- Decision: an effort choice no longer marks a session for saving, and the guard for loading sessions is gone with it. The reviewer withdrew the second round's finding 1. The third round's finding 1 and the fourth round's finding 1 no longer apply, because this port no longer causes a save. Source: review ruling.
+- Decision: one check before each message, without a repeat or a refusal to send. The reviewer withdrew the second round's finding 3. The third round's finding 3 and the fourth round's findings 2 and 3 no longer apply. Source: review ruling.
+- Decision: a live update skips a clear that the process was already sent, unless it failed. This settles the fourth round's finding 4. Source: review finding.
+- Evidence: the test of the clear now includes a live update after the clear succeeded, and fails without this change.
+- Evidence: the port adds no mark for saving, no save call, and no refusal to send. An effort choice still schedules a save, as on `main`, and a saved, unchanged session skips it.
+- Removed tests: `testEffortChoiceOnASavedHandoffSurvivesReopening`, `testEffortChoiceWhileASavedSessionLoadsKeepsItsTranscript`, `testListArrivingDuringTheStepReachesTheProcessBeforeTheMessage`, and `testMessageIsNotSentWhenTheSecondStepIsAlsoOutOfDate`. `testTurnOnARunningProcessSendsOnlyWhatANewerListChanges` lost its last check, which covered the comparison after the reply.
+
+### Accepted limitations
+
+Both are intentional.
+
+- An effort picked on a saved session whose model ID has a suffix holds for the open session. Reopening the session before another change saves it can restore the old effort, while the menu shows the new one. `main` has this for every model pick, and #453 tracks it. Upstream saves the edit, and its save first refuses a session whose load is pending, was interrupted, or failed. This repository's save has no such check, so the fix waits for the save refusals of #444 and #456.
+- When a conflicting model list arrives while a settings reply is pending, one message can use the previous effort. A later check corrects it once the list is stable and the request succeeds. The CLI may fall back to an effort the model supports, but that isn't guaranteed. Upstream checks the selection again after the reply and holds the message back if it changed. It can do that because it combines an unsent message with the newer draft before it updates the composer. Here, the same check would either skip that recovery or overwrite newer typing, so the port doesn't add it.
 
 ### Found outside the port, not fixed
 
-- Other edits can also save a session while it loads and empty its file: attaching or removing an image or a tagged file, renaming the session, and switching auto-edit. None of them checks whether the session has loaded, and neither does the save. A check in `saveSession` would cover them all. Read from the code, not reproduced.
+- Some edits can save a session while it loads and empty its file (#456): attaching or removing an image or a tagged file, renaming the session, and switching auto-edit. None of them checks whether the session has loaded, and neither does the save. A check in `saveSession` would cover them all. Read from the code, not reproduced.
 - With `CLAUDE_CODE_EFFORT_LEVEL` set in the user's shell, Claude Code 2.1.358 ignores the effort picked in the composer: a request for `low` still ran at the variable's `high`. Agent Mode passes the variable on. Measured with the CLI, not in the app.
 - Sonnet Latest and Haiku Latest offer fewer efforts than the models they now point to. The Oracle lists Low to High for Sonnet Latest and none for Haiku Latest, and Agent Mode rejects `sonnet:xhigh`, while Claude Code reports all five for both. Upstream has the same gap.
 - The catalog's 200K context window for `sonnet`, `opus`, and `haiku` is out of date.
 - A refused live model switch is only logged, so a compatible backend may keep running the old model. Read from the code, not reproduced.
-- A model picked in the composer's menu on a saved, unchanged session is lost when the session is reopened before anything else changes it, because the pick doesn't mark the session as changed. Read from the code, not reproduced.
+- A model picked in the composer's menu on a saved, unchanged session is lost when the session is reopened before anything else changes it, because the pick doesn't mark the session as changed (#453). Read from the code, not reproduced.
 - `AgentModeViewModel` replaces a restored session's model with the default when its provider is unavailable at that moment. Read from the code, not reproduced.
 - `make dev-test FILTER=…` passes the filter unquoted, so a filter with `|` or parentheses fails in the shell. `./conductor test --filter '…'` works.
