@@ -382,7 +382,10 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus Latest (5.5)")
 
             // Only the selected model's efforts change, so its name stays the same. The shown effort
-            // comes from the provider controls, which exist only for an active session.
+            // comes from the provider controls, which exist only for an active session. Each list
+            // offers one effort, so an effort preference stored on this machine can't change the result.
+            let listed = { (effort: String) in olderOpus.replacingOccurrences(of: #"["low", "high"]"#, with: "[\"\(effort)\"]") }
+            store.accept(modelsJSON: listed("high"), reportedAt: start.advanced(by: .seconds(2)))
             let tabID = UUID()
             agentMode.test_setCurrentTabIDOverride(tabID)
             defer { agentMode.test_setCurrentTabIDOverride(nil) }
@@ -391,14 +394,9 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             session.selectedModelRaw = "claude-opus-9-1"
             agentMode.test_installLiveSession(session)
             agentMode.applySessionToBindings(session)
-            XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.low, .high])
-            XCTAssertEqual(
-                agentMode.ui.composer.props.providerControls?.claudeTools?.effortLevel,
-                .high,
-                "With no stored effort, a model that lists Low and High shows High"
-            )
-            let onlyLow = olderOpus.replacingOccurrences(of: #"["low", "high"]"#, with: #"["low"]"#)
-            store.accept(modelsJSON: onlyLow, reportedAt: start.advanced(by: .seconds(2)))
+            XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.high])
+            XCTAssertEqual(agentMode.ui.composer.props.providerControls?.claudeTools?.effortLevel, .high)
+            store.accept(modelsJSON: listed("low"), reportedAt: start.advanced(by: .seconds(3)))
             XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Opus 9.1")
             XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.low])
             XCTAssertEqual(agentMode.ui.composer.props.providerControls?.claudeTools?.effortLevel, .low)
