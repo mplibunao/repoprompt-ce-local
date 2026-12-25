@@ -7,7 +7,7 @@ Port the transcript-row part of upstream PR 2174 (`2e9d62690`). When only an age
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. Rows compare only what the handoff menu uses | done | engineer (Claude Code) · Orchestrate 1/1: rows compare only handoff values (2174) | `perf(agent-mode): keep transcript rows still when only the run status changes` |
-| 2. Independent review, full check, live check, pull request | pending | | |
+| 2. Independent review, full check, live check, pull request | pending | orchestrator | `docs(ledgers): record the rebase of port 2174 over the Persistent effort` |
 
 ## 1. Rows compare only what the handoff menu uses
 
@@ -29,3 +29,11 @@ Port the transcript-row part of upstream PR 2174 (`2e9d62690`). When only an age
 - Review, by the item's agent: no finding in the product code. Two nits in the new test, both fixed: the effort control picks a value that differs from the session's, and it requires an assistant row to redraw as well as a user row. A usage limit and a requested pause restarted the agent, which then couldn't continue that chat, so the follow-up didn't run. The independent review read the code with both fixes in.
 - Refactor review: the initial-render check now has one owner, `TranscriptFixture.assertRendered`, the recorder's set is named `builtBlockIDs`, and the comment on `AgentRowHandoffDefaults` promises only what holds. Declined: a shorter comment on `requiresBubbleBody`, which would lose the reason a card can update without its bubble, and a label parameter that would let `assertRendered` replace one more line.
 - Independent review by a second model that didn't write the code (Codex CLI, GPT-6.3 Astra), against the whole diff and upstream's: no blocker, no should-fix, and each difference from upstream judged justified. Three nits, all fixed: a check that a changed agent alone makes a row unequal, a second check of the Bash card's state after rendering settles, and this ledger's wording on approvals.
+
+## 2. Independent review, full check, live check, pull request
+
+- Evidence: `pr-ready` passed before the first push, on the branch based on `main` at `4e38c8e04`: lint, 2,244 root tests, and the product build. Pull request #471 opened from that commit. Two reviews of it by models that didn't write the code, Gemini Neon and GPT-6.3 Astra, said to merge and had no findings.
+- Rebase over pull request #474, which lands first. It added an exception to the handoff menu: Persistent, a Codex effort that lets one turn run for up to a day, belongs to the chat that chose it, so an untouched handoff doesn't start at it. Both pull requests changed the same lines of `AgentTranscriptRow.handoffConfig` and the same test comment.
+  - Decision: the exception moves to `AgentRowHandoffDefaults.init`, where the row's default effort is filled in, and `handoffConfig` reads the result. The row no longer holds the run snapshot that the exception used to read. Source: the author of #474, checked against both diffs.
+  - Consequence: a chat at Persistent and a chat with no effort give a row the same defaults. Their menus are the same too, so a row that compares equal shows nothing old.
+  - The comment on `testHandoffPreservesCutoffDefaultsAndSubmittedSelection` states both rules. Every assertion from both pull requests stays, including that Persistent picked in the menu reaches the new chat.
