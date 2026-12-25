@@ -541,12 +541,17 @@ final class AgentTabSession: ObservableObject {
     }
 
     /// Whether a message is on its way to Codex: a start that isn't dispatched yet, or a message
-    /// waiting for its dispatch turn, queued behind a turn, or being sent from that queue.
+    /// waiting for its dispatch turn, queued behind a turn, or being sent from that queue. The last
+    /// one counts until its request returns, because a failed request ends the run that is current
+    /// then. After that only the run counts: a turn whose start carries no ID never clears the entry.
     var hasCodexSendInFlight: Bool {
-        hasPendingStartup
-            || codexDispatchSerialGate.hasOutstandingTicket
-            || !codexFallbackQueue.isEmpty
-            || codexFallbackDispatchInFlight != nil
+        if hasPendingStartup || codexDispatchSerialGate.hasOutstandingTicket || !codexFallbackQueue.isEmpty {
+            return true
+        }
+        return switch codexFallbackDispatchInFlight?.state {
+        case .dispatching, .lifecycleStarted: true
+        case nil, .awaitingLifecycleStart, .queued, .eligibleForSuccessor: false
+        }
     }
 
     func releaseUnstartedCodexCompaction(_ id: UUID) {

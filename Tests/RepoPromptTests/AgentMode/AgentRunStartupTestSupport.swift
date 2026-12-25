@@ -1051,6 +1051,11 @@ import XCTest
         private(set) var steerUserTurnTexts: [String] = []
         /// Rejects every later steer when set, the way the app-server does for a turn it can't steer.
         var steerError: CodexTurnSteerError?
+        /// Holds every later turn-start request open after it was recorded.
+        var startUserTurnHold: StartupTestHeldGate?
+        /// Fails every later turn-start request, after its hold.
+        var startUserTurnError: Error?
+        private(set) var failedStartUserTurnCount = 0
         /// Every server-request response, in the order it reached the controller.
         private(set) var serverRequestResponses: [(id: CodexAppServerRequestID, result: [String: Any])] = []
         var startupError: Error?
@@ -1229,7 +1234,13 @@ import XCTest
             serviceTier _: String?
         ) async throws -> CodexTurnStartReceipt {
             startUserTurnTexts.append(text)
-            return CodexTurnStartReceipt(provisionalSubmissionID: "startup-ticket-test-\(startUserTurnTexts.count)")
+            let submissionID = "startup-ticket-test-\(startUserTurnTexts.count)"
+            await startUserTurnHold?.wait()
+            if let startUserTurnError {
+                failedStartUserTurnCount += 1
+                throw startUserTurnError
+            }
+            return CodexTurnStartReceipt(provisionalSubmissionID: submissionID)
         }
 
         func steerUserTurn(

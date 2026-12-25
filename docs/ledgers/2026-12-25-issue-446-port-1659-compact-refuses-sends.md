@@ -8,9 +8,11 @@ The run ports the visible refusal of upstream PR 1659 and upstream PR 1878: a me
 |------|---------|---------------|---------|
 | 1. Refuse sends from acceptance to the end of the compaction | done | implementation sub-agent, with a pair agent for the first version | `fix(agent-mode): refuse messages while a Codex chat compacts` |
 | 2. Refuse `steer` before it changes MCP state, and show the notice | done | implementation sub-agent | `fix(agent-mode): tell a steering agent that the Codex chat is compacting` |
-| 3. Independent review and full check | pending | | |
+| 3. Independent review and full check | done | implementation sub-agent, with a review agent | `fix(agent-mode): keep a tab's chat while its /compact waits for Codex` |
 
 The sub-agent that ran this port wrote most of the code itself instead of starting one agent for each item, because Claude usage was limited that day.
+
+Two terms used below: a *startup ticket* is the record a message leaves on an idle chat so that other sends can see that a run is about to start, and a *run attempt* is one run of a chat, from its start to its result.
 
 ## Design reviews
 
@@ -34,8 +36,9 @@ Two agents that didn't write the plan reviewed it together with the first versio
 - Decision: a refused send doesn't change the composer or the chat. The text and the attachments stay in the composer, and the app doesn't add a user row or install a startup ticket. Source: the task.
 - Decision: running the message after the compaction is out of scope. Source: the task.
 - Decision: the session records the accepted `/compact`, first as pending and then with the run attempt it runs under. The refusal ends when that attempt ends, for any reason, so no path has to clear a flag. Source: approved plan.
-- Decision: a `/compact` acts only on the session object and the chat that accepted it. It checks both before and after loading, before the compaction begins, and before it writes its result. A command whose chat changed doesn't compact anything and doesn't write a row. Source: the design reviews. Upstream PR 1878 has the same checks.
-- Decision: `/compact` is refused while an accepted message hasn't reached Codex yet: a start that isn't dispatched yet, a message that waits for its dispatch turn, or a queued follow-up. It checks again after Codex is ready. Source: the design reviews. The start that isn't dispatched yet comes from this item's code review.
+- Decision: a `/compact` acts only on the session object and the chat that accepted it. It checks both before and after loading, before the compaction begins, and before it writes its result. A command whose chat changed doesn't compact anything and doesn't write a row. Source: the design reviews. Upstream PR 1878 checks the chat too, but notes it only when the waiting command starts to run.
+- Decision: the app refuses `/compact` while a startup ticket is pending, a message waits for its turn to be sent, or a follow-up is queued or being sent. It checks again when Codex is ready. Source: the design reviews, the code review of this item, and the independent review.
+- Decision: while a `/compact` waits for Codex, its tab doesn't open another saved chat, as it doesn't during a run. A tab that is already opening another chat doesn't accept `/compact`. The command and the Codex thread it resumes belong to the chat that accepted it. Source: the independent review.
 - Decision: a message that was accepted before the `/compact` and is refused after the chat has loaded goes back to its sender. A typed one returns to the composer above newer typing, with its attachments and workflow, and a steered one gets the error. Source: the design reviews.
 - Decision: a compaction request that fails ends the refusal also when the Codex controller was replaced or removed. The exception is a replacement that already reports a turn, which is the compaction's, because no other turn can start. A failed reconnect that leaves the chat without a controller and a run ID fails the compaction, because the composer couldn't offer Stop. Source: the design reviews.
 - Decision: the check after Codex is ready has a test for a waiting message only. A run that begins during that wait already makes the readiness check report that the session changed, and that ends the command. Source: a test run.
@@ -50,15 +53,26 @@ Two agents that didn't write the plan reviewed it together with the first versio
 - Decision: `steer` is refused before it raises a pending start. Without that check, everyone who polls the chat briefly sees "Queued to start". Source: approved plan.
 - Decision: a `steer` into a chat that a person is compacting is refused before the chat is put under the agent's control, also when the `/compact` is accepted while that control is being set up. The chat's permission profile and automatic edits stay as they were. Source: approved plan and the design reviews.
 - Decision: the notice is a one-time event for the composer and not a transcript row. A row added while a chat loads would make the app discard the loaded history, and an agent that keeps trying would fill the chat. The plan had put the notice in the composer's stored state. An event doesn't need cleanup, and a notice for a background chat doesn't rebuild the visible composer. Source: approved plan, and the implementing agent's judgment for the event.
-- Decision: the composer keeps each notice with the chat it is about, so switching tabs doesn't show it in another chat. This applies to every notice of the composer. Source: the design reviews.
+- Decision: the composer keeps each notice with the chat it's about, so it doesn't show in another tab, and it doesn't show when another saved chat opens in the same tab. This applies to every notice of the composer. Source: the design reviews and the independent review.
 - Fixed after the code review of this item: a `/compact` accepted while `steer` looked up its request's metadata passed the first check, so the check now runs after that lookup. A notice could come back for its remaining seconds when the user switched to another chat and returned.
 - Refactor pass: the checks that come before `steer` takes control of a chat share one cleanup.
 - Evidence: the throwaway build in item 1 covers this item's tests too. On the final code the seven affected suites pass (141 tests), as do `make dev-lint` and `make guardrails`.
-- Not covered by a test: how the notice looks, and that it stays with its chat on screen. The live check covers both.
+- Not covered by a test: how the notice looks, and that it stays with its chat on screen. Both need a look at the running app, which hasn't happened yet.
 
 ## 3. Independent review and full check
 
-- Evidence: PENDING
+An agent with another model, which hadn't seen the work before, compared the whole branch with `main` and with both upstream pull requests.
+
+| Finding | Outcome |
+|---|---|
+| After a queued follow-up has run, `/compact` can stay refused when the turn's start and completion events carry no turn ID. | Fixed: a follow-up counts only until its request returns. |
+| When the request of a queued follow-up fails after its run has ended, the failure can end a compaction that started since. | Fixed: the failure is ignored once the follow-up was given up, and until then `/compact` is refused. |
+| The notice belongs to the tab, so it can show in another saved chat that opens in the same tab. | Fixed |
+
+- Decision: when a chat moves from one tab to another, the first tab lets go of it only after the last wait of the move, and the checks run again at that point. Of two quick changes of chat in one tab, the later one still wins. Source: the implementing agent's judgment, after the review found that a move could go on after a later one had replaced it.
+- Decision: a failed compaction request no longer cancels queued follow-ups, because none can be queued while a `/compact` is in flight. Source: the implementing agent's judgment.
+- Evidence: each test for these findings failed without its fix. On the final code the seven affected suites and three more that change a tab's chat or start several runs pass, as do `make dev-lint` and `make guardrails`. The reviewer read each fix and has no open finding. The result of the full check is in the pull request description.
+- Pending: the live check on the debug app.
 
 ## What happens to a refused message
 
@@ -75,12 +89,12 @@ Two agents that didn't write the plan reviewed it together with the first versio
 1. The refusal starts when `/compact` is accepted. Upstream's starts with the active run, so it doesn't cover the cold start.
 2. The refusal happens at admission, so no provisional row is added and removed.
 3. The refusal has its own text. Upstream reports "The originating session did not reach Codex dispatch."
-4. The same text answers `steer` and a composer send, also in a chat without MCP control. Upstream queues a composer send in such a chat since upstream PR 2129.
+4. The same text answers `steer` and a composer send, also in a chat without MCP control. Upstream refuses only sends into a run that MCP controls.
 5. Slash commands typed during a compaction are refused too, because `/goal` can replace the Codex process that compacts.
 6. The refusal applies only to compactions. Upstream's guard applies to every active MCP-controlled run, and here steering an active Codex turn keeps working.
 7. A refused `steer` returns `invalidParams` before an acknowledgement exists. Upstream returns `internalError` for the failed dispatch.
 8. The chat shows a notice for a refused `steer`. Upstream shows none.
-9. `/compact` waits for every accepted message that hasn't reached Codex yet. Upstream checks only queued follow-ups, and only for a compaction that another session requests.
+9. `/compact` is refused while a start is pending, a message waits to be sent, or a follow-up is queued or being sent. Upstream checks only follow-ups, and only for a compaction that another session requests.
 
 ## Known limits
 

@@ -841,6 +841,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// Runs in a persisted session load just before the data service prepares its payload, with
         /// the requested session ID, so a test can count and hold the disk loads that start.
         var test_beforePersistedHydrationPrepare: (@MainActor (UUID) async -> Void)?
+        /// Runs during the last wait of a rebind, before the new chat is put on the tab.
+        var test_duringRebindWorktreeRelease: (@MainActor () async -> Void)?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every
         /// exit, with the tab ID and that activation's generation.
         var test_afterTabActivationContinuation: (@MainActor (UUID, Int) -> Void)?
@@ -5424,9 +5426,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return true
     }
 
+    /// Whether `session` has to keep its chat. An accepted `/compact` keeps it before its run begins,
+    /// because the command and the Codex thread it resumes belong to that chat.
     private func bindingHasSynchronousOwnership(_ session: TabSession) -> Bool {
         session.activeRunOwnership != nil
             || session.runState.isActive
+            || session.isCodexCompactionInFlight
             || session.mcpControlContext != nil
             || session.hasBindingBlockingInteraction
     }
@@ -5536,6 +5541,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
 
+        if let targetCurrentSessionID, targetCurrentSessionID != requestedSessionID {
+            await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID)
+        }
+        #if DEBUG
+            await test_duringRebindWorktreeRelease?()
+        #endif
+        // The release waits, so the checks run again: a later change of chat can have replaced this
+        // one, or work can have started in either tab. Nothing waits from here to the new binding.
+        guard persistentBindingTransitionIsCurrent(targetToken),
+              sourceToken.map(persistentBindingTransitionIsCurrent) ?? true
+        else {
+            throw PersistentBindingMutationError.staleTransition
+        }
+        guard !bindingHasSynchronousOwnership(targetSession),
+              sourceSession.map({ $0 === targetSession || !bindingHasSynchronousOwnership($0) }) ?? true
+        else {
+            throw PersistentBindingMutationError.blockedByOwnership
+        }
+
         if let sourceSession, sourceSession !== targetSession {
             _ = installPersistentSessionBindingUpdatingInferredWorkspace(
                 sessionID: nil,
@@ -5545,10 +5569,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard sourceSession.activeAgentSessionID == nil else {
                 throw PersistentBindingMutationError.staleTransition
             }
-        }
-
-        if let targetCurrentSessionID, targetCurrentSessionID != requestedSessionID {
-            await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID)
         }
         if requiresHydration {
             targetSession.hasLoadedPersistedState = false
@@ -6125,7 +6145,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return session.activeAgentSessionID == sessionID ? .ready : .sessionNotFound
         }
 
-        if let existing = sessions[tabID], existing.runState.isActive {
+        if let existing = sessions[tabID], existing.runState.isActive || existing.isCodexCompactionInFlight {
             return .blockedByActiveDifferentSession
         }
 
@@ -18234,10 +18254,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             return .blocked(message: availabilityMessage)
         }
-        // A chat that isn't loaded yet skips availability, but a message on its way to Codex is known
-        // without loading it.
-        if invocation.command == .compact, session.hasCodexSendInFlight {
-            return .blocked(message: CodexAgentModeCoordinator.compactDuringTurnMessage)
+        if invocation.command == .compact {
+            // The command belongs to the chat that accepts it, and this tab is about to show another.
+            if session.bindingTransitionInProgress {
+                return .blocked(message: Self.staleComposerSubmitTargetMessage)
+            }
+            // A chat that isn't loaded yet skips availability, but a message on its way to Codex is
+            // known without loading it.
+            if session.hasCodexSendInFlight {
+                return .blocked(message: CodexAgentModeCoordinator.compactDuringTurnMessage)
+            }
         }
         return nil
     }

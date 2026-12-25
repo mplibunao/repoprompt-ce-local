@@ -253,6 +253,13 @@ enum AgentFileMentionText {
 }
 
 struct AgentComposerView: View, Equatable {
+    /// A notice and the chat it was raised in. A tab can take another chat while it shows.
+    private struct ShownNotice: Equatable {
+        let tabID: UUID?
+        let agentSessionID: UUID?
+        let message: String
+    }
+
     let props: AgentComposerProps
     let notices: PassthroughSubject<AgentComposerNotice, Never>
     let placeholderText: String
@@ -280,7 +287,7 @@ struct AgentComposerView: View, Equatable {
     @State private var showCodexToolsPopover: Bool = false
     @State private var showPermissionPopover: Bool = false
     @State private var showClaudeToolsPopover: Bool = false
-    @State private var steeringUnsupportedNotice: AgentComposerNotice? = nil
+    @State private var steeringUnsupportedNotice: ShownNotice? = nil
     @State private var steeringUnsupportedDismissTask: Task<Void, Never>?
     @State private var modelMenuSnapshotByAgent: [AgentProviderKind: [AgentModelOption]]? = nil
     @State private var modelMenuSnapshotReleaseTask: Task<Void, Never>? = nil
@@ -404,14 +411,19 @@ struct AgentComposerView: View, Equatable {
         permissionBinding?.externallyManagedReason != nil
     }
 
-    private var hasSteeringUnsupportedNotice: Bool {
-        shownNoticeMessage != nil
+    private func noticeForCurrentChat(_ message: String) -> ShownNotice {
+        ShownNotice(tabID: currentTabID, agentSessionID: props.agentSessionID, message: message)
     }
 
-    /// A notice raised for another chat stays hidden here.
-    private var shownNoticeMessage: String? {
-        guard let notice = steeringUnsupportedNotice, notice.tabID == currentTabID else { return nil }
+    /// The message of the notice, unless it was raised in a chat that isn't the one on screen.
+    private var steeringUnsupportedMessage: String? {
+        guard let notice = steeringUnsupportedNotice, notice == noticeForCurrentChat(notice.message) else { return nil }
         return notice.message
+    }
+
+    private var hasSteeringUnsupportedNotice: Bool {
+        guard let message = steeringUnsupportedMessage else { return false }
+        return !message.isEmpty
     }
 
     private var steeringUnsupportedInfoBoxHeight: CGFloat {
@@ -529,7 +541,7 @@ struct AgentComposerView: View, Equatable {
         }
         .onReceive(notices) { notice in
             guard notice.tabID == currentTabID else { return }
-            showSteeringUnsupportedNotice(notice.message, for: notice.tabID)
+            showSteeringUnsupportedNotice(notice.message)
         }
         .onChange(of: currentTabID) { oldTabID, newTabID in
             // Coming back to a chat doesn't bring its old notice back.
@@ -586,7 +598,7 @@ struct AgentComposerView: View, Equatable {
                 isSyncingDraftFromSession = false
             }
             if !event.message.isEmpty {
-                showSteeringUnsupportedNotice(event.message, for: event.tabID)
+                showSteeringUnsupportedNotice(event.message)
             }
         }
         .onDrop(of: [UTType.fileURL, UTType.image], isTargeted: $isImageDropTargeted, perform: handleImageDrop(providers:))
@@ -597,7 +609,7 @@ struct AgentComposerView: View, Equatable {
 
     @ViewBuilder
     private var steeringUnsupportedInfoBox: some View {
-        if let message = shownNoticeMessage {
+        if let message = steeringUnsupportedMessage, !message.isEmpty {
             HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "info.circle")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
@@ -1571,10 +1583,7 @@ struct AgentComposerView: View, Equatable {
         }
         guard props.canSendWithCurrentProvider else {
             if props.hasAvailableAgentProviders {
-                showSteeringUnsupportedNotice(
-                    props.unavailableSelectedAgentMessage ?? "Connect this agent provider in Settings before sending.",
-                    for: currentTabID
-                )
+                showSteeringUnsupportedNotice(props.unavailableSelectedAgentMessage ?? "Connect this agent provider in Settings before sending.")
             } else {
                 openCLIProvidersSettings()
             }
@@ -1585,7 +1594,7 @@ struct AgentComposerView: View, Equatable {
         guard !trimmed.isEmpty || hasPendingAttachments else { return }
         guard let submitTarget = renderedSubmitTarget else {
             logViewSubmitRejection(reason: "view_nil_target", target: props.submitTarget)
-            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage, for: currentTabID)
+            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
             return
         }
         guard let attempt = submissionLatch.begin(
@@ -1616,7 +1625,7 @@ struct AgentComposerView: View, Equatable {
                     resetTextFieldTrigger.toggle()
                 }
                 if let blockedMessage = effects.blockedMessage {
-                    showSteeringUnsupportedNotice(blockedMessage, for: attempt.sourceTabID)
+                    showSteeringUnsupportedNotice(blockedMessage)
                 }
             }
         case let .rejected(rejection):
@@ -1624,15 +1633,17 @@ struct AgentComposerView: View, Equatable {
             if case .activeAttemptExists = rejection {
                 return
             }
-            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage, for: currentTabID)
+            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
         }
     }
 
-    private func showSteeringUnsupportedNotice(_ message: String, for tabID: UUID?) {
+    private func showSteeringUnsupportedNotice(_ message: String) {
         guard !message.isEmpty else { return }
         submissionLatch.advanceNoticeRevision()
         let noticeRevision = submissionLatch.noticeRevision
-        let notice = AgentComposerNotice(tabID: tabID, message: message)
+        // A send that finishes after a tab switch still runs in the view of the chat it came from,
+        // so its notice names that chat.
+        let notice = noticeForCurrentChat(message)
         steeringUnsupportedDismissTask?.cancel()
         withAnimation(.easeInOut(duration: 0.15)) {
             steeringUnsupportedNotice = notice

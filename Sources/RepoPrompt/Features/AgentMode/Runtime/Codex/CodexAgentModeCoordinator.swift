@@ -2722,12 +2722,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 return .failed(message)
             }
             resetTrackedCodexTurns(session)
-            if !session.codexFallbackQueue.isEmpty || session.codexFallbackDispatchInFlight != nil {
-                abandonCodexFallbackQueue(
-                    session: session,
-                    reason: "Codex queued follow-ups were cancelled because context compaction failed to start."
-                )
-            }
             _ = session.endRunAttempt(ifCurrent: compactionOwnership, source: "codex.compaction.startFailed")
             viewModel?.setAgentRunActive(session.tabID, isActive: false)
             // A compaction that never started is not a run, so the previous run's result stands.
@@ -3668,12 +3662,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         entry: AgentTabSession.CodexFallbackQueueEntry,
         message: String
     ) async {
-        if session.codexFallbackQueue.first?.id == entry.id {
-            session.codexFallbackQueue.removeFirst()
-        }
-        if session.codexFallbackDispatchInFlight?.id == entry.id {
-            session.codexFallbackDispatchInFlight = nil
-        }
+        // A dispatch that was already given up, for example with the turn it started, doesn't decide
+        // about the run that is current now.
+        guard session.codexFallbackDispatchInFlight?.id == entry.id else { return }
+        session.codexFallbackDispatchInFlight = nil
         session.mcpFollowUpRunPending = false
         session.codexPendingTurnKind = nil
         viewModel?.finalizeAttachmentsForTurn(

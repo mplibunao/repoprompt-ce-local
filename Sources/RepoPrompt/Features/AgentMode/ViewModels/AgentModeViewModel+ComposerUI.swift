@@ -23,6 +23,7 @@ extension AgentModeViewModel {
         let acpRunLocksModelControls = session?.runState.isActive == true && !acpControls.isEmpty
         return AgentComposerProps(
             currentTabID: tabID,
+            agentSessionID: session?.activeAgentSessionID,
             submitTarget: submitTarget,
             attachments: AgentAttachmentStripSnapshot(
                 scopeTabID: tabID,
