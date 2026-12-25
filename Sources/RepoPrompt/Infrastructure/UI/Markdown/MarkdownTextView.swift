@@ -540,14 +540,17 @@ struct MarkdownTextView: View, Equatable {
                 // value from when it was scheduled and can't see the change. Revealing schedules
                 // the latest request under the usual cadence.
                 //
-                // Request and visibility share one observation because an update that shows the
-                // window must keep its queued compile, which the reveal signal waits for.
+                // A missing first text compiles inline, so a switch back to the single renderer or a
+                // reveal shows compiled text by the end of its own update. Request and visibility
+                // share one observation so that a reveal is recorded before anything compiles: with
+                // two change actions, which SwiftUI doesn't order, a request change could publish
+                // inline before the reveal is recorded, and the reveal signal would be lost.
                 .onChange(of: renderObservation) { previous, current in
                     let visibilityChanged = previous.isPresentationVisible != current.isPresentationVisible
-                    updateMarkdownRenderingLifecycle(
-                        isSegmented: boundary != nil,
-                        compilesMissingTextInline: !visibilityChanged
-                    )
+                    if visibilityChanged {
+                        isRevealCompilePending = current.isPresentationVisible
+                    }
+                    updateMarkdownRenderingLifecycle(isSegmented: boundary != nil, compilesMissingTextInline: true)
                     if visibilityChanged {
                         isRevealCompilePending = compileTask != nil
                     }

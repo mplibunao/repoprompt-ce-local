@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Markdown
 @testable import RepoPromptApp
 import SwiftUI
@@ -409,10 +410,10 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         }
 
         func testStreamingMarkdownStaysFormattedWithoutFreezeBoundary() async throws {
-            var compiles = 0
+            var compiledAt: [ContinuousClock.Instant] = []
             AgentTranscriptTailRenderProbe.sink = { event in
                 if case .markdownCompile = event {
-                    compiles += 1
+                    compiledAt.append(.now)
                 }
             }
             defer { AgentTranscriptTailRenderProbe.sink = nil }
@@ -432,11 +433,13 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             let host = MarkdownVisibilityHost(text: base)
             defer { host.close() }
             try await waitUntil(host, "first compile") { host.nativeStrings == [baseOutput] }
-            compiles = 0
+            compiledAt = []
 
             // Appending without suspending keeps the compile the appends schedule from running
             // before the checks.
+            var lastAppendAt = ContinuousClock.now
             for text in [crossing, latest] {
+                lastAppendAt = .now
                 host.model.text = text
                 host.layout()
                 XCTAssertTrue(
@@ -448,7 +451,13 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             let latestOutput = Self.compile(latest).string
             try await waitUntil(host, "final compile") { host.nativeStrings != [baseOutput] }
             XCTAssertTrue(host.nativeStrings == [latestOutput], "The first output after the base isn't the compiled final text")
-            XCTAssertEqual(compiles, 1)
+            XCTAssertEqual(compiledAt.count, 1)
+            let quietWindow = MarkdownStreamingCompileTier(text: latest).quietWindow
+            XCTAssertGreaterThanOrEqual(
+                try XCTUnwrap(compiledAt.first) - lastAppendAt,
+                .seconds(quietWindow),
+                "The final compile ran before the quiet window ended"
+            )
         }
 
         func testRendererSwitchesShowCompiledTextInTheSameLayout() async throws {
@@ -474,6 +483,62 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             XCTAssertTrue(
                 host.nativeStrings == [Self.compile(long).string],
                 "Segmented to single: the view shows \(host.nativeStrings == [long] ? "its source text" : "other text")"
+            )
+        }
+
+        func testRevealAfterHiddenRendererSwitchShowsCompiledTextInTheSameLayout() async throws {
+            var compiles = 0
+            AgentTranscriptTailRenderProbe.sink = { event in
+                if case .markdownCompile = event {
+                    compiles += 1
+                }
+            }
+            defer { AgentTranscriptTailRenderProbe.sink = nil }
+            let base = Self.paragraphs(110)
+            let long = Self.paragraphs(300)
+            let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
+            let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
+            let partOutputs = [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted()
+
+            // The reply ends while the window is hidden, after the parts cleared the single renderer.
+            let host = MarkdownVisibilityHost(text: long)
+            defer { host.close() }
+            try await waitUntil(host, "segmented first compile") { host.nativeStrings == partOutputs }
+            var signals = 0
+            let subscription = host.model.revealedMarkdownInstalls.sink { signals += 1 }
+            defer { subscription.cancel() }
+            host.model.isPresentationVisible = false
+            host.layout()
+            compiles = 0
+            host.model.renderCadence = .immediate
+            try await idle(host)
+            XCTAssertEqual(compiles, 0, "Nothing compiles while hidden")
+
+            // Only synchronous layouts until the assertion, because a queued compile runs as soon as
+            // the test suspends.
+            host.model.isPresentationVisible = true
+            host.layout()
+            XCTAssertTrue(
+                host.nativeStrings == [Self.compile(long).string],
+                "Reveal after the reply ended: the view shows \(host.nativeStrings == [long] ? "its source text" : "other text")"
+            )
+            try await idle(host)
+            XCTAssertEqual(signals, 1, "The reveal signal is sent once")
+
+            // Parts that first mount while the window is hidden.
+            let partsHost = MarkdownVisibilityHost(text: base)
+            defer { partsHost.close() }
+            let baseOutput = Self.compile(base).string
+            try await waitUntil(partsHost, "first compile") { partsHost.nativeStrings == [baseOutput] }
+            partsHost.model.isPresentationVisible = false
+            partsHost.layout()
+            partsHost.model.text = long
+            partsHost.layout()
+            partsHost.model.isPresentationVisible = true
+            partsHost.layout()
+            XCTAssertTrue(
+                partsHost.nativeStrings == partOutputs,
+                "Reveal after the parts mounted: the view shows \(partsHost.nativeStrings == [parts.prefix, parts.tail].sorted() ? "the parts' source text" : "other text")"
             )
         }
 
@@ -533,6 +598,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         @Published var useMonospaced = false
         @Published var renderCadence = MarkdownRenderCadence.streamingCoalesced
         @Published var isPresentationVisible = true
+        let revealedMarkdownInstalls = PassthroughSubject<Void, Never>()
 
         init(text: String) {
             self.text = text
@@ -545,6 +611,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         var body: some View {
             MarkdownTextView(text: model.text, useMonospaced: model.useMonospaced, renderCadence: model.renderCadence)
                 .environment(\.windowIsPresentationVisible, model.isPresentationVisible)
+                .environment(\.revealedMarkdownInstalls, model.revealedMarkdownInstalls)
                 .frame(width: 640, alignment: .topLeading)
         }
     }
