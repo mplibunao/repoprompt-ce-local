@@ -5226,10 +5226,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 return .unrecoverable(recoveryFailureMessage(for: trigger))
             }
             do {
-                let snapshot = try await probeController.readThreadSnapshot(
-                    includeTurns: true,
-                    timeout: codexRecoveryProbeTimeout
-                )
+                let snapshot: CodexNativeSessionController.ThreadSnapshot = if hasSoftLocalToolLiveness(for: session),
+                                                                               let toolTurnID = currentAuthoritativeNativeToolTurnID(for: session)
+                {
+                    try await probeController.readNativeToolProbeSnapshot(
+                        expectedTurnID: toolTurnID,
+                        timeout: codexRecoveryProbeTimeout
+                    )
+                } else {
+                    try await probeController.readWatchdogProbeSnapshot(timeout: codexRecoveryProbeTimeout)
+                }
                 guard codexWatchdogAttemptRemainsCurrent(
                     session: session,
                     controller: probeController,
@@ -5366,6 +5372,14 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     )
                 } else {
                     reconcileCodexReportedWaitingFlags(snapshot.activeFlags, session: session)
+                    if snapshot.hasPaginatedHistory, snapshot.runtimeStatus.isActive {
+                        // The snapshot can't show whether a tool call or a model response is still
+                        // running, and a reattach would end it. Codex answered that the turn is
+                        // active, so keep waiting.
+                        recordCodexWatchdogProgress(for: session)
+                        recordCodexWatchdogTransition("activeTurnAnswered", session: session)
+                        return .skipped
+                    }
                     guard activeCodexProbeShouldReattach(
                         fingerprint: fingerprint,
                         session: session,

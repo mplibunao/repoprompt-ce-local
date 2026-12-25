@@ -65,11 +65,26 @@ hook-key → `{trusted_hash}` object shape cannot be expressed by the current ch
 After a trust write, the post-write `hooks/list` result is the semantic success authority;
 `config/batchWrite.status` alone is not.
 
-The current 0.170.0 baseline checks 45 methods, 196 parameter paths, and 94 response paths. A failure names
+The current 0.170.0 baseline checks 46 methods, 207 parameter paths, and 113 response paths. A failure names
 the union, method, and exact missing field, required field, response path, or enum value.
 
 This is intentionally not a complete protocol mirror. New upstream methods do not fail the gate
 unless RPCE adopts them.
+
+## Bounded thread history (2026-11-10)
+
+On Codex runtimes 0.164.0 or newer, RPCE sends `excludeTurns` and `initialTurnsPage` on
+`thread/resume` and calls `thread/turns/list`. Ordinary reads fetch one 32-turn metadata page.
+Only Stop follows cursors to the end to establish that exactly one turn is active. The watchdog's
+native-tool probe loads the full items of the latest active turn only, and only on a thread whose
+history isn't `paginated`. Runtimes below 0.164.0 keep full-history reads.
+
+These fields exist in Codex 0.159.0 and newer. The 0.164.0 gate is a runtime activation choice.
+
+`thread/read` also returns `historyMode`. A `paginated` thread, the default for a new thread in Codex
+0.170.0, stores an item only when it completes, so no history read shows a running command, a tool
+call in flight, or a model response. When the watchdog's `thread/read` reports an active turn on a
+paginated thread, the watchdog counts the reply as progress and doesn't request the turn's page.
 
 ## First baseline findings (2026-07-19)
 
