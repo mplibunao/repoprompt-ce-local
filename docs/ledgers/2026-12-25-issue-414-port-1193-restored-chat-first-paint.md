@@ -10,7 +10,7 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 | 2. What "loaded" means, saves, and composer sends | done | pair · Saved chat persistence review; engineer · Refactor: 1193 item 2 saved-chat rule | `fix(agent-mode): never save a chat over the file it hasn't loaded` |
 | 3. MCP and archiving | done | engineer · MCP and archiving for unloaded chats | `fix(agent-mode): refuse MCP calls on a chat that isn't loaded` |
 | 4. New chats, workspace switches, and the view | done | engineer · New chats, workspace switches, pane view | `fix(agent-mode): load the tab on screen after a workspace switch`, `fix(agent-mode): show a loading or failed chat instead of the new-chat screen` |
-| 5. Independent review and full check | pending | Codex reviewer · Independent review: port 1193 restored chat | `fix(agent-mode): refuse a deep link to a chat that didn't load` |
+| 5. Independent review and full check | done | Codex reviewer · Independent review: port 1193 restored chat | `fix(agent-mode): refuse a deep link to a chat that didn't load`, `docs(agent-mode): correct why an effort choice isn't saved` |
 | 6. Live checks | pending | | |
 
 ## 1. Pane state, load endings, and publication
@@ -74,3 +74,5 @@ One reviewer from another provider, which wrote none of the code, compared the b
   - Three tools that an agent calls during its own run (`shareThoughts`, `waitForNextUserInstruction`, and `askUser`) don't check that the chat is loaded. A run can't start in a chat that isn't loaded, and the reviewer found no way to reach them in one.
   - Finding an agent's parent chat can link a tab to a new chat without checking that a saved one is loaded. Saves are still refused, so no file is at risk.
   - A UI test that turns saving off sees the new-chat screen, where upstream shows the failure.
+- Evidence: the `pr-ready` lane passed on the branch with 2,265 root tests. `main` moved while it ran, so the branch was rebased without conflicts and the lane runs again on the final head. The pull request description records that run.
+- After the rebase: the port of upstream PR 2270 had stopped saving an effort choice on a saved chat, because a save didn't check that the chat had loaded. This port adds that check, so the comment that gave the reason is corrected here. Saving the choice is part of #453 and stays out of this port.
