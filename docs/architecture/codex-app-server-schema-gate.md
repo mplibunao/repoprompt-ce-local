@@ -65,7 +65,7 @@ hook-key → `{trusted_hash}` object shape cannot be expressed by the current ch
 After a trust write, the post-write `hooks/list` result is the semantic success authority;
 `config/batchWrite.status` alone is not.
 
-The current 0.170.0 baseline checks 45 methods, 196 parameter paths, and 94 response paths. A failure names
+The current 0.170.0 baseline checks 46 methods, 207 parameter paths, and 112 response paths. A failure names
 the union, method, and exact missing field, required field, response path, or enum value.
 
 This is intentionally not a complete protocol mirror. New upstream methods do not fail the gate
@@ -79,9 +79,7 @@ Only Stop follows cursors to the end to establish that exactly one turn is activ
 native-tool probe loads the full items of the latest active turn only. Runtimes below 0.164.0
 keep full-history reads.
 
-These fields exist at the 0.159.0 schema floor. The 0.164.0 gate is a runtime activation choice.
-With these entries, the projection checks 46 methods, 207 parameter paths, and 111 response paths
-at 0.159.0.
+These fields exist in Codex 0.159.0 and newer. The 0.164.0 gate is a runtime activation choice.
 
 ## First baseline findings (2026-07-19)
 
