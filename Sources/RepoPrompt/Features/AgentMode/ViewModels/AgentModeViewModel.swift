@@ -6275,16 +6275,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         sessionID: UUID?,
         workspace: WorkspaceModel
     ) async -> AgentRouteSessionActivationResult {
+        // A tab whose saved chat didn't load isn't ready. Reporting success would also make the
+        // window's second activation of the route read the same file again.
         guard let sessionID else {
-            _ = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
-            return .ready
+            let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
+            return sessions[tabID] === session && session.isSavedChatLoaded ? .ready : .sessionNotFound
         }
 
         let currentBinding = sessions[tabID]?.activeAgentSessionID
             ?? workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
         if currentBinding == sessionID {
             let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
-            return session.activeAgentSessionID == sessionID ? .ready : .sessionNotFound
+            return sessions[tabID] === session && session.activeAgentSessionID == sessionID
+                && session.isSavedChatLoaded ? .ready : .sessionNotFound
         }
 
         if let existing = sessions[tabID], existing.runState.isActive || existing.isCodexCompactionInFlight {

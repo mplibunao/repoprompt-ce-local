@@ -467,6 +467,25 @@
             }
         }
 
+        /// A deep link to a tab whose saved chat can't be read is refused, whether or not the link
+        /// names the chat. Reporting success would say the chat opened, and the window would read the
+        /// file a second time.
+        func testDeepLinkToAnUnreadableChatIsRefused() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                _ = try await activateSelectedTabAndFailLoad(fixture)
+                let linkedSessionID = try XCTUnwrap(fixture.workspace.composeTabs.first?.activeAgentSessionID)
+
+                for sessionID in [linkedSessionID, nil] {
+                    let routeResult = await fixture.viewModel.activateRoutedAgentSession(
+                        tabID: fixture.tabID,
+                        sessionID: sessionID,
+                        workspace: fixture.workspace
+                    )
+                    XCTAssertEqual(routeResult, .sessionNotFound, "The link names the chat: \(sessionID != nil)")
+                }
+            }
+        }
+
         /// "+" creates the chat and its tab together, so the chat has no file to read. Its pane goes
         /// straight to the new-chat screen: a pass through the loading state would flash on every
         /// new chat.

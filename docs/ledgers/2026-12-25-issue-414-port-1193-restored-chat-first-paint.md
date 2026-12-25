@@ -10,7 +10,7 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 | 2. What "loaded" means, saves, and composer sends | done | pair · Saved chat persistence review; engineer · Refactor: 1193 item 2 saved-chat rule | `fix(agent-mode): never save a chat over the file it hasn't loaded` |
 | 3. MCP and archiving | done | engineer · MCP and archiving for unloaded chats | `fix(agent-mode): refuse MCP calls on a chat that isn't loaded` |
 | 4. New chats, workspace switches, and the view | done | engineer · New chats, workspace switches, pane view | `fix(agent-mode): load the tab on screen after a workspace switch`, `fix(agent-mode): show a loading or failed chat instead of the new-chat screen` |
-| 5. Independent review and full check | pending | | |
+| 5. Independent review and full check | pending | Codex reviewer · Independent review: port 1193 restored chat | `fix(agent-mode): refuse a deep link to a chat that didn't load` |
 | 6. Live checks | pending | | |
 
 ## 1. Pane state, load endings, and publication
@@ -58,7 +58,19 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 - Decision: a tab picked during a switch that is refused or cancelled loads when that switch ends. Nothing loaded it before, because Agent Mode's switch handler runs only for a switch that goes through. Source: approved plan and orchestrator judgment.
 - Decision: every new selection drops a tab that was still waiting to load, and showing Agent Mode loads the tab on screen before any waiting one. A late sidebar refresh could otherwise make it load a tab that isn't selected. Source: review.
 - Decision: the pane shows "Restoring conversation…" with a spinner while a chat loads, and "This saved conversation could not be loaded." with a Retry button after a failure. It never shows a path or an error description. Source: approved plan.
-- Evidence: with the new-chat and switch changes reverted, two tests fail with six failures. The test for a cancelled switch fails without the code that resumes the tab, and the test for showing Agent Mode fails with the old order. With everything in place, 85 tests pass across the restoration, row, composer, and title bar suites. A throwaway check showed that an ordinary switch still loads its tab once.
+- Evidence: with the new-chat and switch changes reverted, two tests fail with six failures. The test for a cancelled switch fails without the code that resumes the tab, and the test for showing Agent Mode fails with the old order. With everything in place, 54 tests pass across the restoration, row, composer, and title bar suites. A throwaway check showed that an ordinary switch still loads its tab once.
 - Left untested: a tab selected after the switch handler finishes but before the switch ends. The same code resumes it, but the test hook for switch phases can't reach that moment. The view has no unit test and is checked on screen.
 - Refactor: selecting a tab is now the only step that clears the waiting tab, apart from the rollback of a tab whose creation failed.
 - Declined from review: disabling Retry while another read of the same chat runs. That read is the retry, and the button works again if it fails. Also declined: deferring a tab picked after the switch ends but before Agent Mode discards the old workspace's chats. It costs one extra read, and the selected tab still loads.
+
+## 5. Independent review and full check
+
+One reviewer from another provider, which wrote none of the code, compared the branch with both upstream diffs and read it for defects.
+
+- Fixed: a deep link to a tab whose saved chat couldn't be read reported success, and the window read the file a second time. The link is now refused, with the condition that upstream PR 1363 uses. A new test covers a link that names the chat and one that names only the tab, and it fails without the check.
+- Withdrawn: a missing test for a tab selected after the switch handler finishes. The code that resumes the tab reads the same values in the cancelled-switch test, so that test covers it.
+- Declined: the archive test could pass if archiving hasn't started yet. The reason is under item 3.
+- Differences from upstream PR 1363 that the review found and this port keeps:
+  - Three tools that an agent calls during its own run (`shareThoughts`, `waitForNextUserInstruction`, and `askUser`) don't check that the chat is loaded. A run can't start in a chat that isn't loaded, and the reviewer found no way to reach them in one.
+  - Finding an agent's parent chat can link a tab to a new chat without checking that a saved one is loaded. Saves are still refused, so no file is at risk.
+  - A UI test that turns saving off sees the new-chat screen, where upstream shows the failure.
