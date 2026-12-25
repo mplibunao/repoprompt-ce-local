@@ -94,16 +94,19 @@ import XCTest
 
                 do {
                     let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == context.workspaceID })
+                    // Loading a tab with automatic codemaps on schedules a delayed codemap sync, which also bumps
+                    // the version, so the active tab loads with them off.
+                    let activeTabIndex = try XCTUnwrap(
+                        manager.workspaces[workspaceIndex].composeTabs.firstIndex { $0.id == context.tabID }
+                    )
+                    manager.workspaces[workspaceIndex].composeTabs[activeTabIndex].selection = StoredSelection(
+                        codemapAutoEnabled: false
+                    )
                     manager.workspaces[workspaceIndex].composeTabs.append(
                         ComposeTabState(id: backgroundTabID, name: "Background")
                     )
                     try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
-                    let bindResponse = try await endpoint.callTool(
-                        name: "bind_context",
-                        arguments: ["op": "bind", "context_id": backgroundTabID.uuidString]
-                    )
-                    let bindText = try Self.toolResultText(bindResponse)
-                    XCTAssertFalse(bindText.contains("Error:"), bindText)
+                    try await Self.bindTab(backgroundTabID, endpoint: endpoint, context: context)
                     XCTAssertNotEqual(manager.workspace(withID: context.workspaceID)?.activeComposeTabID, backgroundTabID)
 
                     let versionBeforeChange = manager.debugStateVersionForWorkspace(context.workspaceID)

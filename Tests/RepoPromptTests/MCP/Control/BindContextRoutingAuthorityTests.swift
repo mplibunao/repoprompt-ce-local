@@ -588,6 +588,7 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
             // workspace manager's persistence instead of an in-memory fixture.
             let persister = makeWindowInstance()
             try await MCPWindowTestSupport.waitForInitialization(of: persister)
+            let announcements = WorkspaceListChangeCounter()
             let target = persister.workspaceManager.createWorkspace(
                 name: "Reuse Target \(UUID().uuidString)",
                 repoPaths: [root.path]
@@ -598,10 +599,10 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
                 let outcome = await persister.workspaceManager.deleteWorkspaceAsync(target)
                 XCTAssertEqual(outcome, .deleted)
             }
-            let persisted = await MCPWindowTestSupport.waitUntil(timeout: .seconds(30)) {
-                await persister.workspaceManager.loadWorkspaceSnapshotFromDisk().contains { $0.id == target.id }
-            }
-            guard persisted else { throw BindContextRoutingFixtureError.workspacePersistenceTimedOut }
+            // The creation is announced after it reaches disk. Windows created before the announcement reload their
+            // catalogs when it arrives, and a reload that lands late undoes the fixture's switches.
+            let announced = await MCPWindowTestSupport.waitUntil(timeout: .seconds(30)) { announcements.count >= 1 }
+            guard announced else { throw BindContextRoutingFixtureError.workspacePersistenceTimedOut }
 
             // Same roots, different UUID: a window showing it does not show the target.
             let sameRoots = WorkspaceModel(name: "Same Roots", repoPaths: [root.path])

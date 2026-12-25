@@ -148,7 +148,15 @@ final class StartupTestACPPeer: @unchecked Sendable {
         with open(record_path, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry) + "\n")
 
+    finishing = False
+
     def finish(*_):
+        # A shutdown closes stdin and then sends SIGTERM, so the signal can interrupt the exit that
+        # end-of-file started. The process still records one exit.
+        global finishing
+        if finishing:
+            return
+        finishing = True
         record({"event": "exit"})
         os._exit(0)
 
