@@ -400,6 +400,46 @@ final class CLIProcessRunnerPipeLifecycleTests: XCTestCase {
         XCTAssertEqual(result.stderr, Data("diagnostic".utf8))
         XCTAssertEqual(result.status, 0)
     }
+
+    @MainActor
+    func testCancelledRunStopsChildAndThrowsCancellation() async throws {
+        let directory = try makeTestDirectory()
+        let runner = CLIProcessRunner(config: Self.configuration(command: "/bin/sh", workingDirectory: directory))
+        let stdout = Locked(Data())
+        // `exec` keeps the printed process ID, and the child ends by itself after 30 s, so a run
+        // that ignores the cancel still returns.
+        let run = Task {
+            try await runner.run(
+                args: ["-c", "echo $$; exec /bin/sleep 30"],
+                stdin: nil,
+                outputMode: .none,
+                timeout: 60,
+                cancelChildOnTaskCancellation: true,
+                onStdoutChunk: { chunk in stdout.withValue { $0.append(chunk) } }
+            )
+        }
+        addTeardownBlock {
+            run.cancel()
+            _ = await run.result
+        }
+        let printedPID = {
+            let line = String(decoding: stdout.withValue { $0 }, as: UTF8.self)
+            return line.hasSuffix("\n") ? pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines)) : nil
+        }
+        _ = await Self.waitUntil(timeout: .seconds(10)) { printedPID() != nil }
+        let pid = try XCTUnwrap(printedPID().flatMap { $0 > 0 ? $0 : nil }, "the child never printed its process ID")
+
+        run.cancel()
+        do {
+            let result = try await run.value
+            XCTFail("the cancelled run returned status \(result.status) instead of throwing")
+        } catch is CancellationError {
+        } catch {
+            XCTFail("the cancelled run threw \(error) instead of CancellationError")
+        }
+        // The run returns only after its wait task has reaped the child.
+        XCTAssertTrue(kill(pid, 0) == -1 && errno == ESRCH, "the cancelled run returned while its child was still running")
+    }
 }
 
 private extension CLIProcessRunnerPipeLifecycleTests {

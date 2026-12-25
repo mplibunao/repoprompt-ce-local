@@ -86,4 +86,9 @@ struct CLIProcessRunnerTestHooks {
     /// runner's permit, held for the rest of the test process.
     var beforeOutputReaderStarts: (@Sendable (OutputChannel) -> Void)?
     var onDrainEvent: (@Sendable (DrainEvent) -> Void)?
+    /// Runs once on the task that called `run`, after the child is spawned and its pipes are
+    /// adopted and before the runner registers it, so `cancelAll()` can't reach the child yet. It
+    /// can't throw, because the runner must still register the child and wait for it when the hook
+    /// returns. `runStreaming` doesn't call it.
+    var beforeProcessRegistration: (@Sendable (pid_t) async -> Void)?
 }

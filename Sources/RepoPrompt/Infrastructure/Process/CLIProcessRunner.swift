@@ -158,7 +158,6 @@ final class CLIProcessRunner {
     /// SIGTERM. Once the root has been reaped, its PID and process-group ID may belong to another
     /// process, and `signalProcessGroupOrPID` falls back to the PID when the group is gone, so
     /// nothing is signaled.
-    @discardableResult
     private func terminateChild(_ p: RunnerProcess) -> Bool {
         // Stop input without releasing the writer's descriptor. The output readers stop at EOF
         // or when the drain retires their pipes.
@@ -290,6 +289,7 @@ final class CLIProcessRunner {
             }
             let launchTime = DispatchTime.now()
             let process = try await adoptPipes(of: spawned, command: resolvedCommand)
+            await config.testHooks?.beforeProcessRegistration?(process.pid)
             let overallDeadline = timeout.map { launchTime + $0 }
             // Use AsyncScope.withCleanup to ensure cleanup completes before gate is released
             return try await AsyncScope.withCleanup {
@@ -371,10 +371,12 @@ final class CLIProcessRunner {
                     return try await finish()
                 }
                 // The handler also covers the drain, so cancelling the task ends a drain that a
-                // process outside the child's group is holding open.
+                // process outside the child's group is holding open. It doesn't signal the child,
+                // because the wait task may already have reaped it, and a reaped child's process ID
+                // may belong to another process. Cancelling the wait task makes it stop the child.
                 return try await withTaskCancellationHandler(operation: finish, onCancel: {
                     process.drain.cancel()
-                    terminateChild(process)
+                    process.input.retire()
                     waitTask.cancel()
                 })
             }

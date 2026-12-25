@@ -1,0 +1,62 @@
+# Run ledger: Port upstream PRs 1167 and 1637, a cancelled Claude Code Oracle request stops its own process
+
+Request: #423 · Plan: `port-1167-claude-oracle-cancel-stops-process-2026-12-25.md`
+
+Re-implement upstream PR 1167 (upstream commit `adb170dae`) by hand, so that cancelling a Claude Code Oracle request stops the `claude` process it started, even while that process is still starting. Upstream PR 1637 (upstream commit `ba7dc2b7e`) is ported with it, because 1167 sends every cancelled Claude Code request through cleanup polling that busy-loops without it.
+
+Base: `main` at `4e38c8e04`. The work started on `5a8238b5e`. The commits in between don't touch any file of this branch, and the move had no conflicts.
+
+| Item | Outcome | Agent session | Commits |
+|------|---------|---------------|---------|
+| 1. The provider stops its own child on cancel (1167) | done | pair · Orchestrate 1/3: port 1167 provider stops its own child | `fix(claude-code): stop the claude process of a cancelled Oracle request` |
+| 2. Cleanup polling keeps its interval in a cancelled task (1637) | pending | | |
+| 3. Independent review of the branch | pending | | |
+| 4. Live checks and pull request | pending | | |
+
+## Decisions made before the run
+
+- Decision: port 1167 now. The November 6 assessment in `docs/ledgers/2026-11-06-issue-4-claude-oracle-liveness.md` still holds for a child the runner has registered: the caller's disposal stops it. It doesn't hold while the child is starting, because disposal finds nothing to stop and `CLIProcessRunner.run` doesn't check again. Source: approved plan.
+- Decision: 1637 goes in this pull request, as its own commit after the 1167 commit. Without it, 1167 would put a busy loop on `main` for every cancelled Claude Code request, for up to about 3 s each. One pull request also needs one full check and one set of reviews for the cancel handler that both changes touch. Source: coordinator, changing the approved plan, which had left 1637 out.
+- Decision: the branch isn't stacked on `port/2270-claude-code-model-discovery`, which changes another part of `ClaudeCodeProvider.swift` and merges first. Source: approved plan.
+
+- Decision: an early design review, by a model that didn't write the plan, found the design sound and asked for two changes: a written design for 1637, and a test that calls `CLIProcessRunner.run` directly. Both were added to the plan before the code was finished. Source: design review, accepted.
+
+## 1. The provider stops its own child on cancel (1167)
+
+- Decision: `ClaudeCodeProvider`'s completion passes `cancelChildOnTaskCancellation: true` to `CLIProcessRunner.run`, as upstream does. The runner's cancel handler no longer sends SIGTERM itself. It cancels the drain, retires stdin, and cancels the wait task, which then signals and reaps the child. The wait task may already have reaped the child when the handler runs, and the handler can't tell. Source: approved plan.
+- Differences from upstream PR 1167:
+  - The provider's init also takes a `configService`, so tests don't write launch configs under the home directory.
+  - `CLIProcessRunnerTestHooks` gains `beforeProcessRegistration`, which `run` awaits between adopting the child's pipes and registering the child. Upstream's tests can only cancel a child that is already registered, and #423 is about the time before that.
+  - `terminateChild` stays, because `runStreaming` and `cancelAll()` still use it. Upstream deleted it.
+  - The provider runs the completion in its own task, where upstream's `streamMessage` awaited it on the consumer's task. This was so before the port.
+  - The doc comment on `completeMessage` said that a cancel doesn't stop a running child. It now says that it does.
+  - Upstream's normal-completion test isn't ported. `OracleTransportActivityPropagationTests` covers parsing, and a live check covers an ordinary reply.
+- Tests added: `ProviderTransportActivityTests.testClaudeCancellationBeforeRegistrationStopsChildAfterDisposalMissesIt`, `ProviderTransportActivityTests.testClaudeCancellationDuringAnswerStopsChildWithoutDisposal`, and `CLIProcessRunnerPipeLifecycleTests.testCancelledRunStopsChildAndThrowsCancellation`. No test was renamed or removed.
+- Evidence, before the fix: with only the hook and the init parameters in place, both Claude tests failed on their last check, in the run and in the automatic repeat of failed tests: "a child registered after its request was cancelled and disposed of kept running" and "cancelling the request left its child running". The checks before it passed, so the child was running and disposal had missed it.
+- Evidence, after the fix: `ProviderTransportActivityTests` 9 of 9, with the two Claude tests at 0.15 s and 0.01 s; `CLIProcessRunnerPipeLifecycleTests` 8 of 8; `OracleTransportActivityPropagationTests` 14 of 14.
+- Evidence: the direct `run` test can't fail before the fix, because `run` already honored the option. Its failing evidence is a throwaway run without the two cancel checks that follow the child's exit, one in `run` and one in `completeMessage`. It failed with "the cancelled run returned status 143 instead of throwing".
+- Decision: the Claude tests don't count launches. A cancelled attempt can't start a second child, so the count could never fail. The same throwaway run was repeated with a fixture child that exits 1 on SIGTERM, which the provider treats as worth a retry. In the second Claude test, `run` returned that status to the cancelled completion, and 6 s later, past the first retry delay, one child had been started. In the first, the signal ended the child before it could choose its exit status (143, not retried), also with one start. Three things after the removed checks each stop a retry: the retry delay throws in a cancelled task, the loop checks for a cancel before each attempt, and `TaskSemaphore.acquire` refuses a cancelled task. The tests do run with the provider's own retry count, as the review asked. Source: orchestrator judgment; the design review had asked for the count.
+- Limit: no test tells the smaller cancel handler from the old one, because both stop the child. Upstream says the same of its tests. The change rests on reading the code.
+- Limit: the second Claude test can't prove that its cancel arrives after the cancel handler is installed. It proves that a cancel stops a running child without disposal, on either path. Source: implementing agent's review.
+- Evidence: the implementing agent's two `context_builder` reviews ended with no findings. They led to two fixes: a clearer comment on the hook, and a teardown that cancels and awaits the direct `run` test's task when its setup fails.
+- Decision: the refactor review's three optional suggestions weren't applied. Two would reshape the Claude test fixture, by starting the request inside it and by moving its state to the main actor. The tests were seen failing before the fix in their current shape, and the new shape wouldn't catch more. The third would build the provider's default configuration only when no runner is injected, which moves the init away from upstream's for an object that costs almost nothing to build. Source: orchestrator judgment.
+
+## Findings outside the port
+
+- Finding: `CLIProcessRunner.cancelAll()` can send SIGTERM after the wait task has reaped the child and before it has marked the child reaped. If the child's process group is empty by then, the signal goes to the old process ID. The window exists on `main`, and both ports keep it. Upstream PR 1637 makes it as long as one 50 ms poll after a cancel, because the poll no longer returns at once. No issue was filed: macOS assigns process IDs in order, so another process could get that ID only after nearly 100,000 process starts within about 50 ms. Upstream's `cancelAll()` doesn't check whether the child was reaped at all. Source: orchestrator research, checked by the coordinator.
+
+- Finding: `ProcessTermination.terminateAndReapStatus` stops waiting 1 s after it sends SIGKILL. If the child hasn't exited by then, it reports the signal as the exit status, and nothing reaps the child later, so it stays a zombie until the app quits. The timeout path already reaches this code for every caller of the runner, and this port adds cancelled Claude Code requests. It takes a child that the kernel can't end within a second of SIGKILL. Upstream has the same code. Not fixed here. Source: implementing agent's review, checked against the code.
+
+## Tests that cancel a shared-handler caller
+
+The cancel handler in `CLIProcessRunner.run` serves every caller that passes `cancelChildOnTaskCancellation`. Before this branch, no test cancelled any of them.
+
+| Caller | Tests that run it | Tests that cancel it |
+| --- | --- | --- |
+| Claude Code completion (`ClaudeCodeProvider`) | item 1's two Claude tests | item 1's two Claude tests |
+| OpenCode support probe (`OpenCodeACPLaunchResolver`) | `OpenCodeACPLaunchResolverTests`, with a real child | none |
+| Grok Build support probe (`GrokBuildACPLaunchResolver`) | `GrokBuildACPLaunchResolverTests`, with a real child | none |
+| Grok Build one-shot request (`GrokBuildOneShotHeadlessAgentProvider`) | none | none |
+| Cursor support probe (`CursorACPLaunchResolver`) | none | none |
+
+These callers differ from the Claude Code completion only in the command and the timeout they pass, so item 1's tests cover the handler itself. `testCancelledRunStopsChildAndThrowsCancellation` calls `run` the way these four do: without stdin, and without `cancelAll()` afterwards. It checks that `run` throws `CancellationError`, which the three probes and the Grok Build request rely on to report a cancel instead of an unsupported tool or a failed run. They don't cover the cancel path from Cursor, OpenCode, or Grok Build down to it.
