@@ -62,6 +62,20 @@ enum CodexOverrides {
         var shellToolEnabled: Bool?
         var webSearchRequestEnabled: Bool?
         var multiAgentEnabled: Bool?
+
+        /// Config entries that switch Codex's own subagents on or off.
+        ///
+        /// A model whose catalog entry selects subagent V2, as every GPT-6 model does,
+        /// ignores `features.multi_agent`, and the V2 flag takes precedence over
+        /// `agents.enabled`. Turning subagents off therefore takes both entries.
+        var multiAgentOverrides: [(key: String, value: Bool)] {
+            guard let multiAgentEnabled else { return [] }
+            if multiAgentEnabled {
+                return [("agents.enabled", true)]
+            }
+            return [("agents.enabled", false), ("features.multi_agent_v2", false)]
+        }
+
         /// Keep reasoning summaries enabled for newer Codex models that now default them off.
         var modelReasoningSummary: ReasoningSummary? = .auto
     }
@@ -92,8 +106,8 @@ enum CodexOverrides {
         if let webSearchRequestEnabled = toolPolicy.webSearchRequestEnabled {
             args.append(contentsOf: ["-c", "web_search=\(webSearchMode(enabled: webSearchRequestEnabled))"])
         }
-        if let multiAgentEnabled = toolPolicy.multiAgentEnabled {
-            args.append(contentsOf: ["-c", "features.multi_agent=\(multiAgentEnabled)"])
+        for (key, value) in toolPolicy.multiAgentOverrides {
+            args.append(contentsOf: ["-c", "\(key)=\(value)"])
         }
         if let modelReasoningSummary = toolPolicy.modelReasoningSummary {
             args.append(contentsOf: ["-c", "model_reasoning_summary=\(modelReasoningSummary.rawValue)"])
@@ -118,8 +132,8 @@ enum CodexOverrides {
         if let webSearchRequestEnabled = toolPolicy.webSearchRequestEnabled {
             overrides["web_search"] = webSearchMode(enabled: webSearchRequestEnabled)
         }
-        if let multiAgentEnabled = toolPolicy.multiAgentEnabled {
-            overrides["features.multi_agent"] = multiAgentEnabled
+        for (key, value) in toolPolicy.multiAgentOverrides {
+            overrides[key] = value
         }
         if let modelReasoningSummary = toolPolicy.modelReasoningSummary {
             overrides["model_reasoning_summary"] = modelReasoningSummary.rawValue
