@@ -76,8 +76,8 @@ unless RPCE adopts them.
 On Codex runtimes 0.164.0 or newer, RPCE sends `excludeTurns` and `initialTurnsPage` on
 `thread/resume` and calls `thread/turns/list`. Ordinary reads fetch one 32-turn metadata page.
 Only Stop follows cursors to the end to establish that exactly one turn is active. The watchdog's
-native-tool probe loads the full items of the latest active turn only. Runtimes below 0.164.0
-keep full-history reads.
+native-tool probe loads the full items of the latest active turn only, and only on a thread whose
+history isn't `paginated`. Runtimes below 0.164.0 keep full-history reads.
 
 These fields exist in Codex 0.159.0 and newer. The 0.164.0 gate is a runtime activation choice.
 
