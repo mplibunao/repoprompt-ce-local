@@ -37,7 +37,7 @@ Make Claude Opus 5.6 and Claude Sonnet 5.6 selectable by name, with their effort
 
 - Decision: discovered models come after the built-in ones, with only the efforts they advertise, and only for native Claude Code. No fallback to a first option can reach one. Source: approved plan.
 - Decision: a well-formed saved Claude model ID that the app doesn't know stays valid, with or without a list, even when a newer list drops its effort. Replacing a chosen model with `opus` is worse than keeping one that Claude may refuse. The cost is that a mistyped saved ID is no longer corrected. Source: approved plan.
-- Decision: an explicit MCP `model_id` must name a listed model, and if it includes an effort, a listed one. An ID without an effort works. Role labels and stored role pins skip that check. It is in the same commit as the relaxed validation, so no commit accepts a mistyped `model_id`. Source: approved plan.
+- Decision: an explicit MCP `model_id` must name a listed model, and if it includes an effort, a listed one. An ID without an effort works. Role labels and stored role pins skip that check. It is in the same commit as the relaxed check for unknown saved models, so no commit relaxed that check without it. An ID with two efforts still passed until `fix(mcp): refuse a Claude model ID with two efforts`. Source: approved plan.
 - Evidence: `ClaudeDiscoveredModelTests` (7) pass, eight catalog suites pass together (67), and `ClaudeCompatibleRuntimeSupportTests` (5) pass. `make dev-lint` passes.
 - Evidence: two deliberate breaks made the tests fail as intended. With the saved-ID check after the effort check, a saved `claude-opus-9-1:xhigh` became `opus`. With the store asked too late, the menu offered efforts the model doesn't list.
 - Review: the agent's review led to two test fixes, one of which covers the Context Builder restore path. The reviewer withdrew a finding about two reads of the list in one menu build, because those reads and the update all run on the main actor.
@@ -164,15 +164,15 @@ Three rounds of fixes had each led to a defect that `main` already has: a save d
 - Decision: one check before each message, without a repeat or a refusal to send. The reviewer withdrew the second round's finding 3. The third round's finding 3 and the fourth round's findings 2 and 3 no longer apply. Source: review ruling.
 - Decision: a live update skips a clear that the process was already sent, unless it failed. This settles the fourth round's finding 4 for a process that has started. "Final reads" covers one that is still starting. Source: review finding.
 - Evidence: the test of the clear now includes a live update after the clear succeeded, and fails without this change.
-- Evidence: the port adds no mark for saving, no save call, and no refusal to send. An effort choice can reschedule a save, as on `main`. On its own it leaves a saved session unchanged, and the save skips it.
+- Evidence: the port adds no mark for saving, no save call, and no refusal to send. An effort choice can reschedule a save, as on `main`. It drops the suffix in the open session, in memory. On its own it doesn't mark a clean session as changed, so the save skips it and the session's file keeps the suffix.
 - Removed tests: `testEffortChoiceOnASavedHandoffSurvivesReopening`, `testEffortChoiceWhileASavedSessionLoadsKeepsItsTranscript`, `testListArrivingDuringTheStepReachesTheProcessBeforeTheMessage`, and `testMessageIsNotSentWhenTheSecondStepIsAlsoOutOfDate`. `testTurnOnARunningProcessSendsOnlyWhatANewerListChanges` lost its last check. That check showed that the controller used the effort it was given although a newer preference was stored, which was part of the repeated check.
 
 ### Final reads
 
 Both reviewers read the narrowed branch. Gemini Neon recommended merging and had no findings. GPT-6.3 Astra recommended merging after one should-fix defect:
 
-- A live update that arrives while a process is starting waits for the settings request in progress. If that request was a clear, the start then sent the same clear again. A refusal of the second one would have ended the start before the first message. Fixed: the start skips a repeated clear too, with the same comparison as a live update.
-- Evidence: `testStartingProcessIsToldOnlyOnceToGiveUpAnEffort` fails without the fix. It holds each reply of the scripted stand-in while a live update arrives.
+- A live update that arrives while a process is starting waits for the settings request in progress. If that request was a clear and the waiting choice resolved to the same clear, the start then sent it again. A refusal of the second one would have ended the start before the first message. Fixed: the start skips a repeated clear too, with the same comparison as a live update.
+- Evidence: `testStartingProcessIsToldOnlyOnceToGiveUpAnEffort` fails without the fix. It holds the first two settings replies of the scripted stand-in until a live update arrives, and answers a third at once.
 - Decision: #453 now also covers a picked Claude effort, which was a condition of the ruling that accepted the first limitation below.
 
 ### Accepted limitations
