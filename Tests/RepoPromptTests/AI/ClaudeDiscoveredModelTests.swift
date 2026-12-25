@@ -361,7 +361,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         // process then reports Low and Medium, so the stored Low applies again.
         let preferences = try makeDefaults()
         ClaudeAgentToolPreferences.setEffortLevel(.low, forModelRaw: "claude-opus-9-1", agentKind: .claudeCode, defaults: preferences)
-        let cases: [(raw: String, sent: [String: String])] = [
+        let cases: [(raw: String, sent: [String: AnyHashable])] = [
             ("claude-opus-9-1", ["model": "claude-opus-9-1", "effortLevel": "low"]),
             ("claude-opus-9-1:high", ["model": "claude-opus-9-1"])
         ]
@@ -417,6 +417,47 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
                 .userMessage,
                 .flagSettings(["model": model, "effortLevel": "medium"]),
                 .userMessage
+            ])
+        }
+    }
+
+    func testRunningProcessGivesUpAnEffortItsModelNoLongerLists() async throws {
+        // Claude Code keeps the effort it was last sent until a request sets it to null.
+        let store = try makeStore(nil)
+        try await ClaudeDiscoveredModelStore.$current.withValue(store) {
+            let model = "claude-opus-9-1"
+            let claude = try ScriptedClaude(folder: makeFolder(), models: Self.opus91Report(["low", "high"]))
+            let controller = try claude.makeController(preferences: makeDefaults())
+            func reconcile() async throws -> Bool {
+                try await controller.reconcileModelAndEffort(model: "\(model):low", effortLevel: .low)
+            }
+            try await claude.start(controller, model: "\(model):low", effortLevel: .low)
+
+            // Another session reports a list without Low, and the process refuses the first clear.
+            store.accept(modelsJSON: Self.opus91Report(["medium"]), reportedAt: .now)
+            try claude.setRefusesFlagSettings(true)
+            do {
+                _ = try await reconcile()
+                XCTFail("The refused request must throw")
+            } catch {}
+            try claude.setRefusesFlagSettings(false)
+            let retried = try await reconcile()
+            let repeated = try await reconcile()
+            store.accept(modelsJSON: Self.opus91Report([]), reportedAt: .now)
+            let repeatedWithoutEfforts = try await reconcile()
+            store.accept(modelsJSON: Self.opus91Report(["low", "medium"]), reportedAt: .now)
+            let restored = try await reconcile()
+            await controller.shutdown()
+
+            XCTAssertTrue(retried)
+            XCTAssertFalse(repeated, "The process already gave up the effort")
+            XCTAssertFalse(repeatedWithoutEfforts, "The process already gave up the effort")
+            XCTAssertTrue(restored)
+            XCTAssertEqual(try claude.flagSettingsAndMessages(), [
+                .flagSettings(["model": model, "effortLevel": "low"]),
+                .flagSettings(["model": model, "effortLevel": NSNull()]),
+                .flagSettings(["model": model, "effortLevel": NSNull()]),
+                .flagSettings(["model": model, "effortLevel": "low"])
             ])
         }
     }
@@ -604,10 +645,10 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
 }
 
 /// A `claude` stand-in that records each line it receives, answers every control request, and
-/// reports the models it was made with at `initialize`.
+/// reports the models it was made with at `initialize`. It can refuse flag settings.
 private struct ScriptedClaude {
     enum Received: Equatable {
-        case flagSettings([String: String])
+        case flagSettings([String: AnyHashable])
         case userMessage
     }
 
@@ -622,10 +663,12 @@ private struct ScriptedClaude {
       esac
       id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
       body=''
+      subtype=success
       case "$line" in
         *'"subtype":"initialize"'*) body=",\"response\":{\"models\":$(/bin/cat "$dir/models.json")}" ;;
+        *'"subtype":"apply_flag_settings"'*) [ -e "$dir/refuse" ] && subtype=error && body=',"error":"refused"' ;;
       esac
-      printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"%s}}\n' "$id" "$body"
+      printf '{"type":"control_response","response":{"subtype":"%s","request_id":"%s"%s}}\n' "$subtype" "$id" "$body"
     done
     """#
 
@@ -641,6 +684,15 @@ private struct ScriptedClaude {
         try models.write(to: folder.appendingPathComponent("models.json"), atomically: true, encoding: .utf8)
         try Self.script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+    }
+
+    func setRefusesFlagSettings(_ refuses: Bool) throws {
+        let marker = folder.appendingPathComponent("refuse")
+        if refuses {
+            try Data().write(to: marker)
+        } else {
+            try FileManager.default.removeItem(at: marker)
+        }
     }
 
     /// A native controller that launches this stand-in without the app's MCP server, and reads
@@ -694,7 +746,7 @@ private struct ScriptedClaude {
             else {
                 return nil
             }
-            return .flagSettings(request["settings"] as? [String: String] ?? [:])
+            return .flagSettings(request["settings"] as? [String: AnyHashable] ?? [:])
         }
     }
 }

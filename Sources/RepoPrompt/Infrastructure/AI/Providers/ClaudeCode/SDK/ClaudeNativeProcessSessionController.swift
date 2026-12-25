@@ -161,6 +161,10 @@ final actor ClaudeNativeProcessSessionController {
         let suppliedEffortLevel: ClaudeCodeEffortLevel?
     }
 
+    /// The settings of one flag-settings request. A key with a nil value is sent as null, which
+    /// clears it in the process. Claude Code keeps every key that a request leaves out.
+    private typealias FlagSettings = [String: String?]
+
     private struct LaunchEnvironmentSignature: Equatable {
         let environmentOverrides: [String: String]
         let removedEnvironmentKeys: Set<String>
@@ -205,7 +209,10 @@ final actor ClaudeNativeProcessSessionController {
     private var pendingFlagSettingsChoice: FlagSettingsChoice?
     /// The settings this process was last sent. Nil before the first send, and after a send that
     /// failed, since the process may not hold what it was sent.
-    private var lastSentFlagSettings: [String: String]?
+    private var lastSentFlagSettings: FlagSettings?
+    /// Whether this process was sent an effort, so a request that drops it has to clear it. It stays
+    /// true after a clear: a failed one is then sent again, and an unchanged one is skipped anyway.
+    private var mayHoldEffort = false
     /// Advances on each flag-settings send, so a failed send forgets `lastSentFlagSettings` only
     /// while no later send has replaced it.
     private var flagSettingsSendGeneration: UInt64 = 0
@@ -538,7 +545,7 @@ final actor ClaudeNativeProcessSessionController {
         guard process != nil else { return false }
         guard isInitialized || hasCompletedInitialFlagSettings else {
             writeRawEventLogRecord(kind: "session.flagSettingsPending", payload: [
-                "settings": settings ?? NSNull()
+                "settings": settings.map(Self.jsonObject) ?? NSNull()
             ] as [String: Any])
             return false
         }
@@ -660,6 +667,7 @@ final actor ClaudeNativeProcessSessionController {
         isInitialized = false
         hasCompletedInitialFlagSettings = false
         lastSentFlagSettings = nil
+        mayHoldEffort = false
         stdoutFramer = LineFramer()
 
         if let configLease {
@@ -695,6 +703,7 @@ final actor ClaudeNativeProcessSessionController {
         flagSettingsRequestGeneration = 0
         hasCompletedInitialFlagSettings = false
         lastSentFlagSettings = nil
+        mayHoldEffort = false
 
         let choice = try await resolveLaunchFlagSettings(model: model, effortLevel: effortLevel)
         let launchEnvironment = choice.launchEnvironment
@@ -830,7 +839,7 @@ final actor ClaudeNativeProcessSessionController {
 
     /// Reads the model list when called, so settings built later reflect a list that arrived after
     /// the choice was made.
-    private func flagSettings(for choice: FlagSettingsChoice, readsEffortChoice: Bool = true) -> [String: String]? {
+    private func flagSettings(for choice: FlagSettingsChoice, readsEffortChoice: Bool = true) -> FlagSettings? {
         let isNative = config.runtimeVariant == .standard
         let modelSpecifier = choice.model.map { ClaudeModelSpecifier(raw: $0) }
         let effectiveEffortLevel = modelSpecifier?.explicitEffortLevel
@@ -849,7 +858,8 @@ final actor ClaudeNativeProcessSessionController {
         }
         return Self.buildFlagSettings(
             model: launchEnvironment.effectiveModel,
-            effortLevel: requestEffortLevel
+            effortLevel: requestEffortLevel,
+            clearsEffort: isNative && mayHoldEffort
         )
     }
 
@@ -868,13 +878,16 @@ final actor ClaudeNativeProcessSessionController {
     /// Records the settings before the write, so a reconcile that runs while this send waits for
     /// its answer compares with what the process is about to hold.
     private func sendFlagSettings(
-        _ settings: [String: String],
+        _ settings: FlagSettings,
         timeoutSeconds: TimeInterval?,
         source: String?
     ) async throws {
         flagSettingsSendGeneration &+= 1
         let sendGeneration = flagSettingsSendGeneration
         lastSentFlagSettings = settings
+        if case .some(.some) = settings["effortLevel"] {
+            mayHoldEffort = true
+        }
         let flagSettingsResult: [String: Any]
         do {
             flagSettingsResult = try await sendControlRequest(
@@ -888,7 +901,7 @@ final actor ClaudeNativeProcessSessionController {
             throw error
         }
         var payload: [String: Any] = [
-            "settings": settings,
+            "settings": Self.jsonObject(settings),
             "response": flagSettingsResult
         ]
         if let source {
@@ -935,22 +948,33 @@ final actor ClaudeNativeProcessSessionController {
         launchEnvironment.suppressesEffortSettings
     }
 
-    /// Nil when there is nothing to set, so no request is sent.
-    private static func buildFlagSettings(model: String?, effortLevel: ClaudeCodeEffortLevel?) -> [String: String]? {
-        var settings: [String: String] = [:]
+    /// Nil when there is nothing to set, so no request is sent. `clearsEffort` makes a request
+    /// without an effort return the process to its model's default one.
+    private static func buildFlagSettings(
+        model: String?,
+        effortLevel: ClaudeCodeEffortLevel?,
+        clearsEffort: Bool = false
+    ) -> FlagSettings? {
+        var settings: FlagSettings = [:]
         if let model = normalizedFlagSettingsModel(model) {
             settings["model"] = model
         }
         if let effortLevel {
             settings["effortLevel"] = effortLevel.rawValue
+        } else if clearsEffort {
+            settings.updateValue(nil, forKey: "effortLevel")
         }
         return settings.isEmpty ? nil : settings
     }
 
-    private static func applyFlagSettingsRequest(_ settings: [String: String]) -> [String: Any] {
+    private static func jsonObject(_ settings: FlagSettings) -> [String: Any] {
+        settings.mapValues { $0 ?? NSNull() }
+    }
+
+    private static func applyFlagSettingsRequest(_ settings: FlagSettings) -> [String: Any] {
         [
             "subtype": "apply_flag_settings",
-            "settings": settings
+            "settings": jsonObject(settings)
         ]
     }
 
