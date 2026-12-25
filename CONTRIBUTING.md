@@ -93,7 +93,9 @@ Work is tracked as issues and pull requests there.
    git push
    ```
 
-7. MP reads the pull request and approves it in chat. GitHub doesn't let an
+7. MP reads the pull request and approves it in chat. An upstream port doesn't
+   need that approval: it counts as approved once it passes the
+   [port check](docs/porting.md#port-check). GitHub doesn't let an
    author approve a pull request opened from their own account, so its review
    state doesn't record the approval. Confirming an ordered landing list
    approves the pull requests on it the same way. An approval stays valid when

@@ -34,8 +34,9 @@ prompts in [references/review-prompts.md](references/review-prompts.md)).
    isn't in this conversation, and confirm the ordered list with MP. His request to land the
    batch, made after he has seen this list, confirms it. Without an order, land in ascending
    number. When MP's approval of a pull request isn't in this conversation, his confirmation of
-   the list approves it (`CONTRIBUTING.md` step 7). Confirm separately any requested action
-   beyond landing or promotion.
+   the list approves it (`CONTRIBUTING.md` step 7). An upstream port whose description records
+   a passed port check (`docs/porting.md`, "Port check") is approved without him: list it as
+   such. Confirm separately any requested action beyond landing or promotion.
 4. Follow the approval rules and exceptions in trusted-base `AGENTS.md`, "Commit preflight".
 5. Work in the candidate worktree, `/Users/mp/Projects/personal/repoprompt-ce-candidate`. When
    it doesn't exist, create it once from the main checkout:
@@ -61,7 +62,7 @@ gh api graphql -f query='{ repository(owner:"mplibunao", name:"repoprompt-ce-loc
 
 Require: base ref `main`, or, for an upper stack layer, the head branch of a pull request
 earlier in the same list; head in this repository; not a draft; every review thread resolved;
-and MP's approval of the pull request (constraint 3). GitHub's `reviewDecision` doesn't record
+and MP's approval of the pull request, or a port check that stands in for it (constraint 3). GitHub's `reviewDecision` doesn't record
 that approval and isn't checked. Record `headRefOid` as the approved head. A pull request that
 fails any of these does not enter the candidate, and neither does anything stacked on it:
 report it to MP and continue with the rest only when MP says so.

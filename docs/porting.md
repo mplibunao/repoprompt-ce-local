@@ -34,7 +34,20 @@ Use the read-only reference clone at:
    Upstream-Ref: upstream commit <sha>
    ```
 
-   The pull request then waits for a release candidate ([Landing](../CONTRIBUTING.md#landing)). Promotion is a separate step that [`releasing.md`](releasing.md) owns.
+   Once it passes the [port check](#port-check), the pull request waits for a release candidate ([Landing](../CONTRIBUTING.md#landing)). Promotion is a separate step that [`releasing.md`](releasing.md) owns.
+
+## Port check
+
+A port that passes this check counts as approved, and MP doesn't read it. Upstream already reviewed the original change. This check covers the rest: the places where the port differs from upstream, and how it behaves in this distribution. Record each result in the pull request description.
+
+1. **Differences.** An agent that didn't write the port compares it with the upstream diff and reviews every place where the two differ. It also reviews how the port fits code that `main` gained since the port was written. Its blocker and should-fix findings are fixed.
+2. **Tests.** `pr-ready` passes on the branch.
+3. **Debug app.** An agent exercises the changed behavior in a debug app whose build includes the port. When the change shows on screen, the agent also looks at the screen.
+
+MP still approves a port that does either of these:
+
+- It changes the built-in workflow prompts. [`AGENTS.md`](../AGENTS.md#changes-to-skills-and-workflow-prompts) reserves their exact wording for him.
+- It saves data in a form the previous promoted build can't read. Going back to that build would then lose the data.
 
 ## Workflow prompts and `skillsVersion`
 
