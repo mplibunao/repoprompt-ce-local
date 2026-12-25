@@ -5561,9 +5561,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             throw PersistentBindingMutationError.staleTransition
         }
         // Released only now that the tab no longer has the replaced chat, because a refused change
-        // keeps it. The caller still has to clear the tab for the new chat, so this doesn't wait.
+        // keeps it. The caller still has to clear the tab for the new chat, so this doesn't wait, and
+        // another tab can have opened the replaced chat by the time it runs.
         if let targetCurrentSessionID, targetCurrentSessionID != requestedSessionID {
-            Task { await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID) }
+            Task {
+                guard case .notFound = persistentBindingResolution(
+                    for: targetCurrentSessionID,
+                    includeIndexFallback: false
+                ) else { return }
+                await releaseSessionWorktreeOwnership(sessionID: targetCurrentSessionID)
+            }
         }
         return binding
     }

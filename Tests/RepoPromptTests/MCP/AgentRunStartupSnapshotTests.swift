@@ -576,7 +576,8 @@ import XCTest
         }
 
         /// A tab whose change of chat is given up keeps its chat, so it also keeps the worktree roots
-        /// loaded for that chat. They are released once the tab has taken the other chat.
+        /// loaded for that chat. They are released once the tab has taken the other chat, unless another
+        /// tab has the first chat by then.
         func testTabKeepsItsWorktreeRootsUntilItTakesAnotherChat() async throws {
             let store = WorkspaceFileContextStore()
             let fixture = makeFixture(workspaceFileContextStore: store)
@@ -620,8 +621,18 @@ import XCTest
             let kept = await store.sessionWorktreeOwnershipDebugSnapshotForTesting()
             XCTAssertEqual(kept.installedOwnerCount, 1, "the tab lost its chat's worktree roots")
 
+            // Another tab that takes the chat right after the change keeps the roots, too.
             viewModel.test_beforeRebindDecision = nil
             _ = try await viewModel.test_rebindPersistentSession(UUID(), to: session)
+            let otherTab = startupTestCodexSession()
+            otherTab.testInstallPersistentSessionBinding(sessionID: chat)
+            viewModel.test_installLiveSession(otherTab)
+            // Runs after the release that the change scheduled on the main actor.
+            await Task {}.value
+            let reopened = await store.sessionWorktreeOwnershipDebugSnapshotForTesting()
+            XCTAssertEqual(reopened.installedOwnerCount, 1, "the other tab lost the worktree roots of the chat it took")
+
+            _ = try await viewModel.test_rebindPersistentSession(UUID(), to: otherTab)
             try await eventually {
                 await store.sessionWorktreeOwnershipDebugSnapshotForTesting().installedOwnerCount == 0
             }
