@@ -115,6 +115,33 @@ final class PipeEndpoint: @unchecked Sendable {
         }
     }
 
+    /// Reads until EOF or retirement, handing each chunk to `deliver`. Returns nil on an ordinary
+    /// stop, otherwise the errno of an unexpected read failure. Only the owner calls this, and the
+    /// owner still closes the endpoint. `read(2)` returns as soon as any bytes are available, so no
+    /// bytes are held inside a pending call when another thread retires the pipe.
+    func readOutput(deliver: (Data) -> Void) -> Int32? {
+        let capacity = 64 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 1)
+        defer { buffer.deallocate() }
+        while true {
+            let countsTowardBacklog = nextReadCountsTowardBacklog()
+            let count = Darwin.read(fd, buffer, capacity)
+            if count > 0 {
+                recordRead(count, countsTowardBacklog: countsTowardBacklog)
+                deliver(Data(bytes: buffer, count: count))
+                continue
+            }
+            // 0 is EOF, or a read of the retired endpoint's /dev/null.
+            guard count < 0 else { return nil }
+            let failure = errno
+            if failure == EINTR {
+                continue
+            }
+            // A read issued while retire() runs can fail with EBADF; that is an ordinary stop.
+            return isOpen ? failure : nil
+        }
+    }
+
     /// Releases the descriptor number. Only the owner calls this, after its last syscall.
     func close() {
         lock.withLock {
@@ -142,12 +169,12 @@ final class PipeEndpoint: @unchecked Sendable {
     /// Asked by the owner before each read. Only a read that begins after the backlog was recorded
     /// counts toward it: an earlier read may have taken its bytes from the pipe before the backlog
     /// was measured. Missing such a read makes the count err high, never low.
-    func nextReadCountsTowardBacklog() -> Bool {
+    private func nextReadCountsTowardBacklog() -> Bool {
         lock.withLock { backlog != nil }
     }
 
     /// Called by the owner after a read that returned `count` bytes.
-    func recordRead(_ count: Int, countsTowardBacklog: Bool) {
+    private func recordRead(_ count: Int, countsTowardBacklog: Bool) {
         guard countsTowardBacklog else { return }
         lock.withLock { backlogBytesRead += count }
     }

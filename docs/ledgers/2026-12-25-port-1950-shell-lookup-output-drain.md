@@ -1,0 +1,37 @@
+# Run ledger: Port upstream PRs 1950 and 1492, shell output read to the end before it's used
+
+Request: none · Plan: `shell-lookup-output-drain-2026-12-25.md`
+
+Re-implement by hand upstream PR 1950 (upstream commit `77674cadf`) and the output drain from upstream PR 1492 (upstream commit `a247b803e`). The app runs the user's login shell to find a command such as `claude` and to capture the shell's environment. Both functions closed the shell's pipes, or used what they had read so far, before their readers had finished, so output could be lost.
+
+Base: `main` at `4e38c8e04`. The run started from `5a8238b5e` and moved to the newer `main` before its first commit, without a conflict.
+
+| Item | Outcome | Agent session | Commits |
+|------|---------|---------------|---------|
+| 1. The shell lookup returns everything the shell wrote (1950) | done | pair · Orchestrate 1/2: shell lookup output drain (port 1950) | `fix(process): keep everything the login shell wrote during a command lookup` |
+| 2. The environment capture parses complete output (1492) | pending | | |
+| 3. Independent review of the branch | pending | | |
+| 4. Live checks and pull request | pending | | |
+
+## Decisions made before the run
+
+- Decision: the drain is built on the distribution's `PipeEndpoint` instead of upstream's `DispatchIO` reader. After the shell exits, an empty pipe is enough to finish. Upstream needs end-of-file, so a background process that the shell's startup files leave holding the pipe makes every upstream lookup wait 5 seconds and fail. The same setup works on `main` today. Source: approved plan.
+- Decision: both pull requests go in this branch as separate commits. Upstream PR 1950 uses the `ShellOutputCapture` class that upstream PR 1492 added, and the environment capture has the same defect. Source: approved plan.
+- Decision: taken from upstream PR 1492 are the `ShellOutputCapture` name and call pattern, the drain in `captureEnvironment` before parsing, one deadline for the shell and the drain, and the bounded wait after SIGKILL. Left out are its `DispatchIO` reader, its test closures for stderr and for the pipe closing, and its cancellation checks. With those checks, a caller waiting on a load that a refresh superseded would get a fallback environment instead of the captured one, and the drain doesn't need them. Source: approved plan.
+- Decision: the text of the shell scripts in `runShellQuery` and `lookupViaInteractiveShell` doesn't change; this port changes only how their output is read. Source: user.
+- Decision: the branch isn't stacked. `port/1167-claude-oracle-cancel-stops-process` also changes `CLIProcessRunner.swift`, in `run`'s cancel handler and just before a process is registered. This branch changes only the private `readOutput` function in that file. Whichever merges second is rebased. Source: instructions for this run.
+- Evidence: on the development Mac (macOS 27.3, fish), no background process holds the login shell's pipes. With output piped and stdin at `/dev/null`, `-l -i -c env` took 0.53 s and 0.46 s and `-l -c env` took 0.30 s and 0.21 s, against 0.75 s and 0.30 s, and 0.29 s and 0.25 s, for the same shells running `true`.
+- Decision: after an outside design review, two points of the approved plan changed. `Process` gets the pipes' writing `FileHandle`s and the app closes them right after launch, because adoption has already closed the read handles and `Process` isn't documented to accept a half-closed `Pipe`. And a drain whose pipe is empty when the deadline passes gets one last join of up to 1 second, because the reader may have taken every byte and still be waiting for end-of-file. Source: design review findings.
+
+## 1. The shell lookup returns everything the shell wrote (1950)
+
+- Decision: `CLIProcessRunner`'s read loop moved into `PipeEndpoint.readOutput`, so the runner and the shell capture share one. In `CLIProcessRunner.swift` only the body of the private `readOutput` changed. Source: approved plan.
+- Decision: a lookup whose drain fails returns status 124 with no output, and a failed launch or pipe setup returns 127. `lookupViaInteractiveShell` already skips every nonzero status. Source: approved plan, following upstream.
+- Evidence: each test was seen failing before its fix. With the old query, `testShellQueryReturnsOutputReadAfterShellExit` got 0 of 14 bytes. With a drain that needed end-of-file, `testDrainReturnsOutputWhileAnotherWriterKeepsPipeOpen` got nil. Before the last join was added, that test's expired-deadline case got nil.
+- Evidence: deliberate breaks, each reverted. Retiring the pipe on the first check failed the first two tests. Never retiring an empty pipe failed the lingering-writer test, while the lookup test still passed, which shows that end-of-file still arrives. Returning the buffer at the deadline failed `testDrainPastDeadlineWithUnreadOutputReturnsNothing`.
+- Decision: the review found that the lingering-writer test would still pass if every drain waited out its deadline. The test now also asserts that the drain finished before a deadline 5 seconds away, and it fails when the empty-pipe rule is removed. Source: review finding.
+- Decision: declined, a cap on output that a background process keeps writing after the shell has exited. The reader already keeps everything written while the shell runs, no such process exists on the development Mac, and the deadline ends the capture. Source: approved plan and design review.
+- Decision: declined, a separate time limit that frees a held reader in the tests. A regression there would hang the run at the named test, which already shows as a failure. Source: orchestrator judgment.
+- Decision: declined, a test that a failed launch doesn't wait for a held reader. Only a test holds a reader, so the app can't meet that case. Source: orchestrator judgment.
+- Decision: the refactor review's three points were applied: shorter handling of a failed pipe setup, two `PipeEndpoint` methods made private, and one descriptor less in the lingering-writer test. Source: refactor review.
+- Evidence: `ShellOutputCaptureTests` (3), `PipeEndpointTests` (1), `CommandPathResolverShellLookupModeTests` (2) and `CLIProcessRunnerPipeLifecycleTests` (7) pass, as do `make dev-format`, `make dev-lint`, `make guardrails` and `make dev-swift-build PRODUCT=RepoPrompt`.

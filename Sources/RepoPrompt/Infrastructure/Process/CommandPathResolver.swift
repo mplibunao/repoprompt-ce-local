@@ -313,12 +313,15 @@ enum CommandPathResolver {
         s.range(of: #"^[A-Za-z0-9._+-]+$"#, options: .regularExpression) != nil
     }
 
-    /// Spawn a shell command and drain stdout/stderr concurrently to avoid pipe back-pressure deadlocks.
-    /// Uses DispatchQueue to move blocking I/O off the caller's thread.
-    private static func runShellQuery(
+    /// Runs one shell query and returns the shell's status with everything it wrote. A launch or
+    /// pipe failure returns 127, and a timeout or an unfinished drain returns 124, each with no
+    /// output. `beforeStdoutRead` and `afterFirstStdoutCheck` are for tests.
+    static func runShellQuery(
         shellPath: String,
         arguments: [String],
-        environment: [String: String]
+        environment: [String: String],
+        beforeStdoutRead: (@Sendable () -> Void)? = nil,
+        afterFirstStdoutCheck: (() -> Void)? = nil
     ) -> (status: Int32, stdout: Data, stderr: Data) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: shellPath)
@@ -331,36 +334,30 @@ enum CommandPathResolver {
 
         let stdoutPipe = Pipe()
         let stderrPipe = Pipe()
-        process.standardOutput = stdoutPipe
-        process.standardError = stderrPipe
-        let out = stdoutPipe.fileHandleForReading
-        let err = stderrPipe.fileHandleForReading
-
-        var stdoutAccum = Data()
-        var stderrAccum = Data()
-
-        let group = DispatchGroup()
-        let chunkSize = 64 * 1024
-
-        // Drain stdout concurrently to avoid blocking the child on pipe buffer fills
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
-            while true {
-                guard let chunk = try? out.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                stdoutAccum.append(chunk)
-            }
+        // The shell gets only the write ends, because adoption below closes the read handles.
+        // Foundation doesn't close a FileHandle it's given, and a pipe can't reach EOF while the
+        // app holds its write end. Both are closed once the shell has launched. The deferred close
+        // covers the paths that return without a launch.
+        process.standardOutput = stdoutPipe.fileHandleForWriting
+        process.standardError = stderrPipe.fileHandleForWriting
+        defer {
+            try? stdoutPipe.fileHandleForWriting.close()
+            try? stderrPipe.fileHandleForWriting.close()
         }
 
-        // Drain stderr concurrently (even if we don't use it) to prevent deadlock
-        group.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { group.leave() }
-            while true {
-                guard let chunk = try? err.read(upToCount: chunkSize), !chunk.isEmpty else { break }
-                stderrAccum.append(chunk)
-            }
+        // Each capture reads on its own thread, so a full pipe never blocks the shell. Stopping a
+        // capture on every exit path ends a reader that would otherwise wait on the pipe.
+        guard let stdoutCapture = try? ShellOutputCapture(
+            adopting: stdoutPipe.fileHandleForReading,
+            beforeRead: beforeStdoutRead
+        ) else {
+            return (127, Data(), Data())
         }
+        defer { stdoutCapture.stop() }
+        guard let stderrCapture = try? ShellOutputCapture(adopting: stderrPipe.fileHandleForReading) else {
+            return (127, Data(), Data())
+        }
+        defer { stderrCapture.stop() }
 
         let terminationGroup = DispatchGroup()
         terminationGroup.enter()
@@ -372,33 +369,32 @@ enum CommandPathResolver {
             try process.run()
         } catch {
             terminationGroup.leave()
-            out.closeFile()
-            err.closeFile()
-            group.wait()
-            return (127, stdoutAccum, stderrAccum)
+            return (127, Data(), Data())
         }
+        try? stdoutPipe.fileHandleForWriting.close()
+        try? stderrPipe.fileHandleForWriting.close()
 
-        var timedOut = false
-        if terminationGroup.wait(timeout: .now() + shellLookupTimeout) == .timedOut {
-            timedOut = true
+        // One deadline covers the shell and the drain.
+        let deadline = DispatchTime.now() + shellLookupTimeout
+        if terminationGroup.wait(timeout: deadline) == .timedOut {
             if process.isRunning {
                 process.terminate()
             }
             if terminationGroup.wait(timeout: .now() + shellLookupTerminationGraceInterval) == .timedOut {
-                kill(process.processIdentifier, SIGKILL)
-                terminationGroup.wait()
+                if process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                }
+                _ = terminationGroup.wait(timeout: .now() + shellLookupTerminationGraceInterval)
             }
+            return (124, Data(), Data())
         }
 
-        // Wait for exit, then close to unblock readers and join them
-        process.waitUntilExit()
-        out.closeFile()
-        err.closeFile()
-        group.wait()
-        if timedOut {
-            return (124, stdoutAccum, stderrAccum)
+        guard let stdout = stdoutCapture.drainedData(deadline: deadline, afterFirstCheck: afterFirstStdoutCheck),
+              let stderr = stderrCapture.drainedData(deadline: deadline)
+        else {
+            return (124, Data(), Data())
         }
-        return (process.terminationStatus, stdoutAccum, stderrAccum)
+        return (process.terminationStatus, stdout, stderr)
     }
 
     static func sanitizedExecutableOutput(_ rawLine: String, originalCommand: String, preferredBasenames: [String]? = nil) -> (path: String, isAliasTarget: Bool)? {
