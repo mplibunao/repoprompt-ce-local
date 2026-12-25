@@ -91,6 +91,50 @@ import XCTest
             XCTAssertEqual(fixture.claude.reconcileSentMessageCounts, [0, 1])
         }
 
+        /// A model list that arrives while the step before a message waits for its reply changes the
+        /// effort the composer shows, so the step runs again before the message.
+        func testListArrivingDuringTheStepReachesTheProcessBeforeTheMessage() async throws {
+            let suiteName = "ClaudeIdleShutdownTests.\(UUID().uuidString)"
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
+            let store = ClaudeDiscoveredModelStore(defaults: defaults)
+            // Each list offers one effort, so a preference stored on this machine can't change it.
+            func report(_ effort: String) {
+                store.accept(
+                    modelsJSON: #"[{"value": "claude-opus-9-1", "supportedEffortLevels": ["\#(effort)"]}]"#,
+                    reportedAt: .now
+                )
+            }
+            report("high")
+            try await ClaudeDiscoveredModelStore.$current.withValue(store) {
+                let fixture = makeFixture()
+                fixture.session.selectedModelRaw = "claude-opus-9-1"
+                // Sends `text` while the step's reply is held, and reports `lists` during the wait.
+                @MainActor
+                func sendTurn(_ text: String, reportingDuringTheStep lists: [String]) async throws {
+                    let reply = StartupTestHeldGate()
+                    fixture.cleanup.heldGates.append(reply)
+                    fixture.claude.nextReconcileHold = reply
+                    let turn = Task { try await fixture.sendTurn(text) }
+                    try await startupTestEventually { reply.isWaiting }
+                    lists.forEach(report)
+                    reply.release()
+                    try await turn.value
+                }
+
+                try await fixture.runTurn("first message")
+                report("medium")
+                try await sendTurn("second message", reportingDuringTheStep: ["low"])
+                try await fixture.completeSentTurn()
+                // A list that changes and changes back during the wait still counts as a change.
+                try await sendTurn("third message", reportingDuringTheStep: ["medium", "low"])
+
+                XCTAssertEqual(fixture.claude.reconciledEfforts, [.high, .medium, .low, .low, .low])
+                XCTAssertEqual(fixture.claude.reconcileSentMessageCounts, [0, 1, 1, 2, 2], "Both steps precede their message")
+                XCTAssertEqual(fixture.claude.sentMessages.count, 3)
+            }
+        }
+
         func testBusySessionKeepsProcessUntilWorkClears() async throws {
             let protections: [Protection] = [
                 Protection("pending interaction") { fixture in

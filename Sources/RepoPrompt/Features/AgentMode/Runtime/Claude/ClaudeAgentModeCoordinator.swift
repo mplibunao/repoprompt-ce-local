@@ -150,6 +150,8 @@ final class ClaudeAgentModeCoordinator {
     /// How long a background task the CLI reports live can keep an idle process, counted from the
     /// idle timer's anchor. Past it the process is shut down anyway.
     private static let backgroundTaskKeepAliveCap: Duration = .seconds(120 * 60)
+    /// At most one repeat, so a burst of model lists can delay a message by two settings replies.
+    private static let beforeTurnFlagSettingsSteps = 2
     /// Shown when a resume and its retry both failed and the session started a new conversation.
     /// It doesn't say the transcript handoff arrived: the handoff goes with the message being sent
     /// and stays staged if that send fails.
@@ -662,33 +664,53 @@ final class ClaudeAgentModeCoordinator {
     }
 
     /// With `onlyIfChanged`, nothing is sent when the process already holds what the session's
-    /// model and effort resolve to.
+    /// model and effort resolve to. Returns false when the request failed, which it logs.
+    @discardableResult
     func applyCurrentClaudeModelAndEffortIfPossible(
         for session: AgentTabSession,
         reason: String,
         onlyIfChanged: Bool = false
-    ) async {
+    ) async -> Bool {
         guard session.selectedAgent.usesClaudeNativeRuntime,
               let controller = session.claudeController
         else {
-            return
+            return true
         }
         let model = effectiveClaudeModel(for: session)
         let effortLevel = currentClaudeEffortLevel(for: session)
         do {
             if onlyIfChanged {
-                guard try await controller.reconcileModelAndEffort(model: model, effortLevel: effortLevel) else { return }
+                guard try await controller.reconcileModelAndEffort(model: model, effortLevel: effortLevel) else { return true }
             } else {
                 try await controller.applyModelAndEffort(model: model, effortLevel: effortLevel)
             }
             Self.flagSettingsLogger.debug(
                 "Applied Claude flag settings for tab=\(session.tabID.uuidString, privacy: .public) reason=\(reason, privacy: .public) model=\(model ?? "default", privacy: .public) effort=\(effortLevel.rawValue, privacy: .public)"
             )
+            return true
         } catch {
             Self.flagSettingsLogger.error(
                 "Failed applying Claude flag settings for tab=\(session.tabID.uuidString, privacy: .public) reason=\(reason, privacy: .public) model=\(model ?? "default", privacy: .public) effort=\(effortLevel.rawValue, privacy: .public) error=\(error.localizedDescription, privacy: .public)"
             )
+            return false
         }
+    }
+
+    /// What the session's model and effort resolve from. The list is compared by revision, because
+    /// the controller reads it again while the step waits, and a list that changes and changes back
+    /// in that time compares equal by content.
+    private struct ClaudeFlagSettingsInputs: Equatable {
+        let modelsRevision: UInt64
+        let modelRaw: String
+        let effortLevel: ClaudeCodeEffortLevel
+    }
+
+    private func claudeFlagSettingsInputs(for session: AgentTabSession) -> ClaudeFlagSettingsInputs {
+        ClaudeFlagSettingsInputs(
+            modelsRevision: ClaudeDiscoveredModelStore.current.revision,
+            modelRaw: session.selectedModelRaw,
+            effortLevel: currentClaudeEffortLevel(for: session)
+        )
     }
 
     func ensureClaudeToolTrackingIfNeeded(for session: AgentTabSession, runID: UUID) async {
@@ -1726,15 +1748,25 @@ final class ClaudeAgentModeCoordinator {
                 return .superseded
             }
 
-            // A running process keeps the effort it was last sent, and a model list another session
-            // reported since then can change the one the composer shows. A failure is logged and
-            // the turn goes out anyway.
+            // A running process keeps the model and effort it was last sent, and a model list another
+            // session reported since then can change what the composer shows, so the difference is
+            // sent first. When the inputs change while the step waits for its reply, it runs once
+            // more; a change during that second wait goes out with the next turn. A failed step is
+            // logged and the turn goes out without another.
             if session.selectedAgent == .claudeCode {
-                await applyCurrentClaudeModelAndEffortIfPossible(for: session, reason: "before_turn", onlyIfChanged: true)
-                guard intentIsCurrent(intent, for: session),
-                      sessionOwnsClaudeController(controller, for: session)
-                else {
-                    return .superseded
+                for _ in 0 ..< Self.beforeTurnFlagSettingsSteps {
+                    let inputs = claudeFlagSettingsInputs(for: session)
+                    let succeeded = await applyCurrentClaudeModelAndEffortIfPossible(
+                        for: session,
+                        reason: "before_turn",
+                        onlyIfChanged: true
+                    )
+                    guard intentIsCurrent(intent, for: session),
+                          sessionOwnsClaudeController(controller, for: session)
+                    else {
+                        return .superseded
+                    }
+                    guard succeeded, claudeFlagSettingsInputs(for: session) != inputs else { break }
                 }
             }
 

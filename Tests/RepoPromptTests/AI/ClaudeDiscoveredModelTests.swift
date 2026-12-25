@@ -401,6 +401,13 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             XCTAssertTrue(secondTurnSent)
             _ = try await controller.sendUserMessage("second")
 
+            // The caller compares the effort it supplied, so a preference stored after it read one
+            // doesn't reach the request.
+            let supplied = composerEffort()
+            ClaudeAgentToolPreferences.setEffortLevel(.low, forModelRaw: model, agentKind: .claudeCode, defaults: preferences)
+            let laterPreferenceSent = try await controller.reconcileModelAndEffort(model: model, effortLevel: supplied)
+            XCTAssertFalse(laterPreferenceSent, "The process already holds the supplied Medium")
+
             try await startupTestEventually {
                 (try? claude.flagSettingsAndMessages().filter { $0 == .userMessage }.count) == 2
             }
