@@ -353,11 +353,10 @@ final class WorkspaceSelectionMirrorRecoveryTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) async {
-        for _ in 0 ..< selectionMirrorRecoveryHangGuardYieldLimit {
-            guard coordinator.selectionMirrorDebugSnapshot().activePhysicalWorkerCount != 0 else { return }
-            await Task.yield()
+        let exited = await MCPWindowTestSupport.waitUntil(timeout: selectionMirrorRecoveryHangGuard) {
+            coordinator.selectionMirrorDebugSnapshot().activePhysicalWorkerCount == 0
         }
-        XCTFail("Bounded yield guard expired while waiting for the physical mirror worker to exit", file: file, line: line)
+        XCTAssertTrue(exited, "Hang guard expired while waiting for the physical mirror worker to exit", file: file, line: line)
     }
 
     private func makeCoordinator(
@@ -413,7 +412,7 @@ final class WorkspaceSelectionMirrorRecoveryTests: XCTestCase {
         file: StaticString = #filePath,
         line: UInt = #line
     ) async {
-        XCTFail("Bounded yield guard expired while waiting for \(description)", file: file, line: line)
+        XCTFail("Hang guard expired while waiting for \(description)", file: file, line: line)
         for gate in gates {
             await gate.release()
         }
@@ -429,8 +428,20 @@ final class WorkspaceSelectionMirrorRecoveryTests: XCTestCase {
     }
 }
 
-/// Ordering remains continuation-driven; this bound only fails open when a regression would otherwise hang the suite.
-private let selectionMirrorRecoveryHangGuardYieldLimit = 10000
+/// Ordering is continuation-driven, so a passing wait ends as soon as its event arrives. This bound only ends a wait
+/// that a regression would otherwise hang. It is wall-clock time because the awaited work runs on the main actor: a
+/// task off that actor can finish any fixed number of yields before a busy main actor reaches the work.
+private let selectionMirrorRecoveryHangGuard: Duration = .seconds(30)
+
+/// Runs `expire` when the hang guard elapses, unless the returned task is cancelled first.
+private func startSelectionMirrorRecoveryHangGuard(
+    _ expire: @escaping @Sendable () async -> Void
+) -> Task<Void, Never> {
+    Task {
+        do { try await Task.sleep(for: selectionMirrorRecoveryHangGuard) } catch { return }
+        await expire()
+    }
+}
 
 /// Holds the read mirror's next physical attempt, so a test can move focus while it is in flight.
 private final class ReadMirrorGatedManager: WorkspaceManagerViewModel {
@@ -481,11 +492,7 @@ private actor SelectionMirrorRecoveryGate {
                     return
                 }
                 enteredWaiters.append(EnteredWaiter(id: id, continuation: continuation))
-                enteredWaitGuards[id] = Task { [weak self] in
-                    for _ in 0 ..< selectionMirrorRecoveryHangGuardYieldLimit {
-                        guard !Task.isCancelled else { return }
-                        await Task.yield()
-                    }
+                enteredWaitGuards[id] = startSelectionMirrorRecoveryHangGuard { [weak self] in
                     await self?.expireEnteredWaiter(id: id)
                 }
             }
@@ -602,11 +609,7 @@ private actor ManualSelectionMirrorDeadline {
                     continuation.resume(returning: false)
                     return
                 }
-                let waitGuard = Task { [weak self] in
-                    for _ in 0 ..< selectionMirrorRecoveryHangGuardYieldLimit {
-                        guard !Task.isCancelled else { return }
-                        await Task.yield()
-                    }
+                let waitGuard = startSelectionMirrorRecoveryHangGuard { [weak self] in
                     await self?.expireWaiter(id: id, counter: kind)
                 }
                 counters[kind, default: CounterState()].waiters.append(
@@ -688,11 +691,7 @@ private actor SelectionMirrorRecoverySignal {
                     return
                 }
                 waiters.append(Waiter(id: id, count: target, continuation: continuation))
-                waitGuards[id] = Task { [weak self] in
-                    for _ in 0 ..< selectionMirrorRecoveryHangGuardYieldLimit {
-                        guard !Task.isCancelled else { return }
-                        await Task.yield()
-                    }
+                waitGuards[id] = startSelectionMirrorRecoveryHangGuard { [weak self] in
                     await self?.expireWaiter(id: id)
                 }
             }
