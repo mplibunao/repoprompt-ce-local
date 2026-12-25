@@ -3778,6 +3778,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         if mode == .restoreInput {
             returnQueuedCodexFallbacksToComposer(queued, session: session, reason: reason)
         }
+        // The composer shows why a message came back only while its tab is on screen.
+        var reportsReason = viewModel?.currentTabID != session.tabID && queued.contains { !$0.origin.isMCP }
         if let inFlight = session.codexFallbackDispatchInFlight {
             if case let .mcp(attemptID) = inFlight.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
@@ -3788,9 +3790,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 disposition: .keepFiles
             )
             session.codexFallbackDispatchInFlight = nil
-            if mode == .restoreInput {
-                session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
-            }
+            reportsReason = true
+        }
+        if reportsReason, mode == .restoreInput {
+            session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
         }
         viewModel?.publishMCPStateChange(for: session)
         viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
@@ -5194,12 +5197,14 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
     /// Ends the run with the result of the thread's latest finished turn. A compaction whose turn Codex
     /// reported takes only that turn's result, because the latest one can be an earlier turn. It fails
-    /// when `recoveryTurnID` is missing or doesn't match.
+    /// when `recoveryTurnID` is missing or doesn't match. `droppedQueuedSteer` says whether the recovery
+    /// already gave up a queued message that an agent sent.
     private func settleCodexIdleRecovery(
         session: AgentTabSession,
         snapshot: CodexNativeSessionController.ThreadSnapshot,
         recoveryTurnID: String?,
-        compactionTurnWasReported: Bool
+        compactionTurnWasReported: Bool,
+        droppedQueuedSteer: Bool
     ) async -> CodexRecoveryOutcome {
         if compactionTurnWasReported,
            recoveryTurnID == nil || snapshot.latestTerminalTurnID != recoveryTurnID
@@ -5272,7 +5277,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             reason: settlement.reason,
             errorMessage: settlement.errorMessage,
             notifyOnCompleted: settlement.notifyOnCompleted,
-            deleteDeferredFilesWhenFailureHasNoInFlight: settlement.deleteDeferredFiles
+            deleteDeferredFilesWhenFailureHasNoInFlight: settlement.deleteDeferredFiles,
+            droppedQueuedSteer: droppedQueuedSteer
         )
         recordCodexWatchdogTransition(
             "idleSettlement",
@@ -5477,7 +5483,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                             session: session,
                             snapshot: snapshot,
                             recoveryTurnID: recoveryTurnID,
-                            compactionTurnWasReported: compactionTurnWasReported
+                            compactionTurnWasReported: compactionTurnWasReported,
+                            droppedQueuedSteer: false
                         )
                     }
                     stallRecoveryReason = .idle
@@ -5614,6 +5621,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         case .stallWatchdog:
             true
         }
+        // The reconnect gives up the queue before this recovery can end the run.
+        let queueHeldSteer = session.codexFallbackQueue.contains(where: \.origin.isMCP)
         let invalidated = invalidateCodexControllerForReconnect(
             session: session,
             expectedController: sourceController,
@@ -5754,7 +5763,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 session: session,
                 snapshot: recoveredSnapshot,
                 recoveryTurnID: recoveryTurnID,
-                compactionTurnWasReported: compactionTurnWasReported
+                compactionTurnWasReported: compactionTurnWasReported,
+                droppedQueuedSteer: queueHeldSteer
             )
         }
 
@@ -8843,7 +8853,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         deleteDeferredFilesWhenFailureHasNoInFlight: Bool = false,
         attachmentReservationID: UUID? = nil,
         expectedOwnership: AgentRunOwnership? = nil,
-        providerSuccessor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = nil
+        providerSuccessor: AgentRunTerminalCommitBarrier.ProviderSuccessor? = nil,
+        droppedQueuedSteer: Bool = false
     ) async {
         // A caller settling a specific attempt must not settle whichever attempt owns the
         // session by the time it gets here.
@@ -8867,7 +8878,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         clearCodexPendingAuthRetryTurn(session)
         cancelCodexTransportClosedFallback(for: session.tabID)
         resetTrackedCodexTurns(session)
-        let droppedQueuedSteer = abandonCodexFallbackQueueAtRunEnd(session: session)
+        let droppedQueuedSteer = abandonCodexFallbackQueueAtRunEnd(session: session) || droppedQueuedSteer
         resetCodexWatchdogState(session)
         clearCodexNativeToolLiveness(session)
         session.activeReasoningItemID = nil

@@ -901,6 +901,7 @@ import XCTest
         func testFollowUpQueuedBehindAnotherReturnsWhenThatOnesTurnHasNoID() async throws {
             let fixture = makeFixture()
             let session = fixture.session
+            showTab(of: fixture)
             let first = try fixture.submit("first")
             try await startupTestJoin(first.task)
             try await queueTypedFollowUp("second", on: fixture)
@@ -928,7 +929,8 @@ import XCTest
 
         /// Queued follow-ups that return to the composer do so in one step, in the order they were sent,
         /// above what was typed since. Their attachments come back beside newer ones, also in what the
-        /// tab on screen shows. The reason is given for a follow-up that had only an attachment, too.
+        /// tab on screen shows. The composer shows the reason, also for a follow-up that had only an
+        /// attachment. A tab in the background keeps the reason in its chat, once.
         func testReturnedFollowUpsKeepNewerTypingAndTheirAttachments() async throws {
             enum Return: CaseIterable {
                 case tabOnScreen
@@ -941,8 +943,9 @@ import XCTest
                 let fixture = makeFixture()
                 let session = fixture.session
                 let viewModel = fixture.viewModel
-                viewModel.test_setCurrentTabIDOverride(fixture.tabID)
-                fixture.cleanup.releases.append { [weak viewModel] in viewModel?.test_setCurrentTabIDOverride(nil) }
+                let otherTab = startupTestCodexSession()
+                viewModel.test_installLiveSession(otherTab)
+                showTab(of: fixture)
                 let first = try fixture.submit("first")
                 try await startupTestJoin(first.task)
                 let texts = testCase == .attachmentOnly ? [""] : ["second", "third"]
@@ -954,7 +957,7 @@ import XCTest
                 viewModel.storeDraftText(for: fixture.tabID, "typed since")
                 session.pendingImageAttachments = [stagedImage]
                 if testCase == .tabInBackground {
-                    viewModel.test_setCurrentTabIDOverride(UUID())
+                    viewModel.test_setCurrentTabIDOverride(otherTab.tabID)
                 }
 
                 try await completeTurnWithoutID(on: fixture)
@@ -967,6 +970,8 @@ import XCTest
                 XCTAssertEqual(event.tabID, fixture.tabID, "\(testCase)")
                 XCTAssertEqual(event.text, draft, "\(testCase)")
                 XCTAssertFalse(event.message.isEmpty, "\(testCase)")
+                XCTAssertEqual(fixture.errorTexts, testCase == .tabInBackground ? [event.message] : [], "\(testCase)")
+                XCTAssertTrue(otherTab.items.isEmpty && otherTab.draftText.isEmpty, "\(testCase)")
                 if testCase != .tabInBackground {
                     XCTAssertEqual(viewModel.pendingImageAttachments, [queuedImage, stagedImage], "\(testCase)")
                 }
@@ -974,32 +979,75 @@ import XCTest
         }
 
         /// An agent whose `steer` was acknowledged as queued learns that it was never sent. The run it
-        /// waited behind reports a failure that has the message, although its own turn completed.
+        /// waited behind reports a failure that has the message, although its own turn completed. That
+        /// also holds when Codex's report of that turn was missed and the watchdog, after a reconnect that
+        /// gave up the queue, finds the turn completed.
         func testQueuedSteerThatIsNeverSentFailsTheRunItWaitedBehind() async throws {
-            let fixture = makeFixture()
-            let session = fixture.session
-            let recorder = StartupTestPublicationRecorder()
-            recorder.install(on: fixture.viewModel)
-            try await fixture.activateMCPControl(startPending: false)
-            let first = try fixture.submit("first")
-            try await startupTestJoin(first.task)
-            let dispatch = try await fixture.viewModel.mcpDispatchInstruction(
-                sessionID: fixture.sessionID,
-                text: "steered follow-up",
-                allowStartingRun: false
-            )
-            XCTAssertEqual(dispatch, .queuedFollowUp)
+            enum OwnerTurn: CaseIterable {
+                case endsWithoutID
+                case endIsMissed
+            }
+            for ownerTurn in OwnerTurn.allCases {
+                let fixture = makeFixture(
+                    codexStallWatchdogPollIntervalNanos: 10_000_000,
+                    codexStallWatchdogProbeThreshold: 60,
+                    codexStallWatchdogRecoveryThreshold: 60
+                )
+                let session = fixture.session
+                let recorder = StartupTestPublicationRecorder()
+                recorder.install(on: fixture.viewModel)
+                try await fixture.activateMCPControl(startPending: false)
+                let first = try fixture.submit("first")
+                try await startupTestJoin(first.task)
+                let dispatch = try await fixture.viewModel.mcpDispatchInstruction(
+                    sessionID: fixture.sessionID,
+                    text: "steered follow-up",
+                    allowStartingRun: false
+                )
+                XCTAssertEqual(dispatch, .queuedFollowUp, "\(ownerTurn)")
 
-            try await completeTurnWithoutID(on: fixture)
-            try await eventually { recorder.revisions.count == 1 && !session.terminalCommitInProgress }
+                switch ownerTurn {
+                case .endsWithoutID:
+                    try await completeTurnWithoutID(on: fixture)
+                case .endIsMissed:
+                    await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                        .turnStarted(turnID: "turn-1"),
+                        session: session,
+                        sourceController: fixture.controller
+                    )
+                    fixture.controller.snapshotLatestTurnStatus = .completed
+                    fixture.controller.snapshotLatestTerminalTurnID = "turn-1"
+                    try await letWatchdogRecover(session)
+                }
+                try await eventually { recorder.revisions.count == 1 && !session.terminalCommitInProgress }
 
-            XCTAssertEqual(recorder.revisions.first?.terminalState, .failed)
-            let result = try XCTUnwrap(fixture.viewModel.mcpSnapshot(sessionID: fixture.sessionID))
-            XCTAssertEqual(result.status, .failed)
-            XCTAssertTrue(result.statusText?.contains("steered follow-up") == true, result.statusText ?? "nil")
-            XCTAssertEqual(fixture.errorTexts.count, 1)
-            XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.tabID), "", "the composer got the agent's text")
-            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+                XCTAssertEqual(recorder.revisions.first?.terminalState, .failed, "\(ownerTurn)")
+                let result = try XCTUnwrap(fixture.viewModel.mcpSnapshot(sessionID: fixture.sessionID))
+                XCTAssertEqual(result.status, .failed, "\(ownerTurn)")
+                XCTAssertTrue(
+                    result.statusText?.contains("steered follow-up") == true,
+                    "\(ownerTurn): \(result.statusText ?? "nil")"
+                )
+                XCTAssertEqual(fixture.errorTexts.count, 1, "\(ownerTurn)")
+                XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.tabID), "", "\(ownerTurn)")
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"], "\(ownerTurn)")
+            }
+        }
+
+        /// Makes the fixture's tab the one on screen.
+        private func showTab(of fixture: Fixture) {
+            let viewModel = fixture.viewModel
+            viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+            fixture.cleanup.releases.append { [weak viewModel] in viewModel?.test_setCurrentTabIDOverride(nil) }
+        }
+
+        /// Makes the run look stalled until the watchdog acts on it. The watchdog confirms a first late
+        /// probe with a second one before it does.
+        private func letWatchdogRecover(_ session: AgentModeViewModel.TabSession) async throws {
+            session.codexWatchdogState.lastProgressAt = .distantPast
+            try await eventually { session.codexWatchdogState.lastAmbiguousProbeFingerprint != nil }
+            session.codexWatchdogState.suppressUntil = nil
+            session.codexWatchdogState.lastProgressAt = .distantPast
         }
 
         /// Sends a typed message before Codex reports the start of the turn it accepted last, so the
@@ -1395,11 +1443,7 @@ import XCTest
                     sourceController: fixture.controller
                 )
 
-                // The watchdog confirms a first late probe with a second one before it acts.
-                session.codexWatchdogState.lastProgressAt = .distantPast
-                try await eventually { session.codexWatchdogState.lastAmbiguousProbeFingerprint != nil }
-                session.codexWatchdogState.suppressUntil = nil
-                session.codexWatchdogState.lastProgressAt = .distantPast
+                try await letWatchdogRecover(session)
                 try await eventually {
                     !session.runState.isActive && session.activeRunOwnership == nil && !session.terminalCommitInProgress
                 }
