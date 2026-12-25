@@ -2183,6 +2183,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         _ effort: CodexReasoningEffort?,
         forModelRaw modelRaw: String?
     ) {
+        // Persistent is never remembered, for the reason given in
+        // `CodexAgentToolPreferences.setLastUsedReasoningEffort(_:forModelRaw:defaults:)`.
+        guard effort != .persistent else { return }
         let slug = CodexAgentToolPreferences.reasoningEffortPreferenceSlug(forModelRaw: modelRaw)
         guard let effort else {
             lastUsedReasoningEffortByModelSlug.removeValue(forKey: slug)

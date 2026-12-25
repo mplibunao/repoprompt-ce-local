@@ -110,7 +110,7 @@ enum CodexDynamicModelMapper {
             let baseDescription = record.description.trimmingCharacters(in: .whitespacesAndNewlines)
             // Extended synthetic options must not reuse another advertised model's exact identity.
             let effortEntries = normalizedEfforts(for: record, fallbackDescription: baseDescription).filter { entry in
-                ![CodexReasoningEffort.max, .ultra].contains(entry.effort)
+                !entry.effort.requiresKnownFamilySupport
                     || !advertisedIDs.contains(CodexModelIdentity.key("\(baseID)-\(entry.effort.rawValue)"))
             }
 

@@ -35,6 +35,26 @@ final class CodexDiscoveredEffortTests: XCTestCase {
             effort: "ultra",
             serviceTier: "fast"
         )
+
+        let persistentRecords = [record("gpt-6.3-astra", efforts: ["ultra", "persistent"])]
+        XCTAssertEqual(
+            CodexDynamicModelMapper.options(from: persistentRecords).map(\.id),
+            ["gpt-6.3-astra-ultra", "gpt-6.3-astra-persistent"]
+        )
+        try assertWire(
+            raw: "gpt-6.3-astra-persistent",
+            records: persistentRecords,
+            model: "gpt-6.3-astra",
+            effort: "persistent",
+            serviceTier: nil
+        )
+        try assertWire(
+            raw: "gpt-6.3-astra-fast-persistent",
+            records: persistentRecords,
+            model: "gpt-6.3-astra",
+            effort: "persistent",
+            serviceTier: "fast"
+        )
     }
 
     func testDefaultRepeatedAndUnknownEffortsRetainTolerantMapping() {
@@ -54,11 +74,19 @@ final class CodexDiscoveredEffortTests: XCTestCase {
         let records = [
             record("  GPT-6-ASTRA  ", efforts: [" MAX ", " ULTRA "]),
             record(" gPt-6-AsTrA-MaX ", displayName: "Literal Max Model", efforts: ["high"]),
-            record(" gPt-6-AsTrA-Ultra ", displayName: "Literal Ultra Model", efforts: [])
+            record(" gPt-6-AsTrA-Ultra ", displayName: "Literal Ultra Model", efforts: []),
+            record("gpt-6.3-astra", efforts: ["persistent"]),
+            record("gpt-6.3-astra-persistent", displayName: "Literal Persistent Model", efforts: [])
         ]
 
         let options = CodexDynamicModelMapper.options(from: records)
-        XCTAssertEqual(Set(options.map(\.id)), ["GPT-6-ASTRA", "gPt-6-AsTrA-MaX-high", "gPt-6-AsTrA-Ultra"])
+        XCTAssertEqual(
+            Set(options.map(\.id)),
+            [
+                "GPT-6-ASTRA", "gPt-6-AsTrA-MaX-high", "gPt-6-AsTrA-Ultra",
+                "gpt-6.3-astra", "gpt-6.3-astra-persistent"
+            ]
+        )
         XCTAssertEqual(
             CodexDynamicModelMapper.displayName(forModelID: " GPT-6-ASTRA-MAX ", records: records),
             "Literal Max Model"
@@ -82,7 +110,72 @@ final class CodexDiscoveredEffortTests: XCTestCase {
             effort: nil,
             serviceTier: nil
         )
+        try assertWire(
+            raw: "gpt-6.3-astra-persistent",
+            records: records,
+            model: "gpt-6.3-astra-persistent",
+            effort: nil,
+            serviceTier: nil
+        )
     }
+
+    func testPersistentIsNeverRememberedAsLastUsedEffort() throws {
+        let suiteName = "CodexDiscoveredEffortTests.lastUsed.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        CodexAgentToolPreferences.setLastUsedReasoningEffort(.high, forModelRaw: "gpt-6.3-astra", defaults: defaults)
+        CodexAgentToolPreferences.setLastUsedReasoningEffort(.persistent, forModelRaw: "gpt-6.3-astra", defaults: defaults)
+
+        XCTAssertEqual(
+            CodexAgentToolPreferences.lastUsedReasoningEffortsByModelSlug(defaults: defaults),
+            ["gpt-6.3-astra": .high]
+        )
+        XCTAssertEqual(CodexAgentToolPreferences.lastUsedReasoningEffort(defaults: defaults), .high)
+    }
+
+    #if DEBUG
+        @MainActor
+        func testNewChatFromPersistentChatStartsAtRememberedEffort() throws {
+            let discovery = CodexDiscoveryTestState.capture()
+            defer { discovery.restore() }
+            CodexDiscoveryTestState.setDiscoveredModels([CodexDiscoveryTestState.remoteModel(
+                "gpt-6.3-astra",
+                efforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+                defaultEffort: "low",
+                isDefault: true
+            )])
+            let storageRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CodexDiscoveredEffortTests-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: storageRoot) }
+            let viewModel = startupTestMakeViewModel(
+                storageRoot: storageRoot,
+                readiness: StartupTestGatedReadiness(gatedCalls: []),
+                controller: StartupTestCodexController(gatesStartup: false)
+            )
+            // The in-memory values are what runs started without an effort read first.
+            let coordinator = viewModel.test_codexCoordinator
+            coordinator.recordLastUsedReasoningEffort(.high, forModelRaw: "gpt-6.3-astra")
+            coordinator.recordLastUsedReasoningEffort(.persistent, forModelRaw: "gpt-6.3-astra")
+
+            let persistentChat = startupTestCodexSession()
+            persistentChat.selectedModelRaw = "gpt-6.3-astra"
+            persistentChat.selectedReasoningEffortRaw = "persistent"
+            viewModel.test_installLiveSession(persistentChat)
+            viewModel.test_setCurrentTabIDOverride(persistentChat.tabID)
+            defer { viewModel.test_setCurrentTabIDOverride(nil) }
+            viewModel.applySessionToBindings(persistentChat)
+            XCTAssertEqual(viewModel.selectedReasoningEffortRaw, "persistent")
+
+            let newChat = viewModel.session(for: UUID())
+
+            XCTAssertEqual(newChat.selectedModelRaw, "gpt-6.3-astra")
+            XCTAssertEqual(newChat.selectedReasoningEffortRaw, "high")
+            XCTAssertEqual(persistentChat.selectedReasoningEffortRaw, "persistent")
+            XCTAssertEqual(viewModel.selectedReasoningEffortRaw, "persistent")
+        }
+    #endif
 
     func testPlainFastIdentityWinsOverSyntheticFastVariant() throws {
         let baseModelID = "gpt-6-example"

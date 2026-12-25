@@ -81,6 +81,11 @@ final class DirectModelCatalogRefreshTests: XCTestCase {
         let savedReasoning = AIModel.fromModelName("openai_custom_reasoning_high__gpt-6-sol")
         XCTAssertEqual(savedReasoning, .openaiCustomReasoning(name: "gpt-6-sol", effort: .high))
         XCTAssertEqual(savedReasoning?.rawValue, "openai_custom_reasoning_high__gpt-6-sol")
+        // The direct API has no Persistent effort, so that raw stays the generic custom model.
+        XCTAssertEqual(
+            AIModel.fromModelName("openai_custom_reasoning_persistent__x"),
+            .openaiCustom(name: "reasoning_persistent__x")
+        )
         XCTAssertEqual(AIModel.fromModelName("openai_custom_gpt-6.1-sol"), .openaiCustom(name: "gpt-6.1-sol"))
     }
 

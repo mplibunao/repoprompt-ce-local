@@ -4545,6 +4545,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
            let indexEntry = ownerValidatedSessionIndex[sessionID]
         {
             seedUnhydratedSession(newSession, from: indexEntry)
+        } else if newSession.selectedAgent == .codexExec,
+                  CodexReasoningEffort.parse(newSession.selectedReasoningEffortRaw) == .persistent
+        {
+            // Persistent can keep a turn going for a day, so each chat chooses it for itself. A new
+            // chat takes the effort a run started without one would use, not the visible chat's.
+            codexCoordinator.normalizeCodexSelectionForSession(newSession, preservingExplicitEffort: false)
         }
         if let draft = tabDraftText.removeValue(forKey: tabID) {
             newSession.draftText = draft

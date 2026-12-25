@@ -42,25 +42,26 @@ struct CodexModelSpecifier: Equatable {
         // stored selections such as `gpt-5.5-xhigh` and `gpt-5.1-codex-max-low`.
         // Discovery metadata gates extended efforts so legitimate model-family suffixes such as
         // `gpt-5.1-codex-max` remain intact while uncatalogued families stay raw.
-        let suffixes: [(suffix: String, effort: ReasoningEffort, requiresKnownFamilySupport: Bool)] = [
-            ("-xhigh", .xhigh, false),
-            ("-maximum", .max, true),
-            ("-ultra", .ultra, true),
-            ("-max", .max, true),
-            ("-medium", .medium, false),
-            ("-minimal", .minimal, false),
-            ("-high", .high, false),
-            ("-none", .none, false),
-            ("-low", .low, false)
+        let suffixes: [(suffix: String, effort: ReasoningEffort)] = [
+            ("-xhigh", .xhigh),
+            ("-maximum", .max),
+            ("-persistent", .persistent),
+            ("-ultra", .ultra),
+            ("-max", .max),
+            ("-medium", .medium),
+            ("-minimal", .minimal),
+            ("-high", .high),
+            ("-none", .none),
+            ("-low", .low)
         ]
         var base = raw
         var effort: ReasoningEffort? = nil
         let lowered = CodexModelIdentity.key(raw)
-        for (suffix, candidateEffort, requiresKnownFamilySupport) in suffixes where lowered.hasSuffix(suffix) {
+        for (suffix, candidateEffort) in suffixes where lowered.hasSuffix(suffix) {
             let candidate = String(raw.dropLast(suffix.count))
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !candidate.isEmpty else { break }
-            if !requiresKnownFamilySupport || Self.supportsExtendedEffort(
+            if !candidateEffort.requiresKnownFamilySupport || Self.supportsExtendedEffort(
                 candidateEffort,
                 forBaseCandidate: candidate,
                 rawModel: raw,
@@ -122,10 +123,11 @@ struct CodexModelSpecifier: Equatable {
         }
 
         // Backfilled GPT-6-generation and GPT-5.6 selections remain decodable when discovery is
-        // unavailable or partial. GPT-6-generation Ultra needs an advertised capability.
+        // unavailable or partial. GPT-6-generation Ultra and every Persistent selection need an
+        // advertised capability.
         let supported: Set<ReasoningEffort>
         switch strippedKey {
-        case "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra":
+        case "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna", "gpt-6-astra":
             supported = [.max]
         case "gpt-5.6", "gpt-5.6-sol", "gpt-5.6-terra":
             supported = [.max, .ultra]

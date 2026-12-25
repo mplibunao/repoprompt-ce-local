@@ -1547,8 +1547,10 @@ public enum AIModel: Equatable, Hashable {
         if normalizedRawValue.hasPrefix("openai_custom_reasoning_") {
             let rest = String(normalizedRawValue.dropFirst("openai_custom_reasoning_".count))
             let parts = rest.components(separatedBy: "__")
+            // Persistent is a Codex mode, not a reasoning effort the direct API accepts.
             if parts.count >= 2,
-               let effort = CodexReasoningEffort.parse(parts[0])
+               let effort = CodexReasoningEffort.parse(parts[0]),
+               effort != .persistent
             {
                 let name = parts.dropFirst().joined(separator: "__")
                 guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
