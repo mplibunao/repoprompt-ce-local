@@ -231,12 +231,19 @@ final class WorkspaceSelectionMirrorRecoveryTests: XCTestCase {
             tab.selection = readSelection
             XCTAssertTrue(manager.updateComposeTabStoredOnly(tab, inWorkspaceID: workspace.id))
             let gate = SelectionMirrorRecoveryGate()
+            let requestFinished = SelectionMirrorRecoverySignal()
             manager.selectionMirrorWillApply = { await gate.enter() }
             let mirror = Task { @MainActor in
-                await manager.applyStoredSelectionMirrorForReadFileAutoSelection(for: identity)
+                let outcome = await manager.applyStoredSelectionMirrorForReadFileAutoSelection(for: identity)
+                await requestFinished.signal()
+                return outcome
             }
-            let entered = await gate.waitUntilEntered()
-            XCTAssertTrue(entered, "\(transition): the physical mirror attempt never started")
+            // A wait that times out ends the test, so a regression costs one hang guard and not one per transition.
+            guard await gate.waitUntilEntered() else {
+                mirror.cancel()
+                await failWait("\(transition): physical attempt to enter", gates: [gate], deadline: fixture.deadline)
+                return
+            }
 
             let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspace.id })
             manager.workspaces[index].activeComposeTabID = otherTab.id
@@ -254,8 +261,16 @@ final class WorkspaceSelectionMirrorRecoveryTests: XCTestCase {
                 mirror.cancel()
             }
             await gate.release()
+            guard await requestFinished.waitUntilCount(1) else {
+                mirror.cancel()
+                await failWait("\(transition): mirror request to finish", gates: [gate], deadline: fixture.deadline)
+                return
+            }
             let outcome = await mirror.value
-            await awaitPhysicalMirrorExit(fixture.coordinator)
+            guard await waitUntilPhysicalMirrorExits(fixture.coordinator) else {
+                await failWait("\(transition): physical worker to exit", gates: [gate], deadline: fixture.deadline)
+                return
+            }
             await fixture.deadline.cancelAll()
 
             XCTAssertEqual(outcome, transition.expected, "\(transition)")
@@ -348,15 +363,10 @@ final class WorkspaceSelectionMirrorRecoveryTests: XCTestCase {
     }
 
     /// A caller can return before the physical worker it started has exited.
-    private func awaitPhysicalMirrorExit(
-        _ coordinator: WorkspaceSelectionCoordinator,
-        file: StaticString = #filePath,
-        line: UInt = #line
-    ) async {
-        let exited = await MCPWindowTestSupport.waitUntil(timeout: selectionMirrorRecoveryHangGuard) {
+    private func waitUntilPhysicalMirrorExits(_ coordinator: WorkspaceSelectionCoordinator) async -> Bool {
+        await MCPWindowTestSupport.waitUntil(timeout: selectionMirrorRecoveryHangGuard) {
             coordinator.selectionMirrorDebugSnapshot().activePhysicalWorkerCount == 0
         }
-        XCTAssertTrue(exited, "Hang guard expired while waiting for the physical mirror worker to exit", file: file, line: line)
     }
 
     private func makeCoordinator(
