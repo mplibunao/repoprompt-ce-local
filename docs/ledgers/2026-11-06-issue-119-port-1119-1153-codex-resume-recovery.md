@@ -16,6 +16,7 @@ The run stops a Codex thread whose RepoPrompt MCP routing never confirmed from r
 | 8. Third recheck: failed sign-in refresh, suspended helper | done; the suspended-helper fix is removed in item 10 | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): retire an exited controller when sign-in recovery fails`; `fix(mcp): keep a retired helper from settling a renewed routing wait` |
 | 9. Fourth recheck: a retired helper's token | removed in item 10 | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(mcp): keep a retired helper's token from rejoining a renewed run` |
 | 10. The lease renewal leaves this port | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `revert(codex): take the MCP lease renewal out of this port` |
+| 11. Request check for missing threads | done | Claude Code Opus 5.6 · recheck fix for PR #355 | `fix(codex): start fresh only when the resume request says the thread is gone` |
 
 ## Run setup
 
@@ -181,6 +182,12 @@ A review of section 9's commit on 2026-12-25 confirmed that fix. It also found f
 ### Checks
 
 - Evidence: with the renewal removed, these 15 suites passed: 296 tests, 0 failures. `CodexMCPRoutingReadinessTests`, `CodexThreadBindingReadinessTests`, `CodexStartupSettlementTests`, `CodexIntegratedRunExecutionAdapterTests`, `AgentRunStartupSnapshotTests`, `AgentRunStartupTicketTests`, `AgentRunMCPToolServiceSteerResumeTests`, `AgentManageStopSessionTests`, `PersistedMCPRoutingIdentityTests`, `MCPWindowBootstrapReadinessTests`, `MCPExportWatchdogIntegrationTests`, `MCPReadAutoSelectionRecoveryIntegrationTests`, `ACPIntegratedAgentModeRunnerExecutionTests`, `ClaudeIdleShutdownTests`, and `ClaudeProviderStartedTurnTests`. `make dev-format`, `make dev-lint`, and `make dev-swift-build PRODUCT=RepoPrompt` passed. Nothing in this section was run in the debug app.
+
+## 11. Request check for missing threads
+
+- Finding: the rule that starts a fresh thread when Codex can't find the saved one accepted the text "no rollout found for thread id" from any request. Pull request #376 can send `thread/turns/list` during a resume. If only that request failed with this text, the fresh thread would replace a saved thread that had just resumed. Source: first recheck of this port, in its section on pull request #376.
+- Decision: a failed request authorizes a fresh start only if it is `thread/resume` or `thread/memoryMode/set`, the two requests in a start that name the saved thread. The rollout-path rule already had this limit, and it now covers every text rule. Errors that don't come from a request are judged by their text as before. Source: coordinator instruction, confirmed from the requests that `CodexNativeSessionController` sends.
+- Evidence: a new row in `CodexThreadBindingReadinessTests/testMissingRolloutFallbackIsNarrow` sends the text from `thread/turns/list`. It fails without the change. With it, six Codex startup, binding, routing, snapshot, and ticket suites passed: 103 tests, 0 failures. `make dev-format`, `make dev-lint`, and `make dev-swift-build PRODUCT=RepoPrompt` passed. This branch doesn't contain pull request #376, so the two weren't tested together.
 
 ## Parked decisions
 
