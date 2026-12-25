@@ -1,8 +1,17 @@
 import AppKit
+import Combine
 import Markdown
 import SwiftUI
 
 // MARK: - Markdown Text View
+
+extension EnvironmentValues {
+    /// Receives a value each time Markdown that a hidden window deferred has been compiled and installed
+    /// after the window is shown. A container that keeps a scroll position learns of the new height here,
+    /// because nothing else reports it. A subject is a reference, so passing it down doesn't invalidate
+    /// the views that read it.
+    @Entry var revealedMarkdownInstalls: PassthroughSubject<Void, Never>?
+}
 
 enum MarkdownRenderCadence: Equatable {
     case immediate
@@ -452,6 +461,7 @@ struct MarkdownTextView: View, Equatable {
     let renderCadence: MarkdownRenderCadence
     private let allowsStreamingSegmentation: Bool
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
+    @Environment(\.revealedMarkdownInstalls) private var revealedMarkdownInstalls
     @Environment(\.markdownFileLinkOpener) private var markdownFileLinkOpener
     #if DEBUG
         @Environment(\.agentTranscriptProbeRowID) private var probeRowID
@@ -468,6 +478,9 @@ struct MarkdownTextView: View, Equatable {
     @State private var lastPublishedSignature: MarkdownRenderSignature?
     @State private var lastPublishedAt: Date?
     @State private var latestRequestID: Int = 0
+    /// Whether showing the window scheduled a compile that hasn't published yet.
+    @State private var isRevealCompilePending = false
+    @State private var publishedRevealCompileCount = 0
 
     init(
         text: String,
@@ -519,6 +532,12 @@ struct MarkdownTextView: View, Equatable {
                 // the latest request under the usual cadence.
                 .onChange(of: windowIsPresentationVisible) { _, _ in
                     updateMarkdownRenderingLifecycle()
+                    isRevealCompilePending = compileTask != nil
+                }
+                // Sent from a change handler instead of the compile, so that SwiftUI has applied the
+                // published text by the time a receiver acts on it.
+                .onChange(of: publishedRevealCompileCount) { _, _ in
+                    revealedMarkdownInstalls?.send()
                 }
                 .onDisappear {
                     cancelPendingCompile()
@@ -707,6 +726,10 @@ struct MarkdownTextView: View, Equatable {
         lastPublishedSignature = signature
         lastPublishedAt = Date()
         compileTask = nil
+        if isRevealCompilePending {
+            isRevealCompilePending = false
+            publishedRevealCompileCount += 1
+        }
     }
 
     private func applyTextColor(

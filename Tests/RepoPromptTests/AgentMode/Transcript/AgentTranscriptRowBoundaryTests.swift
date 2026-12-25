@@ -1,6 +1,7 @@
 #if DEBUG
     import AppKit
     import Combine
+    import Markdown
     @testable import RepoPromptApp
     import RepoPromptDomainRuntime
     import SwiftUI
@@ -188,35 +189,53 @@
             XCTAssertTrue(fixture.attachedViews(Row.user0).contains { $0 === userView })
         }
 
-        /// Text that streams in while the window is hidden is laid out only after the window is shown
-        /// again, and a transcript that was following its live bottom follows it there.
+        /// Text that arrives while the window is hidden is compiled and laid out only after the window is
+        /// shown again. A transcript that was following its live bottom follows it there, even when the
+        /// text is installed after the scroll that showing the window requests has settled and nothing
+        /// changes the presentation afterwards.
         func testPinnedTranscriptFollowsTextLaidOutAfterReveal() async throws {
             let fixture = try await makeFixture(hosted: true)
             _ = try await fixture.settledUserView()
-            for delta in 0 ..< 3 {
-                _ = fixture.streamTailDelta(Self.paragraphs("Visible", delta: delta, count: 4))
-                try await fixture.waitForQuiet()
-            }
-            try await fixture.waitUntil("the transcript scrolls and follows its live bottom") {
-                fixture.transcriptScrollsPastViewport()
-                    && fixture.transcriptDistanceToBottom() <= Self.pinnedBottomTolerance
-            }
 
-            fixture.focus.isPresentationVisible = false
+            // The streaming policy delays the compile of a small append to a long reply.
+            let reply = fixture.streamTailDelta(Self.paragraphs("Visible", count: 110))
             try await fixture.waitForQuiet()
-            for delta in 0 ..< 4 {
-                _ = fixture.streamTailDelta(Self.paragraphs("Hidden", delta: delta, count: 10))
-            }
+            fixture.publishStreamingTail(reply)
             try await fixture.waitForQuiet()
-            XCTAssertFalse(fixture.rowText(Row.tail, contains: "Hidden 3.9"), "a hidden window keeps the text it installed")
+            try await waitUntilFollowingLiveBottom(fixture)
+            try await fixture.hideWindow()
+            fixture.publishStreamingTail(reply + Self.paragraphs("Hidden", count: 3) + " APPENDMARK")
+            try await assertFollowsTextInstalledAfterSettle(fixture, marker: "APPENDMARK", "a small append")
 
+            // The compile of a large finished reply holds the main actor past the settle check.
+            try await fixture.hideWindow()
+            _ = fixture.streamTailDelta(Self.markdown(compilingFor: 2 * Self.revealSettleDelay) + "\n\nFINISHMARK")
+            fixture.finishReply()
+            try await assertFollowsTextInstalledAfterSettle(fixture, marker: "FINISHMARK", "a finished reply")
+        }
+
+        /// A transcript the user scrolled away from its live bottom keeps its position when the text that
+        /// arrived while the window was hidden is laid out.
+        func testDetachedTranscriptKeepsPositionAfterReveal() async throws {
+            let fixture = try await makeFixture(hosted: true, detachable: true)
+            _ = try await fixture.settledUserView()
+            _ = fixture.streamTailDelta(Self.paragraphs("Visible", count: 12))
+            try await fixture.waitForQuiet()
+            try await waitUntilFollowingLiveBottom(fixture)
+            let position = try await fixture.detachAndScrollUp()
+
+            try await fixture.hideWindow()
+            _ = fixture.streamTailDelta(Self.paragraphs("Hidden", count: 40) + " DETACHEDMARK")
+            try await fixture.waitForQuiet()
             fixture.focus.isPresentationVisible = true
             try await fixture.waitUntil("the shown window installs the latest text") {
-                fixture.rowText(Row.tail, contains: "Hidden 3.9")
+                fixture.rowText(Row.tail, contains: "DETACHEDMARK")
             }
-            try await fixture.waitUntil("the transcript follows to the bottom of the installed text") {
-                fixture.transcriptDistanceToBottom() <= Self.pinnedBottomTolerance
-            }
+            // The quiet window is longer than a requested scroll takes to run and settle.
+            try await fixture.waitForQuiet()
+
+            XCTAssertEqual(fixture.transcriptPosition(), position, accuracy: 1)
+            XCTAssertGreaterThan(fixture.transcriptDistanceToBottom(), Self.pinnedBottomTolerance)
         }
 
         // MARK: - Row actions
@@ -338,19 +357,85 @@
 
         // MARK: - Helpers
 
-        private func makeFixture(hosted: Bool) async throws -> TranscriptFixture {
-            let made = try await TranscriptFixture.make(hosted: hosted)
+        private func makeFixture(hosted: Bool, detachable: Bool = false) async throws -> TranscriptFixture {
+            let made = try await TranscriptFixture.make(hosted: hosted, detachable: detachable)
             fixture = made
             return made
+        }
+
+        private func waitUntilFollowingLiveBottom(_ fixture: TranscriptFixture) async throws {
+            try await fixture.waitUntil("the transcript scrolls and follows its live bottom") {
+                fixture.transcriptScrollsPastViewport()
+                    && fixture.transcriptDistanceToBottom() <= Self.pinnedBottomTolerance
+            }
+        }
+
+        /// Shows the window and checks that the tail's deferred text is installed only after the reveal
+        /// scroll's settle check, and that the transcript then follows to the bottom of that text.
+        private func assertFollowsTextInstalledAfterSettle(
+            _ fixture: TranscriptFixture,
+            marker: String,
+            _ label: String,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async throws {
+            try await fixture.waitForQuiet()
+            XCTAssertFalse(
+                fixture.rowText(Row.tail, contains: marker),
+                "\(label): a hidden window keeps the text it installed",
+                file: file,
+                line: line
+            )
+            let shownAt = ProcessInfo.processInfo.systemUptime
+            fixture.focus.isPresentationVisible = true
+            try await fixture.waitUntil("\(label): the shown window installs the latest text") {
+                fixture.rowText(Row.tail, contains: marker)
+            }
+            let installedAt = try XCTUnwrap(fixture.recorder.nativeReplacementTimes[Row.tail], label, file: file, line: line)
+            XCTAssertGreaterThan(
+                installedAt - shownAt,
+                Self.revealSettleDelay,
+                "\(label): text installed before the settle check doesn't exercise the late follow",
+                file: file,
+                line: line
+            )
+            try await fixture.waitUntil("\(label): the transcript follows to the bottom of the installed text") {
+                fixture.transcriptDistanceToBottom() <= Self.pinnedBottomTolerance
+            }
         }
 
         /// A transcript following its live bottom keeps the bottom within its clearance.
         private static let pinnedBottomTolerance: CGFloat = 40
 
-        private static func paragraphs(_ label: String, delta: Int, count: Int) -> String {
+        /// How long after its scroll the request made by showing the window checks the bottom again.
+        private static let revealSettleDelay = AgentTranscriptScrollIntent
+            .bottom(animated: false, reason: .transcriptChangeWhilePinned).settleDelay
+
+        private static func paragraphs(_ label: String, count: Int) -> String {
             (0 ..< count).map { paragraph in
-                "\n\n\(label) \(delta).\(paragraph), long enough to wrap onto a second line in the transcript view."
+                "\n\n\(label) \(paragraph), long enough to wrap onto a second line in the transcript view."
             }.joined()
+        }
+
+        /// Markdown whose compile takes at least `seconds` on this machine.
+        private static func markdown(compilingFor seconds: TimeInterval) -> String {
+            var sections = 100
+            while true {
+                let text = (0 ..< sections).map { section in
+                    "\n\n## Section \(section)\n\nA **bold** paragraph with `code` and a [link](https://example.com).\n\n- One item"
+                }.joined()
+                // The first compile also loads fonts, so the faster of two is the one the view repeats.
+                let elapsed = (0 ..< 2).map { _ in
+                    ContinuousClock().measure {
+                        var compiler = EnhancedMarkdownCompiler()
+                        _ = compiler.attributedString(from: Document(parsing: text))
+                    }
+                }.min() ?? .zero
+                if elapsed >= .seconds(seconds) {
+                    return text
+                }
+                sections *= 2
+            }
         }
 
         private static func perfCounter(_ key: String) -> Int {
@@ -470,6 +555,7 @@
         let session: AgentModeViewModel.TabSession
         let tabID: UUID
         private let runtime: MCPDomainRuntime
+        private var stressHarness: AgentChatStressHarness?
         private var hostedWindow: NSWindow?
         private var host: NSView?
         private var isClosed = false
@@ -493,7 +579,9 @@
             self.tabID = tabID
         }
 
-        static func make(hosted: Bool) async throws -> TranscriptFixture {
+        /// - Parameter detachable: Adds the stress harness, whose force-detach request detaches the
+        ///   transcript from its live bottom as a user's scroll does.
+        static func make(hosted: Bool, detachable: Bool) async throws -> TranscriptFixture {
             let storage = try XCTUnwrap(UserDefaults.standard.string(forKey: "GlobalCustomStorageURL"))
             let authorityRoot = URL(fileURLWithPath: storage).deletingLastPathComponent()
             try FileManager.default.createDirectory(at: authorityRoot, withIntermediateDirectories: true)
@@ -537,6 +625,18 @@
             session.nextSequenceIndex = items.count
             vm.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
             vm.updateBindingsFromSession(session)
+            if detachable {
+                fixture.stressHarness = AgentChatStressHarness(
+                    configuration: AgentChatStressLaunchConfiguration(environment: [
+                        "RP_AGENT_STRESS_AUTO_START": "0",
+                        "RP_AGENT_STRESS_SHOW_OVERLAY": "0"
+                    ]),
+                    agentModeViewModel: vm,
+                    promptManager: state.promptManager,
+                    workspaceManager: manager,
+                    windowID: state.windowID
+                )
+            }
             if hosted {
                 fixture.mountDetailView()
             }
@@ -563,7 +663,7 @@
                 promptManager: state.promptManager,
                 workspaceSearchService: state.workspaceSearchService,
                 selectionCoordinator: state.selectionCoordinator,
-                stressHarness: nil,
+                stressHarness: stressHarness,
                 windowID: windowID,
                 currentTabID: tabID,
                 codexManagedLoginAction: CodexManagedLoginAction(
@@ -659,6 +759,20 @@
             return document.isFlipped ? document.bounds.maxY - visible.maxY : visible.minY - document.bounds.minY
         }
 
+        func transcriptPosition() -> CGFloat {
+            transcriptScrollView()?.documentVisibleRect.minY ?? .nan
+        }
+
+        /// Detaches the transcript from its live bottom, scrolls halfway up, and returns the position.
+        func detachAndScrollUp() async throws -> CGFloat {
+            try XCTUnwrap(stressHarness).requestForceDetach()
+            let scrollView = try XCTUnwrap(transcriptScrollView())
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: scrollView.documentVisibleRect.minY / 2))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            try await waitForQuiet()
+            return transcriptPosition()
+        }
+
         func transcriptScrollsPastViewport() -> Bool {
             guard let scrollView = transcriptScrollView(), let document = scrollView.documentView else { return false }
             return document.bounds.height > scrollView.documentVisibleRect.height
@@ -696,6 +810,30 @@
             coordinator.test_enqueueAssistantDelta(delta, session: session)
             coordinator.test_flushPendingAssistantDelta(session)
             return existing + CodexProviderHelpers.normalizedAssistantDeltaForAppend(existingText: existing, delta: delta)
+        }
+
+        func hideWindow() async throws {
+            focus.isPresentationVisible = false
+            try await waitForQuiet()
+        }
+
+        /// Publishes the tail row as a streaming reply with the given text. The projection marks a long
+        /// reply that concludes its turn as finished even while it streams, which skips the streaming
+        /// compile policy.
+        func publishStreamingTail(_ text: String) {
+            var tail = item(Row.tail)
+            tail.text = text
+            tail.isStreaming = true
+            publish { snapshot in
+                snapshot.presentation = snapshot.presentation.replacingRow(tail)
+                snapshot.presentationRevision += 1
+            }
+        }
+
+        /// Ends the run, leaving the tail as its finished reply.
+        func finishReply() {
+            session.runState = .completed
+            mutateSource(Row.tail) { $0.isStreaming = false }
         }
 
         func mutateSource(_ rowID: UUID, _ change: (inout AgentChatItem) -> Void) {
@@ -846,7 +984,8 @@
     }
 
     /// Counts bubble bodies and native text-view updates per row, and remembers each row's latest
-    /// runtime-footer status. Native views are attributed to rows when they first report with a row scope.
+    /// runtime-footer status and native content replacement. Native views are attributed to rows when they
+    /// first report with a row scope.
     @MainActor
     private final class RenderRecorder {
         private final class Witness {
@@ -862,6 +1001,7 @@
         private(set) var serial = 0
         private(set) var bodies: [UUID: Int] = [:]
         private(set) var nativeUpdates: [UUID: Int] = [:]
+        private(set) var nativeReplacementTimes: [UUID: TimeInterval] = [:]
         private(set) var footerTexts: [UUID: String] = [:]
         private var witnesses: [ObjectIdentifier: Witness] = [:]
 
@@ -877,8 +1017,14 @@
                 if let scope {
                     witnesses[key] = Witness(view: view, rowID: scope)
                 }
-                if boundary == .update, let witness = witnesses[key], witness.view === view {
+                guard let witness = witnesses[key], witness.view === view else { return }
+                switch boundary {
+                case .update:
                     nativeUpdates[witness.rowID, default: 0] += 1
+                case .replacement:
+                    nativeReplacementTimes[witness.rowID] = ProcessInfo.processInfo.systemUptime
+                case .make, .size, .ensureLayout, .draw:
+                    break
                 }
             case .block, .footer(nil, _), .markdownCompile:
                 break
@@ -908,6 +1054,48 @@
     private extension AgentTranscriptPresentationSnapshot {
         /// A copy at the next revision whose metadata also marks `itemID` as a recent assistant row.
         func addingRecentAssistant(_ itemID: UUID) -> AgentTranscriptPresentationSnapshot {
+            nextRevision(
+                visibleBlocks: visibleBlocks,
+                visibleRows: visibleRows,
+                recentAssistantItemIDs: metadata.recentAssistantItemIDs.union([itemID])
+            )
+        }
+
+        /// A copy at the next revision with `item` in place of the visible row that has its ID.
+        func replacingRow(_ item: AgentChatItem) -> AgentTranscriptPresentationSnapshot {
+            func replacing(_ rows: [AgentChatItem]) -> [AgentChatItem] {
+                rows.map { $0.id == item.id ? item : $0 }
+            }
+            let blocks = visibleBlocks.map { block in
+                AgentTranscriptRenderBlock(
+                    id: block.id,
+                    kind: block.kind,
+                    turnID: block.turnID,
+                    spanID: block.spanID,
+                    retentionTier: block.retentionTier,
+                    rows: replacing(block.rows),
+                    isArchived: block.isArchived,
+                    primaryAnchor: block.primaryAnchor,
+                    anchorActivityID: block.anchorActivityID,
+                    activityIDs: block.activityIDs,
+                    clusterSummary: block.clusterSummary,
+                    groupedHistory: block.groupedHistory,
+                    collapsedHistoryRange: block.collapsedHistoryRange,
+                    defaultPresentation: block.defaultPresentation
+                )
+            }
+            return nextRevision(
+                visibleBlocks: blocks,
+                visibleRows: replacing(visibleRows),
+                recentAssistantItemIDs: metadata.recentAssistantItemIDs
+            )
+        }
+
+        private func nextRevision(
+            visibleBlocks: [AgentTranscriptRenderBlock],
+            visibleRows: [AgentChatItem],
+            recentAssistantItemIDs: Set<UUID>
+        ) -> AgentTranscriptPresentationSnapshot {
             AgentTranscriptPresentationSnapshot(
                 tabID: tabID,
                 revision: revision + 1,
@@ -929,7 +1117,7 @@
                     latestUserMessageID: metadata.latestUserMessageID,
                     latestTurnID: metadata.latestTurnID,
                     dynamicSummaryLockTargetTurnID: metadata.dynamicSummaryLockTargetTurnID,
-                    recentAssistantItemIDs: metadata.recentAssistantItemIDs.union([itemID]),
+                    recentAssistantItemIDs: recentAssistantItemIDs,
                     activeContextBuilderCallItemID: metadata.activeContextBuilderCallItemID,
                     activeContextBuilderResultItemID: metadata.activeContextBuilderResultItemID,
                     mostRecentEditItemID: metadata.mostRecentEditItemID

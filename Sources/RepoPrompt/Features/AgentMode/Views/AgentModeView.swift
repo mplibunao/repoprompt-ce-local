@@ -1161,6 +1161,16 @@ struct AgentModeChatDetailView: View {
         requestPinnedLiveBottom(proxy: proxy, source: .transcriptChangeWhilePinned)
     }
 
+    /// Follows Markdown that a hidden window deferred, once a row has installed it. The compile can finish
+    /// after the scroll requested when the window was shown has settled, with no later presentation change
+    /// to follow. Only the current tab's rows are mounted, so no other tab's text reports here.
+    private func followRevealedMarkdownInstall(proxy: ScrollViewProxy) {
+        // While an earlier pinned scroll is still being observed, a new request is dropped unless the
+        // scroll metrics already show the bottom out of view, and they can predate the installed text.
+        cancelPendingBottomScrollOutcome(reason: "revealedMarkdownInstalled", matchingSource: .pinnedFollowMaintenance)
+        requestPinnedLiveBottom(proxy: proxy, source: .transcriptChangeWhilePinned)
+    }
+
     private func isPinnedMaintenanceReason(_ reason: AgentTranscriptScrollReason) -> Bool {
         switch reason {
         case .transcriptChangeWhilePinned, .waitingStateChange, .busyStateChange, .bottomClearanceChange, .nearBottomReengaged, .userSendWhilePinned, .userSendWhileDetached:
@@ -2001,11 +2011,14 @@ struct AgentModeChatDetailView: View {
                     )
                 }
                 .onChange(of: windowIsPresentationVisible) { _, isVisible in
-                    // A hidden window defers Markdown compiles and native text installs, so the text
-                    // that arrived while it was hidden is laid out only now, with no presentation change
-                    // to start pinned maintenance. Showing the window is that transcript change.
+                    // A hidden window defers native text installs, so the text that arrived while it was
+                    // hidden is laid out only now, with no presentation change to start pinned
+                    // maintenance. Showing the window is that transcript change.
                     guard isVisible else { return }
                     requestPinnedLiveBottom(proxy: proxy, source: .transcriptChangeWhilePinned)
+                }
+                .onReceive(scrollEngine.revealedMarkdownInstalls) { _ in
+                    followRevealedMarkdownInstall(proxy: proxy)
                 }
                 .onChange(of: runInteractionSnapshot.isWaitingForInstruction) { _, _ in
                     guard isPinnedToLiveBottom, !isInteractionBlockerVisible, !isUserInteractingWithScroll else { return }
@@ -2396,6 +2409,7 @@ struct AgentModeChatDetailView: View {
         VStack(alignment: .leading, spacing: 12) {
             messageRowsContent
         }
+        .environment(\.revealedMarkdownInstalls, scrollEngine.revealedMarkdownInstalls)
     }
 
     @ViewBuilder
