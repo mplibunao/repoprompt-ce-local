@@ -1049,6 +1049,8 @@ import XCTest
         /// Reports a running thread without naming the turn, as when the turn ends between the two
         /// requests of one read.
         var snapshotIsActiveWithoutTurnID = false
+        /// Holds each thread snapshot back after it was taken, so its answer can be out of date.
+        var snapshotHold: StartupTestHeldGate?
         /// Fails every later thread snapshot.
         var snapshotError: Error?
         /// How many times the test requested thread compaction.
@@ -1203,7 +1205,9 @@ import XCTest
             includeTurns _: Bool,
             timeout _: TimeInterval?
         ) async throws -> CodexNativeSessionController.ThreadSnapshot {
-            try readSnapshot(omittingActiveTurnID: snapshotIsActiveWithoutTurnID)
+            let snapshot = try readSnapshot(omittingActiveTurnID: snapshotIsActiveWithoutTurnID)
+            await snapshotHold?.wait()
+            return snapshot
         }
 
         /// Leaves out the ID of a running turn, as the real probe does on a paginated thread.

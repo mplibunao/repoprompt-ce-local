@@ -160,6 +160,8 @@ import XCTest
             XCTAssertEqual(fixture.controller.compactCallCount, 1)
             XCTAssertTrue(fixture.controller.startUserTurnTexts.isEmpty)
             XCTAssertTrue(fixture.session.items.allSatisfy { $0.kind != .user })
+            // The finished turn can be an earlier one, so it doesn't show that the context was compacted.
+            XCTAssertNil(fixture.session.contextCompactedAt)
 
             // The settled run ends the compaction's attempt, so the chat takes a message again.
             _ = try fixture.submit("after the settled compaction")
@@ -1168,14 +1170,16 @@ import XCTest
 
         /// A compaction request that times out leaves it open whether Codex compacts. While Codex reports
         /// the compaction's turn, in an event or when its thread is read, the chat keeps refusing messages
-        /// until that turn ends. Otherwise the chat reports the failure and takes messages at once. The
-        /// next one starts a new Codex process, so it can't reach one that still compacts.
+        /// until that turn ends. Otherwise the chat reports the failure and takes messages at once, also
+        /// when the turn ended while the thread was being read. The next message reaches only a new Codex
+        /// process, once, although the old one reports a start while that message waits to be sent.
         func testTimedOutRequestKeepsRefusingOnlyWhileCodexReportsTheCompaction() async throws {
             enum Evidence: CaseIterable {
                 case startEvent
                 case startEventWithoutID
                 case runningThread
                 case runningThreadWithoutTurnID
+                case turnEndedDuringTheRead
                 case unreadableThread
                 case idleThread
             }
@@ -1186,8 +1190,15 @@ import XCTest
                 data: nil
             ))
             for evidence in Evidence.allCases {
+                let isReported = switch evidence {
+                case .startEvent, .startEventWithoutID, .runningThread: true
+                case .runningThreadWithoutTurnID, .turnEndedDuringTheRead, .unreadableThread, .idleThread: false
+                }
                 let replacement = StartupTestCodexController(gatesStartup: false)
-                let fixture = makeFixture(replacementController: replacement)
+                let fixture = makeFixture(
+                    gatedReadinessCalls: isReported ? [] : [1],
+                    replacementController: replacement
+                )
                 let session = fixture.session
                 let coordinator = fixture.viewModel.test_codexCoordinator
                 _ = try await fixture.beginHeldFailingCompaction(error: timeout)
@@ -1203,14 +1214,23 @@ import XCTest
                     fixture.controller.snapshotActiveTurnID = turnID
                 case .runningThreadWithoutTurnID:
                     fixture.controller.snapshotIsActiveWithoutTurnID = true
+                case .turnEndedDuringTheRead:
+                    let answer = StartupTestHeldGate()
+                    fixture.cleanup.heldGates.append(answer)
+                    fixture.controller.snapshotActiveTurnID = turnID
+                    fixture.controller.snapshotHold = answer
+                    fixture.controller.compactHold?.release()
+                    try await eventually { answer.isWaiting }
+                    await coordinator.test_handleCodexNativeEvent(
+                        .turnCompleted(turnID: turnID, status: .completed),
+                        session: session,
+                        sourceController: fixture.controller
+                    )
+                    answer.release()
                 case .unreadableThread:
                     fixture.controller.snapshotError = timeout
                 case .idleThread:
                     break
-                }
-                let isReported = switch evidence {
-                case .startEvent, .startEventWithoutID, .runningThread: true
-                case .runningThreadWithoutTurnID, .unreadableThread, .idleThread: false
                 }
 
                 try await fixture.releaseCompactionFailure(
@@ -1224,12 +1244,12 @@ import XCTest
                         .blocked(message: compactionRefusal),
                         "\(evidence)"
                     )
+                    await coordinator.test_handleCodexNativeEvent(
+                        .turnCompleted(turnID: turnID, status: .completed),
+                        session: session,
+                        sourceController: fixture.controller
+                    )
                 }
-                await coordinator.test_handleCodexNativeEvent(
-                    .turnCompleted(turnID: turnID, status: .completed),
-                    session: session,
-                    sourceController: fixture.controller
-                )
                 try await fixture.awaitCompletedTurn()
 
                 XCTAssertEqual(
@@ -1240,6 +1260,15 @@ import XCTest
                 if let ticket = session.unresolvedStartupTicket {
                     fixture.cleanup.tickets.append(ticket)
                 }
+                if !isReported {
+                    try await eventually { fixture.readiness.isWaiting(1) }
+                    await coordinator.test_handleCodexNativeEvent(
+                        .turnStarted(turnID: "compaction-turn"),
+                        session: session,
+                        sourceController: fixture.controller
+                    )
+                    fixture.readiness.release(1, ready: true)
+                }
                 let receiver = isReported ? fixture.controller : replacement
                 try await eventually { receiver.startUserTurnTexts.count == 1 }
                 XCTAssertEqual(
@@ -1247,6 +1276,7 @@ import XCTest
                     1,
                     "\(evidence)"
                 )
+                XCTAssertTrue(session.codexFallbackQueue.isEmpty, "\(evidence)")
             }
         }
 

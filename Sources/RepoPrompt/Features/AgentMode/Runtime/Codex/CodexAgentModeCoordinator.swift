@@ -2714,13 +2714,15 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             // Codex can start the compaction without answering its request, so after a timeout its
             // thread is read. The compaction goes on only when the read names a running turn, because
-            // the completion of a turn without an ID couldn't be matched. Otherwise the next message
-            // starts a new Codex process, so it can't reach one that still compacts.
+            // the completion of a turn without an ID couldn't be matched. An event that arrives during
+            // the read makes its answer out of date. Otherwise the process is retired at once, so
+            // neither the next message nor a late event can meet one that still compacts.
             if !hasCurrentCodexTurn(session),
                CodexAppServerClient.isTimeoutError(error),
                let currentController = session.codexController,
                Self.sameCodexControllerInstance(currentController, controller)
             {
+                let progressGenerationBeforeRead = session.codexWatchdogState.progressGeneration
                 let snapshot = try? await controller.readThreadSnapshot(
                     includeTurns: true,
                     timeout: codexRecoveryProbeTimeout
@@ -2728,14 +2730,22 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 guard session.isCurrentRunAttemptForCurrentBinding(compactionOwnership) else {
                     return .failed(message)
                 }
-                if let turnID = snapshot?.currentTurnID {
-                    _ = installAuthoritativeCodexTurnForStart(
-                        turnID: turnID,
-                        session: session,
-                        sourceController: controller
-                    )
-                } else if !hasCurrentCodexTurn(session) {
-                    _ = markCodexReconnectNeeded(for: session, source: "compaction-request-timed-out")
+                if !hasCurrentCodexTurn(session) {
+                    if let turnID = snapshot?.currentTurnID,
+                       session.codexWatchdogState.progressGeneration == progressGenerationBeforeRead
+                    {
+                        _ = installAuthoritativeCodexTurnForStart(
+                            turnID: turnID,
+                            session: session,
+                            sourceController: controller
+                        )
+                    } else {
+                        _ = invalidateCodexControllerForReconnect(
+                            session: session,
+                            expectedController: controller,
+                            source: "compaction-request-timed-out"
+                        )
+                    }
                 }
             }
             // No message is admitted under this attempt, so a turn that Codex reports is the
@@ -5253,7 +5263,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             ))
             viewModel?.scheduleSave(for: session.tabID)
         }
-        if session.isCodexCompactionInFlight, settlement.turnStatus == .completed {
+        if compactionTurnWasReported, settlement.turnStatus == .completed {
             markCodexContextCompacted(session)
         }
         await finalizeCodexRun(
