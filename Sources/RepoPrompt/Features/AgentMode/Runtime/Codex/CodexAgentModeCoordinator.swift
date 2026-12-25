@@ -358,13 +358,22 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
         }
 
-        /// A binding response that named no thread came from an app-server process this controller
-        /// started, so that controller is retired rather than reused for the next attempt.
+        /// Whether a failed start leaves its controller unusable, so the controller is retired rather
+        /// than reused for the next attempt. A binding response that named no thread came from an
+        /// app-server process this controller started. A controller whose transport was lost ends in
+        /// a terminal state and refuses every later start.
         static func retiresFailedController(_ error: Error) -> Bool {
-            if case .threadBindingResponseMissingThreadID = error as? CodexSessionControllerError {
-                return true
+            switch error {
+            case CodexSessionControllerError.threadBindingResponseMissingThreadID,
+                 CodexSessionControllerError.invalidLifecycleState,
+                 CodexAppServerClient.ClientError.processNotRunning,
+                 CodexAppServerClient.ClientError.processExited,
+                 CodexAppServerClient.ClientError.transportWriteFailed,
+                 CodexAppServerClient.ClientError.transportReadSetupFailed:
+                true
+            default:
+                false
             }
-            return false
         }
     }
 
@@ -7019,9 +7028,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             else { return false }
             return Self.sameCodexControllerInstance(installed, candidate)
         }
-        // A timed-out start retires the installed controller; a binding response that named no
-        // thread retires the controller that produced it. Anything else, or a controller that is
-        // no longer installed, leaves the session to reconnect on its next start.
+        // A timed-out start retires the installed controller; a failure that leaves its controller
+        // unusable retires that controller. Anything else, or a controller that is no longer
+        // installed, leaves the session to reconnect on its next start.
         func retireOrMarkFailedStartup(
             error: Error,
             candidate: (any CodexSessionControlling)?,
@@ -7038,7 +7047,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 invalidateCodexControllerForReconnect(
                     session: session,
                     expectedController: candidate,
-                    source: "thread-binding-response",
+                    source: "unusable-startup-controller",
                     preserveRunID: true
                 )
             } else {

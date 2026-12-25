@@ -447,6 +447,53 @@ import XCTest
             )
         }
 
+        /// A Codex process that exits during a start leaves a controller that refuses every later
+        /// start. The start reports the exit once and keeps the saved thread, and the next send gets a
+        /// new controller aimed at that thread, or at a fresh one when none is saved.
+        func testSendAfterTheProcessExitsDuringAStartGetsANewController() async throws {
+            for savedThreadID in [nil, "saved-thread"] as [String?] {
+                let label = savedThreadID ?? "no saved thread"
+                let controllers = StartupTestCodexControllerRecorder()
+                let fixture = makeFixture(controllers: controllers)
+                let session = fixture.session
+                let exited = fixture.controller
+                if let savedThreadID {
+                    startupTestInstallSavedCodexHistory(
+                        on: session,
+                        conversationID: savedThreadID,
+                        rolloutPath: "/tmp/saved-rollout.jsonl"
+                    )
+                }
+                exited.liveEvents = AsyncStream.makeStream()
+                exited.startupHook = { [weak exited, weak session] _ in
+                    // The listener handles the closed transport and the ended stream while the start
+                    // still holds the tab's startup claim, so it starts no recovery of its own.
+                    exited?.loseTransport()
+                    await session?.codexEventTask?.value
+                    throw CodexAppServerClient.ClientError.processNotRunning
+                }
+
+                let first = try fixture.submit("first")
+                try await startupTestJoin(first.task)
+                let phase = savedThreadID == nil ? "start" : "resume"
+                let exitError = "Codex native \(phase) failed: Codex app-server process is not running."
+                XCTAssertEqual(fixture.errorTexts, [exitError], label)
+                XCTAssertEqual(session.runState, .failed, label)
+                XCTAssertEqual(session.codexConversationID, savedThreadID, label)
+
+                let second = try fixture.submit("second")
+                try await startupTestJoin(second.task)
+                XCTAssertEqual(controllers.controllers.count, 2, "\(label): the exited controller was reused")
+                XCTAssertEqual(
+                    controllers.controllers.last?.startOrResumeTargets.map { $0?.conversationID },
+                    [savedThreadID],
+                    label
+                )
+                XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["second"], label)
+                XCTAssertEqual(fixture.errorTexts, [exitError], label)
+            }
+        }
+
         /// A saved thread stays the resume target while no controller holds an active thread, even
         /// when nothing requested a reconnect.
         func testSavedThreadResumesWithoutActiveControllerWhenReconnectIsFalse() async throws {
@@ -700,14 +747,24 @@ import XCTest
 
         private func makeFixture(
             gatesStartup: Bool = false,
-            authRecovery: (any CodexManagedAuthRecovering)? = nil
+            authRecovery: (any CodexManagedAuthRecovering)? = nil,
+            controllers: StartupTestCodexControllerRecorder? = nil
         ) -> StartupTestSessionFixture {
             let readiness = StartupTestGatedReadiness(gatedCalls: [])
             let controller = StartupTestCodexController(gatesStartup: gatesStartup)
             let viewModel = AgentModeViewModel(
                 testWorkspacePath: storageRoot.path,
                 testWorkspaceDirectory: storageRoot,
-                codexControllerFactory: { _, _, _, _, _, _ in controller },
+                codexControllerFactory: { runID, _, _, _, _, _ in
+                    controllers.map { recorder in
+                        MainActor.assumeIsolated {
+                            recorder.makeController(
+                                runID: runID,
+                                using: recorder.controllers.isEmpty ? controller : nil
+                            )
+                        }
+                    } ?? controller
+                },
                 mcpServerReadinessRequirement: { try await readiness.require() },
                 testCodexManagedAuthRecovery: authRecovery
             )

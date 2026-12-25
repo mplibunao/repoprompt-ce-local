@@ -1064,8 +1064,24 @@ import XCTest
             waiters.forEach { $0.resume() }
         }
 
+        /// The stream the coordinator listens to when set; otherwise each listener gets a stream that
+        /// never yields or ends.
+        var liveEvents: (
+            stream: AsyncStream<CodexNativeSessionController.Event>,
+            continuation: AsyncStream<CodexNativeSessionController.Event>.Continuation
+        )?
+        private var lostTransport = false
+
+        /// Does what the real controller does when its process exits: reports the closed transport,
+        /// ends `liveEvents`, and refuses every later start.
+        func loseTransport() {
+            lostTransport = true
+            liveEvents?.continuation.yield(.error("Codex transport closed unexpectedly."))
+            liveEvents?.continuation.finish()
+        }
+
         var events: AsyncStream<CodexNativeSessionController.Event> {
-            AsyncStream { _ in }
+            liveEvents?.stream ?? AsyncStream { _ in }
         }
 
         func ensureEventsStreamReady() {}
@@ -1107,6 +1123,9 @@ import XCTest
         ) async throws -> CodexNativeSessionController.SessionRef {
             startOrResumeCount += 1
             startOrResumeTargets.append(existing)
+            if lostTransport {
+                throw CodexSessionControllerError.invalidLifecycleState("terminated")
+            }
             try await startupHook?(existing)
             if gatesStartup {
                 await withCheckedContinuation { continuation in
