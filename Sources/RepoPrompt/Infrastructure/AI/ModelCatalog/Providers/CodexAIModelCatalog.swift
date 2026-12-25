@@ -480,8 +480,12 @@ enum CodexAIModelCatalog {
         return staticModels
     }
 
+    /// These pickers save a default, so they leave out efforts scoped to one chat, and the Fast
+    /// variants built from this list leave them out too.
     private static func dynamicModelsFromStore() -> [AIModel] {
-        CodexDynamicModelStore.modelOptions().map { .codexCustom(name: $0.id) }
+        CodexDynamicModelStore.modelOptions()
+            .filter { $0.reasoningEffort?.isScopedToOneChat != true }
+            .map { .codexCustom(name: $0.id) }
     }
 
     private static func backfilledRecommendedModels(primary: [AIModel], fallback: [AIModel]) -> [AIModel] {

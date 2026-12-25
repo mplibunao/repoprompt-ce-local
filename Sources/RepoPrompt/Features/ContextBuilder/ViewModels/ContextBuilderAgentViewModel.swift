@@ -1118,7 +1118,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     func modelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext, codexDynamicModels: codexDynamicModels)
+        AgentModelCatalog.savedDefaultOptions(
+            for: agentKind,
+            availability: agentAvailabilityContext,
+            codexDynamicModels: codexDynamicModels
+        )
     }
 
     func selectModel(rawModel: String) {
@@ -5920,7 +5924,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             selection: selection,
             reviewGitContext: reviewGitContext,
             chatName: chatName ?? defaultChatName,
-            model: promptManager.preferredAIModel,
+            model: promptManager.newChatAIModel,
             chatPresetID: nil,
             followUpID: followUpID,
             onProgress: onProgress

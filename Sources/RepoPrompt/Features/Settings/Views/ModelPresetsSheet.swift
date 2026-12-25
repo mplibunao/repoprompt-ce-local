@@ -96,7 +96,7 @@ struct ModelPresetsSheet: View {
 
             Button(action: {
                 // Create default preset from current chat model
-                let defaultPreset = ModelPreset.fromCurrentChatModel(modelRawString: promptViewModel.preferredModel)
+                let defaultPreset = ModelPreset.fromCurrentChatModel(modelRawString: promptViewModel.newChatModelRaw)
                 if presetsManager.addPreset(defaultPreset) {
                     editingPreset = defaultPreset
                 }
@@ -494,7 +494,7 @@ struct ModelPresetEditView: View {
                 }
             } else {
                 // Default to current chat model for new presets
-                selectedModel = promptViewModel.preferredAIModel
+                selectedModel = promptViewModel.newChatAIModel
 
                 // Set default chat preset mappings to built-in presets
                 chatPresetID = ChatPreset.BuiltIn.chat.id

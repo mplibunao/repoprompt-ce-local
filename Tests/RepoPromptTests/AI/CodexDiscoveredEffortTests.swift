@@ -175,7 +175,106 @@ final class CodexDiscoveredEffortTests: XCTestCase {
             XCTAssertEqual(persistentChat.selectedReasoningEffortRaw, "persistent")
             XCTAssertEqual(viewModel.selectedReasoningEffortRaw, "persistent")
         }
+
+        /// A model missing from the list borrows the default model's efforts, but not Persistent.
+        /// Exactly advertised standard and Fast models offer it, but never as their default.
+        @MainActor
+        func testUnlistedModelDoesNotBorrowPersistent() throws {
+            let discovery = CodexDiscoveryTestState.capture()
+            defer { discovery.restore() }
+            // A Persistent default exercises the defaults as well as the offered efforts.
+            CodexDiscoveryTestState.setDiscoveredModels([CodexDiscoveryTestState.remoteModel(
+                "gpt-6.3-astra",
+                efforts: ["low", "high", "persistent"],
+                defaultEffort: "persistent",
+                isDefault: true
+            )])
+            let storageRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("CodexDiscoveredEffortTests-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: storageRoot, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: storageRoot) }
+            let viewModel = startupTestMakeViewModel(
+                storageRoot: storageRoot,
+                readiness: StartupTestGatedReadiness(gatedCalls: []),
+                controller: StartupTestCodexController(gatesStartup: false)
+            )
+            let coordinator = viewModel.test_codexCoordinator
+            coordinator.recordLastUsedReasoningEffort(.high, forModelRaw: "private-model")
+
+            XCTAssertEqual(coordinator.reasoningEffortOptions(forModelRaw: "private-model", agentKind: .codexExec), [.low, .high])
+            XCTAssertEqual(coordinator.defaultReasoningEffort(forModelRaw: "private-model", agentKind: .codexExec), .low)
+            let chat = startupTestCodexSession()
+            chat.selectedReasoningEffortRaw = "persistent"
+            for (model, expectedEffort) in [
+                ("private-model", "high"),
+                ("gpt-6.3-astra", "persistent"),
+                ("gpt-6.3-astra-fast", "persistent")
+            ] {
+                chat.selectedModelRaw = model
+                XCTAssertEqual(coordinator.effectiveCodexSelection(for: chat).reasoningEffort, expectedEffort, model)
+                if model != "private-model" {
+                    XCTAssertEqual(
+                        coordinator.reasoningEffortOptions(forModelRaw: model, agentKind: .codexExec),
+                        [.low, .high, .persistent],
+                        model
+                    )
+                    XCTAssertEqual(coordinator.defaultReasoningEffort(forModelRaw: model, agentKind: .codexExec), .low, model)
+                }
+            }
+        }
     #endif
+
+    /// Pickers that save a default leave out Persistent, Fast included, while the list that Agent
+    /// Mode, `list_agents`, and `agent_run` read keeps it. The filter follows the list that built
+    /// the options, such as the one Context Builder passes in, even when the stored list disagrees,
+    /// so a model whose own ID ends in `-persistent` stays.
+    func testSavedDefaultPickersLeaveOutPersistentThatRunsKeep() {
+        let discovery = CodexDiscoveryTestState.capture()
+        defer { discovery.restore() }
+        let withPersistent = CodexDiscoveryTestState.remoteModel(
+            "gpt-6.3-astra",
+            efforts: ["low", "high", "persistent"],
+            defaultEffort: "low",
+            isDefault: true
+        )
+        let withoutPersistent = CodexDiscoveryTestState.remoteModel(
+            "gpt-6.3-astra",
+            efforts: ["low", "high"],
+            defaultEffort: "low",
+            isDefault: true
+        )
+        let literalPersistentModel = CodexDiscoveryTestState.remoteModel("gpt-6.3-astra-persistent", efforts: [])
+        let synthesizedPersistentIDs: Set = ["gpt-6.3-astra-persistent", "gpt-6.3-astra-fast-persistent"]
+        let availability = AgentModelCatalog.AvailabilityContext()
+        func raws(saved: Bool, preferred: [CodexAppServerClient.RemoteModel]?) -> [String] {
+            let options = saved
+                ? AgentModelCatalog.savedDefaultOptions(for: .codexExec, availability: availability, codexDynamicModels: preferred)
+                : AgentModelCatalog.options(for: .codexExec, availability: availability, codexDynamicModels: preferred)
+            return options.map(\.rawValue)
+        }
+
+        CodexDiscoveryTestState.setDiscoveredModels([withPersistent])
+        let chatRaws = AIModel.modelsForProvider(.codex).map(\.rawValue)
+        XCTAssertTrue(chatRaws.contains("codex_custom_gpt-6.3-astra-high"), "\(chatRaws)")
+        XCTAssertTrue(chatRaws.contains("codex_custom_gpt-6.3-astra-fast-high"), "\(chatRaws)")
+        XCTAssertFalse(chatRaws.contains { $0.contains("persistent") }, "\(chatRaws)")
+
+        for (label, stored, preferred) in [
+            ("stored list", [withPersistent], nil),
+            ("preferred list only", [withoutPersistent], [withPersistent])
+        ] as [(String, [CodexAppServerClient.RemoteModel], [CodexAppServerClient.RemoteModel]?)] {
+            CodexDiscoveryTestState.setDiscoveredModels(stored)
+            let runRaws = raws(saved: false, preferred: preferred)
+            XCTAssertTrue(runRaws.contains("gpt-6.3-astra-persistent"), "\(label): \(runRaws)")
+            XCTAssertTrue(runRaws.contains("gpt-6.3-astra-fast-persistent"), "\(label): \(runRaws)")
+            XCTAssertEqual(raws(saved: true, preferred: preferred), runRaws.filter { !synthesizedPersistentIDs.contains($0) }, label)
+        }
+
+        CodexDiscoveryTestState.setDiscoveredModels([withPersistent])
+        let literalSavedRaws = raws(saved: true, preferred: [withoutPersistent, literalPersistentModel])
+        XCTAssertTrue(literalSavedRaws.contains("gpt-6.3-astra-persistent"), "\(literalSavedRaws)")
+        XCTAssertFalse(literalSavedRaws.contains("gpt-6.3-astra-fast-persistent"), "\(literalSavedRaws)")
+    }
 
     func testPlainFastIdentityWinsOverSyntheticFastVariant() throws {
         let baseModelID = "gpt-6-example"

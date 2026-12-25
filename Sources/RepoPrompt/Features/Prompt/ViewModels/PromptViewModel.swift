@@ -598,7 +598,7 @@ class PromptViewModel: ObservableObject {
     }
 
     func contextBuilderModelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
-        AgentModelCatalog.options(for: agentKind, availability: agentAvailabilityContext)
+        AgentModelCatalog.savedDefaultOptions(for: agentKind, availability: agentAvailabilityContext)
     }
 
     private var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
@@ -703,6 +703,25 @@ class PromptViewModel: ObservableObject {
         set {
             setPreferredModelRaw(newValue, markDirty: true, reason: "prompt.model_selection.preferred_compose")
         }
+    }
+
+    /// The model a new chat starts with when it copies `sourceModelRaw`. A model whose effort is
+    /// scoped to one chat stays with its chat, and the new chat takes the configured chat model.
+    func newChatModelRaw(copying sourceModelRaw: String) -> String {
+        guard CodexModelSpecifier.isScopedToOneChat(modelRaw: sourceModelRaw) else { return sourceModelRaw }
+        return Self.modelRawAfterSettingsSync(
+            currentRaw: _preferredModel,
+            persistedRaw: currentAgentModelsProfile().preferredComposeModelRaw
+        )
+    }
+
+    /// The model a new chat or a Context Builder follow-up starts with, copied from the visible chat.
+    var newChatModelRaw: String {
+        newChatModelRaw(copying: _preferredModel)
+    }
+
+    var newChatAIModel: AIModel {
+        AIModel.fromModelName(newChatModelRaw) ?? .claude4Sonnet
     }
 
     /// Restores the model remembered by a chat session without changing the global compose default.

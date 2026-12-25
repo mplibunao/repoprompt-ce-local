@@ -2183,9 +2183,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         _ effort: CodexReasoningEffort?,
         forModelRaw modelRaw: String?
     ) {
-        // Persistent is never remembered, for the reason given in
-        // `CodexAgentToolPreferences.setLastUsedReasoningEffort(_:forModelRaw:defaults:)`.
-        guard effort != .persistent else { return }
+        guard effort?.isScopedToOneChat != true else { return }
         let slug = CodexAgentToolPreferences.reasoningEffortPreferenceSlug(forModelRaw: modelRaw)
         guard let effort else {
             lastUsedReasoningEffortByModelSlug.removeValue(forKey: slug)
@@ -2208,31 +2206,28 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         precomputedOptions: [AgentModelOption]? = nil
     ) -> [CodexReasoningEffort] {
         guard agentKind == .codexExec else { return [] }
-        let options = precomputedOptions ?? modelOptions(for: .codexExec)
-        let normalizedRaw = Self.normalizedCodexSelectionModelRaw(from: rawModel)
-        let option = options.first(where: {
-            $0.rawValue.caseInsensitiveCompare(normalizedRaw) == .orderedSame
-        }) ?? defaultCodexModelOption(from: options)
-        guard let option else {
-            return []
-        }
-        return option.supportedReasoningEfforts
+        return codexEffortSupport(forModelRaw: rawModel, options: precomputedOptions ?? modelOptions(for: .codexExec))?
+            .efforts ?? []
     }
 
     func defaultReasoningEffort(forModelRaw rawModel: String, agentKind: AgentProviderKind) -> CodexReasoningEffort? {
         guard agentKind == .codexExec else { return nil }
-        let options = modelOptions(for: .codexExec)
+        return codexEffortSupport(forModelRaw: rawModel, options: modelOptions(for: .codexExec))?.defaultEffort
+    }
+
+    /// A model missing from `options` borrows the default model's efforts, except one scoped to one
+    /// chat, which only a model that advertises it offers.
+    private func codexEffortSupport(
+        forModelRaw rawModel: String,
+        options: [AgentModelOption]
+    ) -> (efforts: [CodexReasoningEffort], defaultEffort: CodexReasoningEffort?)? {
         let normalizedRaw = Self.normalizedCodexSelectionModelRaw(from: rawModel)
-        let option = options.first(where: {
-            $0.rawValue.caseInsensitiveCompare(normalizedRaw) == .orderedSame
-        }) ?? defaultCodexModelOption(from: options)
-        guard let option else {
-            return nil
+        if let option = options.first(where: { $0.rawValue.caseInsensitiveCompare(normalizedRaw) == .orderedSame }) {
+            return (option.supportedReasoningEfforts, option.defaultReasoningEffort ?? option.supportedReasoningEfforts.first)
         }
-        if let explicit = option.defaultReasoningEffort {
-            return explicit
-        }
-        return option.supportedReasoningEfforts.first
+        guard let borrowed = defaultCodexModelOption(from: options) else { return nil }
+        let efforts = borrowed.supportedReasoningEfforts.filter { !$0.isScopedToOneChat }
+        return (efforts, borrowed.defaultReasoningEffort ?? efforts.first)
     }
 
     private func defaultCodexModelOption(
@@ -2334,7 +2329,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     isPlaceholderDefault: record.isPlaceholderDefault,
                     isProviderDefault: record.isProviderDefault,
                     supportedReasoningEfforts: orderedEfforts,
-                    defaultReasoningEffort: record.defaultEffort
+                    // A chat takes an effort scoped to one chat only by choice, even when the model
+                    // advertises it as the default.
+                    defaultReasoningEffort: record.defaultEffort.flatMap { $0.isScopedToOneChat ? nil : $0 }
                 )
             )
         }
@@ -2416,6 +2413,15 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         _codexDisplayNameCacheLock.unlock()
 
         return output
+    }
+
+    /// Moves a Codex chat off an effort scoped to one chat, to the effort a run started without one
+    /// would use. The visible controls change only when the chat is the current tab.
+    func dropEffortScopedToOneChat(from session: AgentTabSession) {
+        guard session.selectedAgent == .codexExec,
+              CodexReasoningEffort.parse(session.selectedReasoningEffortRaw)?.isScopedToOneChat == true
+        else { return }
+        normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
     }
 
     func normalizeCodexSelectionForSession(

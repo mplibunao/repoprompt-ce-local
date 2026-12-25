@@ -4545,12 +4545,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
            let indexEntry = ownerValidatedSessionIndex[sessionID]
         {
             seedUnhydratedSession(newSession, from: indexEntry)
-        } else if newSession.selectedAgent == .codexExec,
-                  CodexReasoningEffort.parse(newSession.selectedReasoningEffortRaw) == .persistent
-        {
-            // Persistent can keep a turn going for a day, so each chat chooses it for itself. A new
-            // chat takes the effort a run started without one would use, not the visible chat's.
-            codexCoordinator.normalizeCodexSelectionForSession(newSession, preservingExplicitEffort: false)
+        } else {
+            // A new chat takes the effort a run started without one would use, not the visible chat's.
+            codexCoordinator.dropEffortScopedToOneChat(from: newSession)
         }
         if let draft = tabDraftText.removeValue(forKey: tabID) {
             newSession.draftText = draft
@@ -16380,11 +16377,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                   sourceSnapshot.matches(sessions[target.tabID]),
                   Self.pendingUserTurnState(from: destinationSession) == pendingState
             else {
-                clearPendingUserTurnState(on: destinationSession)
+                resetRefusedFirstSendDestination(destinationSession)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
-                clearPendingUserTurnState(on: destinationSession)
+                resetRefusedFirstSendDestination(destinationSession)
                 return blocked
             }
             destinationSession.pendingInitialStartLocation = .local
@@ -16397,10 +16394,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 rawDraftText: claim.attempt.rawDraftSnapshot
             )
             guard result.isAcceptedSubmission else {
-                clearPendingUserTurnState(on: destinationSession)
+                resetRefusedFirstSendDestination(destinationSession)
                 return result
             }
             clearPendingUserTurnState(on: sourceSession)
+            // The source tab stays open for the next chat, which must not start at this one's effort.
+            codexCoordinator.dropEffortScopedToOneChat(from: sourceSession)
             clearComposerDraftIfUnchanged(for: claim)
             return result
         }
@@ -16699,6 +16698,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             && !session.isMCPOriginated
             && session.parentSessionID == nil
             && !session.pendingHandoff.hasPayload
+    }
+
+    /// The source tab keeps the user's choices for a retry, so a destination that stays open after a
+    /// refused first send is an ordinary new chat.
+    private func resetRefusedFirstSendDestination(_ session: TabSession) {
+        clearPendingUserTurnState(on: session)
+        codexCoordinator.dropEffortScopedToOneChat(from: session)
     }
 
     private func discardFreshFirstSendDestinationIfPossible(_ tabID: UUID) async {

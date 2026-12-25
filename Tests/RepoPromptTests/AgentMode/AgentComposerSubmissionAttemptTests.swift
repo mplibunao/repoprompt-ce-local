@@ -70,6 +70,61 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         XCTAssertNil(sourceSession.activeComposerSubmitAttempt)
     }
 
+    /// A first send from a Compose tab starts its chat at Persistent. A refused send leaves the tab at
+    /// Persistent for a retry, but not the chat it opened. After an accepted send the tab, which stays
+    /// open for the next chat, takes the effort a run without one would use, and the visible controls
+    /// stay with the new chat.
+    func testFirstSendLeavesPersistentWithTheChatItStarts() async throws {
+        let discovery = CodexDiscoveryTestState.capture()
+        defer { discovery.restore() }
+        CodexDiscoveryTestState.setDiscoveredModels([CodexDiscoveryTestState.remoteModel(
+            "gpt-6.3-astra",
+            efforts: ["low", "high", "persistent"],
+            defaultEffort: "low",
+            isDefault: true
+        )])
+        for accepted in [false, true] {
+            let window = try await makeWindow()
+            let viewModel = window.agentModeViewModel
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let sourceTabID = try XCTUnwrap(workspace.activeComposeTabID)
+            let sourceSession = viewModel.session(for: sourceTabID)
+            viewModel.test_setWorkspaceSwitchInFlight(false)
+            viewModel.test_codexCoordinator.recordLastUsedReasoningEffort(.high, forModelRaw: "gpt-6.3-astra")
+            sourceSession.selectedAgent = .codexExec
+            sourceSession.selectedModelRaw = "gpt-6.3-astra"
+            sourceSession.selectedReasoningEffortRaw = "persistent"
+            let draft = "Keep going for a day"
+            viewModel.storeDraftText(for: sourceTabID, draft)
+            let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession))
+            XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
+            var destinationEffort: String?
+            var destinationTabID: UUID?
+            viewModel.test_submitUserTurnResultOverride = { _, tabID, _ in
+                destinationTabID = tabID
+                destinationEffort = viewModel.session(for: tabID).selectedReasoningEffortRaw
+                return accepted ? .submitted : .blocked(message: "refused")
+            }
+
+            let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(
+                text: draft,
+                target: target,
+                createAndActivateSessionTab: { await viewModel.createAndActivateSessionTab() }
+            )
+            viewModel.test_submitUserTurnResultOverride = nil
+
+            XCTAssertEqual(result.isAcceptedSubmission, accepted)
+            XCTAssertEqual(destinationEffort, "persistent", "accepted: \(accepted)")
+            XCTAssertEqual(sourceSession.selectedReasoningEffortRaw, accepted ? "high" : "persistent")
+            let destination = try viewModel.session(for: XCTUnwrap(destinationTabID))
+            XCTAssertEqual(destination.selectedReasoningEffortRaw, accepted ? "persistent" : "high")
+            if accepted {
+                XCTAssertNotEqual(viewModel.currentTabID, sourceTabID)
+                XCTAssertEqual(viewModel.selectedReasoningEffortRaw, "persistent", "the visible controls belong to the new chat")
+            }
+        }
+    }
+
     /// A first send from a worktree-scoped tab returns the attachment refusal without opening an
     /// Agent tab or submitting a turn, and keeps the draft and the tab's scope.
     func testWorktreeScopedTabFirstSendRefusesWithoutCreatingAgentTab() async throws {

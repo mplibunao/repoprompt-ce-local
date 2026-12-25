@@ -26,6 +26,23 @@ struct CodexModelSpecifier: Equatable {
         self.init(baseModel: parts.baseModel, reasoningEffort: parts.reasoningEffort, serviceTier: parts.serviceTier)
     }
 
+    /// Whether `raw`, a Codex model ID or a Built-in Chat `codex_custom_` raw, selects an effort
+    /// that `CodexReasoningEffort.isScopedToOneChat` keeps to one chat. A suffix that no model
+    /// advertises yet counts too, because a later model list can turn it into that effort.
+    static func isScopedToOneChat(modelRaw raw: String) -> Bool {
+        var modelID = raw
+        if case let .codexCustom(name)? = AIModel.fromModelName(raw) {
+            modelID = name
+        }
+        let records = CodexDynamicModelStore.load()
+        if let effort = CodexModelSpecifier(raw: modelID, discoveredRecords: records).reasoningEffort {
+            return effort.isScopedToOneChat
+        }
+        let key = CodexModelIdentity.key(modelID)
+        return CodexReasoningEffort.allCases.contains { $0.isScopedToOneChat && key.hasSuffix("-\($0.rawValue)") }
+            && !records.contains { CodexModelIdentity.key($0.id) == key }
+    }
+
     static func splitLegacyModelID(
         _ raw: String?,
         discoveredRecords: @autoclosure () -> [CodexDynamicModelRecord] = CodexDynamicModelStore.load()

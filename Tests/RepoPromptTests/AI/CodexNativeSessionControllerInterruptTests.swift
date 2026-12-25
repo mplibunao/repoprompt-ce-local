@@ -682,6 +682,64 @@ final class CodexNativeSessionControllerInterruptTests: XCTestCase {
             XCTAssertEqual(log.methods, ["turn/interrupt"], "The lifecycle turn needs no history read")
         }
 
+        /// Codex keeps a thread's last effort when a turn names none. After Persistent, sent by this
+        /// controller or reported on resume, such a turn sends Medium once. Any other effort leaves the
+        /// request as it was, and a caller's fallback effort is not the thread's.
+        func testTurnWithoutEffortEndsPersistentOnce() async throws {
+            func run(
+                binding response: [String: Any],
+                request: CodexSessionControllerError.ThreadBindingRequest,
+                fallbackEffort: String?,
+                efforts: [String?]
+            ) async throws -> [String] {
+                let sent = RequestLog()
+                let controller = makeController { method, params, _ in
+                    guard method == "turn/start" else { return [:] }
+                    sent.record(params?["effort"] as? String ?? "none")
+                    return ["turn": ["id": UUID().uuidString]]
+                }
+                try await controller.test_beginBindingSession()
+                _ = try await controller.test_completeThreadBinding(
+                    response: response,
+                    request: request,
+                    fallbackEffort: fallbackEffort
+                )
+                for effort in efforts {
+                    _ = try await controller.startUserTurn(
+                        text: "continue",
+                        images: [],
+                        model: nil,
+                        reasoningEffort: effort,
+                        serviceTier: nil
+                    )
+                }
+                return sent.methods
+            }
+            let started: [String: Any] = ["thread": ["id": "thread-fixture"]]
+
+            let afterPersistent = try await run(
+                binding: started,
+                request: .start,
+                fallbackEffort: nil,
+                efforts: ["persistent", nil, nil]
+            )
+            XCTAssertEqual(afterPersistent, ["persistent", "medium", "none"])
+            let afterHigh = try await run(
+                binding: started,
+                request: .start,
+                fallbackEffort: "persistent",
+                efforts: [nil, "high", nil]
+            )
+            XCTAssertEqual(afterHigh, ["none", "high", "none"])
+            let resumedPersistent = try await run(
+                binding: ["thread": ["id": "thread-fixture"], "reasoningEffort": "persistent"],
+                request: .resume,
+                fallbackEffort: nil,
+                efforts: [nil, nil]
+            )
+            XCTAssertEqual(resumedPersistent, ["medium", "none"])
+        }
+
         // MARK: - Fixture
 
         /// Records the method of every request the controller sends. The request executor is

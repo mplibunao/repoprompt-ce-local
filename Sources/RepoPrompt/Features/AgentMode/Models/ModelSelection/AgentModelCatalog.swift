@@ -369,6 +369,19 @@ enum AgentModelCatalog {
         }
     }
 
+    /// The options for a picker that saves a default, such as Context Builder's model or a role
+    /// default. They leave out a row whose recorded effort is scoped to one chat, which a run can
+    /// still name, and keep a model whose own ID only ends in that effort's name.
+    static func savedDefaultOptions(
+        for agentKind: AgentProviderKind,
+        availability: AvailabilityContext = .current,
+        codexDynamicModels: [CodexAppServerClient.RemoteModel]? = nil
+    ) -> [AgentModelOption] {
+        let all = options(for: agentKind, availability: availability, codexDynamicModels: codexDynamicModels)
+        guard agentKind == .codexExec else { return all }
+        return all.filter { $0.effortVariant?.reasoningEffort.isScopedToOneChat != true }
+    }
+
     static func isValid(
         rawModel: String,
         for agentKind: AgentProviderKind,

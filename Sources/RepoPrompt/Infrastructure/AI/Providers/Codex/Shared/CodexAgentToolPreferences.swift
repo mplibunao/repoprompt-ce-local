@@ -494,9 +494,8 @@ enum CodexAgentToolPreferences {
         defaults: UserDefaults = .standard
     ) {
         // Runs started without an effort, such as an MCP `agent_run` naming only the model, read
-        // this value. Persistent can keep a turn going for a day, so it stays a per-chat choice and
-        // the earlier value remains.
-        guard effort != .persistent else { return }
+        // this value, so an effort scoped to one chat leaves the earlier value in place.
+        guard effort?.isScopedToOneChat != true else { return }
         let slug = reasoningEffortPreferenceSlug(forModelRaw: modelRaw)
         var stored = rawLastUsedReasoningEffortsByModelSlug(defaults: defaults)
         guard let effort else {

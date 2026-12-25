@@ -53,6 +53,13 @@ public enum CodexReasoningEffort: String, CaseIterable, Codable, Sendable {
         }
     }
 
+    /// Persistent can keep one turn running for up to a day, so each chat chooses it for itself.
+    /// Nothing carries it into another chat, a remembered effort, or a saved default. A run that
+    /// names it, such as an `agent_run` with a `-persistent` model, still gets it.
+    var isScopedToOneChat: Bool {
+        self == .persistent
+    }
+
     var displayName: String {
         switch self {
         case .none:

@@ -608,6 +608,8 @@ final class CodexNativeSessionController {
         let rolloutPath: String?
         let model: String?
         let reasoningEffort: String?
+        /// The thread's effort as Codex reported it, without the caller's fallback.
+        let reportedReasoningEffort: CodexReasoningEffort?
         let runtimeStatus: RuntimeStatus
         let currentTurnID: String?
         let activeTurnIDs: [String]
@@ -629,6 +631,7 @@ final class CodexNativeSessionController {
             rolloutPath: String?,
             model: String?,
             reasoningEffort: String?,
+            reportedReasoningEffort: CodexReasoningEffort? = nil,
             runtimeStatus: RuntimeStatus,
             currentTurnID: String?,
             activeTurnIDs: [String],
@@ -644,6 +647,7 @@ final class CodexNativeSessionController {
             self.rolloutPath = rolloutPath
             self.model = model
             self.reasoningEffort = reasoningEffort
+            self.reportedReasoningEffort = reportedReasoningEffort
             self.runtimeStatus = runtimeStatus
             self.currentTurnID = currentTurnID
             self.activeTurnIDs = activeTurnIDs
@@ -861,6 +865,9 @@ final class CodexNativeSessionController {
 
     private var threadID: String?
     private var threadPath: String?
+    /// The thread's last effort: what Codex reported when the thread was bound, or what this
+    /// controller last sent. A caller's fallback effort never counts.
+    private var threadReasoningEffort: CodexReasoningEffort?
     private var activeSessionReference: SessionRef?
     private var threadBindingContext: ThreadBindingContext?
     /// Captured from the client's launch runtime resolution and never resolved independently.
@@ -2359,6 +2366,10 @@ final class CodexNativeSessionController {
         if let model {
             params["model"] = model
         }
+        // Codex keeps a thread's last effort when a turn names none, so an effort scoped to one chat
+        // ends here unless the caller names it again. Medium is what the chat shows in that case.
+        let reasoningEffort = reasoningEffort
+            ?? (threadReasoningEffort?.isScopedToOneChat == true ? CodexReasoningEffort.medium.rawValue : nil)
         if let reasoningEffort {
             params["effort"] = reasoningEffort
         }
@@ -2395,6 +2406,9 @@ final class CodexNativeSessionController {
                   let submissionID = Self.nonEmptyString(turn["id"] as? String)
             else {
                 throw CodexAppServerClient.ClientError.invalidResponse
+            }
+            if let reasoningEffort {
+                threadReasoningEffort = CodexReasoningEffort.parse(reasoningEffort)
             }
             #if DEBUG
                 await recordLifecyclePhase(
@@ -2881,6 +2895,7 @@ final class CodexNativeSessionController {
     private func restoreThreadSnapshot(_ snapshot: ThreadSnapshot) {
         threadID = snapshot.conversationID
         threadPath = snapshot.rolloutPath
+        threadReasoningEffort = snapshot.reportedReasoningEffort
         activeSessionReference = snapshot.sessionRef
         routingCurrentTurnID = snapshot.currentTurnID
         activeTurnIDs = Set(snapshot.activeTurnIDs)
@@ -3048,6 +3063,7 @@ final class CodexNativeSessionController {
             rolloutPath: rolloutPath,
             model: model,
             reasoningEffort: reasoningEffort,
+            reportedReasoningEffort: CodexReasoningEffort.parse(result["reasoningEffort"] as? String),
             runtimeStatus: runtimeStatus,
             currentTurnID: activeTurnIDs.last,
             activeTurnIDs: activeTurnIDs,

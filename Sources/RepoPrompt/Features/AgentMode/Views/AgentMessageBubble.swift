@@ -289,15 +289,19 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
     }
 
     /// The handoff from this row, available only while the session can be forked. Its cutoff is this
-    /// row's item, and it hands off with the agent, model, and effort the user submits.
+    /// row's item, and it hands off with the agent, model, and effort the user submits. The popover
+    /// starts from this chat's effort unless that effort is scoped to one chat.
     var handoffConfig: AgentHandoffConfig? {
         guard inputs.runInteraction.canForkCurrentSession else { return nil }
         let itemID = inputs.item.id
+        let sourceEffortRaw = inputs.runInteraction.selectedReasoningEffortRaw
         return AgentHandoffConfig(
             itemID: itemID,
             defaultDestinationAgent: inputs.runInteraction.selectedAgent,
             defaultModelRaw: inputs.runInteraction.selectedModelRaw,
-            defaultReasoningEffortRaw: inputs.runInteraction.selectedReasoningEffortRaw,
+            defaultReasoningEffortRaw: CodexReasoningEffort.parse(sourceEffortRaw)?.isScopedToOneChat == true
+                ? nil
+                : sourceEffortRaw,
             availableAgentsProvider: { [weak agentModeVM] in
                 agentModeVM?.availableAgents ?? []
             },

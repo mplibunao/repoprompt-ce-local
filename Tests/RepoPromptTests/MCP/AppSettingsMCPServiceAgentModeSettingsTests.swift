@@ -647,6 +647,86 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         }
     }
 
+    /// A Codex model whose effort is scoped to one chat can't be a saved default: the three saved model
+    /// keys refuse it in both raw forms, Fast included, also before a model list advertises it, and
+    /// their options leave it out. An ordinary Codex model still saves, and so does another
+    /// provider's model with the same name.
+    func testSavedModelKeysRefuseAndOmitPersistentCodexModels() async throws {
+        let discovery = CodexDiscoveryTestState.capture()
+        defer { discovery.restore() }
+        CodexDiscoveryTestState.setDiscoveredModels([CodexDiscoveryTestState.remoteModel(
+            "gpt-6.3-astra",
+            efforts: ["low", "high", "persistent"],
+            defaultEffort: "low",
+            isDefault: true
+        )])
+        let codexRaw = AgentProviderKind.codexExec.rawValue
+
+        try await withContextBuilderSettings { store, service, _, _ in
+            store.setGlobalAgentModelsProfile(
+                AgentModelsSettingsProfile(
+                    contextBuilderAgentRaw: codexRaw,
+                    contextBuilderModelsByAgent: [codexRaw: "gpt-6.3-astra-high"]
+                ),
+                contextBuilderWriteIntent: .userInitiated
+            )
+            func set(_ key: String, _ raw: String) async throws -> Value {
+                try await service.handleForTesting(["op": .string("set"), "key": .string(key), "value": .string(raw)])
+            }
+            func optionValues(_ key: String) async throws -> [String] {
+                let result = try await service.handleForTesting([
+                    "op": .string("options"),
+                    "key": .string(key),
+                    "agent": .string(codexRaw),
+                    "limit": .int(200)
+                ])
+                return try XCTUnwrap(result.objectValue?["options"]?.arrayValue).compactMap {
+                    $0.objectValue?["value"]?.stringValue
+                }
+            }
+
+            let composeBefore = store.preferredComposeModelRaw()
+            let planningBefore = store.planningModelRaw()
+            for (key, raw) in [
+                ("context_builder.model", "gpt-6.3-astra-persistent"),
+                ("context_builder.model", "gpt-6.3-astra-fast-persistent"),
+                ("models.preferred_compose_model", "codex_custom_gpt-6.3-astra-persistent"),
+                ("models.planning_model", "codex_custom_gpt-6.3-astra-fast-persistent"),
+                ("models.planning_model", "codex_custom_gpt-7-astra-persistent")
+            ] {
+                do {
+                    _ = try await set(key, raw)
+                    XCTFail("\(key) saved \(raw)")
+                } catch {
+                    XCTAssertTrue("\(error)".contains("can't be a saved default"), "\(key) \(raw): \(error)")
+                }
+            }
+            XCTAssertEqual(store.globalAgentModelsProfile().contextBuilderModelsByAgent?[codexRaw], "gpt-6.3-astra-high")
+            XCTAssertEqual(store.preferredComposeModelRaw(), composeBefore)
+            XCTAssertEqual(store.planningModelRaw(), planningBefore)
+
+            _ = try await set("context_builder.model", "gpt-6.3-astra-fast-high")
+            _ = try await set("models.planning_model", "codex_custom_gpt-6.3-astra-high")
+            XCTAssertEqual(store.globalAgentModelsProfile().contextBuilderModelsByAgent?[codexRaw], "gpt-6.3-astra-fast-high")
+            XCTAssertEqual(store.planningModelRaw(), "codex_custom_gpt-6.3-astra-high")
+
+            let builderOptions = try await optionValues("context_builder.model")
+            XCTAssertTrue(builderOptions.contains("gpt-6.3-astra-high"), "\(builderOptions)")
+            XCTAssertFalse(builderOptions.contains { $0.contains("persistent") }, "\(builderOptions)")
+            let chatOptions = try await optionValues("models.planning_model")
+            XCTAssertTrue(chatOptions.contains("codex_custom_gpt-6.3-astra-high"), "\(chatOptions)")
+            XCTAssertFalse(chatOptions.contains { $0.contains("persistent") }, "\(chatOptions)")
+
+            let cursorRaw = AgentProviderKind.cursor.rawValue
+            _ = try await set("context_builder.agent", cursorRaw)
+            _ = try await set("context_builder.model", "gpt-6.3-astra-persistent")
+            XCTAssertEqual(
+                store.globalAgentModelsProfile().contextBuilderModelsByAgent?[cursorRaw],
+                "gpt-6.3-astra-persistent"
+            )
+        }
+    }
+
     /// An isolated store and `app_settings` service. `defaults` and the settings file URL let a test
     /// reload the store with `GlobalSettingsStore(defaults:fileStore:)`.
     private func withContextBuilderSettings(
