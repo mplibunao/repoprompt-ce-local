@@ -49,6 +49,16 @@ enum ClaudeCodeAIModelCatalog {
         ModelDefinition(runtimeModelRaw: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5", supportedEfforts: [])
     ]
 
+    private static var discoveredDefinitions: [ModelDefinition] {
+        ClaudeDiscoveredModelStore.current.models.entries.map {
+            ModelDefinition(runtimeModelRaw: $0.id, displayName: $0.displayName, supportedEfforts: $0.efforts)
+        }
+    }
+
+    private static func displayName(of definition: ModelDefinition) -> String {
+        ClaudeDiscoveredModelStore.current.models.labeled(definition.displayName, alias: definition.runtimeModelRaw)
+    }
+
     static func normalizedSpecifier(_ specifier: String) -> String {
         specifier
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -85,6 +95,11 @@ enum ClaudeCodeAIModelCatalog {
             return nil
         }
         guard let definition = definition(forBaseModelRaw: baseModel) else {
+            // A saved model that the current list doesn't describe. One with an effort goes
+            // through the Agent Mode check instead.
+            if parsed.explicitEffortLevel == nil, ClaudeDiscoveredModels.isUnknownConcreteID(baseModel) {
+                return .claudeCodeModel(specifier: baseModel)
+            }
             return validatedAgentCatalogEffortModel(specifier: normalized)
         }
         if let effort = parsed.explicitEffortLevel {
@@ -125,17 +140,18 @@ enum ClaudeCodeAIModelCatalog {
                 return "Claude Code \(catalogDisplayName)"
             }
             let trimmed = specifier.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? "Claude Code" : "Claude Code \(trimmed)"
+            let name = ClaudeDiscoveredModelStore.current.models.displayName(forBaseModelRaw: trimmed) ?? trimmed
+            return name.isEmpty ? "Claude Code" : "Claude Code \(name)"
         }
         if let effort = parsed.explicitEffortLevel {
-            return "Claude Code \(definition.displayName) \(effort.displayName)"
+            return "Claude Code \(displayName(of: definition)) \(effort.displayName)"
         }
-        return "Claude Code \(definition.displayName)"
+        return "Claude Code \(displayName(of: definition))"
     }
 
     static func modelsForPicker() -> [AIModel] {
         var models: [AIModel] = [.claudeCode]
-        for definition in modelDefinitions {
+        for definition in modelDefinitions + discoveredDefinitions {
             if let legacyModel = legacyModel(forBaseModelRaw: definition.runtimeModelRaw) {
                 models.append(legacyModel)
             } else {
@@ -199,17 +215,15 @@ enum ClaudeCodeAIModelCatalog {
                 return nil
             }
             let specifier = ClaudeModelSpecifier(raw: rawSpecifier)
-            guard let definition = definition(forBaseModelRaw: specifier.baseModel),
-                  let index = modelDefinitions.firstIndex(of: definition)
-            else {
+            guard let definition = definition(forBaseModelRaw: specifier.baseModel) else {
                 return nil
             }
             return Entry(
                 model: model,
                 baseModelRaw: definition.runtimeModelRaw,
-                groupDisplayName: definition.displayName,
+                groupDisplayName: displayName(of: definition),
                 optionDisplayName: specifier.explicitEffortLevel?.displayName ?? "Default",
-                index: index,
+                index: baseSortRank(definition.runtimeModelRaw),
                 effort: specifier.explicitEffortLevel
             )
         }
@@ -291,9 +305,10 @@ enum ClaudeCodeAIModelCatalog {
         guard let raw else { return nil }
         let normalized = normalizedSpecifier(raw)
         guard !normalized.isEmpty else { return nil }
-        return modelDefinitions.first {
+        let matches: (ModelDefinition) -> Bool = {
             $0.runtimeModelRaw.caseInsensitiveCompare(normalized) == .orderedSame
         }
+        return modelDefinitions.first(where: matches) ?? discoveredDefinitions.first(where: matches)
     }
 
     private static func legacyModel(forBaseModelRaw raw: String) -> AIModel? {

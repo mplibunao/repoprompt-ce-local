@@ -668,7 +668,7 @@ public enum AIModel: Equatable, Hashable {
         if case let .openaiCustomReasoning(n, effort) = self {
             return "\(n) \(effort.displayName)"
         }
-        if case let .claudeCodeModel(specifier) = self {
+        if let specifier = ClaudeCodeAIModelCatalog.runtimeSpecifierRaw(for: self) {
             return ClaudeCodeAIModelCatalog.displayName(for: specifier)
         }
         if case let .anthropicCustom(n) = self {
