@@ -7370,10 +7370,21 @@ def is_already_on_workspace(stdout: str, stderr: str, workspace: str) -> bool:
     return False
 
 
+# The app's refusals of a workspace switch while it restores its saved windows after launch. The first two
+# come from the routing check that runs before the switch starts, and the third from the switch itself.
+LAUNCH_RESTORE_REFUSAL_PATTERNS = (
+    r"Window \d+ is still restoring its saved workspace\.",
+    r"Saved windows are still loading after launch, so window \d+ wasn't switched\.",
+    r'is blocked by an? active switch to ".*" \(reason: restore,',
+)
+
+
 def is_blocked_by_active_restore(stdout: str, stderr: str) -> bool:
     # A freshly launched app restores its saved windows and refuses switches until that finishes. The app
     # labels a restore past its stale threshold "stale" instead of "active", so a stuck restore stays fatal.
-    return re.search(r'is blocked by an? active switch to ".*" \(reason: restore,', stdout + "\n" + stderr) is not None
+    # The routing check has no stale label, so the smoke deadline bounds a restore it keeps refusing for.
+    output = stdout + "\n" + stderr
+    return any(re.search(pattern, output) for pattern in LAUNCH_RESTORE_REFUSAL_PATTERNS)
 
 
 def switch_smoke_workspace(

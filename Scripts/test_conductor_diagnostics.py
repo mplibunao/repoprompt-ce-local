@@ -756,11 +756,29 @@ class SmokeWorkspaceBootstrapTests(unittest.TestCase):
         )
 
     def test_switch_waits_for_the_startup_restore_to_finish(self) -> None:
-        code = self.run_switch([self.blocked_switch(), self.blocked_switch(), (0, "", "")])
+        hint = "Retry in a few seconds. A large saved session can take a minute or more to reopen."
+        for label, refusal in (
+            ("the switch is blocked by the restore's own switch", self.blocked_switch()),
+            (
+                "the window is still restoring",
+                (1, f"Error:\nError: Invalid Request: Window 1 is still restoring its saved workspace. {hint}", ""),
+            ),
+            (
+                "saved windows are still loading",
+                (
+                    1,
+                    "",
+                    "Error:\nError: Invalid Request: Saved windows are still loading after launch, "
+                    f"so window 1 wasn't switched. {hint}",
+                ),
+            ),
+        ):
+            with self.subTest(case=label):
+                code = self.run_switch([refusal, refusal, (0, "", "")])
 
-        self.assertEqual(code, 0, self.output.getvalue())
-        self.assertEqual(self.labels().count("workspace switch"), 3)
-        self.assertEqual(self.labels()[-3:], ["tree roots", "manage_worktree list", "agent_manage roles"])
+                self.assertEqual(code, 0, self.output.getvalue())
+                self.assertEqual(self.labels().count("workspace switch"), 3)
+                self.assertEqual(self.labels()[-3:], ["tree roots", "manage_worktree list", "agent_manage roles"])
 
     def test_restore_that_outlasts_the_smoke_deadline_fails_the_smoke(self) -> None:
         code = self.run_switch(self.blocked_switch(), {"operationTimeout": 10})
