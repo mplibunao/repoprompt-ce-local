@@ -467,6 +467,140 @@
             }
         }
 
+        /// "+" creates the chat and its tab together, so the chat has no file to read. Its pane goes
+        /// straight to the new-chat screen: a pass through the loading state would flash on every
+        /// new chat.
+        func testNewChatShowsWelcomeWithoutALoad() async throws {
+            try await withSavedTabFixture { fixture in
+                let viewModel = fixture.viewModel
+                viewModel.setAgentModeActive(true)
+                await viewModel.test_waitForSessionListCacheRefresh()
+
+                let createdTabID = await viewModel.createAndActivateSessionTab()
+
+                let newTabID = try XCTUnwrap(createdTabID, "Precondition: \"+\" created a tab.")
+                XCTAssertEqual(viewModel.currentTabID, newTabID, "Precondition: the new tab is selected.")
+                let session = try XCTUnwrap(viewModel.sessions[newTabID], "Precondition: the new tab has a session.")
+                XCTAssertNotNil(session.persistentSessionBindingIdentity, "Precondition: the new chat is linked.")
+                XCTAssertTrue(session.hasLoadedPersistedState)
+                XCTAssertNil(session.persistedLoadTask)
+                XCTAssertEqual(fixture.gate.entryCount, 0, "No load starts for a chat that has no file.")
+                XCTAssertEqual(fixture.panes.panes(for: newTabID), [.welcome])
+            }
+        }
+
+        /// The workspace value that reaches the handler names the tab that was selected when the switch
+        /// began. A tab picked since then has no other activation, because the switch deferred it, so
+        /// the handler loads that one. Loading the named tab would leave the picked tab on the loading
+        /// pane for good.
+        func testSwitchHandlerLoadsTheTabSelectedNow() async throws {
+            try await withSavedTabFixture { fixture in
+                let viewModel = fixture.viewModel
+                let manager = fixture.window.workspaceManager
+                let namedTabID = UUID()
+                let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                manager.workspaces[workspaceIndex].composeTabs.append(
+                    ComposeTabState(id: namedTabID, name: "Named by the workspace value", activeAgentSessionID: UUID())
+                )
+                var workspaceValue = manager.workspaces[workspaceIndex]
+                workspaceValue.activeComposeTabID = namedTabID
+
+                viewModel.setAgentModeActive(true)
+                // The prompt shows no tab here, so the override stands for the user's later pick.
+                viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+                defer { viewModel.test_setCurrentTabIDOverride(nil) }
+
+                let owner = viewModel.test_receiveWorkspaceSwitchNotification(workspaceValue)
+                await viewModel.test_handleWorkspaceSwitch(workspaceValue, owner: owner)
+                await fulfillment(of: [fixture.gate.firstEntry], timeout: Self.waitTimeout)
+
+                XCTAssertNil(viewModel.sessions[namedTabID], "The handler activated the tab the workspace value names.")
+                _ = try await heldActivation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the selected tab's load finishes")
+
+                let transcriptUI = viewModel.ui.transcript.snapshot
+                XCTAssertEqual(transcriptUI.currentTabID, fixture.tabID)
+                XCTAssertEqual(transcriptUI.panePresentation, .transcript)
+                XCTAssertEqual(transcriptUI.presentation.visibleRows.map(\.id), [fixture.savedRowID])
+                XCTAssertEqual(fixture.gate.entryCount, 1, "Only the selected tab's chat was loaded.")
+            }
+        }
+
+        /// A switch that is cancelled before it commits never runs the switch handler. A tab with a
+        /// saved chat that was picked while that switch was pending is deferred, so the end of the
+        /// switch has to load it. Without that, its pane says it is restoring and nothing loads.
+        func testTabSelectedDuringACancelledSwitchLoadsItsChat() async throws {
+            try await withSavedTabFixture { fixture in
+                let viewModel = fixture.viewModel
+                let manager = fixture.window.workspaceManager
+                let target = manager.createWorkspace(
+                    name: "Cancelled switch target",
+                    repoPaths: fixture.workspace.repoPaths,
+                    ephemeral: true
+                )
+                viewModel.setAgentModeActive(true)
+                await viewModel.test_waitForSessionListCacheRefresh()
+
+                var switchTask: Task<WorkspaceSwitchResult, Never>?
+                var phaseOfSelection: WorkspaceSwitchPhase?
+                manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting { phase in
+                    // The first phase after preparation comes before the switch unloads any roots,
+                    // so cancelling here leaves the previous workspace as it was.
+                    guard phaseOfSelection == nil else { return }
+                    phaseOfSelection = phase
+                    XCTAssertTrue(manager.isSwitchingWorkspace, "Precondition: the switch is pending.")
+                    fixture.prompt.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                        fixture.workspace.composeTabs,
+                        activeComposeTabID: fixture.tabID
+                    )
+                    switchTask?.cancel()
+                }
+                defer { manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting(nil) }
+                let task = Task { @MainActor in
+                    await manager.switchWorkspace(to: target, saveState: false, reason: "agentTranscriptRestorationBindingTests")
+                }
+                switchTask = task
+
+                let result = await task.value
+
+                XCTAssertEqual(phaseOfSelection, .loadingTargetWorkspace, "Precondition: the hook ran during the switch.")
+                XCTAssertFalse(result.didSwitch, "Precondition: the switch was cancelled. \(String(describing: result))")
+                XCTAssertEqual(manager.activeWorkspaceID, fixture.workspace.id, "Precondition: the previous workspace is still active.")
+                XCTAssertFalse(manager.isSwitchingWorkspace, "Precondition: the switch ended.")
+                XCTAssertFalse(viewModel.hasPendingWorkspaceSwitchDiscard, "Precondition: the switch handler never ran.")
+                XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.tabID, "Precondition: the tab stayed selected.")
+
+                await fulfillment(of: [fixture.gate.firstEntry], timeout: Self.waitTimeout)
+                let held = try await heldActivation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the selected tab's load finishes")
+
+                assertSavedTranscriptPublished(fixture, held)
+                XCTAssertEqual(fixture.recorder.generations.count, 1, "The tab was activated once.")
+            }
+        }
+
+        /// While Agent Mode is hidden, a late activation for a tab that is no longer selected can
+        /// replace the deferred tab. Showing Agent Mode has to load the tab on screen. The other tab
+        /// can't publish, so loading it instead would leave the pane restoring for good.
+        func testShowingAgentModeLoadsTheTabOnScreen() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                NotificationCenter.default.post(
+                    name: .activeComposeTabChanged,
+                    object: nil,
+                    userInfo: ["windowID": fixture.window.windowID, "tabID": UUID()]
+                )
+
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the tab on screen finishes loading")
+
+                assertSavedTranscriptPublished(fixture, held)
+            }
+        }
+
         /// After a failed load the session in memory holds less than the saved file, so no save may
         /// write it until a load succeeds: not after a refused message, a rename, or Clear Chat. The
         /// refused send has no side effects, even with a new worktree chosen for the first turn.
@@ -534,8 +668,8 @@
                 let viewModel = fixture.viewModel
                 let tabID = fixture.tabID
                 let held = try await activateSelectedTabAndHoldPreparation(fixture)
-                // Compares with the bytes before each save, so a write by one edit's save doesn't
-                // also fail the next edit's check.
+                /// Compares with the bytes before each save, so a write by one edit's save doesn't
+                /// also fail the next edit's check.
                 func assertSaveLeavesFileAlone(after edit: String) async throws {
                     let bytesBefore = try Data(contentsOf: fixture.savedFileURL)
                     await viewModel.flushSave(for: tabID)

@@ -650,6 +650,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// spurious attention badges on launch. Ephemeral, per VM instance.
     var sidebarObservedRunStateByTabID: [UUID: AgentSessionRunState] = [:]
     private var pendingTabIDForLoad: UUID?
+    /// IDs of chats that "+" is creating. Their files don't exist yet, so a session that links
+    /// one is a new chat with nothing to load.
+    private(set) var sessionIDsBeingCreated: Set<UUID> = []
     private var pendingUIRefreshScopesByTabID: [UUID: Set<UIRefreshScope>] = [:]
     private var pendingAssistantPresentationByTabID: [UUID: AssistantPresentationRequest] = [:]
     private var uiRefreshTask: Task<Void, Never>?
@@ -3531,6 +3534,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             workspaceManager?.removeWorkspaceDidSwitchListener(token)
         }
 
+        // The publisher fires before `isSwitchingWorkspace` changes, so the main-queue hop lets the
+        // flag settle. The value replayed on subscription isn't a change, so it's dropped.
+        workspaceManager?.$activeWorkspaceSwitch
+            .map { $0 != nil }
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.workspaceSwitchActivityDidChange()
+            }
+            .store(in: &cancellables)
+
         // Save before workspace saves
         listeners.addToken(
             workspaceManager?.addBeforeSaveListener { [weak self] _ in
@@ -4268,14 +4283,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             cancelSessionIndexRefresh(releaseFrozenOrder: true)
             return
         }
-        let targetTabID = pendingTabIDForLoad ?? currentTabID
+        // The tab on screen wins. A late activation, such as a sidebar refresh for a tab selected
+        // earlier, can leave another tab deferred, and loading that one publishes nothing.
+        let targetTabID = currentTabID ?? pendingTabIDForLoad
         #if DEBUG
             let targetTabIDForLog = targetTabID?.uuidString.prefix(8).description ?? "nil"
             WorkspaceRestorePerfLog.log(
                 "agentActivation.begin windowID=\(windowID) workspaceID=\(WorkspaceRestorePerfLog.shortID(workspaceIDForLog)) activationTrueCount=\(activationCount ?? 0) targetTabID=\(targetTabIDForLog) sessionCount=\(sessions.count) indexedSessionCount=\(sessionIndex.count)"
             )
         #endif
-        pendingTabIDForLoad = nil
         activeSessionLoadInProgressTabID = targetTabID
         if let workspace = workspaceManager?.activeWorkspace,
            let owner = sessionIndexOwner,
@@ -4424,6 +4440,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         sessionActivationGeneration &+= 1
         let activationGeneration = sessionActivationGeneration
         let shouldDeferForWorkspaceSwitch = !allowDuringWorkspaceSwitch && workspaceManager?.isSwitchingWorkspace == true
+        // Each selection replaces the one before it, so a tab deferred earlier no longer waits. The
+        // branches below that can't activate this tab yet defer it.
+        pendingTabIDForLoad = nil
         // Opening a session is the canonical "I've seen it" interaction —
         // clear any unseen-run-state badge the sidebar had queued for it.
         // Runs for every tab activation path (click, keyboard shortcut,
@@ -4434,7 +4453,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         guard let tabID else {
             if workspaceSwitchInFlight || shouldDeferForWorkspaceSwitch {
-                pendingTabIDForLoad = nil
                 publishLoadingTranscriptPresentation(tabID: nil)
                 return
             }
@@ -4850,7 +4868,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 sessionID: explicitSessionID,
                 on: newSession,
                 mutationTarget: .runtimeOnly,
-                invalidateAsyncWork: false
+                invalidateAsyncWork: false,
+                isNewSession: sessionIDsBeingCreated.contains(explicitSessionID)
             )
         } else {
             newSession.hasLoadedPersistedState = true
@@ -14849,7 +14868,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         _ workspace: WorkspaceModel?,
         owner: SessionIndexOwner
     ) async {
-        defer { settledWorkspaceSwitchEpoch = max(settledWorkspaceSwitchEpoch, owner.activationEpoch) }
+        defer {
+            settledWorkspaceSwitchEpoch = max(settledWorkspaceSwitchEpoch, owner.activationEpoch)
+            // The pane describes the incoming workspace's tab only while a switch is pending, so
+            // settling the switch can change it without publishing anything else.
+            if !isActiveUISyncSuppressed {
+                syncTranscriptUIState()
+            }
+        }
         guard sessionIndexStore.isWorkspaceActivationCurrent(owner, workspace: workspace) else { return }
         ui.sessionSidebar.invalidateSelectionForWorkspaceChange()
         sessionSidebarArchivedVisibleSessionCount = Self.sessionSidebarArchivedPageSize
@@ -14998,7 +15024,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ]
             )
         #endif
-        let resolvedActiveTabID = workspace.activeComposeTabID
+        let resolvedActiveTabID = tabToActivateAfterWorkspaceSwitch(in: workspace)
         if let resolvedActiveTabID {
             activeSessionLoadInProgressTabID = resolvedActiveTabID
             onTabChanged(resolvedActiveTabID, allowDuringWorkspaceSwitch: true)
@@ -15044,6 +15070,37 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 )
             #endif
         }
+    }
+
+    /// Runs after a workspace switch starts or ends. The pane describes the incoming workspace's tab
+    /// while a switch is pending, so it's rebuilt. A tab selected during the switch was deferred, and
+    /// it's activated here once the switch is over: a refused or cancelled switch never runs the
+    /// switch handler, and a tab selected after the handler ran has no other activation.
+    private func workspaceSwitchActivityDidChange() {
+        if !isActiveUISyncSuppressed {
+            syncTranscriptUIState()
+        }
+        guard workspaceManager?.isSwitchingWorkspace != true,
+              isAgentModeActive,
+              !hasPendingWorkspaceSwitchDiscard,
+              let tabID = pendingTabIDForLoad,
+              tabID == currentTabID
+        else {
+            return
+        }
+        onTabChanged(tabID)
+    }
+
+    /// The tab the switch handler activates. The workspace value that reached the handler names the
+    /// tab that was selected when the switch began. A tab selected since then wins while the
+    /// workspace still has it, because that selection was deferred and nothing else activates it.
+    private func tabToActivateAfterWorkspaceSwitch(in workspace: WorkspaceModel) -> UUID? {
+        if let currentTabID,
+           workspaceManager?.workspace(withID: workspace.id)?.composeTabs.contains(where: { $0.id == currentTabID }) == true
+        {
+            return currentTabID
+        }
+        return workspace.activeComposeTabID
     }
 
     private func persistedSidebarTabs(for workspace: WorkspaceModel) -> [ComposeTabState] {
@@ -22189,7 +22246,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Create a brand new session by creating a tab that is already linked to an agent session.
     @discardableResult
     func createAndActivateSessionTab() async -> UUID? {
-        guard let promptManager, case let .created(createdTab) = await promptManager.createBlankComposeTab(createAgentSession: true) else {
+        let sessionID = UUID()
+        sessionIDsBeingCreated.insert(sessionID)
+        defer { sessionIDsBeingCreated.remove(sessionID) }
+        guard let promptManager, case let .created(createdTab) = await promptManager.createBlankComposeTab(agentSessionID: sessionID) else {
             return nil
         }
         let session = session(for: createdTab.id)

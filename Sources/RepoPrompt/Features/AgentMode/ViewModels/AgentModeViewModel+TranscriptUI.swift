@@ -53,8 +53,10 @@ extension AgentModeViewModel {
             // A session that doesn't exist yet hasn't loaded, so only the tab's own link decides.
             // The sidebar index's guess (`boundSessionID`) doesn't count: a tab it names may never
             // have had a chat.
-            if explicitActiveSessionID(for: tabID) != nil {
-                return .restoring
+            if let linkedSessionID = explicitActiveSessionID(for: tabID) {
+                // "+" installs the new chat's link before it registers the session, and that chat
+                // has no file to load.
+                return sessionIDsBeingCreated.contains(linkedSessionID) ? .welcome : .restoring
             }
             // While a workspace switch is deferred, the workspace manager doesn't know the
             // incoming tab yet and can't report its link. The loading marker says it's opening.
