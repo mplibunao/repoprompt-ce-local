@@ -13,7 +13,7 @@ A saved chat supplies its own model while it’s open. For #451 I used the Built
 
 I kept the existing behavior when I leave and reopen an unsaved blank. It shows the model it started with and ignores later changes to the default until I pick a model.
 
-Before the fix, two tests in `AIModelPreferenceRegressionTests` showed the saved model leaking into new tabs and a reused blank ignoring a new default. All 11 tests passed after the fix, including the return to the saved chat and the check of its messages on disk.
+Before the fix, two tests in `AIModelPreferenceRegressionTests` showed the saved model leaking into new tabs and a reused blank ignoring a new default. All 12 tests in the suite passed in the final run, including the return to the saved chat and the check of its messages on disk.
 
 ## 2. Choose the Oracle for a follow-up
 
@@ -21,4 +21,4 @@ I followed upstream PR 884 and bound the picker to the Oracle setting. When I sy
 
 I check for a usable Oracle before Review reads the Git diff. A refused Regenerate replaces the preview with an error because the view shows either an error or a ready preview. I can read the prior answer in its chat.
 
-In `ContextBuilderFollowUpFinalizationMonitorTests`, Review used the saved chat’s model when the workspace had no Oracle. On retry it used the chat default. After the fix, Review clears the stale follow-up chat ID and stops before sending the prompt. The retry uses the Oracle I chose at launch even if I change it immediately. All 22 tests in the model preference and follow-up suites passed together.
+In `ContextBuilderFollowUpFinalizationMonitorTests`, Review used the saved chat’s model when the workspace had no Oracle. On retry it used the chat default. After the fix, Review clears the stale follow-up chat ID and stops before sending the prompt. The retry uses the Oracle I chose at launch even if I change it immediately. All 10 tests in this suite passed alongside the 12 model preference tests, for 22 in total.
