@@ -3649,7 +3649,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         : nil
                 }
                 let isLive = liveSession != nil
-                guard isLive || tab.isPinned else { return nil }
+                // A pin is this window's intent only for the workspace it shows. In any other
+                // workspace the window's copy of the tab can be older than the runtime's, and
+                // protecting it would put that older copy back over the newer document.
+                guard isLive || (tab.isPinned && workspace.id == workspaceManager?.activeWorkspaceID) else { return nil }
                 return AgentSessionLifecycleAuthority.ProtectionClaim(
                     identity: AgentSessionLifecycleAuthority.Identity(
                         workspaceID: workspace.id,

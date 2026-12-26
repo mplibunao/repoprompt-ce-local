@@ -1519,6 +1519,12 @@ class WindowState: ObservableObject {
         ) {
             domainWorkspacePresentationBridge?.setDefaultWorkspaceCreationWillBeginHandlerForTesting(handler)
         }
+
+        /// Ends this window's runtime subscription. After that, the runtime no longer projects its
+        /// changes into this window.
+        func stopDomainWorkspacePresentationBridgeForTesting() {
+            domainWorkspacePresentationBridge?.stop()
+        }
     #endif
 
     @MainActor
