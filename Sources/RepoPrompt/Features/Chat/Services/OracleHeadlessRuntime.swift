@@ -116,7 +116,13 @@ final class OracleHeadlessRuntime {
         var completedSuccessfully = false
         defer {
             if !completedSuccessfully {
+                // The provider runs in its own task inside the queries service, so ending the read
+                // doesn't stop it. A cancelled caller has to stop it by stream ID.
+                let callerWasCancelled = Task.isCancelled
                 Task {
+                    if callerWasCancelled {
+                        await self.cancelStream(streamID)
+                    }
                     await self.cleanup(
                         streamState.current().cleanupHandle,
                         model: model
@@ -192,6 +198,9 @@ final class OracleHeadlessRuntime {
             group.cancelAll()
             return result
         }
+
+        // A cancelled read can end the group without throwing; it isn't an unfinished answer.
+        try Task.checkCancellation()
 
         if didTimeOut {
             await cancelStream(streamID)
