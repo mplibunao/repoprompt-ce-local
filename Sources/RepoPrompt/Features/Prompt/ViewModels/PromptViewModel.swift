@@ -428,6 +428,10 @@ class PromptViewModel: ObservableObject {
     @Published private var _contextBuilderModel: String = "" // workspace-scoped (synced from ChatGlobalSettings)
     @Published private var _planningModel: String = ""
 
+    var planningModelPublisher: Published<String>.Publisher {
+        $_planningModel
+    }
+
     /// Returns the chosen planning model as an `AIModel` (falls back to preferredAIModel).
     var planningModel: AIModel {
         AIModel.fromModelName(planningModelName) ?? preferredAIModel
