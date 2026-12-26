@@ -5974,6 +5974,7 @@ struct AgentModeChatDetailView: View {
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityIdentifier("agentTranscript.unavailable")
             if let tabID = currentTabID {
                 Button("Retry") {
@@ -5983,7 +5984,7 @@ struct AgentModeChatDetailView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 24)
+        .padding(24)
     }
 
     private func emptyStateDescription(for workflow: AgentWorkflowDefinition) -> String {

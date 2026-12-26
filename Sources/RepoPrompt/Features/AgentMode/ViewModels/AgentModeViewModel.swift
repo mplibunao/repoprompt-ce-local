@@ -17178,6 +17178,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 let goalAction: CodexAgentModeCoordinator.GoalSlashAction? = nativeSlashCommand.command == .goal
                     ? CodexAgentModeCoordinator.goalSlashAction(from: nativeSlashCommand.argumentsText)
                     : nil
+                // A new goal adds its row at once, and a row added during a load makes the load fail.
+                // During a Retry, the recorded failure is the last load's.
+                if case .setObjective = goalAction, let message = session.savedChatNotLoadedMessage {
+                    return .blocked(message: session.persistedLoadTask == nil ? message : TabSession.savedChatLoadingMessage)
+                }
                 let progressRestoreState = beginNativeSlashControlProgressIfNeeded(
                     command: nativeSlashCommand.command,
                     action: goalAction,

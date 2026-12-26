@@ -1114,14 +1114,19 @@
             }
         }
 
-        /// A /goal sent over MCP while a healthy Codex chat loads is refused. Before, it added a
-        /// row to the empty session, and that row made the load of the saved chat fail.
-        func testMCPGoalCommandDuringALoadIsRefusedAndTheLoadSucceeds() async throws {
+        /// A new /goal sent while a healthy Codex chat loads is refused, over MCP or not. Its row would
+        /// make the load of the saved chat fail.
+        func testNewGoalDuringALoadIsRefusedAndTheLoadSucceeds() async throws {
             try await withSavedTabFixture(selectsTab: true) { fixture in
                 let viewModel = fixture.viewModel
                 viewModel.test_agentAvailabilityForRunOverride = { _ in true }
                 let held = try await activateSelectedTabAndHoldPreparation(fixture)
                 held.session.selectedAgent = .codexExec
+                XCTAssertEqual(
+                    viewModel.submitUserTurn(text: "/goal Make the build pass", tabID: fixture.tabID),
+                    .blocked(message: AgentModeViewModel.TabSession.savedChatLoadingMessage),
+                    "The /goal command outside MCP"
+                )
                 await installMCPControl(on: held.session, sessionID: fixture.sessionID)
 
                 await assertRefused(AgentModeViewModel.TabSession.savedChatLoadingMessage, "the /goal command") {
