@@ -572,6 +572,44 @@ import XCTest
             XCTAssertEqual(claude.sentMessages.count, 1)
         }
 
+        func testConfirmedWorktreeChangeLeavesAFollowUpOnTheSameProcessRunning() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+            session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+            let binding = AgentSessionWorktreeBinding(
+                id: "binding",
+                repositoryID: "repo",
+                repoKey: "repo",
+                logicalRootPath: storageRoot.path,
+                worktreeID: "worktree",
+                worktreeRootPath: storageRoot.appendingPathComponent("worktree").path,
+                source: "test"
+            )
+            session.worktreeBindings = [binding]
+            session.installRunID(UUID())
+            let first = session.beginRunAttempt(source: "first")
+            session.runState = .running
+            let preparation = StartupTestHeldGate()
+            defer { preparation.release() }
+            viewModel.test_beforeWorktreeBindingCommit = { await preparation.wait() }
+
+            let change = Task { @MainActor in
+                await viewModel.selectExecutionLocation(.local, for: fixture.tabID, confirmedChange: .activeRunStop)
+            }
+            try await eventually { preparation.isWaiting }
+            XCTAssertTrue(session.endRunAttempt(ifCurrent: first, source: "completed"))
+            let next = session.beginRunAttempt(source: "follow-up")
+            preparation.release()
+
+            let result = await change.value
+            XCTAssertEqual(session.activeRunAttemptID, next.attemptID)
+            XCTAssertEqual(session.runState, .running)
+            XCTAssertEqual(session.worktreeBindings, [binding])
+            guard case .blocked = result else { return XCTFail("The earlier confirmation changed the follow-up's worktree") }
+        }
+
         func testQueuedWorkflowFollowUpRestoredByAnExecutionLocationChangeReturnsWhatTheUserTyped() async throws {
             let claude = StartupTestClaudeRecorder()
             let fixture = makeFixture(claude: claude)

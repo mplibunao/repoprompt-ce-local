@@ -1037,7 +1037,7 @@ extension AgentModeViewModel {
 
     enum WorktreeBindingTransitionIntent {
         case initialSend
-        case userExecutionLocationChange(confirmation: ExecutionLocationChangeConfirmation?)
+        case userExecutionLocationChange(ExecutionLocationChangeConfirmation, session: TabSession, attemptID: UUID?)
         case externalManagement
     }
 

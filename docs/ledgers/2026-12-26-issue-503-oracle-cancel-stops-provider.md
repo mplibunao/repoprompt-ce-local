@@ -5,6 +5,7 @@ When I cancelled an `oracle_send` or `ask_oracle` call, only the call ended. The
 | Item | Outcome | Commit |
 | --- | --- | --- |
 | 1. A stopped Oracle call ends its provider | done | `fix(oracle): stop the provider when an Oracle call is cancelled on purpose` |
+| 2. A delayed stop leaves a later call alone | done | `fix(oracle): keep each stop on the call I chose` |
 
 ## 1. A stopped Oracle call ends its provider
 
@@ -34,3 +35,23 @@ When I cancelled an `oracle_send` or `ask_oracle` call, only the call ended. The
 - Anthropic and OpenRouter keep reading their HTTP response after a stop (#533). The chat's turn ends, but the app can go on receiving the answer.
 - The popover shows one call, so a later call from another client can hide Cancel for a waiting `oracle_send` (#506).
 - A stop in the moment before a call is listed finds nothing to mark, and the Oracle finishes as before.
+
+## 2. Keep a delayed stop on its original call
+
+### Decisions from outside review
+
+- I check the session and the attempt I confirmed before a worktree change stops a run. Each turn gets its own attempt ID, even when the app reuses a Claude process. A queued follow-up can start while Git prepares the worktree or while the app loads its roots.
+- I cancel a pending start before waiting for request metadata. A replacement can start in the same tab during that wait. The app can also assign a fresh process ID to the same attempt when it starts an Agent Client Protocol (ACP) provider.
+- The popover and Settings share one Cancel button. I cancel the displayed call during the click. `MCPServerViewModel` clears the call immediately, so I removed the temporary disabled state in both views.
+
+### Evidence
+
+I saw each regression before fixing it.
+
+- `testConfirmedWorktreeChangeLeavesAFollowUpOnTheSameProcessRunning` switched worktrees and stopped the follow-up.
+- `testAgentCancelDuringStartupStopsOnlyTheAcceptedStart` cancelled a replacement after a queued start or a gap between processes. It missed the intended ACP attempt when that attempt got a fresh process ID.
+- `testCancelButtonStopsTheCallAtTheClickAndLeavesTheNextSlotAlone` gave a second call the slot immediately after the click. The queued action cancelled that second call.
+
+I also changed `testDelayedAgentCancelLeavesTheNextRunsOracleRunning` to reuse one process across attempts and paused the stop during metadata lookup. When I removed the attempt check, the stop cancelled the follow-up.
+
+With the check restored, all 177 tests passed in `AgentRunStartupTicketTests`, `AgentRunStartupSnapshotTests`, `ClaudeProviderStartedTurnTests` and `MCPOracleCompletionPolicyTests`. Swift formatting and lint passed.

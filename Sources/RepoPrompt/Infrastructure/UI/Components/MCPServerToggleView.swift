@@ -132,6 +132,20 @@ struct MCPServerToggleView: View {
     }
 }
 
+struct MCPCancelToolButton: View {
+    let server: MCPServerViewModel
+
+    var body: some View {
+        Button("Cancel", action: cancel)
+            .buttonStyle(.borderless)
+            .hoverTooltip("Abort the current tool call")
+    }
+
+    func cancel() {
+        server.cancelActiveTool()
+    }
+}
+
 // MARK: - MCPServerPopoverContent
 
 struct MCPServerPopoverContent: View {
@@ -199,7 +213,6 @@ struct MCPServerPopoverContent: View {
     /// Cache active tool count to avoid frequent recalculation
     @State private var activeToolCount: Int = 0
 
-    @State private var didCancelTool = false
     @State private var showErrorPopover = false
 
     @ObservedObject private var globalSettings = GlobalSettingsStore.shared
@@ -261,12 +274,6 @@ struct MCPServerPopoverContent: View {
         }
         .frame(width: popoverWidth)
         .frame(maxHeight: popoverMaxHeight)
-        .onChange(of: server.activeToolName) { _, newValue in
-            // reset UI flag when a new tool starts
-            if newValue != nil {
-                didCancelTool = false
-            }
-        }
         .onAppear {
             server.setDashboardUpdatesVisible(true, consumer: .toolbarPopover)
             updateActiveToolCount()
@@ -370,13 +377,7 @@ struct MCPServerPopoverContent: View {
                 Spacer()
 
                 if server.activeToolName != nil {
-                    Button(didCancelTool ? "Cancelled" : "Cancel") {
-                        didCancelTool = true
-                        Task { [weak server] in server?.cancelActiveTool() }
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(didCancelTool)
-                    .hoverTooltip("Abort the current tool call")
+                    MCPCancelToolButton(server: server)
                 }
 
                 if isProcessing {
