@@ -354,6 +354,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
 
     private var globalDefaults = GlobalDefaults(discoverAgentRaw: nil, discoverModelsByAgent: nil)
     private var scalarPreferences = GlobalScalarPreferences()
+    private var settingsOrigin: SettingsOrigin = .fallback
 
     private static let defaultAppearanceModeRaw = "System"
     private static let defaultFilePathDisplayOptionRaw = "Full"
@@ -1449,6 +1450,9 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
     }
 
     func codexHookApprovalStrictModeEnabled(workspaceID: UUID?) -> Bool {
+        if settingsOrigin == .fallback {
+            return true
+        }
         if let workspaceID,
            let workspaceOverride = codexHookApprovalStrictModeWorkspaceOverride(workspaceID: workspaceID)
         {
@@ -2280,10 +2284,11 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         default:
             defaults.set(false, forKey: Self.telemetryEnabledDefaultsKey)
         }
-        install(document)
+        install(document, origin: origin)
     }
 
-    private func install(_ document: GlobalSettingsDocument) {
+    private func install(_ document: GlobalSettingsDocument, origin: SettingsOrigin = .existing) {
+        settingsOrigin = origin
         copySettings = document.copySettings
         let migratedContextBuilderState = Self.migratingLegacyContextBuilderState(
             chatSettings: document.chatSettings,

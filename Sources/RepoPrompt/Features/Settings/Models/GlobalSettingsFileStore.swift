@@ -56,6 +56,7 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
     let fileURL: URL
     private let fileManager: FileManager
     private let now: () -> Date
+    private let startupLockWait: Duration
     private let backupWriter: (Data, URL) throws -> Void
     private let atomicWriter: (Data, URL) throws -> Void
 
@@ -70,6 +71,7 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         fileURL: URL = GlobalSettingsFileStore.defaultFileURL(),
         fileManager: FileManager = .default,
         now: @escaping () -> Date = Date.init,
+        startupLockWait: Duration = .seconds(2),
         backupWriter: @escaping (Data, URL) throws -> Void = { data, url in
             try data.write(to: url, options: .atomic)
         },
@@ -80,6 +82,7 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         self.fileURL = fileURL
         self.fileManager = fileManager
         self.now = now
+        self.startupLockWait = startupLockWait
         self.backupWriter = backupWriter
         self.atomicWriter = atomicWriter
     }
@@ -147,8 +150,9 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             throw GlobalSettingsFileStoreError.automaticSchemaNormalizationFailed
         }
 
-        if normalize, Self.shouldNormalizeFalseV4Document(data: data, header: header, document: document) {
+        if Self.shouldNormalizeFalseV4Document(data: data, header: header, document: document) {
             blockReason = .automaticSchemaNormalizationFailed
+            guard normalize else { return document }
             do {
                 try normalizeFalseV4Document(data)
                 var normalizedDocument = document
@@ -174,7 +178,7 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         }
         blockReason = .loadFailed
         do {
-            return try withLock {
+            return try withLock(waitingUntil: .now + startupLockWait) {
                 guard let data = try readData() else {
                     guard observation == .unobserved else { return (fallback, .fallback) }
                     observation = .absent
@@ -192,6 +196,12 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
                     return (fallback, .fallback)
                 }
             }
+        } catch GlobalSettingsFileStoreError.writerBusy {
+            // Atomic replacement lets us read a complete document. Decode records its bytes for the next save.
+            guard let document = try? decode(Data(contentsOf: fileURL), normalize: false) else {
+                return (fallback, .fallback)
+            }
+            return (document, .existing)
         } catch {
             return (fallback, observation == .absent && blockReason == .saveFailed ? .missing : .fallback)
         }
@@ -457,16 +467,19 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
     }
 
     /// Lock a stable sibling because atomic replacement changes the identity of the JSON file.
-    private func withLock<T>(_ operation: () throws -> T) throws -> T {
+    private func withLock<T>(waitingUntil deadline: ContinuousClock.Instant? = nil, _ operation: () throws -> T) throws -> T {
         try ensureSettingsDirectoryExists()
         let descriptor = Darwin.open(fileURL.appendingPathExtension("lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { Darwin.close(descriptor) }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            if errno == EWOULDBLOCK || errno == EAGAIN {
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            guard errno == EWOULDBLOCK || errno == EAGAIN else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard let deadline, ContinuousClock.now < deadline else {
                 throw GlobalSettingsFileStoreError.writerBusy
             }
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            Thread.sleep(forTimeInterval: 0.05)
         }
         defer { flock(descriptor, LOCK_UN) }
         return try operation()
