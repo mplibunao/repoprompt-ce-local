@@ -5884,6 +5884,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         return snapshot
     }
 
+    /// Checks both the visible workspace and the editor's tab.
+    /// During a switch, the editor can still show the previous tab.
+    func editorShowsTab(_ tabID: UUID, in workspaceID: UUID) -> Bool {
+        activeWorkspaceID == workspaceID && promptViewModel.activeComposeTabID == tabID
+    }
+
     /// Builds the compose-tab state payload for an MCP tab-context snapshot.
     ///
     /// WorkspaceManager remains the source of persisted compose-tab data. When
@@ -5914,8 +5920,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         let workspace = workspaces[workspaceIndex]
         let base = workspace.composeTabs[tabIndex]
-        let isActiveTab = workspace.id == activeWorkspaceID && tabID == promptViewModel.activeComposeTabID
-        guard isActiveTab, captureActiveUIState else {
+        guard captureActiveUIState, editorShowsTab(tabID, in: workspace.id) else {
             return (workspace.id, base)
         }
 
@@ -6119,7 +6124,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         markWorkspaceDirtyAfterApply: Bool,
         performFinalRecount: Bool = true
     ) async {
-        guard let initialTab = composeTab(with: tabID) else { return }
+        guard let initialTab = composeTabSnapshot(for: tabID) else { return }
         beginApplyingTabContext(forTabID: tabID)
         promptViewModel.tokenCountingViewModel.suspendAutomaticRecounts()
         defer {
@@ -6132,7 +6137,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             await composeTabFastStateDidApplyHandlerForTesting?(tabID)
         #endif
         await Task.yield()
-        guard !Task.isCancelled, let refreshedTab = composeTab(with: tabID) else { return }
+        guard !Task.isCancelled, let refreshedTab = composeTabSnapshot(for: tabID) else { return }
         await applyComposeTabHeavyFileState(refreshedTab)
         guard !Task.isCancelled else { return }
         if performFinalRecount {
@@ -8584,6 +8589,11 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         guard cur != last else { return .notRequired(workspaceID: wsID) } // not dirty → nothing to do
 
+        // Only the visible workspace has editor state to capture and tabs to reload.
+        guard wsID == activeWorkspaceID else {
+            return await saveStoredWorkspace(withID: wsID, source: source)
+        }
+
         // Post notification to allow SwiftUI views to flush pending state
         NotificationCenter.default.post(
             name: .workspaceWillSave,
@@ -8608,11 +8618,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard let capturedWorkspace = workspace(withID: wsID) else {
             return .rejected(reason: "workspace_changed_after_capture")
         }
-        let fileURL = workspaceFileURL(for: capturedWorkspace)
         reloadComposeTabsAfterSaveCaptureIfNeeded(capturedWorkspace, capturedSnapshot: snapshot)
         if let snapshot {
             composeTabSnapshotSubject.send(snapshot)
         }
+        return await saveStoredWorkspace(withID: wsID, source: source)
+    }
+
+    private func saveStoredWorkspace(withID wsID: UUID, source: WorkspaceSaveSource) async -> WorkspacePersistenceOutcome {
+        guard let target = workspace(withID: wsID) else {
+            return .rejected(reason: "workspace_unavailable")
+        }
+        let fileURL = workspaceFileURL(for: target)
         #if DEBUG
             if let workspacePersistenceOutcomeOverrideForTesting {
                 return workspacePersistenceOutcomeOverrideForTesting

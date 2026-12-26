@@ -362,6 +362,101 @@ final class ContextBuilderSelectionTransactionTests: XCTestCase {
         XCTAssertFalse(packaging.selection.selectedPaths.contains(fixture.fileA.path))
     }
 
+    func testDiscoveryCommitsOnlyToItsBoundTab() async throws {
+        let fixture = try await makeFixture(name: "bound-tab")
+        defer { fixture.cleanup() }
+        let manager = fixture.window.workspaceManager
+        let editor = fixture.window.promptManager
+        let server = fixture.window.mcpServer
+        await editor.switchComposeTab(fixture.tabID)
+        editor.promptText = "Starting prompt"
+        editor.setActiveFilesTab(.selected, source: .user)
+        await editor.applyContextBuilderOverrides(.init(useOverridePrompt: true, overridePromptText: "Starting override"))
+        manager.publishActiveComposeTabSnapshot()
+        let target = try XCTUnwrap(manager.activeWorkspace)
+        XCTAssertEqual(target.activeComposeTabID, fixture.tabID)
+        let discovered = StoredSelection(selectedPaths: [fixture.fileB.path])
+        _ = try fixture.installContext(selection: discovered)
+
+        let visibleTab = ComposeTabState(
+            name: "Visible",
+            selection: StoredSelection(selectedPaths: [fixture.fileA.path]),
+            promptText: "Visible draft",
+            contextOverrides: .init(useOverridePrompt: true, overridePromptText: "Visible override")
+        )
+        let visible = WorkspaceModel(
+            name: "Visible workspace", repoPaths: [fixture.root.path],
+            composeTabs: [visibleTab], activeComposeTabID: visibleTab.id
+        )
+        manager.workspaces.append(visible)
+        manager.setWorkspaceEphemeral(target.id, false)
+        defer {
+            for workspace in [target, visible] {
+                manager.setWorkspaceEphemeral(workspace.id, true)
+                try? FileManager.default.removeItem(at: manager.workspaceDirectory(for: workspace))
+            }
+        }
+        let switched = await manager.switchWorkspace(to: visible)
+        XCTAssertTrue(switched.didSwitch)
+        XCTAssertEqual(editor.promptText, visibleTab.promptText)
+        let files = fixture.window.workspaceFilesViewModel
+        await files.waitForPendingPresentationTasks()
+        let fileTabID = files.currentTabIDForDebugOwnerTrace
+        let visibleSelection = files.snapshotSelection()
+
+        _ = try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+            try await server.updateCurrentTabContext(toolName: MCPWindowToolName.prompt) { $0.promptText = "" }
+        }
+        XCTAssertEqual(editor.promptText, visibleTab.promptText)
+        let result = await server.commitContextBuilderTabContext(
+            connectionID: fixture.connectionID,
+            expectedRunID: fixture.runID,
+            authority: .init(ownsCommit: { true }, didWriteTab: { _ in }),
+            promptFallback: "Discovery result"
+        )
+        XCTAssertEqual(result.outcome, .committed)
+        XCTAssertEqual(editor.activeComposeTabID, visibleTab.id)
+        XCTAssertEqual(editor.promptText, visibleTab.promptText)
+        XCTAssertEqual(editor.currentContextBuilderOverridesSnapshot(), visibleTab.contextOverrides)
+        XCTAssertEqual(files.currentTabIDForDebugOwnerTrace, fileTabID)
+        XCTAssertEqual(files.snapshotSelection(), visibleSelection)
+
+        manager.markWorkspaceDirty()
+        await manager.pollAndSaveStateAsync()
+        let saved = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+            at: manager.workspaceFileURL(for: visible), scheduleNormalizationWriteback: false
+        )
+        let savedTab = try XCTUnwrap(saved.composeTabs.first { $0.id == visibleTab.id })
+        XCTAssertEqual(savedTab.promptText, visibleTab.promptText)
+        XCTAssertEqual(savedTab.contextOverrides, visibleTab.contextOverrides)
+        XCTAssertEqual(savedTab.selection, visibleTab.selection)
+
+        let returned = await manager.switchWorkspace(to: target, saveState: false)
+        XCTAssertTrue(returned.didSwitch)
+        XCTAssertEqual(editor.activeComposeTabID, fixture.tabID)
+        XCTAssertEqual(editor.promptText, "Discovery result")
+        XCTAssertEqual(editor.currentContextBuilderOverridesSnapshot(), ContextBuilderOverrides())
+        XCTAssertEqual(editor.storedActiveSubView, .selected)
+        XCTAssertEqual(fixture.canonicalSelection, discovered)
+    }
+
+    func testDiscoveryUpdatesTheEditorWhenItsTabIsVisible() async throws {
+        let fixture = try await makeFixture(name: "visible-tab")
+        defer { fixture.cleanup() }
+        await fixture.window.promptManager.switchComposeTab(fixture.tabID)
+        _ = try fixture.installContext(selection: StoredSelection())
+
+        let result = await fixture.window.mcpServer.commitContextBuilderTabContext(
+            connectionID: fixture.connectionID,
+            expectedRunID: fixture.runID,
+            authority: .init(ownsCommit: { true }, didWriteTab: { _ in }),
+            promptFallback: "Discovery result"
+        )
+
+        XCTAssertEqual(result.outcome, .committed)
+        XCTAssertEqual(fixture.window.promptManager.promptText, "Discovery result")
+    }
+
     func testTerminalCommitPreservesNewerCanonicalSelection() async throws {
         let fixture = try await makeFixture(name: "terminal-fence")
         defer { fixture.cleanup() }
