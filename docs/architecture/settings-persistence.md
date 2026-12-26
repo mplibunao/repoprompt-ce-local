@@ -81,8 +81,9 @@ agent. Coherence never rewrites unsupported saved values; they remain stored int
 the UI can display and a real run rejects.
 
 The v8 fence is the pin constant above; documents without pins keep their lower
-content-derived stamp. Numeric v5 was never written by this lineage and has no rejection
-fence: a same-lineage v5 file loads as an ordinary older document. Numeric v6
+content-derived stamp. This distribution never wrote numeric v5. Upstream does, under the
+same lineage marker, for Context Builder behavior. v5 has no rejection fence: a same-lineage
+v5 file loads as an ordinary older document. Numeric v6
 (`rejectedExperimentalSchemaVersions = 6...6`) was written only by experimental builds and
 is rejected on load and refused by compatible import.
 
@@ -102,14 +103,18 @@ valid stored intent, not unrepresentable content. Legacy plain-string maps such 
 by agent and role overrides predate parameters and keep their existing tolerance. Blocked
 content uses the incompatible-schema preservation path and banner. Compatible import
 remains a user action with a byte-for-byte backup: it decodes CE-known fields but still
-refuses same-lineage v6. It keeps a valid roster, and a malformed roster is left only in the
-backup. No general-purpose unknown-field storage backs these rules.
+refuses same-lineage v6. It keeps valid rosters and the pin fields that this build can
+represent, and leaves a malformed roster only in the backup. No general-purpose
+unknown-field storage backs these rules.
 
-A roster limits rollback. Local build 78 doesn't read rosters. When the file has a nonempty
-one, that build leaves the file unchanged and runs on in-memory defaults. It saves nothing,
-and every setting looks reset. Before rolling back to it, remove every roster from the global
-settings and from each workspace profile. The other way out is that build's compatible
-import, which keeps the other settings and leaves the rosters only in the backup.
+A roster limits rollback. Local builds 42 to 78 don't read rosters. When the file has a
+nonempty one, such a build leaves the file unchanged and runs on in-memory defaults. It saves
+no settings, and every setting in the file looks reset. Restoring the older build from its
+[release archive](../releasing.md#rollback-unit) avoids this, because the restore also puts
+back the settings file from the archive. To go back and keep the current file, quit the app
+and delete `additionalOracleModels` and every `additionalOracleModelRaws` from the file
+before you launch the older build. That build's compatible import also works. It keeps the
+other settings and leaves the rosters only in the backup.
 
 ## False-v4 normalization
 
@@ -165,9 +170,9 @@ the preserved file until the user chooses an action:
   to mirror the load-time rejection.
 - **Incompatible/foreign JSON**: offer compatible import. Import backs up the original
   byte-for-byte, decodes CE-known fields, writes a current-schema CE file, and leaves
-  unknown fields only in the backup. Files blocked by the unported-content scan use this
-  lane; the imported file keeps the pin fields and rosters that this build can represent, and
-  a malformed roster stays in the backup.
+  unknown fields only in the backup. Files blocked by the content scan use this lane too, and
+  [Parameter pins and unported-content preservation](#parameter-pins-and-unported-content-preservation)
+  says what the import keeps.
 - **Save failure**: offer retry before reset.
 
 Telemetry enablement has a `UserDefaults` mirror so startup can make a safe decision before
@@ -261,7 +266,6 @@ Context Builder `ask_user` calls without an explicit timeout use the Question Ti
 Agent Models settings cover the controls shown on Settings → Agent Models:
 
 - Oracle model (`planningModelRaw`)
-- Oracle roster (`additionalOracleModelRaws`), which has no control on that page
 - Built-in Chat model (`preferredComposeModelRaw`)
 - Oracle ↔ Built-in Chat sync toggle
 - Context Builder agent/model
@@ -269,7 +273,9 @@ Agent Models settings cover the controls shown on Settings → Agent Models:
 - MCP role-label discovery filtering
 - ACP parameter pins (OpenCode effort) for role defaults and Context Builder agents
 
-These fields are grouped in `AgentModelsSettingsProfile`.
+These fields are grouped in `AgentModelsSettingsProfile`. The profile also has the Oracle
+roster (`additionalOracleModelRaws`), which the app only keeps for now: no control or
+`app_settings` key sets it, and Oracle requests don't use it.
 
 ### Global profile
 
