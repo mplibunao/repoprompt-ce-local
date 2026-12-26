@@ -2363,8 +2363,17 @@ class OracleViewModel: ObservableObject {
             if setActiveForTab, let resolvedTabID {
                 workspaceManager.setActiveChatSessionID(existingID, forTabID: resolvedTabID)
             }
+            // A session can have unsaved messages even when its stored history is empty.
+            if activateInUI || existingID != currentSessionID,
+               liveMessageCount(for: existingID) == 0, !isSessionStreaming(existingID)
+            {
+                sessions[existingIndex].preferredAIModel = promptViewModel.configuredChatModelRaw()
+                if activateInUI {
+                    // Even a matching override would mask later changes to the default.
+                    promptViewModel.restorePreferredModelForSession(nil)
+                }
+            }
             if activateInUI {
-                showNewChatModel()
                 currentSessionID = existingID
                 setDisplayedSession(existingID)
                 promptViewModel.selectedPromptIDsForChat.removeAll()
@@ -2384,7 +2393,7 @@ class OracleViewModel: ObservableObject {
 
         if activateInUI {
             // After the autosave above, which records the outgoing chat's visible model.
-            showNewChatModel()
+            promptViewModel.restorePreferredModelForSession(nil)
             promptViewModel.selectedPromptIDsForChat.removeAll()
             promptViewModel.updateSelectedInstructions()
         }
@@ -2401,7 +2410,7 @@ class OracleViewModel: ObservableObject {
             currentSelectedPaths = promptViewModel.fileManager.selectedFiles.map(\.fullPath)
             currentSelectedPrompts = Array(promptViewModel.selectedPromptIDs)
         }
-        let preferredModelName = promptViewModel.newChatModelRaw
+        let preferredModelName = promptViewModel.configuredChatModelRaw()
         let selectedChatPresetId = promptViewModel.selectedChatPresetID
 
         let newSession = ChatSession(
@@ -2432,15 +2441,6 @@ class OracleViewModel: ObservableObject {
             unloadNonCurrentSessions()
         }
         return newSession.id
-    }
-
-    /// A model scoped to one chat stays with the restored chat it came from, so a new visible chat
-    /// shows the model it starts with.
-    @MainActor
-    private func showNewChatModel() {
-        if promptViewModel.newChatModelRaw != promptViewModel.preferredModel {
-            promptViewModel.restorePreferredModelForSession(nil)
-        }
     }
 
     // MARK: - Clone Sessions for Agent Fork

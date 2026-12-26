@@ -716,7 +716,7 @@ class PromptViewModel: ObservableObject {
 
     /// The configured chat model. An older or imported setting can hold an effort scoped to one chat.
     /// The best available model then stands in for it, and the setting stays as it is.
-    private func configuredChatModelRaw() -> String {
+    func configuredChatModelRaw() -> String {
         let savedRaw = Self.modelRawAfterSettingsSync(
             currentRaw: _preferredModel,
             persistedRaw: currentAgentModelsProfile().preferredComposeModelRaw
@@ -724,7 +724,7 @@ class PromptViewModel: ObservableObject {
         return CodexModelSpecifier.isScopedToOneChat(modelRaw: savedRaw) ? diffCapableFallbackRaw() : savedRaw
     }
 
-    /// The model a new chat or a Context Builder follow-up starts with, copied from the visible chat.
+    /// The model to use when explicitly copying the visible chat’s selection.
     var newChatModelRaw: String {
         newChatModelRaw(copying: _preferredModel)
     }

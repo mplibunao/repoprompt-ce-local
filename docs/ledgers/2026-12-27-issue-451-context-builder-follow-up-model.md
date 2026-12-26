@@ -1,0 +1,16 @@
+# Chat defaults and Context Builder follow-ups
+
+In #451, opening a saved chat changed which model I got in an empty tab and which Oracle answered a Context Builder follow-up.
+
+| Item | Outcome | Commit |
+| --- | --- | --- |
+| 1. Start a fresh chat | done | `fix(chat): start fresh chats with the configured model` |
+| 2. Choose the Oracle for a follow-up | pending | |
+
+## 1. Start a fresh chat
+
+A saved chat supplies its own model while it’s open. For #451 I used the Built-in Chat default for a new chat, including one created in the background. When I open an idle blank on screen, I refresh its stored model and release the saved chat’s temporary model override. Even when the models match, the override would hide the next settings change. I left the order of saves alone.
+
+I kept the existing behavior when I leave and reopen an unsaved blank. It shows the model it started with and ignores later changes to the default until I pick a model.
+
+Before the fix, two tests in `AIModelPreferenceRegressionTests` showed the saved model leaking into new tabs and a reused blank ignoring a new default. All 11 tests passed after the fix, including the return to the saved chat and the check of its messages on disk.

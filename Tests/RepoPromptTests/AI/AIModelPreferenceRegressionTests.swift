@@ -184,16 +184,12 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
     }
 
     #if DEBUG
-        /// A model whose effort is scoped to one chat stays with the saved chat that restored it. A
-        /// chat created in the background takes the configured model and leaves the visible one alone.
-        /// New Chat in the same tab saves the outgoing chat with its own model, and switching to a tab
-        /// without a chat starts a blank chat on the configured model, which is also the model a
-        /// Context Builder follow-up uses. Another provider's model with such a name is copied. A
-        /// saved chat model that already holds such an effort is replaced in use, but not in settings.
         @MainActor
-        func testRestoredPersistentChatModelStaysWithItsChat() async throws {
+        private func restoreChat(model: String, defaultModel: String) async throws -> (
+            window: WindowState, tabIDs: [UUID], savedChat: ChatSession, blankID: UUID
+        ) {
             let discovery = CodexDiscoveryTestState.capture()
-            defer { discovery.restore() }
+            addTeardownBlock { @MainActor in discovery.restore() }
             CodexDiscoveryTestState.setDiscoveredModels([CodexDiscoveryTestState.remoteModel(
                 "gpt-6.3-astra",
                 efforts: ["low", "high", "persistent"],
@@ -208,28 +204,28 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
             await ChatDataService.test_setWorkspaceRootOverride(storageRoot)
             addTeardownBlock { await ChatDataService.test_setWorkspaceRootOverride(nil) }
             let settings = GlobalSettingsStore.shared
-            let previousCompose = settings.preferredComposeModelRaw()
-            let previousPlanning = settings.planningModelRaw()
+            let previousProfile = settings.globalAgentModelsProfile()
+            addTeardownBlock { @MainActor in
+                settings.setGlobalAgentModelsProfile(previousProfile, contextBuilderWriteIntent: .preserveExistingOwnership)
+            }
             let previousAutoStart = settings.mcpAutoStart()
             settings.setMCPAutoStart(false, commit: false)
             let window = WindowState()
             settings.setMCPAutoStart(previousAutoStart, commit: false)
             WindowStatesManager.shared.registerWindowState(window)
             await window.workspaceManager.awaitInitialized()
+            addTeardownBlock { @MainActor in
+                window.beginClose()
+                WindowStatesManager.shared.unregisterWindowState(window)
+            }
             let workspace = window.workspaceManager.createWorkspace(
-                name: "Persistent chat model",
+                name: "Chat model preferences",
                 repoPaths: [storageRoot.path],
                 ephemeral: true
             )
             await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: "persistentChatModel")
             let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.id)
             addTeardownBlock { @MainActor in await window.oracleViewModel.drainTrackedAutosaves(for: workspaceID) }
-            defer {
-                window.beginClose()
-                WindowStatesManager.shared.unregisterWindowState(window)
-                settings.setPreferredComposeModelRaw(previousCompose, commit: false)
-                settings.setPlanningModelRaw(previousPlanning, commit: false)
-            }
             var tabIDs: [UUID] = []
             for name in ["Saved chat", "No chat", "Background"] {
                 let tab = await window.promptManager.createBackgroundComposeTab(strategy: .blank, name: name)
@@ -238,19 +234,81 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
             let prompt = window.promptManager
             let oracle = window.oracleViewModel
             await prompt.switchComposeTab(tabIDs[0])
-            let configured = AIModel.codexCustom(name: "gpt-6.3-astra-high").rawValue
-            let persistent = AIModel.codexCustom(name: "gpt-6.3-astra-persistent").rawValue
-            prompt.preferredModel = configured
-            let savedChat = ChatSession(
+            let initialID = await oracle.ensureActiveSessionForCurrentTab()
+            let blankID = try XCTUnwrap(initialID)
+            prompt.preferredModel = defaultModel
+            var savedChat = ChatSession(
                 workspaceID: workspaceID,
                 composeTabID: tabIDs[0],
-                name: "Saved Persistent chat",
+                name: "Saved chat",
                 messages: [StoredMessage(isUser: true, rawText: "Keep going for a day")],
-                preferredAIModel: persistent
+                preferredAIModel: model
             )
-            oracle.sessions.append(savedChat)
+            savedChat.fileURL = try await oracle.chatData.saveChatSession(savedChat, for: workspace)
+            oracle.sessions.append(savedChat.listStub())
             await oracle.switchToSession(savedChat.id)
-            XCTAssertEqual(prompt.preferredModel, persistent)
+            XCTAssertEqual(oracle.currentSessionID, savedChat.id)
+            XCTAssertEqual(prompt.preferredModel, model)
+            return (window, tabIDs, savedChat, blankID)
+        }
+
+        @MainActor
+        func testFreshTabsUseTheDefaultWithoutChangingTheSavedChat() async throws {
+            let restored = AIModel.codexCustom(name: "gpt-6.3-astra-low").rawValue
+            let configured = AIModel.codexCustom(name: "gpt-6.3-astra-high").rawValue
+            let (window, tabIDs, savedChat, _) = try await restoreChat(model: restored, defaultModel: configured)
+            let prompt = window.promptManager
+            let oracle = window.oracleViewModel
+
+            let backgroundID = await oracle.startNewChatSession(tabID: tabIDs[2], activateInUI: false, setActiveForTab: false)
+            XCTAssertEqual(oracle.sessions.first { $0.id == backgroundID }?.preferredAIModel, configured)
+            XCTAssertEqual(oracle.currentSessionID, savedChat.id)
+            XCTAssertEqual(prompt.preferredModel, restored)
+
+            await prompt.switchComposeTab(tabIDs[1])
+            await oracle.ensureActiveSessionForCurrentTab()
+            XCTAssertEqual(oracle.currentSession?.composeTabID, tabIDs[1])
+            XCTAssertEqual(oracle.currentSession?.preferredAIModel, configured)
+            XCTAssertEqual(prompt.preferredModel, configured)
+
+            await prompt.switchComposeTab(tabIDs[0])
+            await oracle.ensureActiveSessionForCurrentTab()
+            XCTAssertEqual(oracle.currentSessionID, savedChat.id)
+            XCTAssertEqual(prompt.preferredModel, restored)
+        }
+
+        @MainActor
+        func testReusedBlankFollowsDefaultChangesWhenTheRestoredModelMatched() async throws {
+            let restored = AIModel.codexCustom(name: "gpt-6.3-astra-low").rawValue
+            let other = AIModel.codexCustom(name: "gpt-6.3-astra-high").rawValue
+            let (window, _, savedChat, blankID) = try await restoreChat(model: restored, defaultModel: restored)
+            let oracle = window.oracleViewModel
+            let blankIndex = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == blankID })
+            oracle.sessions[blankIndex].preferredAIModel = other
+
+            let reusedID = await oracle.startNewChatSession()
+            XCTAssertEqual(reusedID, blankID)
+            XCTAssertEqual(oracle.currentSession?.preferredAIModel, restored)
+
+            GlobalSettingsStore.shared.setPreferredComposeModelRaw(other, commit: false)
+            window.promptManager.refreshModelSelectionState()
+            XCTAssertEqual(window.promptManager.preferredModel, other)
+
+            try await oracle.drainTrackedAutosaves(for: XCTUnwrap(savedChat.workspaceID))
+            let saved = try await oracle.chatData.loadChatSession(from: XCTUnwrap(savedChat.fileURL))
+            XCTAssertEqual(saved.preferredAIModel, restored)
+            XCTAssertEqual(saved.messages.map(\.rawText), savedChat.messages.map(\.rawText))
+        }
+
+        @MainActor
+        func testRestoredPersistentChatModelStaysWithItsChat() async throws {
+            let configured = AIModel.codexCustom(name: "gpt-6.3-astra-high").rawValue
+            let persistent = AIModel.codexCustom(name: "gpt-6.3-astra-persistent").rawValue
+            let (window, tabIDs, savedChat, _) = try await restoreChat(model: persistent, defaultModel: configured)
+            let workspaceID = try XCTUnwrap(savedChat.workspaceID)
+            let settings = GlobalSettingsStore.shared
+            let prompt = window.promptManager
+            let oracle = window.oracleViewModel
 
             let backgroundID = await oracle.startNewChatSession(
                 tabID: tabIDs[2],
@@ -259,7 +317,7 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
             )
             XCTAssertEqual(oracle.sessions.first { $0.id == backgroundID }?.preferredAIModel, configured)
             XCTAssertEqual(prompt.preferredModel, persistent, "a background chat leaves the visible model alone")
-            XCTAssertEqual(prompt.newChatAIModel.rawValue, configured, "a background follow-up's model")
+            XCTAssertEqual(prompt.newChatAIModel.rawValue, configured, "a copy excludes the one-chat effort")
 
             // Its own name keeps it from reusing the blank chat the first tab switch created, so the
             // outgoing chat is autosaved first.
