@@ -771,8 +771,17 @@ import XCTest
         /// user switches tabs, an `oracle_send` follow-up on the review's chat from a new connection
         /// packages the worktree's file and diff again.
         func testScopedBackgroundTabFeedsContextBuilderAndOracleFollowup() async throws {
+            try await runScopedWorktreeOracleExportCase(scopePrimaryRoot: false)
+        }
+
+        func testScopedPrimaryExportsReportTheWrittenFile() async throws {
+            try await runScopedWorktreeOracleExportCase(scopePrimaryRoot: true)
+        }
+
+        private func runScopedWorktreeOracleExportCase(scopePrimaryRoot: Bool) async throws {
             let worktreeContentMarker = "SCOPED_TAB_WORKTREE_CONTENT"
             let worktreeUncommittedMarker = "SCOPED_TAB_WORKTREE_UNCOMMITTED"
+            let answer = "Answered."
             let provider = ContextBuilderRoutedReplyProvider(reply: "scoped-tab-discovery")
             try await withReviewGitRoots(provider) { fixture, endpoint, roots in
                 let context = fixture.contextA
@@ -805,11 +814,26 @@ import XCTest
                 }
 
                 do {
+                    // Only a binding that replaces the workspace's first root changes the returned export path.
+                    var reorderedWorkspace: (index: Int, original: [String])?
+                    if scopePrimaryRoot {
+                        let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == context.workspaceID })
+                        let originalRepoPaths = manager.workspaces[workspaceIndex].repoPaths
+                        manager.workspaces[workspaceIndex].repoPaths = [roots.rootB.path]
+                            + originalRepoPaths.filter { $0 != roots.rootB.path }
+                        reorderedWorkspace = (workspaceIndex, originalRepoPaths)
+                    }
+                    defer {
+                        if let reorderedWorkspace {
+                            manager.workspaces[reorderedWorkspace.index].repoPaths = reorderedWorkspace.original
+                        }
+                    }
+
                     try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
                     let requests = ReviewRequestReceipts()
                     server.setOraclePostPackagingTransportOverrideForTesting { message, _ in
                         requests.requests.append(message)
-                        return (UUID(), Self.completedOracleStream("Answered."))
+                        return (UUID(), Self.completedOracleStream(answer))
                     }
                     context.window.apiSettingsViewModel.isOpenAIKeyValid = true
                     Self.prepareSyntheticContextBuilderRun(
@@ -822,6 +846,8 @@ import XCTest
                     let repositories = try await roots.descriptors()
                     let resolvedWorktree = await VCSService.shared.resolveRepo(from: worktreeRoot)
                     let worktreeRepository = try GitRepoDescriptor(rootURL: XCTUnwrap(resolvedWorktree).rootURL)
+                    let promptExportsDirectory = (scopePrimaryRoot ? worktreeRoot : context.rootURL)
+                        .appendingPathComponent("prompt-exports").path
                     func packagedText(_ request: AIMessage) -> String {
                         ([request.systemPrompt, request.fileTree, request.gitDiff ?? ""]
                             + request.metaPrompts
@@ -829,9 +855,10 @@ import XCTest
                             + request.conversationMessages.map(\.content))
                             .joined(separator: "\n")
                     }
-                    var reviewChat: (chatID: String, tabID: UUID)?
+                    var followUpChat: (chatID: String, tabID: UUID)?
+                    var firstExportPath: String?
 
-                    for responseType in ["review", "plan", "question"] {
+                    for responseType in scopePrimaryRoot ? ["question"] : ["review", "plan", "question"] {
                         let created = try await endpoint.callTool(
                             name: "manage_workspaces",
                             arguments: [
@@ -855,11 +882,23 @@ import XCTest
                         let built = try await Self.callContextBuilder(
                             endpoint,
                             instructions: "Check the change.",
-                            responseType: responseType
+                            responseType: responseType,
+                            exportResponse: scopePrimaryRoot
                         )
                         if responseType == "review" {
                             let review = try Self.toolResultObject(built)["review"] as? [String: Any]
-                            reviewChat = try (XCTUnwrap(review?["chat_id"] as? String, built.rawJSON), tabID)
+                            followUpChat = try (XCTUnwrap(review?["chat_id"] as? String, built.rawJSON), tabID)
+                        }
+                        if scopePrimaryRoot {
+                            let builtObject = try Self.toolResultObject(built)
+                            firstExportPath = try Self.assertExportReportsWrittenFile(
+                                builtObject,
+                                promptExportsDirectory: promptExportsDirectory,
+                                contains: answer
+                            )
+                            let plan = try XCTUnwrap(builtObject["plan"] as? [String: Any], built.rawJSON)
+                            followUpChat = try (XCTUnwrap(plan["chat_id"] as? String, built.rawJSON), tabID)
+                            continue
                         }
 
                         let frozen = try XCTUnwrap(frozenContexts.values.first, responseType)
@@ -900,7 +939,7 @@ import XCTest
                     XCTAssertEqual(manager.workspaces.map(\.id), workspaceIDs)
                     XCTAssertEqual(manager.workspace(withID: context.workspaceID)?.activeComposeTabID, visibleTabID)
 
-                    let chat = try XCTUnwrap(reviewChat)
+                    let chat = try XCTUnwrap(followUpChat)
                     let switchedTabID = UUID()
                     try Self.appendBackgroundTab(switchedTabID, to: context)
                     await context.window.promptManager.switchComposeTab(switchedTabID)
@@ -913,27 +952,42 @@ import XCTest
                     follower = newConnection
                     requests.requests.removeAll()
 
+                    var followUpArguments: [String: Any] = [
+                        "chat_id": chat.chatID,
+                        "message": "Check the change again.",
+                        "export_response": true,
+                        "_windowID": context.window.windowID,
+                        "_rawJSON": true
+                    ]
+                    if !scopePrimaryRoot {
+                        followUpArguments["mode"] = "review"
+                    }
+
                     let followUp = try await newConnection.callTool(
                         name: MCPWindowToolName.oracleSend,
-                        arguments: [
-                            "chat_id": chat.chatID,
-                            "message": "Check the change again.",
-                            "mode": "review",
-                            "_windowID": context.window.windowID
-                        ],
+                        arguments: followUpArguments,
                         timeoutSeconds: 30
                     )
 
                     XCTAssertFalse(followUp.rawJSON.contains("\"isError\":true"), followUp.rawJSON)
-                    XCTAssertEqual(server.tabContextByConnectionID[newConnection.connectionID]?.tabID, chat.tabID)
                     XCTAssertEqual(requests.requests.count, 1)
-                    let followUpRequest = try XCTUnwrap(requests.requests.first)
-                    let followUpText = packagedText(followUpRequest)
-                    XCTAssertTrue(followUpText.contains(worktreeContentMarker), followUpText)
-                    XCTAssertFalse(followUpText.contains(ReviewGitRoots.uncommittedMarkerB), followUpText)
-                    let followUpDiff = try XCTUnwrap(followUpRequest.gitDiff)
-                    XCTAssertTrue(followUpDiff.contains(worktreeUncommittedMarker), followUpDiff)
-                    XCTAssertEqual(manager.workspace(withID: context.workspaceID)?.activeComposeTabID, switchedTabID)
+                    let followUpExportPath = try Self.assertExportReportsWrittenFile(
+                        Self.toolResultObject(followUp),
+                        promptExportsDirectory: promptExportsDirectory,
+                        contains: answer
+                    )
+                    if scopePrimaryRoot {
+                        XCTAssertNotEqual(followUpExportPath, try XCTUnwrap(firstExportPath))
+                    } else {
+                        XCTAssertEqual(server.tabContextByConnectionID[newConnection.connectionID]?.tabID, chat.tabID)
+                        let followUpRequest = try XCTUnwrap(requests.requests.first)
+                        let followUpText = packagedText(followUpRequest)
+                        XCTAssertTrue(followUpText.contains(worktreeContentMarker), followUpText)
+                        XCTAssertFalse(followUpText.contains(ReviewGitRoots.uncommittedMarkerB), followUpText)
+                        let followUpDiff = try XCTUnwrap(followUpRequest.gitDiff)
+                        XCTAssertTrue(followUpDiff.contains(worktreeUncommittedMarker), followUpDiff)
+                        XCTAssertEqual(manager.workspace(withID: context.workspaceID)?.activeComposeTabID, switchedTabID)
+                    }
                 } catch {
                     await restoreSharedState()
                     throw error
@@ -5062,9 +5116,13 @@ import XCTest
             _ endpoint: PersistentMCPTestEndpoint,
             instructions: String,
             responseType: String = "clarify",
-            contextID: UUID? = nil
+            contextID: UUID? = nil,
+            exportResponse: Bool = false
         ) async throws -> PersistentMCPTestRPCResponse {
             var arguments: [String: Any] = ["instructions": instructions, "response_type": responseType, "_rawJSON": true]
+            if exportResponse {
+                arguments["export_response"] = true
+            }
             if let contextID {
                 arguments["context_id"] = contextID.uuidString
             }
@@ -5731,6 +5789,44 @@ import XCTest
             let text = try toolResultText(response)
             let data = try XCTUnwrap(text.data(using: .utf8))
             return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        }
+
+        private static func assertExportReportsWrittenFile(
+            _ object: [String: Any],
+            promptExportsDirectory: String,
+            contains expectedMarker: String,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) throws -> String {
+            let exportPath = try XCTUnwrap(object["oracle_export_path"] as? String, file: file, line: line)
+            let instruction = try XCTUnwrap(object["oracle_export_instruction"] as? String, file: file, line: line)
+            let instructionPath = try XCTUnwrap(Self.exportPath(inInstruction: instruction), file: file, line: line)
+            XCTAssertEqual(instructionPath, exportPath, file: file, line: line)
+            let parentDirectory = URL(fileURLWithPath: exportPath).deletingLastPathComponent().standardizedFileURL.path
+            XCTAssertEqual(
+                parentDirectory,
+                URL(fileURLWithPath: promptExportsDirectory).standardizedFileURL.path,
+                file: file,
+                line: line
+            )
+            let content = try String(contentsOfFile: exportPath, encoding: .utf8)
+            XCTAssertTrue(
+                content.contains(expectedMarker),
+                "\(exportPath) does not contain the expected answer",
+                file: file,
+                line: line
+            )
+            return exportPath
+        }
+
+        private static func exportPath(inInstruction instruction: String) -> String? {
+            guard let open = instruction.firstIndex(of: "{"),
+                  let close = instruction.lastIndex(of: "}"),
+                  open < close,
+                  let data = String(instruction[open ... close]).data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else { return nil }
+            return object["path"] as? String
         }
 
         private static func assertSocketClosed(

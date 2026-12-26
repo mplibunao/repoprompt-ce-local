@@ -11,7 +11,7 @@ struct OracleExportDestination: Equatable {
     let workspaceID: UUID
     let windowID: Int
     let tabID: UUID?
-    /// Logical/canonical primary root returned to the bound child.
+    /// Logical root for naming the export. The writer returns the verified physical path.
     let primaryRootPath: String
     /// Frozen logical-to-physical scope used for disk I/O and read-back verification.
     let lookupContext: WorkspaceLookupContext

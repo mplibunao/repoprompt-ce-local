@@ -14,20 +14,20 @@ struct GeneratedOracleExportFileWriter {
         let scopedRoots = await store.rootRefs(scope: destination.lookupContext.rootScope)
         guard let scopedRoot = scopedRoots.first(where: { $0.standardizedFullPath == physicalRootPath }) else {
             throw MCPError.invalidParams(
-                "Cannot create generated Oracle export at '\(logicalPath)': destination root is not loaded in the bound read_file workspace scope."
+                "Cannot create generated Oracle export at '\(physicalPath)': destination root is not loaded in the bound read_file workspace scope."
             )
         }
         guard physicalPath == scopedRoot.standardizedFullPath
             || StandardizedPath.isDescendant(physicalPath, of: scopedRoot.standardizedFullPath)
         else {
             throw MCPError.invalidParams(
-                "Cannot create generated Oracle export at '\(logicalPath)': translated target path is outside the bound workspace root."
+                "Cannot create generated Oracle export at '\(physicalPath)': translated target path is outside the bound workspace root."
             )
         }
 
         let fm = FileManager.default
         guard !fm.fileExists(atPath: physicalPath) else {
-            throw MCPError.invalidParams("Cannot create generated Oracle export at '\(logicalPath)': path already exists.")
+            throw MCPError.invalidParams("Cannot create generated Oracle export at '\(physicalPath)': path already exists.")
         }
 
         let mutationService = WorkspaceFileMutationService(store: store)
@@ -41,12 +41,12 @@ struct GeneratedOracleExportFileWriter {
 
             if let reason = writeResult.catalogIneligibility {
                 throw MCPError.invalidParams(
-                    "Generated Oracle export was written to '\(logicalPath)', but that path is not readable by read_file because \(reason.description). Remove the workspace policy/ignore exclusion for this export path and try again."
+                    "Generated Oracle export was written to '\(physicalPath)', but that path is not readable by read_file because \(reason.description). Remove the workspace policy/ignore exclusion for this export path and try again."
                 )
             }
             guard writeResult.materializedFile != nil else {
                 throw MCPError.invalidParams(
-                    "Generated Oracle export was written to '\(logicalPath)', but RepoPrompt did not add it to the workspace catalog, so read_file cannot read it."
+                    "Generated Oracle export was written to '\(physicalPath)', but RepoPrompt did not add it to the workspace catalog, so read_file cannot read it."
                 )
             }
 
@@ -56,11 +56,10 @@ struct GeneratedOracleExportFileWriter {
             )
             try await assertReadFileCanReadExport(
                 physicalPath: physicalPath,
-                logicalPath: logicalPath,
                 expectedContent: content,
                 rootScope: destination.lookupContext.rootScope
             )
-            return logicalPath
+            return physicalPath
         } catch let error as MCPError {
             await cleanupCreatedExportIfPresent(
                 physicalPath: physicalPath,
@@ -75,7 +74,7 @@ struct GeneratedOracleExportFileWriter {
                 rootScope: destination.lookupContext.rootScope
             )
             throw MCPError.invalidParams(
-                "Cannot create generated Oracle export at '\(logicalPath)': filesystem operation failed."
+                "Cannot create generated Oracle export at '\(physicalPath)': filesystem operation failed."
             )
         } catch {
             await cleanupCreatedExportIfPresent(
@@ -84,7 +83,7 @@ struct GeneratedOracleExportFileWriter {
                 rootScope: destination.lookupContext.rootScope
             )
             throw MCPError.invalidParams(
-                "Cannot create generated Oracle export at '\(logicalPath)': export creation or verification failed."
+                "Cannot create generated Oracle export at '\(physicalPath)': export creation or verification failed."
             )
         }
     }
@@ -125,7 +124,6 @@ struct GeneratedOracleExportFileWriter {
 
     private func assertReadFileCanReadExport(
         physicalPath: String,
-        logicalPath: String,
         expectedContent: String,
         rootScope: WorkspaceLookupRootScope
     ) async throws {
@@ -136,30 +134,30 @@ struct GeneratedOracleExportFileWriter {
         )
         guard case let .workspace(file) = readable else {
             throw MCPError.invalidParams(
-                "Generated Oracle export was written to '\(logicalPath)', but read_file cannot resolve that exact path in the bound workspace."
+                "Generated Oracle export was written to '\(physicalPath)', but read_file cannot resolve that exact path in the bound workspace."
             )
         }
         guard file.standardizedFullPath == physicalPath else {
             throw MCPError.invalidParams(
-                "Generated Oracle export was written to '\(logicalPath)', but read_file resolved a different workspace file."
+                "Generated Oracle export was written to '\(physicalPath)', but read_file resolved a different workspace file."
             )
         }
         do {
             guard let loadedContent = try await store.readContent(rootID: file.rootID, relativePath: file.standardizedRelativePath) else {
                 throw MCPError.invalidParams(
-                    "Generated Oracle export was written to '\(logicalPath)', but read_file cannot load its contents."
+                    "Generated Oracle export was written to '\(physicalPath)', but read_file cannot load its contents."
                 )
             }
             guard loadedContent == expectedContent else {
                 throw MCPError.invalidParams(
-                    "Generated Oracle export was written to '\(logicalPath)', but read_file loaded different contents."
+                    "Generated Oracle export was written to '\(physicalPath)', but read_file loaded different contents."
                 )
             }
         } catch let error as MCPError {
             throw error
         } catch {
             throw MCPError.invalidParams(
-                "Generated Oracle export was written to '\(logicalPath)', but read_file cannot load its contents."
+                "Generated Oracle export was written to '\(physicalPath)', but read_file cannot load its contents."
             )
         }
     }
