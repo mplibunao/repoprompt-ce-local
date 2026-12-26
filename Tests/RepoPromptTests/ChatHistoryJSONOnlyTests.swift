@@ -106,6 +106,36 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         XCTAssertEqual(loadedUnknown.oracleLaneOutcome, readAsFailed)
     }
 
+    func testHistoryLimitKeepsOrDropsWholeOracleGroups() async throws {
+        XCTAssertEqual(
+            UserDefaults.standard.integer(forKey: "chatHistoryLimit"),
+            0,
+            "The cases need the default limit of 50 conversations"
+        )
+
+        let lanesAcrossLimit = makeGroup(laneCount: 2)
+        try await assertTwoListings(
+            of: makeOrdinaryChats(49) + lanesAcrossLimit,
+            unreadable: lanesAcrossLimit[0],
+            keepNewest: 51,
+            "unreadable lane at position 50, readable sibling at 51"
+        )
+
+        let lanesPastLimit = makeGroup(laneCount: 2)
+        try await assertTwoListings(
+            of: makeOrdinaryChats(50) + lanesPastLimit,
+            unreadable: lanesPastLimit[1],
+            keepNewest: 52,
+            "readable lane at position 51, unreadable sibling at 52"
+        )
+
+        try await assertTwoListings(
+            of: makeGroup(laneCount: 3) + makeOrdinaryChats(49) + makeGroup(laneCount: 3),
+            keepNewest: 52,
+            "whole group inside the limit, whole group past it"
+        )
+    }
+
     func testStoredMessageOmitsLegacyDelegateAndCombinedTextFields() throws {
         let original = StoredMessage(
             isUser: false,
@@ -182,5 +212,65 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         let encodedString = String(data: encoded, encoding: .utf8) ?? ""
         XCTAssertFalse(encodedString.contains("changedFilesByMessage"), encodedString)
         XCTAssertFalse(encodedString.contains("delegateEditItemsByMessage"), encodedString)
+    }
+
+    private func makeOrdinaryChats(_ count: Int) -> [ChatSession] {
+        (0 ..< count).map { _ in ChatSession(name: "Ordinary") }
+    }
+
+    private func makeGroup(laneCount: Int) -> [ChatSession] {
+        let laneIDs = (0 ..< laneCount).map { _ in UUID() }
+        let group = OracleGroupMembership(
+            groupID: UUID(),
+            members: laneIDs.map { .init(chatID: $0, modelRaw: "model") }
+        )
+        return laneIDs.map { ChatSession(id: $0, name: "Lane", oracleGroup: group) }
+    }
+
+    /// Saves `chats`, given newest first, in a workspace of their own, lists it twice, and checks after
+    /// each listing which files are left on disk and which it returned. Positions count from 1.
+    private func assertTwoListings(
+        of chats: [ChatSession],
+        unreadable: ChatSession? = nil,
+        keepNewest keptCount: Int,
+        _ label: String,
+        line: UInt = #line
+    ) async throws {
+        let workspace = WorkspaceModel(name: "History Limit", repoPaths: ["/tmp/root"])
+        let service = ChatDataService()
+        let newestDate = Date(timeIntervalSince1970: 1_700_000_000)
+        var names: [String] = []
+        var folder: URL?
+        for (index, chat) in chats.enumerated() {
+            let fileURL = try await service.saveChatSession(chat, for: workspace)
+            if chat.id == unreadable?.id {
+                try Data("{".utf8).write(to: fileURL)
+            }
+            try FileManager.default.setAttributes(
+                [.modificationDate: newestDate.addingTimeInterval(TimeInterval(-60 * index))],
+                ofItemAtPath: fileURL.path
+            )
+            names.append(fileURL.lastPathComponent)
+            folder = fileURL.deletingLastPathComponent()
+        }
+
+        let chatsFolder = try XCTUnwrap(folder)
+        for listing in 1 ... 2 {
+            let listed = try await service.listChatSessions(for: workspace)
+            let onDisk = try FileManager.default.contentsOfDirectory(atPath: chatsFolder.path)
+            let deletedPositions = names.indices.filter { !onDisk.contains(names[$0]) }.map { $0 + 1 }
+            XCTAssertEqual(
+                deletedPositions,
+                (keptCount ..< chats.count).map { $0 + 1 },
+                "Deleted after listing \(listing): \(label)",
+                line: line
+            )
+            XCTAssertEqual(
+                listed.map(\.lastPathComponent),
+                Array(names.prefix(keptCount)),
+                "Returned by listing \(listing): \(label)",
+                line: line
+            )
+        }
     }
 }

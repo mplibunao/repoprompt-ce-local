@@ -10,7 +10,7 @@ Base: `main` at `10d2b2c23`.
 |------|---------|---------------|---------|
 | 1. Settings keep a saved roster, and only a malformed one blocks the file | done | engineer · Orchestrate 1/3: settings keep Oracle rosters | `feat(settings): keep a saved list of additional Oracle models` |
 | 2. Chats keep their group fields | done | pair · Orchestrate 2/3: chats keep group fields | `feat(chat): keep the Oracle group a chat belongs to` |
-| 3. The history limit counts conversations | pending | | |
+| 3. The history limit counts conversations | done | pair · Orchestrate 3/3: history limit counts conversations | `fix(chat): count an Oracle group as one chat in the history limit` |
 
 Terms used below:
 
@@ -66,3 +66,49 @@ Terms used below:
 ### For later parts
 
 - `OracleViewModel.autosaveSession` takes both fields from the file when a chat is unloaded, and ignores a value set in memory. The part that writes outcomes has to load the chat first or extend that merge.
+
+## 3. The history limit counts conversations
+
+The app keeps the newest 50 chats of a workspace and deletes the older files when it lists them. It counted files, so it could delete one lane of a group and keep the others.
+
+### What changed
+
+- Decision: above the limit, the app goes through the files from the newest until it has kept 50 conversations, and it keeps every file that a kept lane's group lists. It then reads each remaining file once and keeps the ones it can't read. Only after that does it go through the groups it could read, and it keeps a whole group when any of its chats is kept. It deletes what is left. Source: approved plan.
+- The order matters because an unreadable lane doesn't say which group it belongs to, and a readable lane of the same group can come before it. Source: a design review of the plan.
+- Decision: a file above the limit that can't be read stays, where it was deleted before. The app can keep more files than the limit for that reason, and because a group counts once. Source: approved plan.
+- Decision: a file that the debug profile isolation refuses counts as unreadable, as in the other code that reads chats. Source: review finding.
+- A workspace at or under the limit opens no file. Above it, every listing reads all the files.
+
+### Tests
+
+- Added `testHistoryLimitKeepsOrDropsWholeOracleGroups` to `ChatHistoryJSONOnlyTests`. It writes real files, lists them twice, and checks after each listing which files are on disk and which were returned.
+- Evidence, with one step broken at a time:
+  - with a limit that counts files, all three cases failed
+  - with unreadable files counted but not kept, the two cases with an unreadable lane failed
+  - with the groups checked before the unreadable files are kept, only the case failed where the readable lane comes first
+- Evidence, after the change: `ChatHistoryJSONOnlyTests` passes 6 of 6 and `DebugProfilePersistenceIsolationTests` 21 of 21. `make dev-lint` and the app build pass.
+
+### Reviews
+
+- Not applied, from the code review: matching file names without regard to case. The app writes only uppercase IDs.
+- Not applied, from the refactor pass: leaving a file's own name out of the step that keeps its group, because the group lists it anyway. This code deletes chats, so the rule is written out in full.
+- A second review of item 2, which searched the whole app, found no path that drops the group fields of an existing chat.
+
+## Saved data and rollback
+
+- Going back to build 78 needs no preparation while nothing writes a roster or a group. A later build that writes them can go back to a build with this change.
+- With a roster in the settings file, build 78 runs on default settings and saves nothing. `docs/architecture/settings-persistence.md` says how to go back that far.
+
+## Deferred: live checks
+
+These run on the debug build of the release candidate that takes this change, and their results go into its pull request description.
+
+1. With a roster in both places of the settings file, the saved Oracle model loads and no settings warning shows.
+2. After an unrelated setting is saved, both lists are unchanged and the file is stamped version 7, or 8 with parameter pins.
+3. With one malformed list, the file's bytes don't change after a setting is saved, and the warning shows. The compatible import keeps the other list.
+4. With valid lists, one `oracle_send` returns one answer.
+5. A chat file with both group fields still has them, and its earlier message IDs, after another `oracle_send` in that chat.
+
+## Findings outside the port
+
+- Finding: nothing in the app writes the `chatHistoryLimit` preference, so its options for 200 chats and no limit can't be chosen. Source: read in the code.

@@ -164,15 +164,76 @@ actor ChatDataService {
                         continuation.resume(returning: sortedFiles)
                         return
                     }
-                    for url in sortedFiles.dropFirst(maximumCount) {
-                        try? FileManager.default.removeItem(at: url)
-                    }
-                    continuation.resume(returning: Array(sortedFiles.prefix(maximumCount)))
+                    continuation.resume(returning: enforceHistoryLimit(
+                        maximumCount,
+                        onNewestFirst: sortedFiles
+                    ))
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
+    }
+
+    /// Keeps the newest `maximumCount` conversations, deletes the other files and returns the kept ones
+    /// newest first. There can be more of them than `maximumCount`, because a group is one conversation
+    /// and a file that can't be read is never deleted.
+    /// Call it on `fileSaveQueue`, so that no chat is saved between reading the files and deleting them.
+    private nonisolated static func enforceHistoryLimit(
+        _ maximumCount: Int,
+        onNewestFirst files: [URL]
+    ) -> [URL] {
+        var keptNames: Set<String> = []
+        var conversationCount = 0
+        for url in files where !keptNames.contains(url.lastPathComponent) {
+            guard conversationCount < maximumCount else { break }
+            conversationCount += 1
+            keptNames.insert(url.lastPathComponent)
+            if let group = try? oracleGroup(in: url) {
+                keptNames.formUnion(filenames(of: group))
+            }
+        }
+
+        // A lane that can't be read, or that lost its group fields to an older build, doesn't say which
+        // group it belongs to. Only its siblings do, and they can come before it in the order. So every
+        // unreadable file is kept before any membership is compared with the kept files.
+        var remainingGroups: [(name: String, laneNames: Set<String>)] = []
+        for url in files where !keptNames.contains(url.lastPathComponent) {
+            do {
+                if let group = try oracleGroup(in: url) {
+                    remainingGroups.append((url.lastPathComponent, filenames(of: group)))
+                }
+            } catch {
+                keptNames.insert(url.lastPathComponent)
+            }
+        }
+        for (name, laneNames) in remainingGroups where !keptNames.isDisjoint(with: laneNames) {
+            keptNames.insert(name)
+            keptNames.formUnion(laneNames)
+        }
+
+        for url in files where !keptNames.contains(url.lastPathComponent) {
+            try? FileManager.default.removeItem(at: url)
+        }
+        return files.filter { keptNames.contains($0.lastPathComponent) }
+    }
+
+    /// Returns `nil` for a chat without a group, and throws when the file or its membership can't be read.
+    private nonisolated static func oracleGroup(in fileURL: URL) throws -> OracleGroupMembership? {
+        struct GroupHeader: Decodable {
+            let oracleGroup: OracleGroupMembership?
+        }
+        try WorkspaceStoragePaths.requireProfileLocation(fileURL, within: workspaceRootURL())
+        let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+        return try JSONDecoder().decode(GroupHeader.self, from: data).oracleGroup
+    }
+
+    private nonisolated static func filenames(of group: OracleGroupMembership) -> Set<String> {
+        Set(group.members.map { filename(forChatID: $0.chatID) })
+    }
+
+    private nonisolated static func filename(forChatID chatID: UUID) -> String {
+        "ChatSession-\(chatID.uuidString).json"
     }
 
     #if DEBUG
@@ -287,8 +348,7 @@ actor ChatDataService {
         let chatsFolder = try ensureChatsFolder(for: workspace)
 
         // 2) Build file URL
-        let filename = "ChatSession-\(session.id.uuidString).json"
-        let fileURL = chatsFolder.appendingPathComponent(filename)
+        let fileURL = chatsFolder.appendingPathComponent(Self.filename(forChatID: session.id))
         try WorkspaceStoragePaths.requireProfileLocation(fileURL, within: Self.workspaceRootURL())
 
         // 3) Update session with file path & timestamp and capture it as a constant copy
