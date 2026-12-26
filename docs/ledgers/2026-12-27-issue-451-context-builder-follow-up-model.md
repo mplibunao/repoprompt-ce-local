@@ -5,7 +5,7 @@ In #451, opening a saved chat changed which model I got in an empty tab and whic
 | Item | Outcome | Commit |
 | --- | --- | --- |
 | 1. Start a fresh chat | done | `fix(chat): start fresh chats with the configured model` |
-| 2. Choose the Oracle for a follow-up | pending | |
+| 2. Choose the Oracle for a follow-up | done | `fix(context-builder): use the workspace Oracle for follow-ups` |
 
 ## 1. Start a fresh chat
 
@@ -14,3 +14,11 @@ A saved chat supplies its own model while it’s open. For #451 I used the Built
 I kept the existing behavior when I leave and reopen an unsaved blank. It shows the model it started with and ignores later changes to the default until I pick a model.
 
 Before the fix, two tests in `AIModelPreferenceRegressionTests` showed the saved model leaking into new tabs and a reused blank ignoring a new default. All 11 tests passed after the fix, including the return to the saved chat and the check of its messages on disk.
+
+## 2. Choose the Oracle for a follow-up
+
+I followed upstream PR 884 and bound the picker to the Oracle setting. When I sync Built-in Chat with Oracle, picking a different Oracle also replaces a restored chat’s model. I capture the Agent Models profile for the workspace when the follow-up starts so that a later edit can’t redirect the request. MCP still captures its Oracle choice at the start of discovery.
+
+I check for a usable Oracle before Review reads the Git diff. A refused Regenerate replaces the preview with an error because the view shows either an error or a ready preview. I can read the prior answer in its chat.
+
+In `ContextBuilderFollowUpFinalizationMonitorTests`, Review used the saved chat’s model when the workspace had no Oracle. On retry it used the chat default. After the fix, Review clears the stale follow-up chat ID and stops before sending the prompt. The retry uses the Oracle I chose at launch even if I change it immediately. All 22 tests in the model preference and follow-up suites passed together.

@@ -345,13 +345,93 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         XCTAssertEqual(session.backgroundPlanError, message)
     }
 
+    #if DEBUG
+        func testReviewRefusesMissingOracleAndUsesWorkspaceChoiceAtRetryLaunch() async throws {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { defaults.removePersistentDomain(forName: suite) }
+            let store = GlobalSettingsStore(
+                defaults: defaults,
+                fileStore: GlobalSettingsFileStore(fileURL: chatWorkspaceRoot.appendingPathComponent("settings.json"))
+            )
+            store.setPlanningModelRaw(AIModel.gpt5High.rawValue, commit: true)
+            let (window, workspace, tabID) = try await makeCompositionWithComposeTab(
+                workspaceName: "Review retry", settingsStore: store, prompt: "Review this change."
+            )
+            let oracle = window.oracleViewModel
+            let builder = window.contextBuilderAgentViewModel
+            window.apiSettingsViewModel.isOpenAIKeyValid = true
+            var profile = AgentModelsSettingsProfile(preferredComposeModelRaw: AIModel.gpt54.rawValue)
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: profile)
+            let saved = ChatSession(
+                workspaceID: workspace.id, composeTabID: tabID, name: "Previous review",
+                messages: [StoredMessage(isUser: true, rawText: "Review the original.")],
+                preferredAIModel: AIModel.gpt5.rawValue
+            )
+            let url = try await oracle.chatData.saveChatSession(saved, for: workspace)
+            await oracle.loadChatSession(from: url)
+            XCTAssertEqual(window.promptManager.preferredModel, AIModel.gpt5.rawValue)
+            XCTAssertEqual(window.promptManager.configuredChatModelRaw(), AIModel.gpt54.rawValue)
+            let chatIDs = oracle.sessions.map(\.id)
+            var submissions: [AIModel] = []
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
+                submissions.append(model)
+                return (UUID(), AsyncThrowingStream { stream in
+                    stream.yield(ChatStreamOutput(text: "Reviewed", reasoning: nil, tokens: ChatTokenInfo()))
+                    stream.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                    stream.finish()
+                })
+            }
+
+            builder.refreshActiveSessionBindings()
+            let session = try XCTUnwrap(builder.sessions[tabID])
+            session.followUpOracleSessionID = saved.id
+            session.generatedAnswerRoute = .init(workspaceID: workspace.id, tabID: tabID, chatID: saved.shortID)
+            session.backgroundPlanResponseText = "Previous review"
+            session.backgroundPlanResponsePreviewText = "Previous review"
+            session.operationToken = .init(id: UUID(), origin: .ui, workspaceID: workspace.id, isHeldByFollowUpOnly: true)
+            builder.startBackgroundPlanGeneration(tabID: tabID, oracleViewModel: oracle, mode: .review)
+            let refused = try XCTUnwrap(session.backgroundPlanTask)
+            await refused.value
+
+            XCTAssertEqual(session.backgroundPlanError, "Choose an Oracle for this follow-up.")
+            XCTAssertNil(session.followUpOracleSessionID)
+            XCTAssertNil(session.generatedAnswerRoute)
+            XCTAssertNil(session.backgroundPlanResponsePreviewText)
+            XCTAssertNil(session.backgroundPlanTask)
+            XCTAssertNil(session.currentFollowUpID)
+            XCTAssertNil(session.operationToken)
+            XCTAssertFalse(session.isBackgroundPlanGenerating)
+            XCTAssertEqual(builder.effectivePrompt(for: tabID), "Review this change.")
+            XCTAssertEqual(oracle.sessions.map(\.id), chatIDs)
+            XCTAssertTrue(submissions.isEmpty)
+
+            profile.planningModelRaw = AIModel.gpt61SolHigh.rawValue
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: profile)
+            builder.startBackgroundPlanGeneration(tabID: tabID, oracleViewModel: oracle, mode: .review)
+            let retry = try XCTUnwrap(session.backgroundPlanTask)
+            profile.planningModelRaw = AIModel.gpt54Low.rawValue
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: profile)
+            await retry.value
+            await oracle.drainTrackedAutosaves(for: workspace.id)
+
+            XCTAssertEqual(submissions, [.gpt61SolHigh])
+            XCTAssertNil(session.backgroundPlanError)
+            XCTAssertEqual(session.backgroundPlanResponseText, "Reviewed")
+        }
+    #endif
+
     private func makeCompositionWithComposeTab(
-        workspaceName: String
+        workspaceName: String,
+        settingsStore: GlobalSettingsStore = .shared,
+        prompt: String = ""
     ) async throws -> (composition: WindowStateComposition, workspace: WorkspaceModel, tabID: UUID) {
         let composition = WindowStateCompositionFactory.make(
             windowID: -704,
             deferredInitialAgentSystemWorkspaceRefresh: true,
-            sharedMCPService: MCPService()
+            sharedMCPService: MCPService(),
+            settingsStore: settingsStore,
+            loadStoredAPISettingsDataOnInit: false
         )
         await composition.workspaceManager.awaitInitialized()
 
@@ -373,7 +453,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         let workspaceIndex = try XCTUnwrap(
             composition.workspaceManager.workspaces.firstIndex { $0.id == workspace.id }
         )
-        composition.workspaceManager.workspaces[workspaceIndex].composeTabs = [ComposeTabState(id: tabID)]
+        composition.workspaceManager.workspaces[workspaceIndex].composeTabs = [ComposeTabState(id: tabID, promptText: prompt)]
         composition.workspaceManager.workspaces[workspaceIndex].activeComposeTabID = tabID
         composition.promptManager.loadComposeTabsFromWorkspace(
             composition.workspaceManager.workspaces[workspaceIndex],

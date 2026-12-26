@@ -354,6 +354,29 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
         }
     #endif
 
+    @MainActor
+    func testOraclePickChangesChatDefaultOnlyWhenSynced() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: temp) }
+        let store = try makeIsolatedStore(temp.appendingPathComponent("Settings/globalSettings.json"))
+        store.setSyncChatModelWithOracle(false)
+        let chat = AIModel.codexCustom(name: "gpt-6.3-astra-low")
+        let oracle = AIModel.codexCustom(name: "gpt-6.3-astra-high")
+        store.setPreferredComposeModelRaw(chat.rawValue, commit: true)
+        let prompt = makePrompt(store: store, models: [chat, oracle])
+        let picker = ModelDestination.planningModel(promptVM: prompt, postNotification: false)
+
+        picker.apply(oracle.rawValue)
+        XCTAssertEqual(store.planningModelRaw(), oracle.rawValue)
+        XCTAssertEqual(store.preferredComposeModelRaw(), chat.rawValue)
+
+        store.setSyncChatModelWithOracle(true)
+        XCTAssertEqual(store.preferredComposeModelRaw(), oracle.rawValue)
+        picker.apply(chat.rawValue)
+        XCTAssertEqual(store.planningModelRaw(), chat.rawValue)
+        XCTAssertEqual(store.preferredComposeModelRaw(), chat.rawValue)
+    }
+
     // MARK: - Restricted model fallback
 
     @MainActor
@@ -368,26 +391,12 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
         let mythosCompose = AIModel.claudeCodeModel(specifier: "claude-mythos-5-1:max").rawValue
         store.setPreferredComposeModelRaw(mythosCompose, commit: true)
 
-        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
-        let aiQueriesService = AIQueriesService(keyManager: keyManager)
-        let apiSettings = APISettingsViewModel(
-            aiQueriesService: aiQueriesService,
-            keyManager: keyManager,
-            loadStoredDataOnInit: false
-        )
         // Every available model is restricted, so no priority or unlisted pick is eligible.
-        apiSettings.test_setAvailableModels([
+        let prompt = makePrompt(store: store, models: [
             .claudeMythos51,
             .claudeCodeModel(specifier: "claude-mythos-5-1"),
             .claudeCodeModel(specifier: "claude-mythos-5-1:max")
         ])
-        let prompt = PromptViewModel(
-            fileManager: WorkspaceFilesViewModel(),
-            aiQueriesService: aiQueriesService,
-            apiSettingsViewModel: apiSettings,
-            windowID: -1311,
-            settingsManager: store
-        )
 
         // An unusable Context Builder selection (no OpenAI key) falls back automatically.
         prompt.contextBuilderModelName = AIModel.gpt61SolHigh.rawValue
@@ -412,5 +421,24 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
         prompt.refreshModelSelectionState()
         XCTAssertEqual(prompt.preferredModel, unresolvableCompose)
         XCTAssertEqual(prompt.contextBuilderModelName, unresolvableCompose)
+    }
+
+    @MainActor
+    private func makePrompt(store: GlobalSettingsStore, models: [AIModel]) -> PromptViewModel {
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let aiQueriesService = AIQueriesService(keyManager: keyManager)
+        let apiSettings = APISettingsViewModel(
+            aiQueriesService: aiQueriesService,
+            keyManager: keyManager,
+            loadStoredDataOnInit: false
+        )
+        apiSettings.test_setAvailableModels(models)
+        return PromptViewModel(
+            fileManager: WorkspaceFilesViewModel(),
+            aiQueriesService: aiQueriesService,
+            apiSettingsViewModel: apiSettings,
+            windowID: -1311,
+            settingsManager: store
+        )
     }
 }

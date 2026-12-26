@@ -4646,10 +4646,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         return errorMessage
     }
 
-    /// `asFriendlyString()` doesn't read `LocalizedError`, so a Context Builder completion error
-    /// would otherwise show as `Unknown error [...]` instead of its description.
+    /// `asFriendlyString()` ignores `LocalizedError.errorDescription` for these follow-up errors.
     private func backgroundPlanErrorMessage(from error: Error) -> String {
-        (error as? OracleContextBuilderCompletionError)?.errorDescription ?? error.asFriendlyString()
+        (error as? ContextBuilderGenerationError)?.errorDescription
+            ?? (error as? OracleContextBuilderCompletionError)?.errorDescription
+            ?? error.asFriendlyString()
     }
 
     /// Formats tool arguments JSON into a compact, readable summary for display.
@@ -4946,9 +4947,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         !tabsHeldAgainstNewRun.contains(tabID)
     }
 
-    /// Start background plan/review/question generation (headless mode).
-    /// Called when auto-generate is triggered after Context Builder completes.
-    /// Note: Only cancels any existing plan generation for THIS tab, not other tabs.
+    /// Auto, Generate and Regenerate replace only this tab’s follow-up.
     /// - Parameters:
     ///   - tabID: The tab to generate for
     ///   - oracleViewModel: The OracleViewModel to use for follow-up generation
@@ -4977,6 +4976,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         // handle, and the operation token alone.
         let followUpID = UUID()
         session.currentFollowUpID = followUpID
+        session.followUpOracleSessionID = nil
+        let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: originWorkspaceID)
 
         session.generatedAnswerRoute = nil
         session.isBackgroundPlanGenerating = true
@@ -4994,6 +4995,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 let reply = try await runUIFollowUp(
                     tabID: tabID,
                     originWorkspaceID: originWorkspaceID,
+                    profile: profile,
                     oracleViewModel: oracleViewModel,
                     chatName: chatName,
                     mode: mode,
@@ -5035,6 +5037,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     private func runUIFollowUp(
         tabID: UUID,
         originWorkspaceID: UUID,
+        profile: AgentModelsSettingsProfile,
         oracleViewModel: OracleViewModel,
         chatName: String,
         mode: HeadlessMode,
@@ -5048,6 +5051,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         return try await generatePlanFromDiscovery(
             tabID: tabID,
             originWorkspaceID: originWorkspaceID,
+            profile: profile,
             oracleViewModel: oracleViewModel,
             chatName: chatName,
             mode: mode,
@@ -5874,20 +5878,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         updateRuntimeBindings(from: session)
     }
 
-    /// Generate an implementation plan using the built context.
-    /// Called from UI when user clicks "Generate Plan" after Context Builder completes.
-    ///
-    /// - Parameters:
-    ///   - tabID: The tab containing the discovery results
-    ///   - oracleViewModel: The OracleViewModel to use for follow-up generation
-    ///   - chatName: Optional name for the resulting chat session
-    ///   - mode: The headless mode (plan/review/chat) - determines which generation path to use
-    ///   - onProgress: Optional callback invoked with accumulated text and reasoning during streaming
-    /// - Returns: The chat reply with chat_id for follow-up
+    /// Use the workspace profile from launch even if settings change while Review prepares the diff.
     @MainActor
     func generatePlanFromDiscovery(
         tabID: UUID,
         originWorkspaceID: UUID,
+        profile: AgentModelsSettingsProfile,
         oracleViewModel: OracleViewModel,
         chatName: String? = nil,
         mode: HeadlessMode = .plan,
@@ -5907,6 +5903,24 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ContextBuilderGenerationError.emptyPrompt
+        }
+
+        let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
+            rawValue: profile.planningModelRaw ?? "",
+            isModelAvailable: promptManager.mcpOracleIsProviderConfigured(for:)
+        )
+        let model: AIModel
+        switch resolution {
+        case let .configured(configured):
+            model = configured
+        case .unconfigured:
+            throw ContextBuilderGenerationError.oracleModelUnavailable("Choose an Oracle for this follow-up.")
+        case .invalid:
+            throw ContextBuilderGenerationError.oracleModelUnavailable("Choose a valid Oracle for this follow-up.")
+        case let .unavailable(unavailable):
+            throw ContextBuilderGenerationError.oracleModelUnavailable(
+                "\(unavailable.displayName) is unavailable. Check its connection or choose another Oracle."
+            )
         }
 
         let selection = tab.selection
@@ -5930,7 +5944,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             selection: selection,
             reviewGitContext: reviewGitContext,
             chatName: chatName ?? defaultChatName,
-            model: promptManager.newChatAIModel,
+            model: model,
             chatPresetID: nil,
             followUpID: followUpID,
             onProgress: onProgress
@@ -6416,6 +6430,7 @@ enum ContextBuilderPlanStatus: Equatable {
 // MARK: - Context Builder Generation Errors
 
 enum ContextBuilderGenerationError: LocalizedError {
+    case oracleModelUnavailable(String)
     case emptyPrompt
     case missingTab
     case missingWorkspace
@@ -6423,6 +6438,7 @@ enum ContextBuilderGenerationError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
+        case let .oracleModelUnavailable(message): message
         case .emptyPrompt: "Context Builder has no prompt to generate from."
         case .missingTab: "Unable to locate the Context Builder tab."
         case .missingWorkspace: "Unable to locate the Context Builder workspace."
