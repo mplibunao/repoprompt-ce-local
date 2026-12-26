@@ -66,9 +66,7 @@ enum AgentTranscriptQualityRepair {
             ($0.itemKind == .assistant || $0.itemKind == .assistantInline)
                 && AgentDisplayableText.hasDisplayableBody($0.text)
         }
-        let lastMiddleSequenceIndex = activities.last(where: {
-            $0.itemKind != .assistant && $0.itemKind != .assistantInline
-        })?.sequenceIndex ?? Int.min
+        let lastMiddleSequenceIndex = activities.last(where: \.endsReplyBeforeIt)?.sequenceIndex ?? Int.min
         let trailingAssistantActivities = assistantActivities.filter { $0.sequenceIndex > lastMiddleSequenceIndex }
         return trailingAssistantActivities.reversed().first { activity in
             AgentTranscriptActivity(from: activity.toItem()).isSubstantiveAssistant

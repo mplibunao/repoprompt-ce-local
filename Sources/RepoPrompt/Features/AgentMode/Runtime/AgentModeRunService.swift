@@ -1471,7 +1471,8 @@ final class AgentModeRunService {
     /// its text above anything typed since, with its images and tagged files, in one restoration for
     /// all of them. One that returns alone also brings back the workflow it was sent with. Several
     /// bring back none, because a workflow wraps the whole message. That counts the typed steers in
-    /// `returnedFirst` too, which the same end of the run returned earlier.
+    /// `returnedFirst` too, which the same end of the run returned earlier. The message box isn't
+    /// saved with the chat, so the chat keeps a copy of a typed steer, marked as not sent.
     ///
     /// One sent through `agent_run` stays out of the message box, and `reason` becomes the note its
     /// caller reads, unless a newer attempt has begun. Either way its transcript row and token
@@ -1535,6 +1536,13 @@ final class AgentModeRunService {
         session.removeQueuedUserInputTokenEstimates(forSubmissions: itemIDs)
         for itemID in itemIDs {
             hooks.queuedWorkRecovery.removeUnsentUserItem(session, itemID)
+        }
+        for steer in typed {
+            session.appendItem(.unsentMessageNote(
+                text: steer.draftText,
+                fileNames: steer.attachments.map(\.displayName) + steer.taggedFileAttachments.map(\.relativePath),
+                sequenceIndex: session.nextSequenceIndex
+            ))
         }
 
         hooks.bindingObservation.updateBindings(session)

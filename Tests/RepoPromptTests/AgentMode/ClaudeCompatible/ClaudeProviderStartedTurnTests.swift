@@ -300,8 +300,8 @@ import XCTest
         }
 
         /// A steer whose delivery isn't known within the limit, because Claude Code hasn't said how
-        /// it takes one, comes back unsent with one error row. The run goes on and ends once, on the
-        /// first message's outcome.
+        /// it takes one, comes back unsent with one error row. The reply it was sent into goes on in
+        /// the same row, and the run ends once, on the first message's outcome.
         func testSteerThatWaitsPastTheLimitComesBackUnsent() async throws {
             let fixture = makeFixture(claudeSteeringDeliveryTimeoutSeconds: 0.2)
             let publications = StartupTestPublicationRecorder()
@@ -310,9 +310,13 @@ import XCTest
             let firstTurn = try await fixture.sendHostTurn("first message")
             fixture.claude.reportsTurnInFlight = true
             let runtime = try fixture.runtime()
+            await runtime.emit(Self.content("first "))
+            try await startupTestEventually { fixture.assistantTexts == ["first "] }
 
             XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
             try await startupTestEventually { !fixture.restoredDrafts.isEmpty }
+            await runtime.emit(Self.content("answer"))
+            try await startupTestEventually { fixture.assistantTexts == ["first answer"] }
 
             XCTAssertEqual(fixture.restoredDrafts, ["steer"])
             XCTAssertEqual(fixture.errorTexts, [AgentModeRunService.claudeSteeringDeliveryTimeoutMessage])
@@ -1332,6 +1336,82 @@ import XCTest
                 let resent = try XCTUnwrap(fixture.claude.sentMessages.last, testCase.label)
                 XCTAssertTrue(resent.contains(sentText), resent)
             }
+        }
+
+        /// Stop returns a typed steer to the message box, which isn't saved. The chat keeps the
+        /// steer's text and file names, marked as not sent, when it's saved and opened again. The
+        /// run's result and the text that recounts the chat to Claude leave the copy out and keep the
+        /// reply before it, and nothing sends the steer again.
+        func testReopenedChatShowsAReturnedSteerAsNotSent() async throws {
+            let fixture = makeFixture()
+            let viewModel = fixture.viewModel
+            let registration = try await fixture.activateMCPControl()
+            let service = AgentSessionDataService.shared
+            var workspace = WorkspaceModel(name: "Unsent steer", repoPaths: [])
+            workspace.customStoragePath = storageRoot
+            viewModel.test_setPersistenceWorkspace(workspace)
+            var savedFile: URL?
+            viewModel.test_setAgentSessionSaver { session, workspace, itemCount in
+                let file = try await service.saveAgentSession(
+                    session,
+                    for: workspace,
+                    preparation: .alreadyCanonicalTranscript,
+                    trustedCanonicalItemCount: itemCount
+                )
+                await MainActor.run { savedFile = file }
+                return file
+            }
+            fixture.claude.steeringSupport = .undetermined
+            _ = try await fixture.sendHostTurn("first message")
+            try await fixture.runtime().emit(Self.content("partial answer."))
+            try await startupTestEventually { fixture.assistantTexts == ["partial answer."] }
+            fixture.claude.reportsTurnInFlight = true
+            fixture.session.pendingImageAttachments = [
+                AgentImageAttachment(source: .localFile(path: "/images/screenshot.png"))
+            ]
+            fixture.session.pendingTaggedFileAttachments = [
+                AgentTaggedFileAttachment(relativePath: "Sources/Steer.swift", displayName: "Steer.swift")
+            ]
+            XCTAssertEqual(viewModel.submitUserTurn(text: "waiting steer", tabID: fixture.tabID), .submitted)
+
+            await viewModel.cancelAgentRun(tabID: fixture.tabID)
+            await viewModel.flushSave(for: fixture.tabID)
+
+            let result = await AgentRunSessionStore.snapshot(for: registration)
+            XCTAssertEqual(result?.status, .cancelled)
+            XCTAssertEqual(result?.latestAssistantPreview, "partial answer.")
+            XCTAssertEqual(result?.statusText, "Run cancelled.")
+
+            let reopened = try await service.loadAgentSession(from: XCTUnwrap(savedFile))
+            let rows = reopened.workingSourceItems()
+            XCTAssertEqual(rows.filter { $0.text.contains("waiting steer") }.map(\.text), [
+                "This message wasn't sent:\nwaiting steer\nFiles: screenshot.png, Sources/Steer.swift"
+            ])
+            XCTAssertEqual(rows.filter { $0.kind == .user }.map(\.text), ["first message"])
+            let transcript = try XCTUnwrap(reopened.transcript)
+            let conclusion = transcript.turns.last?.conclusionActivityID
+            XCTAssertEqual(rows.first { $0.id == conclusion }?.text, "partial answer.", "a condensed turn loses its reply")
+            XCTAssertFalse(
+                AgentTranscriptQualityRepair.terminalMetadataRepairNeeded(in: transcript),
+                "the chat is rebuilt each time it's opened"
+            )
+            let accounts = try [
+                ("the conversation replay", reopened.buildConversationHistory()),
+                ("the handoff", AgentTranscriptIO.buildForkTranscriptXML(from: transcript)),
+                (
+                    "the rows of a forked chat",
+                    AgentTranscriptIO.buildHandoffTranscriptItems(from: transcript, upToRowID: XCTUnwrap(rows.last?.id))
+                        .map(\.text).joined(separator: "\n")
+                )
+            ]
+            for (label, text) in accounts {
+                XCTAssertTrue(text.contains("partial answer."), "\(label): \(text)")
+                XCTAssertFalse(text.contains("waiting steer"), "\(label): \(text)")
+            }
+
+            _ = try await fixture.sendHostTurn("next message")
+            XCTAssertEqual(fixture.claude.sentMessages.count, 2)
+            XCTAssertFalse(fixture.claude.sentMessages.contains { $0.contains("waiting steer") })
         }
 
         /// A steer that came back unsent and is then sent again shows one row, not two.

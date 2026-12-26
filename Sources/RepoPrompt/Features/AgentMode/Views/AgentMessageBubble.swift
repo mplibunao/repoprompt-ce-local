@@ -977,6 +977,7 @@ struct AgentMessageBubble: View {
                     Text(item.text)
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                         .foregroundColor(.secondary)
+                        .textSelection(.enabled)
 
                     Spacer()
 

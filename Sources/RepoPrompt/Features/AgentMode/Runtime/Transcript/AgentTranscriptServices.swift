@@ -3098,7 +3098,7 @@ enum AgentTranscriptIO {
     /// This intentionally leaves historical activities and conclusion selection unchanged.
     static func terminalAssistantResponseText(in turn: AgentTranscriptTurn, rows: TerminalAssistantRows) -> String? {
         contiguousTrailingAssistantText(
-            turn.allActivities.map { (kind: $0.itemKind, text: $0.text) },
+            turn.allActivities.filter { !$0.isUnsentMessageNote }.map { (kind: $0.itemKind, text: $0.text) },
             rows: rows
         )
     }
@@ -3112,7 +3112,7 @@ enum AgentTranscriptIO {
             return lhs.sequenceIndex < rhs.sequenceIndex
         }
         return contiguousTrailingAssistantText(
-            orderedItems.map { (kind: $0.kind, text: $0.text) },
+            orderedItems.filter { !$0.isUnsentMessageNote }.map { (kind: $0.kind, text: $0.text) },
             rows: rows
         )
     }
@@ -4111,15 +4111,18 @@ enum AgentTranscriptIO {
 
     /// Post-processes handoff entries to reduce noise in the exported transcript.
     /// 1. Drops summary-only tool results (no actionable content)
-    /// 2. Drops internal diagnostic error items ([ede_diagnostic] prefix)
+    /// 2. Drops internal diagnostic error items ([ede_diagnostic] prefix) and messages that weren't sent
     /// 3. Filters intermediate assistant narration within each turn unless log export requests faithful narration
     private static func filterHandoffEntries(
         _ entries: [HandoffExportEntry],
         preserveIntermediateAssistantNarration: Bool = false
     ) -> [HandoffExportEntry] {
-        // Pass 1: Drop summary-only tool results and diagnostic errors
+        // Pass 1: Drop summary-only tool results, diagnostic errors, and messages that weren't sent
         let itemFiltered = entries.filter { entry in
             guard let item = entry.xmlItems.first else { return true }
+            if item.isUnsentMessageNote {
+                return false
+            }
             // Drop [ede_diagnostic] error items
             if item.kind == .error,
                item.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[ede_diagnostic]")
@@ -4483,7 +4486,7 @@ enum AgentTranscriptIO {
             if let request = turn.request {
                 rows.append(request.toItem())
             }
-            rows.append(contentsOf: turn.allActivities.map { $0.toItem() })
+            rows.append(contentsOf: turn.allActivities.filter { !$0.isUnsentMessageNote }.map { $0.toItem() })
             return rows
         case .condensed, .summary, .archived:
             return AgentTranscriptProjectionBuilder.rows(for: turn, archived: turn.retentionTier == .archived)
@@ -4547,9 +4550,7 @@ enum AgentTranscriptIO {
             ($0.itemKind == .assistant || $0.itemKind == .assistantInline)
                 && AgentDisplayableText.hasDisplayableBody($0.text)
         }
-        let lastMiddleSequenceIndex = activities.last(where: {
-            $0.itemKind != .assistant && $0.itemKind != .assistantInline
-        })?.sequenceIndex ?? Int.min
+        let lastMiddleSequenceIndex = activities.last(where: \.endsReplyBeforeIt)?.sequenceIndex ?? Int.min
         let trailingAssistantActivities = assistantActivities.filter { $0.sequenceIndex > lastMiddleSequenceIndex }
         turn.conclusionActivityID = trailingAssistantActivities.reversed().first(where: \.isSubstantiveAssistant)?.id
             ?? trailingAssistantActivities.last?.id

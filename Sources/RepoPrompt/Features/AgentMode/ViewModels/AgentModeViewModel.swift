@@ -20467,7 +20467,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             if item.kind == .assistant, item.isStreaming {
                 return index
             }
-            guard item.kind == .user || session.claudeUnsentSteerErrorItemIDs.contains(item.id) else {
+            guard item.kind == .user || item.isUnsentMessageNote
+                || session.claudeUnsentSteerErrorItemIDs.contains(item.id)
+            else {
                 return nil
             }
         }

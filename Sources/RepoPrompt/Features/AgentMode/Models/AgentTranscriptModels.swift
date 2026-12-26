@@ -173,6 +173,15 @@ public struct AgentTranscriptActivity: Codable, Identifiable, Sendable, Equatabl
         )
     }
 
+    var isUnsentMessageNote: Bool {
+        itemKind == .system && isLocalControlPlaneEcho == true
+    }
+
+    /// Assistant text before this row isn't the turn's final reply.
+    var endsReplyBeforeIt: Bool {
+        itemKind != .assistant && itemKind != .assistantInline && !isUnsentMessageNote
+    }
+
     private static func defaultRole(for item: AgentChatItem) -> AgentTranscriptActivityRole {
         switch item.kind {
         case .assistant, .assistantInline:
