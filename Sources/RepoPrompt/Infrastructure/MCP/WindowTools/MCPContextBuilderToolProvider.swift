@@ -42,7 +42,7 @@ private final class ContextBuilderTimelinePhaseValue<Value>: @unchecked Sendable
     }
 }
 
-private struct ContextBuilderToolResult: Codable {
+struct ContextBuilderToolResult: Codable {
     let tabID: String
     let status: String
     let prompt: String
@@ -924,16 +924,10 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                    planReply != nil || reviewReply != nil
                 {
                     let resultForExport = makeResult(oracleExportPath: nil)
-                    let markdown = ToolOutputFormatter.formatDiscoverContext(value: resultForExport.toMCPValue())
-                        .compactMap { block -> String? in
-                            switch block {
-                            case .text(text: let text, annotations: _, _meta: _):
-                                text
-                            default:
-                                nil
-                            }
-                        }
-                        .joined(separator: "\n")
+                    let markdown = ToolOutputFormatter.oracleReplyText(
+                        toolName: MCPWindowToolName.contextBuilder,
+                        value: resultForExport.toMCPValue()
+                    )
                     let exportMode = responseType?.rawValue ?? planReply?.mode ?? reviewReply?.mode ?? "response"
                     let chatID = planReply?.shortId ?? reviewReply?.shortId
                     guard let capturedOracleExportDestination else {
@@ -953,7 +947,10 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                     )
                     oracleExportFile = OracleExportFile(
                         path: resolvedPath,
-                        instruction: AgentOracleExport.instruction(path: resolvedPath)
+                        instruction: AgentOracleExport.instruction(
+                            path: resolvedPath,
+                            oracleLaneCount: (planReply ?? reviewReply)?.oracleGroup?.oracleCount
+                        )
                     )
                 }
 
