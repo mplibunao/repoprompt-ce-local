@@ -5,6 +5,9 @@ import Foundation
 extension AgentModeViewModel {
     // MARK: - Draft Text Management
 
+    /// Stores `text` as the tab's draft and tells the editor when the tab is on screen. The editor
+    /// can receive only the last of several events, so one about a background tab would replace the
+    /// visible tab's. A background tab shows its stored draft when it opens.
     func restoreComposerDraft(
         tabID: UUID,
         text: String,
@@ -13,6 +16,7 @@ extension AgentModeViewModel {
     ) {
         // Also update session draft so it persists across tab switches
         storeDraftText(for: tabID, text)
+        guard tabID == currentTabID else { return }
         draftRestorationEvent = DraftRestorationEvent(
             id: UUID(),
             tabID: tabID,

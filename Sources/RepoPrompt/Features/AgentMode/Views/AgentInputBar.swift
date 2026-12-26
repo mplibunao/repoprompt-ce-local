@@ -561,11 +561,7 @@ struct AgentComposerView: View, Equatable {
             actions.storeDraft(tabID, newValue)
         }
         .onChange(of: props.draftRestorationEvent) { _, event in
-            // An event about another tab can have replaced one about this tab, so this tab merges
-            // its draft for it too.
-            guard let event, let currentTabID,
-                  event.tabID == currentTabID || event.strategy == .replaceAlways
-            else { return }
+            guard let event, event.tabID == currentTabID else { return }
             isSyncingDraftFromSession = true
             let restoredText: String
             switch event.strategy {
@@ -584,14 +580,14 @@ struct AgentComposerView: View, Equatable {
                     restoredText = event.text + "\n" + existing
                 }
             case .replaceAlways:
-                restoredText = actions.mergeDraft(currentTabID, localInputText)
+                restoredText = actions.mergeDraft(event.tabID, localInputText)
             }
-            setLocalInputText(restoredText, forceRevision: event.tabID == currentTabID)
-            actions.storeDraft(currentTabID, restoredText)
+            setLocalInputText(restoredText, forceRevision: true)
+            actions.storeDraft(event.tabID, restoredText)
             DispatchQueue.main.async {
                 isSyncingDraftFromSession = false
             }
-            if event.tabID == currentTabID, !event.message.isEmpty {
+            if !event.message.isEmpty {
                 showSteeringUnsupportedNotice(event.message)
             }
         }

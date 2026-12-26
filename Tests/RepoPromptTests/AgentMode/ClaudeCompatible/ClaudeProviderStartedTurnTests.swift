@@ -304,7 +304,7 @@ import XCTest
 
             XCTAssertEqual(publications.revisions.map(\.terminalState), [.completed])
             XCTAssertEqual(fixture.claude.sentMessages.count, 1)
-            XCTAssertEqual(fixture.restoredDrafts, ["steer"])
+            XCTAssertEqual(fixture.draftText, "steer")
             XCTAssertEqual(fixture.assistantTexts, ["first answer"])
         }
 
@@ -323,11 +323,11 @@ import XCTest
             try await startupTestEventually { fixture.assistantTexts == ["first "] }
 
             XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
-            try await startupTestEventually { !fixture.restoredDrafts.isEmpty }
+            try await startupTestEventually { !fixture.draftText.isEmpty }
             await runtime.emit(Self.content("answer"))
             try await startupTestEventually { fixture.assistantTexts == ["first answer"] }
 
-            XCTAssertEqual(fixture.restoredDrafts, ["steer"])
+            XCTAssertEqual(fixture.draftText, "steer")
             XCTAssertEqual(fixture.errorTexts, [AgentModeRunService.claudeSteeringDeliveryTimeoutMessage])
             XCTAssertEqual(fixture.claude.sentMessages.count, 1)
             XCTAssertEqual(fixture.claude.controls, [])
@@ -647,8 +647,8 @@ import XCTest
                 }
                 preparationHold.release()
 
-                try await startupTestEventually { !fixture.restoredDrafts.isEmpty }
-                XCTAssertEqual(fixture.restoredDrafts, ["steer"], testCase.label)
+                try await startupTestEventually { !fixture.draftText.isEmpty }
+                XCTAssertEqual(fixture.draftText, "steer", testCase.label)
                 XCTAssertEqual(fixture.claude.sentMessages.count, 1, testCase.label)
                 XCTAssertEqual(fixture.claude.controls, [], testCase.label)
                 XCTAssertEqual(fixture.claude.sessionStarts, 1, testCase.label)
@@ -716,7 +716,7 @@ import XCTest
                 try await startupTestJoin(flush)
 
                 XCTAssertEqual(publications.revisions.map(\.terminalState), [.completed], testCase.label)
-                XCTAssertEqual(fixture.restoredDrafts, ["steer"], testCase.label)
+                XCTAssertEqual(fixture.draftText, "steer", testCase.label)
                 XCTAssertEqual(fixture.errorTexts, [], testCase.label)
                 XCTAssertEqual(fixture.claude.sentMessages.count, 1, testCase.label)
                 XCTAssertEqual(fixture.assistantTexts, ["first answer"], testCase.label)
@@ -744,11 +744,11 @@ import XCTest
             }
             // Once the flush is done, any second return of the steer has happened.
             try await startupTestEventually {
-                fixture.session.claudeSteeringFlush == nil && !fixture.restoredDrafts.isEmpty
+                fixture.session.claudeSteeringFlush == nil && !fixture.draftText.isEmpty
             }
 
             XCTAssertEqual(publications.revisions.map(\.terminalState), [.failed])
-            XCTAssertEqual(fixture.restoredDrafts, ["steer"])
+            XCTAssertEqual(fixture.draftText, "steer")
             XCTAssertEqual(fixture.claude.eventStreamsReopened, 0)
             XCTAssertEqual(fixture.claude.sentMessages.count, 1)
             XCTAssertEqual(fixture.claude.sessionStarts, 1)
@@ -850,7 +850,7 @@ import XCTest
             try await startupTestEventually { fixture.claude.sentMessages.count == 3 }
 
             XCTAssertTrue(fixture.claude.sentMessages[2].contains("new steer"), fixture.claude.sentMessages[2])
-            XCTAssertEqual(fixture.restoredDrafts, ["old steer"])
+            XCTAssertEqual(fixture.draftText, "old steer")
         }
 
         /// The process ends while an interrupt-path steer's text is prepared. The send starts no
@@ -873,8 +873,8 @@ import XCTest
             await runtime.exitKeepingEventStreamOpen()
             preparationHold.release()
 
-            try await startupTestEventually { !fixture.restoredDrafts.isEmpty }
-            XCTAssertEqual(fixture.restoredDrafts, ["steer"])
+            try await startupTestEventually { !fixture.draftText.isEmpty }
+            XCTAssertEqual(fixture.draftText, "steer")
             XCTAssertEqual(fixture.errorTexts, [ClaudeAgentModeCoordinator.steerTargetLostMessage])
             XCTAssertEqual(fixture.claude.sessionStarts, 1)
             XCTAssertEqual(fixture.claude.runtimesCreated, 1)
@@ -965,7 +965,7 @@ import XCTest
                     [testCase.cFromAgentRun ? refusal : ClaudeAgentModeCoordinator.steerBlockedByEarlierSteerMessage],
                     testCase.label
                 )
-                XCTAssertEqual(fixture.restoredDrafts, testCase.cFromAgentRun ? [] : ["C"], testCase.label)
+                XCTAssertEqual(fixture.draftText, testCase.cFromAgentRun ? "" : "C", testCase.label)
 
                 let ending: AgentSessionRunState = testCase.hookRejectsB ? .failed : .completed
                 try await fixture.awaitNextPublication(ending: ending) {
@@ -1026,7 +1026,7 @@ import XCTest
                 }
 
                 XCTAssertEqual(publications.revisions.map(\.terminalState), [.failed], label)
-                XCTAssertEqual(fixture.restoredDrafts, fromAgentRun ? [] : ["steer"], label)
+                XCTAssertEqual(fixture.draftText, fromAgentRun ? "" : "steer", label)
                 XCTAssertEqual(fixture.claude.sentMessages.count, 1, label)
                 XCTAssertEqual(fixture.claude.sessionStarts, 2, label)
                 let failure = try XCTUnwrap(fixture.errorTexts.first, label)
@@ -1143,10 +1143,11 @@ import XCTest
                     try await startupTestJoin(stop)
                     try await startupTestJoin(flush)
                 }
-                try await startupTestEventually { fixture.restorations.count > firstRestoration }
+                try await startupTestEventually { !fixture.session.pendingImageAttachments.isEmpty }
 
                 let expected = testCase.text.isEmpty ? "typed since" : "\(testCase.text)\ntyped since"
                 XCTAssertEqual(fixture.draftText, expected, testCase.label)
+                XCTAssertEqual(fixture.restorations.count - firstRestoration, testCase.visible ? 1 : 0, testCase.label)
                 if testCase.visible {
                     let shown = fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration)
                     XCTAssertEqual(shown, expected, testCase.label)
@@ -1208,7 +1209,8 @@ import XCTest
                 try await startupTestJoin(stop)
                 try await startupTestJoin(flush)
 
-                XCTAssertEqual(fixture.restorations.count - firstRestoration, writeHasBegun ? 2 : 1, label)
+                let restorations = editor == .background ? 0 : writeHasBegun ? 2 : 1
+                XCTAssertEqual(fixture.restorations.count - firstRestoration, restorations, label)
                 XCTAssertEqual(fixture.draftText, "B\nC\ntyped since", label)
                 switch editor {
                 case .background:
@@ -1296,6 +1298,57 @@ import XCTest
             let shown = fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration, onlyLast: true)
             XCTAssertEqual(shown, expected)
             XCTAssertEqual(fixture.claude.sentMessages.count, 1)
+        }
+
+        /// Messages come back in two chats, and the editor receives one update for both. That update is
+        /// about the chat on screen, whichever return came last, and it brings that chat's message
+        /// back above its newer typing. The other chat shows its own message when it opens. One of
+        /// the chats runs an ACP agent, whose text the editor itself puts above newer typing.
+        func testReturnInABackgroundChatLeavesTheVisibleOneAlone() async throws {
+            for (visibleIsACP, visibleReturnsFirst) in [(true, true), (true, false), (false, true), (false, false)] {
+                let label = "\(visibleIsACP ? "ACP" : "Claude") chat visible, returns \(visibleReturnsFirst ? "first" : "last")"
+                let fixture = makeFixture()
+                let viewModel = fixture.viewModel
+                fixture.claude.steeringSupport = .undetermined
+                _ = try await fixture.sendHostTurn("first message")
+                fixture.claude.reportsTurnInFlight = true
+                XCTAssertEqual(viewModel.submitUserTurn(text: "Claude steer", tabID: fixture.tabID), .submitted, label)
+                let acpChat = startupTestCodexSession()
+                acpChat.selectedAgent = .openCode
+                acpChat.runState = .running
+                acpChat.pendingInstructions = [AgentQueuedInstruction(
+                    text: "ACP message",
+                    submissionID: nil,
+                    constituentSubmissionIDs: [],
+                    restorationDraftText: "ACP message"
+                )]
+                viewModel.test_installLiveSession(acpChat)
+                let visible = visibleIsACP ? acpChat.tabID : fixture.tabID
+                let background = visibleIsACP ? fixture.tabID : acpChat.tabID
+                viewModel.test_setCurrentTabIDOverride(visible)
+                viewModel.storeEditorDraftText(for: visible, "typed since")
+
+                for returnsACP in visibleIsACP == visibleReturnsFirst ? [true, false] : [false, true] {
+                    if returnsACP {
+                        await viewModel.test_cancelAgentRunForExecutionLocationChange(tabID: acpChat.tabID)
+                    } else {
+                        await viewModel.cancelAgentRun(tabID: fixture.tabID)
+                    }
+                }
+
+                XCTAssertEqual(fixture.restorations.map(\.tabID), [visible], label)
+                let update = try XCTUnwrap(viewModel.draftRestorationEvent, label)
+                XCTAssertEqual(update.strategy, visibleIsACP ? .prependAlways : .replaceAlways, label)
+                let shown = visibleIsACP
+                    ? "\(update.text)\ntyped since"
+                    : viewModel.mergeDraftForEditor(tabID: visible, editorText: "typed since")
+                XCTAssertEqual(shown, "\(visibleIsACP ? "ACP message" : "Claude steer")\ntyped since", label)
+                XCTAssertEqual(
+                    viewModel.mergeDraftForEditor(tabID: background, editorText: nil),
+                    visibleIsACP ? "Claude steer" : "ACP message",
+                    label
+                )
+            }
         }
 
         /// A steer that comes back by itself brings back the workflow it was sent with, so sending
@@ -1456,6 +1509,7 @@ import XCTest
             ]
             for testCase in cases {
                 let fixture = makeFixture()
+                fixture.viewModel.test_setCurrentTabIDOverride(fixture.tabID)
                 let sendHold = try await fixture.sendFirstMessageHoldingLaterSends().sendHold
                 // The process refuses the write, so nothing is written for the steer.
                 fixture.claude.failingSends = [.processNotRunning]
@@ -1521,6 +1575,7 @@ import XCTest
             ]
             for testCase in cases {
                 let fixture = makeFixture(claudeSteeringDeliveryTimeoutSeconds: testCase.path == .limit ? 0.2 : nil)
+                fixture.viewModel.test_setCurrentTabIDOverride(fixture.tabID)
                 let publications = StartupTestPublicationRecorder()
                 publications.install(on: fixture.viewModel)
                 try await fixture.activateMCPControl()
@@ -2125,7 +2180,7 @@ import XCTest
                 try await startupTestJoin(stop)
                 try await startupTestJoin(flush)
 
-                XCTAssertEqual(fixture.restoredDrafts, ["steer"], testCase.label)
+                XCTAssertEqual(fixture.draftText, "steer", testCase.label)
                 XCTAssertEqual(fixture.claude.sentMessages.count, 1, testCase.label)
                 XCTAssertEqual(publications.revisions.map(\.terminalState), [.cancelled], testCase.label)
             }
@@ -2419,14 +2474,10 @@ import XCTest
         @MainActor
         private final class Fixture: StartupTestSessionFixture {
             let claude: StartupTestClaudeRecorder
-            /// The restorations the view model sent the composer, in order.
+            /// The restorations the view model sent the composer, in order. It sends them only while
+            /// the tab is on screen.
             private(set) var restorations: [AgentModeViewModel.DraftRestorationEvent] = []
             private var draftRestorations: AnyCancellable?
-
-            /// The texts the view model returned to the composer, in order.
-            var restoredDrafts: [String] {
-                restorations.map(\.text)
-            }
 
             init(
                 viewModel: AgentModeViewModel,

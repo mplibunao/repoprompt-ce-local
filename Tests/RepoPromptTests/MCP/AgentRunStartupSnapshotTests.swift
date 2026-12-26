@@ -941,6 +941,7 @@ import XCTest
             }
             let queuedImage = AgentImageAttachment(source: .url("https://example.invalid/queued.png"))
             let stagedImage = AgentImageAttachment(source: .url("https://example.invalid/staged.png"))
+            var reasonOnScreen: String?
             for testCase in Return.allCases {
                 let fixture = makeFixture()
                 let session = fixture.session
@@ -968,11 +969,17 @@ import XCTest
                 let draft = (texts.filter { !$0.isEmpty } + ["typed since"]).joined(separator: "\n")
                 XCTAssertEqual(viewModel.retrieveDraftText(for: fixture.tabID), draft, "\(testCase)")
                 XCTAssertEqual(session.pendingImageAttachments, [queuedImage, stagedImage], "\(testCase)")
-                let event = try XCTUnwrap(viewModel.draftRestorationEvent, "\(testCase)")
-                XCTAssertEqual(event.tabID, fixture.tabID, "\(testCase)")
-                XCTAssertEqual(event.text, draft, "\(testCase)")
-                XCTAssertFalse(event.message.isEmpty, "\(testCase)")
-                XCTAssertEqual(fixture.errorTexts, testCase == .tabInBackground ? [event.message] : [], "\(testCase)")
+                if testCase == .tabInBackground {
+                    XCTAssertNil(viewModel.draftRestorationEvent, "\(testCase)")
+                    XCTAssertEqual(fixture.errorTexts, try [XCTUnwrap(reasonOnScreen)], "\(testCase)")
+                } else {
+                    let event = try XCTUnwrap(viewModel.draftRestorationEvent, "\(testCase)")
+                    XCTAssertEqual(event.tabID, fixture.tabID, "\(testCase)")
+                    XCTAssertEqual(event.text, draft, "\(testCase)")
+                    XCTAssertFalse(event.message.isEmpty, "\(testCase)")
+                    XCTAssertEqual(fixture.errorTexts, [], "\(testCase)")
+                    reasonOnScreen = event.message
+                }
                 XCTAssertTrue(otherTab.items.isEmpty && otherTab.draftText.isEmpty, "\(testCase)")
                 if testCase != .tabInBackground {
                     XCTAssertEqual(viewModel.pendingImageAttachments, [queuedImage, stagedImage], "\(testCase)")
