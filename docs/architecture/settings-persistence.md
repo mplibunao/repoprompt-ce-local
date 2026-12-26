@@ -87,9 +87,11 @@ v5 file loads as an ordinary older document. Numeric v6
 (`rejectedExperimentalSchemaVersions = 6...6`) was written only by experimental builds and
 is rejected on load and refused by compatible import.
 
-Alongside the header decision, `GlobalSettingsFileStore` runs a centralized content scan
-before typed decode and before every save. It preserves (blocks) files containing content
-this build cannot fully represent:
+After checking the header, `GlobalSettingsFileStore` scans the contents before
+decoding the settings. A save compares the file with the bytes the store last
+loaded or wrote. If an editor adds a malformed roster, the running app reports
+a changed file on its next save. On reopening, the app reports incompatible
+content. The scan looks for two problems.
 
 - an Oracle roster that isn't a list of strings (global
   `scalarPreferences.modelSelection.additionalOracleModels` and workspace
@@ -194,7 +196,7 @@ edits before quitting and reapply them after reopening.
 | --- | --- |
 | `settings_changed_on_disk` | Quit and reopen RepoPrompt to load the other writer's file. |
 | `settings_missing_on_disk` | Restore the missing file, then quit and reopen. A new launch treats an absent file as a new profile. |
-| `settings_load_failed` | Check access to the settings directory, then quit and reopen. This also covers lock failure at launch or a failed startup migration. |
+| `settings_load_failed` | Check access to the settings directory, then quit and reopen. The app also reports this if it can't lock the file at launch, finish a startup migration or replace a corrupt file after backing it up. |
 | `settings_writer_busy` | After the other writer finishes, choose **Try again** in Settings. The app checks the file again. |
 
 Returning the old bytes after a conflict or failed read doesn't enable saves.
@@ -405,8 +407,12 @@ For settings stored in JSON, `set` can apply a change in memory while saving
 is blocked. The formatted reply includes one warning with the reason code.
 Raw JSON includes `persistence_blocked`, `persistence_block_reason` and
 `persistence_warning`, including on a repeat request for the same value.
-The `changed` and `applied` flags describe the live change. Debug settings
-stored only in `UserDefaults` don't inherit a warning about the JSON file.
+Both `changed` and `applied` tell you whether the requested value differed
+from the old value. Requesting model sync without a planning
+model can return two true flags even though the setter leaves sync off.
+Compare `new_value` with the request to see what took effect. Check the
+persistence fields separately to see whether saving was blocked. Debug
+settings stored only in `UserDefaults` don't inherit a warning about the JSON file.
 
 The MCP `app_settings` surface remains global for model-related keys such as:
 

@@ -1492,7 +1492,8 @@ extension ToolOutputFormatter {
             ?? trimmedAppSettingsString(args["key"]?.stringValue)
         let changed = object["changed"]?.boolValue
         let applied = object["applied"]?.boolValue
-        let warning = (changed == true && applied == false) || object["persistence_blocked"]?.boolValue == true
+        let blocked = object["persistence_blocked"]?.boolValue == true
+        let warning = blocked || (changed == true && applied == false)
         var lines: [String] = []
         lines.append("## App Settings \(warning ? "⚠️" : "✅")")
         if let key {
@@ -1527,6 +1528,8 @@ extension ToolOutputFormatter {
             lines.append("### Warning")
             if let message = object["persistence_warning"]?.stringValue, let code = object["persistence_block_reason"]?.stringValue {
                 lines.append("\(message) (`\(code)`)")
+            } else if blocked {
+                lines.append("Global settings couldn't be saved.")
             } else {
                 lines.append("**Warning**: change reported as unapplied.")
             }

@@ -486,6 +486,9 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         XCTAssertEqual(result.objectValue?["persistence_block_reason"]?.stringValue, "unsupported_future_schema")
         XCTAssertTrue(result.objectValue?["persistence_warning"]?.stringValue?.contains("will not persist") ?? false)
         XCTAssertTrue(try settingsText(result).contains("unsupported_future_schema"))
+        var withoutMessage = try XCTUnwrap(result.objectValue)
+        withoutMessage.removeValue(forKey: "persistence_warning")
+        XCTAssertTrue(try settingsText(.object(withoutMessage)).contains("Global settings couldn't be saved."))
         XCTAssertTrue(store.codexReasoningSummariesEnabled())
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), futureJSON)
     }

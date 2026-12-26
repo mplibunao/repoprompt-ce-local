@@ -46,6 +46,32 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         XCTAssertEqual(saved.workspaceAgentModelsProfile(for: workspaceID)?.additionalOracleModelRaws, profile.additionalOracleModelRaws)
     }
 
+    func testSecondStartupAfterBusySaveCannotOverwriteRosterWithDefaults() throws {
+        let seed = try makeStore()
+        var profile = seed.globalAgentModelsProfile()
+        profile.additionalOracleModelRaws = ["x-ai/grok-code"]
+        seed.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let original = try Data(contentsOf: fileURL)
+
+        let store = GlobalSettingsFileStore(fileURL: fileURL)
+        let populated = store.loadOrCreateDefault().document
+        XCTAssertEqual(populated.scalarPreferences?.modelSelection?.additionalOracleModels, profile.additionalOracleModelRaws)
+        var fallback: GlobalSettingsDocument?
+        let holder = GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { _, _ in
+            XCTAssertThrowsError(try store.save(populated))
+            XCTAssertEqual(store.blockReason, .writerBusy)
+            fallback = store.loadOrCreateDefault().document
+            throw CocoaError(.fileWriteNoPermission)
+        })
+        let document = try holder.load()
+        XCTAssertThrowsError(try holder.save(document))
+
+        let defaults = try XCTUnwrap(fallback)
+        XCTAssertThrowsError(try store.save(defaults))
+        XCTAssertEqual(store.blockReason, .loadFailed)
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
+    }
+
     func testOnlyBusyAndOrdinaryWriteFailuresAllowRetry() throws {
         for reason: GlobalSettingsPersistenceBlockReason in [.writerBusy, .saveFailed, .changedOnDisk, .missingOnDisk, .loadFailed] {
             try? FileManager.default.removeItem(at: fileURL)
@@ -119,6 +145,21 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         XCTAssertEqual(first.persistenceBlockReason, .changedOnDisk)
         XCTAssertNil(first.reloadFontScaleBodySizeFromDisk())
         XCTAssertEqual(first.fontScaleBodySize(), 18)
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+    }
+
+    func testStartupMigrationPreservesACompletedChangeToIgnoreDefaults() throws {
+        let writer = try makeStore()
+        writer.setGlobalIgnoreDefaults("before/")
+        let migration = GlobalSettingsFileStore(fileURL: fileURL)
+        let document = try migration.load()
+
+        writer.setGlobalIgnoreDefaults("after/")
+        let winner = try Data(contentsOf: fileURL)
+        XCTAssertEqual(try makeStore().globalIgnoreDefaults(), "after/")
+
+        XCTAssertThrowsError(try migration.saveStartupMigrationPreservingUnknownFields(document, includeModelSelectionRepair: false))
+        XCTAssertEqual(migration.blockReason, .changedOnDisk)
         XCTAssertEqual(try Data(contentsOf: fileURL), winner)
     }
 
@@ -861,9 +902,8 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         )
     }
 
-    /// Writes a valid pinned document, applies a raw JSON mutation, and asserts the mutated
-    /// content blocks the load and every save with the bytes preserved. The shared per-test file is reset
-    /// first so each call blocks on its own mutation, independent of earlier blocked state.
+    /// A fresh store rejects the incompatible content. The stale store detects the
+    /// edit first. Neither may replace the edited file.
     @discardableResult
     private func assertContentBlockedAfterMutation(
         _ mutate: (inout [String: Any]) throws -> Void

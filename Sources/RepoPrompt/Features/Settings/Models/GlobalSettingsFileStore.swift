@@ -165,7 +165,13 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
 
     func loadOrCreateDefault() -> (document: GlobalSettingsDocument, origin: SettingsOrigin) {
         let fallback = defaultDocument()
-        guard blockReason == nil else { return (fallback, .fallback) }
+        guard blockReason == nil else {
+            // Returning defaults must not carry over permission to retry the previous save.
+            if canSave {
+                blockReason = .loadFailed
+            }
+            return (fallback, .fallback)
+        }
         blockReason = .loadFailed
         do {
             return try withLock {
@@ -620,8 +626,8 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
 
     // MARK: - Unrepresentable-content admission
 
-    /// Centralized pre-decode/pre-save scan for same-lineage documents whose content this build
-    /// cannot fully represent. The normal typed save must not silently discard an Oracle roster
+    /// Scan before decoding. Saves compare the file with the bytes the store last loaded or wrote.
+    /// A typed save must not silently discard an Oracle roster
     /// that isn't a list of strings, or parameter pins keyed by providers/kinds that do not exist
     /// here. Effort `valueRaw` strings are deliberately NOT checked — an unadvertised saved value
     /// is valid stored intent that the UI displays and a real run rejects honestly.

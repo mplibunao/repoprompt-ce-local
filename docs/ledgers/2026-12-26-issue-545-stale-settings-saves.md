@@ -8,6 +8,7 @@ without replacing live settings in open windows.
 | 1. Refuse stale writes and explain recovery | Done | `fix(settings): refuse stale global settings writes` |
 | 2. Reload in place | Follow-up pull request under #545 | |
 | 3. Report blocked saves through `app_settings` | Done | `fix(mcp): report unsaved app settings in formatted replies` |
+| 4. Protect the roster on a second startup | Done | `fix(settings): block writes of defaults after repeated startup` |
 
 ## Decisions from the design review
 
@@ -56,3 +57,20 @@ both formats, a repeat request, the saved debug preference and the bytes
 of the newer file. I ran formatting, lint and all 56 focused tests successfully.
 I also checked the rollback wording against the tags for local builds 78
 and 79.
+
+## 4. Protect the roster on a second startup
+
+I followed the code review finding about reusing a file store after a busy
+save. A second startup can return defaults while the store remembers the
+original file. I block writes of those defaults until a full load. Retrying
+the original edit without another startup still works.
+
+Before the fix I saved the returned defaults. The file shrank from 1,339
+to 259 bytes and lost the roster. I ran the new migration case against
+build 79's file store. It overwrote another store's completed change to
+the ignore rules. The port already refused that write. The new test checks
+the refusal and the exact bytes left on disk.
+
+I corrected the warning for a blocked reply without a message. I verified
+that the old fallback said the change failed even when it took effect.
+Formatting, lint, all 58 focused tests and the MCP build passed.
