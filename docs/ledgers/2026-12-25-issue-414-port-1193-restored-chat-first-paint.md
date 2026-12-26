@@ -12,7 +12,7 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 | 4. New chats, workspace switches, and the view | done | engineer · New chats, workspace switches, pane view | `fix(agent-mode): load the tab on screen after a workspace switch`, `fix(agent-mode): show a loading or failed chat instead of the new-chat screen` |
 | 5. Independent review and full check | done | Codex reviewer · Independent review: port 1193 restored chat | `fix(agent-mode): refuse a deep link to a chat that didn't load`, `docs(agent-mode): correct why an effort choice isn't saved` |
 | 6. Outside reviews | done | none, made by the orchestrator while no agent could run | `fix(agent-mode): show an unloaded chat's own composer`, `fix(agent-mode): lock model parameters until a chat has loaded`, `fix(agent-mode): refuse a new goal while its chat loads` |
-| 7. Live checks | pending | | |
+| 7. Live checks | partial | none, run by a separate tester | `docs(ledgers): record the live checks of the restored-chat port` |
 
 ## 1. Pane state, load endings, and publication
 
@@ -43,7 +43,7 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 
 ## 3. MCP and archiving
 
-- Decision: MCP calls that would use a chat's history refuse until the chat is loaded, with the same text the composer shows: resuming it, taking control of it, configuring it, sending it an instruction, and reading its transcript. Before, they reported success or returned an empty transcript. Upstream PR 1363 refuses at the same points. Source: design review.
+- Decision: MCP calls that would use a chat's history refuse until the chat is loaded, with the same text the composer shows: resuming it, taking control of it, configuring it, sending it an instruction, and reading its transcript. Before, they reported success or returned an empty transcript. Upstream PR 1363 refuses at the same points. A call that first has to find the chat or take control of it waits for a load that is running, and refuses only if the chat still isn't loaded afterwards. An instruction to a chat that MCP already controls doesn't wait and is refused at once. Source: design review.
 - Decision: this covers `/goal` sent over MCP during a load. It used to add a row at once, and that row made a healthy load fail. Source: condition set by a design reviewer.
 - Decision: starting a run and running a native command each check again right before the work starts. No known way in reaches those two checks, so they have no test. Source: review.
 - Decision: archiving a chat with edits waits for a load that is running or hasn't started, then saves. A chat that failed to load archives as it is, and its file is untouched. Source: design review.
@@ -90,3 +90,19 @@ One of the reviewers, who hadn't seen the work before, said to merge the port an
 - After the rebase onto the port of upstream PR 1659: that port's test for a message steered during a load expected the message to wait. This port refuses it at once, as item 3 decides, so the test now expects the refusal.
 - Fixed, from a review of these changes: a load that ends after Agent Mode was left doesn't restart the polling for provider models. The test setup turns that polling off, and no test covers this.
 - Known limit: while a workspace switch is running, a newly selected tab shows the previous tab's composer until the switch ends.
+- After these fixes, both reviews of the branch say to merge it.
+
+## 7. Live checks
+
+A separate tester ran these on December 26, 2026, on a debug build of `6a59d8a3a`. Every check of the screen passed.
+
+- Evidence: a saved chat showed the loading state and then its messages when the tester switched workspaces, left one with **Exit** and reopened it, and relaunched the app. The new-chat screen never appeared between the switch overlay and the messages. At launch, one frame showed it on the empty tab of the Default workspace, before the overlay.
+- Evidence: "+" went straight to the new-chat screen. An untouched tab, a relaunch into a blank tab, and a titled chat whose file was moved away also ended there, after a short loading state.
+- Evidence: a chat with a corrupt file showed the error and Retry. The file's checksum stayed the same through Retry, a rename, a message refused in the composer, and three refused MCP calls. The composer kept the message. "+" opened a new chat from there, and after the file was repaired, Retry showed the chat at its last message.
+- Evidence: both panes were centered and readable in light and dark, at 14 and 18 points.
+- Order of the log lines: the pane's change to `transcript` comes before the load's `applied` line, by 0.6 ms on the switch, 112 ms on the relaunch, and 156.6 ms on the reopen. The load writes its line last, and the app can publish the chat before that.
+- On the reopen and the relaunch, that `transcript` line counted no rows. The window never shows an empty transcript there. `onTabChanged` clears the loading marker, which writes the line, and publishes the rows in the same call on the main thread. The window can't draw between the two. The recordings go from the loading state to the messages.
+- Evidence: with a chat of 800 turns, reading its history, resuming it, and sending it an instruction over MCP each waited for the load and then used the whole chat.
+- Found, outside this port: a synthetic chat of 2,800 turns took 76 seconds to load, and a history request over MCP timed out meanwhile. A build without the port took 80 seconds and lost the same request. #536 tracks porting the fix from upstream PR 2040.
+- Not run: scrolling while a reply arrives in parts. Claude Haiku 5.5 delivered its replies in one jump, and Codex stopped at the approval of its hooks. The check runs on the debug build of the release candidate, with a provider that streams its replies in parts.
+- Not run: the immediate refusal of an instruction to a chat that MCP already controls. The tester couldn't bring a loading chat into that state. `testMessageRefusedAfterHydrationComesBack` in `AgentRunStartupTicketTests` covers it.
