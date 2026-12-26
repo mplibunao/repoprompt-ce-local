@@ -413,6 +413,45 @@ import XCTest
             XCTAssertEqual(manager.composeTabName(with: fixture.tabID), "Chosen")
         }
 
+        func testFollowUpMarksOnlyUnansweredQuestionsInTheProviderRequest() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unanswered-question")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let chat = fixture.sessionID
+
+            let complete = try await turns.start("Answered", in: chat)
+            try await finish(complete, in: fixture, turns: turns)
+            let answer = Self.replacementChunks.joined()
+            let partial = try await turns.startPartialAnswer("Partial reply")
+            let afterComplete = try XCTUnwrap(turns.submissions.messages.last).conversationMessages
+            XCTAssertEqual(afterComplete.map(\.role), [.user, .assistant, .user])
+            XCTAssertEqual(afterComplete.map(\.content), ["Answered", answer, "<user_instructions>\nFirst question\n</user_instructions>"])
+
+            await oracle.cancelAIResponse(in: chat)
+            try await assertCancelled(turns.outcome(of: partial))
+            await fixture.stream.finish()
+            let stopped = try await turns.start("Unanswered", in: chat)
+            try await turns.submit(stopped, to: fixture.stream)
+            let history = ["Answered", answer, "First question", "Partial reply"]
+            let afterPartial = try XCTUnwrap(turns.submissions.messages.last).conversationMessages
+            XCTAssertEqual(afterPartial.map(\.role), [.user, .assistant, .user, .assistant, .user])
+            XCTAssertEqual(afterPartial.map(\.content), history + ["<user_instructions>\nUnanswered\n</user_instructions>"])
+
+            let replacement = try await turns.start("Follow-up", in: chat)
+            try await assertCancelled(turns.outcome(of: stopped))
+            await fixture.stream.finish()
+            try await finish(replacement, in: fixture, turns: turns)
+            let request = try XCTUnwrap(turns.submissions.messages.last).conversationMessages
+            XCTAssertEqual(request.map(\.role), [.user, .assistant, .user, .assistant, .user, .assistant, .user])
+            XCTAssertEqual(request.map(\.content), history + [
+                "Unanswered",
+                "(This request was stopped before it was answered. Don't answer it unless a later message asks for it.)",
+                "<user_instructions>\nFollow-up\n</user_instructions>"
+            ])
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat).map(\.content), history + ["Unanswered", "Follow-up", answer])
+        }
+
         func testCancelledPackagingTurnCannotStopItsReplacement() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "cancelled-packaging-turn")
             addTeardownBlock { await fixture.cleanup() }

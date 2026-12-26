@@ -3311,7 +3311,7 @@ class OracleViewModel: ObservableObject {
         }
         registerMessage(userId, sessionID: targetSessionID)
 
-        let conversation = buildConversationEntries(for: targetSessionID)
+        let conversation = buildConversationEntries(for: targetSessionID, markUnansweredQuestions: true)
 
         // Gather currently selected file paths
         let selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
@@ -3822,12 +3822,23 @@ class OracleViewModel: ObservableObject {
 
     /// Builds conversation entries from raw user and assistant text.
     @MainActor
-    private func buildConversationEntries(for sessionID: UUID) -> [ConversationEntry] {
+    private func buildConversationEntries(for sessionID: UUID, markUnansweredQuestions: Bool = false) -> [ConversationEntry] {
         guard let sessionMessages = messageStore[sessionID] else { return [] }
-        return sessionMessages.map { msg in
-            let role: ConversationEntry.Role = msg.isUser ? .user : .assistant
-            return ConversationEntry(role: role, content: msg.content)
+        var entries: [ConversationEntry] = []
+        entries.reserveCapacity(sessionMessages.count)
+
+        for message in sessionMessages {
+            // Stopping before any text arrives removes the reply. Keep the question for follow-ups
+            // without leaving it open for the model to answer alongside the next one.
+            if markUnansweredQuestions, message.isUser, entries.last?.role == .user {
+                entries.append(ConversationEntry(
+                    role: .assistant,
+                    content: "(This request was stopped before it was answered. Don't answer it unless a later message asks for it.)"
+                ))
+            }
+            entries.append(ConversationEntry(role: message.isUser ? .user : .assistant, content: message.content))
         }
+        return entries
     }
 
     private func userFriendlyErrorMessage(for error: Error, tokenCount: Int = 0) -> String {
