@@ -8648,7 +8648,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             agentKindRaw: session.selectedAgent.rawValue,
             agentModelRaw: session.selectedModelRaw,
             agentReasoningEffortRaw: session.selectedReasoningEffortRaw,
-            autoEditEnabled: session.autoEditEnabled,
+            autoEditEnabled: session.userAutoEditEnabled,
             parentSessionID: parentSessionID,
             isMCPOriginated: session.isMCPOriginated
         )
@@ -15965,7 +15965,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexConversationID: session.codexConversationID,
                 codexRolloutPath: session.codexRolloutPath
             ),
-            autoEditEnabled: session.autoEditEnabled,
+            autoEditEnabled: session.userAutoEditEnabled,
             providerTokenUsageByTurn: session.providerTokenUsageByTurn,
             parentSessionID: session.parentSessionID,
             pendingHandoffPayload: session.pendingHandoff.payload,

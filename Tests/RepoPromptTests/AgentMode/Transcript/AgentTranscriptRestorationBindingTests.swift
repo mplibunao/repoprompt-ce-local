@@ -209,6 +209,47 @@
             }
         }
 
+        /// A save while MCP control holds a chat writes the user's own Auto Edit setting to the
+        /// chat's file and its sidebar entry, so the chat loads with that setting after control ends.
+        func testSaveUnderMCPControlWritesTheUsersOwnAutoEditSetting() async throws {
+            try await withGlobalAutoEditDefault(false) {
+                try await withSavedTabFixture(savedAutoEditEnabled: false) { fixture in
+                    let viewModel = fixture.viewModel
+                    let store = viewModel.applyEditsApprovalStore
+                    let scope = viewModel.applyEditsScope(for: fixture.tabID)
+                    let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
+                    let sessionID = held.binding.sessionID
+                    try await waitForStartingApprovalSync(held)
+                    fixture.gate.open()
+                    await held.producer.value
+                    try await viewModel.mcpActivateControlContext(
+                        forTabID: fixture.tabID,
+                        sessionID: sessionID,
+                        originatingConnectionID: nil,
+                        markSessionAsMCPOriginated: false
+                    )
+                    XCTAssertTrue(held.session.autoEditEnabled, "Precondition: control holds Auto Edit on.")
+
+                    held.session.isDirty = true
+                    await viewModel.flushSave(for: fixture.tabID)
+
+                    XCTAssertFalse(held.session.isDirty, "Precondition: the save completed.")
+                    let saved = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: fixture.workspace)
+                    XCTAssertEqual(saved?.autoEditEnabled, false, "The file holds the user's own setting.")
+                    XCTAssertEqual(viewModel.sessionIndex[sessionID]?.autoEditEnabled, false, "The sidebar entry holds the user's own setting.")
+
+                    await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+                    held.session.hasLoadedPersistedState = false
+                    _ = await viewModel.ensureSessionReady(tabID: fixture.tabID)
+
+                    XCTAssertEqual(fixture.gate.entryCount, 2, "Precondition: the chat was read from disk again.")
+                    let storedAfterReload = await store.autoEditEnabled(for: scope)
+                    XCTAssertFalse(storedAfterReload, "The approval store holds the user's own setting after the reload.")
+                    try await waitForSessionAutoEdit(held, false, "the session holds the user's own setting after the reload")
+                }
+            }
+        }
+
         // MARK: - Scenario steps
 
         private struct HeldActivation {
