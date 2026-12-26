@@ -386,6 +386,12 @@ public class AIQueriesService {
         await taskManager.cancelTask(for: id)
     }
 
+    #if DEBUG
+        func isStreamCancelledForTesting(_ id: ChatStreamID) async -> Bool {
+            await taskManager.isCancelled(id)
+        }
+    #endif
+
     func cleanupProviderConversation(
         handle: ProviderConversationCleanupHandle,
         model: AIModel,

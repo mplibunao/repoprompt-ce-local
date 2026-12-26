@@ -1163,6 +1163,7 @@ extension OracleViewModel {
             agentModeSessionID: tabContext?.agentModeSessionID,
             agentModeRunID: tabContext?.agentModeRunID
         )
+        guard !MCPToolCallStop.isRequested else { throw CancellationError() }
         pinSession(chatID)
         defer { unpinSession(chatID) }
 
@@ -1211,9 +1212,19 @@ extension OracleViewModel {
             queryId = await send()
         #endif
         guard let queryId else {
-            throw OracleContextBuilderCompletionError.missingExactQuery
+            throw MCPToolCallStop.isRequested ? CancellationError() : OracleContextBuilderCompletionError.missingExactQuery
         }
-        let response = try await waitForContextBuilderCompletion(queryId)
+        let response: String
+        do {
+            response = try await waitForContextBuilderCompletion(queryId)
+        } catch {
+            // The turn outlives its call, so that a client that timed out or disconnected finds the
+            // answer in the chat. A call that was stopped ends its turn too.
+            if MCPToolCallStop.isRequested {
+                await cancelStreaming(in: chatID, ifActiveQueryIs: queryId)
+            }
+            throw error
+        }
 
         // ────────── 6. Build typed reply ──────────
         let replyObj = ChatSendReply(

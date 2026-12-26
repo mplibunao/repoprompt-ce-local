@@ -91,6 +91,19 @@ private final class MCPRunToolCleanupClaim: @unchecked Sendable {
     }
 }
 
+/// Says whether someone asked for a running tool call to stop. A cancelled task carries no reason,
+/// and a timeout, a disconnect and the cleanup after a failed run cancel the same task.
+@MainActor
+final class MCPToolCallStop {
+    @TaskLocal static var current: MCPToolCallStop?
+    fileprivate var isMarked = false
+
+    /// False outside a tool call and in a detached task.
+    static var isRequested: Bool {
+        current?.isMarked == true
+    }
+}
+
 // MARK: - Selection Debug Logging
 
 #if DEBUG
@@ -2505,6 +2518,7 @@ final class MCPServerViewModel: ObservableObject {
         let toolName: String
         let lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation?
         let startedAt: Date
+        let stop: MCPToolCallStop
         let cancel: () -> Void
     }
 
@@ -2559,8 +2573,9 @@ final class MCPServerViewModel: ObservableObject {
     @MainActor
     func cancelActiveTool() {
         if let token = activeToolToken,
-           activeToolExecutionsByID[token] != nil
+           let execution = activeToolExecutionsByID[token]
         {
+            execution.stop.isMarked = true
             cancelToolExecution(executionID: token, reason: "cancelActiveTool")
         } else {
             cancelCurrentTool?()
@@ -2576,6 +2591,16 @@ final class MCPServerViewModel: ObservableObject {
         cancelCurrentTool = nil
         activeToolToken = nil
         activeToolConnectionID = nil
+    }
+
+    /// Marks the run's calls as stopped, right before a stop cancels the run. The cancel can't do it,
+    /// because the cleanup after a failed run cancels the same calls.
+    @MainActor
+    func markActiveToolsStopped(runID: UUID?) {
+        guard let runID else { return }
+        for executionID in activeToolExecutionIDsByRunID[runID] ?? [] {
+            activeToolExecutionsByID[executionID]?.stop.isMarked = true
+        }
     }
 
     /// Cancel all active tool executions for a given runID.
@@ -2647,6 +2672,7 @@ final class MCPServerViewModel: ObservableObject {
         connectionID: UUID?,
         toolName: String,
         lifecycleCorrelation: EditFlowPerf.LifecycleCorrelation? = nil,
+        stop: MCPToolCallStop? = nil,
         cancel: @escaping () -> Void
     ) {
         let execution = ActiveToolExecution(
@@ -2656,6 +2682,7 @@ final class MCPServerViewModel: ObservableObject {
             toolName: toolName,
             lifecycleCorrelation: lifecycleCorrelation,
             startedAt: Date(),
+            stop: stop ?? MCPToolCallStop(),
             cancel: cancel
         )
         activeToolExecutionsByID[executionID] = execution
@@ -4183,6 +4210,7 @@ final class MCPServerViewModel: ObservableObject {
             }
         }
 
+        let stop = MCPToolCallStop()
         let startGate = MCPRunToolStartGate()
         // 🔑 run work completely off the UI thread, but do not let the provider begin
         // until token registration and final exact dispatch validation are complete.
@@ -4209,7 +4237,7 @@ final class MCPServerViewModel: ObservableObject {
                         EditFlowPerf.Stage.MCPToolCall.providerExecution,
                         EditFlowPerf.Dimensions(toolName: name)
                     ) {
-                        try await body()
+                        try await MCPToolCallStop.$current.withValue(stop, operation: body)
                     }
                     EditFlowPerf.lifecycleEvent(
                         EditFlowPerf.Lifecycle.MCPRunTool.providerEnded,
@@ -4249,6 +4277,7 @@ final class MCPServerViewModel: ObservableObject {
                 connectionID: capturedConnectionID,
                 toolName: name,
                 lifecycleCorrelation: lifecycleCorrelation,
+                stop: stop,
                 cancel: { task.cancel() }
             )
         }

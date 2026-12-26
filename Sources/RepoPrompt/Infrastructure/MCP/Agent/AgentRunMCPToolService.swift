@@ -1025,23 +1025,33 @@ struct AgentRunMCPToolService {
             throw MCPError.invalidParams("The run is not currently active (status: \(initialSnapshot.status.rawValue)) and cannot be cancelled.")
         }
         guard let session = agentModeVM.mcpControlledSession(sessionID: sessionID),
-              session.runState.isActive || session.mcpFollowUpRunPending
+              session.runState.isActive || session.mcpFollowUpRunPending || session.hasPendingStartup
         else {
             throw MCPError.invalidParams("The run is not currently active and cannot be cancelled.")
         }
+        let target = session.runState.isActive && session.runID != nil
+            ? agentModeVM.makeRunCancelTarget(tabID: session.tabID, session: session)
+            : nil
+        // Stop a start before yielding. ACP can replace its process ID during the same attempt.
+        guard let target, !session.hasPendingStartup else {
+            if let target {
+                await agentModeVM.cancelAgentRun(target: target)
+            } else {
+                if !session.runState.isActive {
+                    agentModeVM.setMCPFollowUpRunPending(sessionID: sessionID, false)
+                }
+                await agentModeVM.cancelAgentRun(tabID: session.tabID)
+            }
+            return await decoratedRunValue(snapshot: currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM))
+        }
         let metadata = await captureRequestMetadata()
-        let cancelsStartupPendingRun = !session.runState.isActive && session.mcpFollowUpRunPending
-        let tabID = session.tabID
         let cancelResult = try await withHeartbeat(
             metadata.connectionID,
             toolName,
             "cancelling",
             "Cancelling the agent run..."
         ) {
-            if cancelsStartupPendingRun {
-                await agentModeVM.setMCPFollowUpRunPending(sessionID: sessionID, false)
-            }
-            await agentModeVM.cancelAgentRun(tabID: tabID, completion: .terminalPublished)
+            await agentModeVM.cancelAgentRun(target: target, completion: .terminalPublished)
             await Task.yield()
             return await currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM).toValue()
         }

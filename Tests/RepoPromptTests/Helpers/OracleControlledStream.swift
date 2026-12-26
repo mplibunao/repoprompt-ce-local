@@ -2,6 +2,8 @@ import Foundation
 @testable import RepoPromptApp
 
 actor OracleControlledStream {
+    /// The ID of the stream made last.
+    private(set) var streamID: ChatStreamID?
     private var continuation: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation?
     private var readyWaiters: [CheckedContinuation<Void, Never>] = []
 
@@ -19,7 +21,9 @@ actor OracleControlledStream {
         for waiter in waiters {
             waiter.resume()
         }
-        return (UUID(), stream)
+        let id = ChatStreamID()
+        streamID = id
+        return (id, stream)
     }
 
     func waitUntilReady() async {
