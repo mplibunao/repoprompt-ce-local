@@ -392,6 +392,9 @@ struct MCPOracleToolService {
     }
 
     private func validateCommonOracleArgs(_ args: [String: Value]) throws {
+        for key in ["chat_id", "mode", "model"] where args[key] != nil && args[key]?.stringValue == nil {
+            throw MCPError.invalidParams("\(key) must be a string")
+        }
         let message = (args["message"]?.stringValue ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty else {

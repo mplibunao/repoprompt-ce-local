@@ -478,6 +478,195 @@ import XCTest
             await oracle.cancelStreaming(in: ids[0])
         }
 
+        func testOracleSendKeepsTheDraftAndContinuesTheOriginalRoster() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-routes")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            oracle.storeDraftText(for: fixture.sessionID, "Draft")
+            let second = AIModel.openaiCustom(name: "other").rawValue
+            fixture.configureRoster([second])
+            let first = turns.call(["message": .string("First")])
+            let group = try await turns.startedGroup()
+            let ids = group.members.map(\.chatID)
+            XCTAssertEqual(group.members.map(\.modelRaw), [fixture.model.rawValue, second])
+            XCTAssertFalse(ids.contains(fixture.sessionID))
+            XCTAssertEqual(oracle.retrieveDraftText(for: fixture.sessionID), "Draft")
+            fixture.configureRoster([])
+
+            for step in 1 ... 3 {
+                let call = switch step {
+                case 1: first
+                case 2: try turns.call("Explicit", in: ids[1], through: MCPWindowToolName.oracleSend)
+                default: turns.call(["message": .string("Implicit")])
+                }
+                try await turns.answer(ids[1], "Fast \(step)")
+                try await turns.answer(ids[0], "Slow \(step)")
+                let reply = try await turns.outcome(of: call).get()
+                let result = try XCTUnwrap(reply.decode(OracleGroupResult.self))
+                XCTAssertEqual(result.groupID, group.groupID)
+                XCTAssertEqual(result.oracleResults.map(\.modelID), [fixture.model.rawValue, second])
+                XCTAssertEqual(result.oracleResults.map(\.response), ["Slow \(step)", "Fast \(step)"])
+                XCTAssertEqual(oracle.currentSessionID, ids[0])
+            }
+            let override = turns.call(["message": .string("Change"), "model": .string("current_chat_model")])
+            let refusal = try await turns.outcome(of: override)
+            XCTAssertThrowsError(try refusal.get()) { XCTAssertTrue("\($0)".contains("Omit model")) }
+        }
+
+        func testUnavailableOracleKeepsItsChatAndTheOtherAnswerOnEachTurn() async throws {
+            for failed in [0, 1] {
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-failure-\(failed)")
+                addTeardownBlock { await fixture.cleanup() }
+                let turns = makeTurnDriver(for: fixture)
+                let available = fixture.model.rawValue
+                let unavailable = AIModel.anthropicCustom(name: "missing").rawValue
+                fixture.configureRoster(failed == 0 ? [available] : ["codex_cli_unknown"], primary: failed == 0 ? unavailable : available)
+                let first = turns.call(["message": .string("Question"), "new_chat": .bool(true)])
+                let group = try await turns.startedGroup()
+                let ids = group.members.map(\.chatID)
+                for step in 1 ... 2 {
+                    let call = step == 1 ? first : try turns.call("Again", in: ids[failed], through: MCPWindowToolName.oracleSend)
+                    try await turns.answer(ids[1 - failed], "Answer \(step)")
+                    let reply = try await turns.outcome(of: call).get()
+                    let result = try XCTUnwrap(reply.decode(OracleGroupResult.self))
+                    XCTAssertEqual(result.status, failed == 0 ? .failed : .partialFailure)
+                    XCTAssertEqual(reply.objectValue?["response"]?.stringValue, failed == 0 ? nil : "Answer \(step)")
+                    XCTAssertEqual(result.oracleResults[failed].error?.code, .modelUnavailable)
+                    XCTAssertEqual(result.oracleResults[1 - failed].response, "Answer \(step)")
+                    for (index, id) in ids.enumerated() {
+                        let saved = try await turns.readChat(id)
+                        XCTAssertEqual(saved.messages.count, 2 * step)
+                        XCTAssertEqual(result.oracleResults[index].chatID, saved.shortID)
+                        XCTAssertEqual(saved.oracleLaneOutcome?.status, index == failed ? .failed : .completed)
+                        XCTAssertEqual(saved.oracleLaneOutcome?.answerMessageID, saved.messages.last?.id)
+                    }
+                }
+            }
+        }
+
+        func testLostClientLeavesAllOraclesRunningUntilTheySaveAndCanContinue() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-disconnect")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            fixture.configureRoster([fixture.model.rawValue])
+            let call = turns.call(["message": .string("Question")])
+            let group = try await turns.startedGroup()
+            let ids = group.members.map(\.chatID)
+            for id in ids {
+                _ = try await turns.packaged(id)
+            }
+            call.cancel()
+            try await assertToolCancelled(turns.outcome(of: call), "lost client")
+            let early = try turns.call("Early", in: ids[1], through: MCPWindowToolName.oracleSend)
+            let refused = try await turns.outcome(of: early)
+            XCTAssertThrowsError(try refused.get()) { XCTAssertTrue("\($0)".contains("still answering")) }
+            for id in ids {
+                try await turns.answer(id, "Complete")
+            }
+            try await turns.wait(until: "The group saved") { !OracleViewModel.runningOracleGroupIDs.contains(group.groupID) }
+            for id in ids {
+                let chat = try await turns.readChat(id)
+                XCTAssertEqual(chat.messages.map(\.rawText), ["Question", "Complete"])
+                XCTAssertEqual(chat.oracleLaneOutcome?.status, .completed)
+            }
+            let followUp = turns.call(["message": .string("Again")])
+            for id in ids {
+                try await turns.answer(id, "Second")
+            }
+            let result = try await turns.outcome(of: followUp).get()
+            XCTAssertEqual(result.decode(OracleGroupResult.self)?.oracleResults.map(\.response), ["Second", "Second"])
+        }
+
+        func testOrdinaryAndPresetChatsStaySingleWithAnAdditionalOracle() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "single-routes")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            fixture.configureRoster([fixture.model.rawValue])
+            let explicit = try turns.call("Single", in: fixture.sessionID, through: MCPWindowToolName.oracleSend)
+            try await turns.answer(fixture.sessionID, "First")
+            let first = try await turns.outcome(of: explicit).get()
+            XCTAssertNil(first.objectValue?["oracle_count"])
+            let implicit = turns.call(["message": .string("Continue")])
+            try await turns.answer(fixture.sessionID, "Second")
+            let second = try await turns.outcome(of: implicit).get()
+            XCTAssertEqual(second.objectValue?["chat_id"], first.objectValue?["chat_id"])
+
+            let manager = ModelPresetsManager.shared
+            let previous = manager.presets
+            defer { manager.presets = previous }
+            manager.presets = [ModelPreset(name: "Single", model: fixture.model)]
+            GlobalSettingsStore.shared.setMCPShowModelPresets(true, commit: false)
+            let preset = turns.call(["message": .string("Preset"), "new_chat": .bool(true)])
+            let oracle = fixture.window.oracleViewModel
+            try await turns.wait(until: "The preset started") { oracle.currentSessionID != fixture.sessionID }
+            try await turns.answer(XCTUnwrap(oracle.currentSessionID), "Only")
+            let reply = try await turns.outcome(of: preset).get()
+            XCTAssertEqual(reply.objectValue?["response"]?.stringValue, "Only")
+            XCTAssertNil(reply.objectValue?["oracle_count"])
+        }
+
+        func testNewOracleGroupRefusesAnInvalidRosterBeforeCreatingChats() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-invalid")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let before = oracle.sessions.map(\.id)
+            let model = fixture.model.rawValue
+            let invalid: [(Int, String, Value?)] = [(1, "", nil), (5, model, nil), (1, model, .int(3))]
+            for (count, primary, chatID) in invalid {
+                fixture.configureRoster(Array(repeating: model, count: count), primary: primary)
+                var args: [String: Value] = ["message": .string("Question"), "new_chat": .bool(true)]
+                args["chat_id"] = chatID
+                let call = turns.call(args)
+                let result = try await turns.outcome(of: call)
+                XCTAssertThrowsError(try result.get())
+                XCTAssertEqual(oracle.sessions.map(\.id), before)
+            }
+        }
+
+        func testStopDuringChatCreationReleasesTheGroupBeforeSending() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "stop-creating")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            fixture.configureRoster([fixture.model.rawValue])
+            let oracle = fixture.window.oracleViewModel
+            let stop = oracle.$sessions.first { $0.contains { $0.oracleGroup != nil } }
+                .sink { _ in fixture.window.mcpServer.cancelActiveTool() }
+            defer { stop.cancel() }
+            let call = turns.call(["message": .string("Stop"), "new_chat": .bool(true)])
+            let group = try await turns.startedGroup()
+            try await assertToolCancelled(turns.outcome(of: call), "before sending")
+            try await turns.wait(until: "The stopped group was released") { !OracleViewModel.runningOracleGroupIDs.contains(group.groupID) }
+            for member in group.members {
+                XCTAssertFalse(oracle.isSessionPinnedForTesting(member.chatID))
+                XCTAssertTrue(oracle.messagesSnapshot(for: member.chatID).isEmpty)
+            }
+        }
+
+        func testStopEndsBothOraclesAndReleasesTheChats() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-stop")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            fixture.configureRoster([fixture.model.rawValue])
+            await startAgentRun(fixture.runID, in: fixture)
+            let call = turns.call(["message": .string("Stop"), "new_chat": .bool(true)], through: MCPWindowToolName.askOracle)
+            let group = try await turns.startedGroup()
+            for member in group.members {
+                try await turns.answer(member.chatID, "Partial", terminal: nil)
+            }
+            fixture.window.mcpServer.cancelActiveTool()
+            try await assertToolCancelled(turns.outcome(of: call), "user stop")
+            try await turns.wait(until: "Both lanes stopped") { !OracleViewModel.runningOracleGroupIDs.contains(group.groupID) }
+            for member in group.members {
+                XCTAssertFalse(fixture.window.oracleViewModel.isSessionPinnedForTesting(member.chatID))
+                XCTAssertNil(fixture.window.oracleViewModel.activeQueryId(for: member.chatID))
+                let saved = try await turns.readChat(member.chatID)
+                XCTAssertEqual(saved.oracleLaneOutcome?.status, .cancelled)
+                XCTAssertEqual(saved.messages.last?.rawText, "Partial")
+            }
+        }
+
         func testGroupStopWaitsForLateQueriesAndSavesPartialText() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-stop")
             addTeardownBlock { await fixture.cleanup() }
@@ -1928,6 +2117,13 @@ import XCTest
             }
         }
 
+        func startedGroup() async throws -> OracleGroupMembership {
+            try await wait(until: "A group starts") { [self] in
+                oracle.sessions.contains { $0.oracleGroup != nil } || !gates.isEmpty
+            }
+            return try XCTUnwrap(oracle.sessions.compactMap(\.oracleGroup).first)
+        }
+
         func newGroup(_ count: Int = 2, name: String? = "Plan", models: [String]? = nil) async -> OracleGroupMembership {
             await oracle.createOracleGroupChats(
                 modelRaws: models ?? Array(repeating: fixture.model.rawValue, count: count),
@@ -1985,7 +2181,7 @@ import XCTest
             if let terminal {
                 await stream.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: terminal))
                 await stream.finish()
-                try await wait(until: "The lane finalized its answer") { [self] in oracle.finalizedAssistantContent(for: id, in: chatID) != nil }
+                try await wait(until: "The lane finished its answer") { [self] in oracle.activeQueryId(for: chatID) != id }
             }
             return stream
         }
@@ -2004,6 +2200,10 @@ import XCTest
                 "mode": .string("chat"),
                 "chat_id": .string(chatID)
             ]
+            return call(arguments, through: tool)
+        }
+
+        func call(_ arguments: [String: Value], through tool: String? = MCPWindowToolName.oracleSend) -> Task<Value, Error> {
             let call = Task { @MainActor [fixture] in
                 try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
                     if let tool {
@@ -2165,6 +2365,14 @@ import XCTest
         let model: AIModel
         let stream: OracleControlledStream
         let previousShowModelPresets: Bool
+
+        func configureRoster(_ extra: [String], primary: String? = nil) {
+            var profile = GlobalSettingsStore.shared.globalAgentModelsProfile()
+            profile.syncChatModelWithOracle = false
+            profile.planningModelRaw = primary ?? model.rawValue
+            profile.additionalOracleModelRaws = extra
+            window.oracleViewModel.oracleProfileForTesting = profile
+        }
 
         static func make(name: String) async throws -> Self {
             let storageRoot = FileManager.default.temporaryDirectory

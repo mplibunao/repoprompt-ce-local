@@ -229,6 +229,44 @@ import XCTest
             XCTAssertEqual(packaging.selection, followUpSelection)
         }
 
+        func testDelegatedReviewReachesBothOracleTransports() async throws {
+            struct ReachedTransport: Error {}
+            let child = try await makeDelegatedReviewChild(name: "group-review")
+            let fixture = child.fixture
+            fixture.configureRoster([fixture.model.rawValue])
+            let oracle = child.window.oracleViewModel
+            var snapshots: [UUID: OracleReviewPackagingFrozenSnapshot] = [:]
+            var packaged: Set<UUID> = []
+            var submitted: Set<UUID> = []
+            let expected = child.launcherSelection.selectedPaths.map(OracleReviewPackagingDiagnostics.identityHash)
+            oracle.setOracleReviewPackagingTraceObserverForTesting { event in
+                switch event {
+                case let .contextFrozen(id, snapshot):
+                    snapshots[id] = snapshot
+                case let .preassemblyCompleted(id, snapshot):
+                    packaged.insert(id)
+                    XCTAssertEqual(snapshot.selectedIdentityHashes, expected)
+                case let .messageSubmitted(id, _):
+                    submitted.insert(id)
+                case .failedOrCancelled:
+                    break
+                }
+            }
+            defer { oracle.setOracleReviewPackagingTraceObserverForTesting(nil) }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in throw ReachedTransport() }
+            _ = try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+                try await child.window.mcpServer.executeAskOracleForTesting(args: [
+                    "message": .string("Review"), "mode": .string("review"), "new_chat": .bool(true)
+                ])
+            }
+            XCTAssertEqual(submitted.count, 2)
+            XCTAssertEqual(packaged, submitted)
+            for id in submitted {
+                XCTAssertEqual(snapshots[id]?.delegationID, child.delegationID)
+                XCTAssertEqual(snapshots[id]?.selectedIdentityHashes, expected)
+            }
+        }
+
         func testDelegatedReviewPackagingPersistsUntilChildReviewReturns() async throws {
             struct ReviewGenerationFailed: Error {}
             let child = try await makeDelegatedReviewChild(name: "delegation-persists")

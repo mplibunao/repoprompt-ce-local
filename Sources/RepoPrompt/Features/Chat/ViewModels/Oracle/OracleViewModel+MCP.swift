@@ -1,5 +1,6 @@
 import Foundation
-import MCP // <- required for `Value`
+import MCP
+import RepoPromptDomainRuntime
 
 // MARK: - MCP Tool helpers (moved from MCPServerViewModel)
 
@@ -12,12 +13,22 @@ extension OracleViewModel {
 
     // MARK: - Model Selection
 
-    /// Encapsulates the result of model selection
-    private struct ModelSelectionResult {
+    struct SelectedModel {
         let model: AIModel
         let mcpControlInfo: String?
-        let isAutoSelected: Bool
-        let chatPresetID: UUID? // The chat preset to use for this mode (always resolved now)
+        let chatPresetID: UUID?
+    }
+
+    enum ModelSelectionResult {
+        case single(SelectedModel)
+        case group([String])
+
+        func singleModel() throws -> SelectedModel {
+            guard case let .single(model) = self else {
+                throw ChatToolError.internalError("Expected a single Oracle")
+            }
+            return model
+        }
     }
 
     enum OracleSendPackagingProvenance: Equatable {
@@ -171,16 +182,15 @@ extension OracleViewModel {
         return (nil, nil)
     }
 
-    /// 1) Presets OFF: use the configured MCP Oracle planning model.
-    /// 2) Presets ON & no presets exist: use the configured MCP Oracle planning model.
-    /// 3) Presets ON & presets exist: use a compatible available preset; if none available, fail loudly.
+    /// A compatible preset chooses one model. Without presets, new conversations use the Agent Models roster.
     @MainActor
-    private func selectModel(
+    func selectModel(
         modelParam: String?,
         mode rawMode: String,
         allPresets: [ModelPreset],
         promptVM: PromptViewModel,
-        planningModelRawOverride: String? = nil
+        planningModelRawOverride: String? = nil,
+        additionalOracleModels: [String] = []
     ) async throws -> ModelSelectionResult {
         func norm(_ s: String) -> String {
             s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -220,87 +230,40 @@ extension OracleViewModel {
         let effectivePresets: [ModelPreset] = (useModelPresets && temporarilyDisabled) ? [] : allPresets
         let hasAnyModelPresets = !effectivePresets.isEmpty
 
-        // Helpers for consistent info labels
-        func infoLine(reason: String, model: AIModel) -> String {
-            "\(modeLabel) mode • \(reason) (\(model.displayName))"
-        }
-
-        // ─────────────────────────────────────────────────────────────────
-        // CASE A: Model Presets are DISABLED
-        // Uses planningModel (MCP default model) - same as presets ON but empty.
-        // This ensures consistent MCP behavior regardless of preset toggle state.
-        // ─────────────────────────────────────────────────────────────────
-        if !useModelPresets {
-            // MCP always uses the explicitly configured Oracle planning model when presets are off.
-            let planningModel = try strictPlanningModel()
-            let resolvedPreset = resolveChatPreset(for: mode, from: nil)
-            let info = resolvedPreset.name ?? infoLine(reason: "MCP Oracle Model", model: planningModel)
-
-            // If a model was explicitly requested, only accept planningModel or "current_chat_model"
-            if let mp = modelParam {
-                let mpn = norm(mp)
-                if mpn == "current_chat_model" || mpn == norm(planningModel.displayName) {
-                    return .init(
-                        model: planningModel,
-                        mcpControlInfo: info,
-                        isAutoSelected: false,
-                        chatPresetID: resolvedPreset.id
-                    )
-                }
-
-                throw ChatToolError.invalidParams(
-                    "Model '\(mp)' not allowed when presets are disabled. " +
-                        "Pass 'current_chat_model' or '\(planningModel.displayName)', or enable model presets."
-                )
-            }
-
-            // No explicit model param → return planningModel
-            return .init(
-                model: planningModel,
-                mcpControlInfo: info,
-                isAutoSelected: true,
-                chatPresetID: resolvedPreset.id
-            )
-        }
-
-        // ─────────────────────────────────────────────────────────────────
-        // CASE B: Model Presets are ENABLED
-        // 1) No presets defined at all → use the configured Oracle planning model.
-        // 2) Presets exist → pick an available preset for the mode; if none available, fail loudly.
-        // ─────────────────────────────────────────────────────────────────
-
-        // B.1: No model presets exist at all → use default MCP model (error if unavailable)
-        if !hasAnyModelPresets {
-            // Default MCP model must be explicitly configured and available when presets are enabled but none are defined.
-            let planningModel = try strictPlanningModel()
-            let resolvedPreset = resolveChatPreset(for: mode, from: nil)
-            let info = resolvedPreset.name ?? infoLine(reason: "MCP Oracle Model", model: planningModel)
-            // Respect explicit model only for the sentinel or configured Oracle model display name
-            if let mp = modelParam {
-                let mpn = norm(mp)
-                if mpn == "current_chat_model" ||
-                    mpn == norm(planningModel.displayName)
-                {
-                    return .init(
-                        model: planningModel,
-                        mcpControlInfo: info,
-                        isAutoSelected: false,
-                        chatPresetID: resolvedPreset.id
+        if !useModelPresets || !hasAnyModelPresets {
+            func checkOverride(_ model: AIModel?) throws {
+                guard let mp = modelParam, norm(mp) != "current_chat_model",
+                      norm(mp) != model.map({ norm($0.displayName) }) else { return }
+                if !useModelPresets, let model {
+                    throw ChatToolError.invalidParams(
+                        "Model '\(mp)' not allowed when presets are disabled. " +
+                            "Pass 'current_chat_model' or '\(model.displayName)', or enable model presets."
                     )
                 }
                 throw ChatToolError.invalidParams(
                     "Model '\(mp)' not found. No model presets are defined. Pass 'current_chat_model' or the display name shown by oracle_utils op=models, or create presets and enable them in Settings."
                 )
             }
-            return .init(
-                model: planningModel,
-                mcpControlInfo: info,
-                isAutoSelected: true,
-                chatPresetID: resolvedPreset.id
-            )
+
+            // A configured model can fail its own lane. Keep its ID until the lane resolves it.
+            let raw = planningModelRawOverride ?? promptVM.planningModelName
+            if !additionalOracleModels.isEmpty, !norm(raw).isEmpty {
+                guard additionalOracleModels.count <= OracleRosterContract.maximumAdditionalCount else {
+                    throw ChatToolError.invalidParams("Choose at most four additional Oracles.")
+                }
+                if modelParam != nil {
+                    try checkOverride(AIModel.fromModelName(raw))
+                }
+                return .group([raw] + additionalOracleModels)
+            }
+
+            let model = try strictPlanningModel()
+            try checkOverride(model)
+            let preset = resolveChatPreset(for: mode, from: nil)
+            let info = preset.name ?? "\(modeLabel) mode • MCP Oracle Model (\(model.displayName))"
+            return .single(.init(model: model, mcpControlInfo: info, chatPresetID: preset.id))
         }
 
-        // B.2: Model presets exist → use compatible preset, then fallback if needed
         let supporting: [ModelPreset] = effectivePresets.filteredForMode(mode)
         // The automatic pick below skips a preset whose effort is scoped to one chat. A caller can
         // still name it.
@@ -330,7 +293,7 @@ extension OracleViewModel {
 
                 let info = resolvedPreset.name ?? "\(modeLabel) mode • \(preset.name) (\(modelName))"
 
-                return .init(model: preset.model, mcpControlInfo: info, isAutoSelected: false, chatPresetID: resolvedPreset.id)
+                return .single(.init(model: preset.model, mcpControlInfo: info, chatPresetID: resolvedPreset.id))
             }
 
             // No preset match: do not allow sentinel fallback here since presets exist.
@@ -348,7 +311,7 @@ extension OracleViewModel {
             let resolvedPreset = resolveChatPreset(for: mode, from: first.chatPresetMappings)
             let info = resolvedPreset.name ?? "\(modeLabel) mode • Auto: \(first.name) (\(modelName))"
 
-            return .init(model: first.model, mcpControlInfo: info, isAutoSelected: true, chatPresetID: resolvedPreset.id)
+            return .single(.init(model: first.model, mcpControlInfo: info, chatPresetID: resolvedPreset.id))
         }
 
         // Hard line: user disabled this mode across presets
@@ -385,7 +348,7 @@ extension OracleViewModel {
             planningModelRawOverride: planningModelRawOverride ?? workspaceID.flatMap {
                 GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: $0).planningModelRaw
             }
-        )
+        ).singleModel()
         return (selection.model, selection.chatPresetID, selection.mcpControlInfo)
     }
 
@@ -1075,6 +1038,15 @@ extension OracleViewModel {
         return rawMessage
     }
 
+    func shouldActivateOracleChat(_ context: OracleSendTabContext?) -> Bool {
+        guard let tabID = context?.tabID else { return true }
+        let active = workspaceManager.activeChatSessionID(forTabID: tabID)
+            ?? currentSessionID.flatMap { id in
+                sessions.first { $0.id == id && $0.composeTabID == tabID }?.id
+            }
+        return promptViewModel.activeComposeTabID == tabID && !isSessionStreaming(active)
+    }
+
     /// Full implementation of the shared oracle send backend.
     @MainActor
     func tool_chatSend(
@@ -1082,7 +1054,8 @@ extension OracleViewModel {
         promptVM: PromptViewModel,
         completionPolicy: OracleResponseCompletionPolicy,
         tabContext: OracleSendTabContext? = nil,
-        lane: OracleLaneSend? = nil
+        lane: OracleLaneSend? = nil,
+        selected: SelectedModel? = nil
     ) async throws
         -> [String: Value]
     {
@@ -1110,18 +1083,20 @@ extension OracleViewModel {
         let reviewGitContextOverride = tabContext?.packaging.reviewGitContext
 
         // ────────── 2. Handle model selection ──────────
-        let modelSelection: ModelSelectionResult = if let lane {
+        let modelSelection: SelectedModel = if let lane {
             .init(
                 model: lane.model, mcpControlInfo: lane.model.displayName,
-                isAutoSelected: true, chatPresetID: lane.chatPresetID
+                chatPresetID: lane.chatPresetID
             )
+        } else if let selected {
+            selected
         } else {
             try await selectModel(
                 modelParam: modelParam,
                 mode: mode,
                 allPresets: ModelPresetsManager.shared.allPresets(),
                 promptVM: promptVM
-            )
+            ).singleModel()
         }
 
         let selectedModel = modelSelection.model
@@ -1147,18 +1122,7 @@ extension OracleViewModel {
             try Task.checkCancellation()
             chatID = lane.chatID
         } else {
-            let shouldActivate: Bool
-            if let tabContext {
-                let isFocusedTab = (promptVM.activeComposeTabID == tabContext.tabID)
-                let activeSessionID = workspaceManager.activeChatSessionID(forTabID: tabContext.tabID)
-                    ?? currentSessionID.flatMap { currentID in
-                        sessions.first(where: { $0.id == currentID && $0.composeTabID == tabContext.tabID })?.id
-                    }
-                let isUserStreaming = isSessionStreaming(activeSessionID)
-                shouldActivate = isFocusedTab && !isUserStreaming
-            } else {
-                shouldActivate = true
-            }
+            let shouldActivate = shouldActivateOracleChat(tabContext)
             chatID = try await locateOrCreateChat(
                 chatIdIn,
                 desiredName: chatName,
@@ -1253,9 +1217,14 @@ extension OracleViewModel {
         )
 
         // Serialise to MCP Value → dictionary
-        guard case var .object(dict) = replyObj.toMCPValue() else {
+        guard case let .object(dict) = replyObj.toMCPValue() else {
             throw ChatToolError.internalError("failed to encode reply")
         }
+        return oracleReply(dict, tabID: tabID, tabContext: tabContext)
+    }
+
+    func oracleReply(_ fields: [String: Value], tabID: UUID?, tabContext: OracleSendTabContext?) -> [String: Value] {
+        var dict = fields
         if let tabID {
             dict["context_id"] = .string(tabID.uuidString)
         }
@@ -1681,7 +1650,7 @@ extension OracleViewModel {
                 mode: mode.mcpModeName,
                 allPresets: allPresets,
                 promptVM: promptViewModel
-            )
+            ).singleModel()
             model = modelSelection.model
             chatPresetID = modelSelection.chatPresetID
         }

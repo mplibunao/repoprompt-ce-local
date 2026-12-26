@@ -954,7 +954,7 @@ final class MCPServerViewModel: ObservableObject {
                         return try await override(args, promptVM, tabContext, completionPolicy)
                     }
                 #endif
-                return try await oracleVM.tool_chatSend(
+                return try await oracleVM.tool_oracleSend(
                     args: args,
                     promptVM: promptVM,
                     completionPolicy: completionPolicy,
