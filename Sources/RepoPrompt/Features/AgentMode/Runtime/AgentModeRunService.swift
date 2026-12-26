@@ -1072,7 +1072,7 @@ final class AgentModeRunService {
         }
         returnQueuedClaudeSteers(session: session, reason: .runEnded)
         if let beingSent, beingSent.inputWasAttempted, beingSent.steering.isFromAgentRun,
-           hooks.queuedWorkRecovery.isCurrentSessionBinding(session, beingSent.steering.binding)
+           beingSent.steering.binding == session.persistentSessionBindingIdentity
         {
             session.addUndeliveredAgentRunSteerNote(Self.uncertainAgentRunSteerNote)
         }
@@ -1127,11 +1127,14 @@ final class AgentModeRunService {
         let flushID = UUID()
         let task = Task { [weak self, weak session] in
             guard let self, let session else { return }
-            // Steers queued since for a later attempt belong to that attempt's flush.
-            // Why the attempt takes no steer any more: it's over, or it waits for an answer.
+            // Why the attempt takes no steer any more: it's over, or it waits for an answer. Whatever
+            // cancels the flush is ending the run, which can still count as active at that point.
             @MainActor func attemptUnavailableReason() -> ClaudeUnsentSteerReason {
-                session.activeRunAttemptID == runAttemptID && session.runState.isActive ? .runAwaitsInput : .runEnded
+                !Task.isCancelled
+                    && session.activeRunAttemptID == runAttemptID
+                    && session.runState.isActive ? .runAwaitsInput : .runEnded
             }
+            // Steers queued since for a later attempt belong to that attempt's flush.
             @MainActor @discardableResult
             func returnAttemptSteers(
                 _ reason: ClaudeUnsentSteerReason
@@ -1222,12 +1225,12 @@ final class AgentModeRunService {
                         runID: runID,
                         runAttemptID: runAttemptID
                     ) else {
-                        let attemptIsCurrent = isCurrentClaudeSteeringAttempt(
+                        let attemptTakesSteers = !Task.isCancelled && isCurrentClaudeSteeringAttempt(
                             session: session,
                             runID: runID,
                             runAttemptID: runAttemptID
                         )
-                        returnAttemptSteers(attemptIsCurrent ? .notInterrupted : attemptUnavailableReason())
+                        returnAttemptSteers(attemptTakesSteers ? .notInterrupted : attemptUnavailableReason())
                         return
                     }
                     guard flushOwnsHead() else { continue }
@@ -1313,6 +1316,14 @@ final class AgentModeRunService {
                     if !inputWasAttempted {
                         returnUnsentClaudeSteers([steering], session: session, reason: nil)
                     }
+                    return
+                }
+                // A teardown cancelled this flush and ends the run itself. The send reports that as
+                // a failure of its own, which isn't why the steer comes back.
+                if Task.isCancelled, !inputWasAttempted {
+                    hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+                    session.pendingClaudeSteeringInstructions.insert(steering, at: 0)
+                    returnAttemptSteers(.runEnded)
                     return
                 }
 
@@ -1462,6 +1473,16 @@ final class AgentModeRunService {
         session: AgentTabSession,
         reason: ClaudeUnsentSteerReason?
     ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+        // The run of a removed tab still publishes a result, so its caller gets the note although
+        // the session isn't live any more.
+        let latestAttemptID = session.activeRunAttemptID ?? session.lastTerminalCommitRevision?.ownership.attemptID
+        if let reason, steers.contains(where: {
+            $0.isFromAgentRun
+                && $0.targetRunAttemptID == latestAttemptID
+                && $0.binding == session.persistentSessionBindingIdentity
+        }) {
+            session.addUndeliveredAgentRunSteerNote(reason.agentRunNote)
+        }
         let returned = steers.filter { hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0.binding) }
         guard !returned.isEmpty else { return [] }
 
@@ -1500,12 +1521,6 @@ final class AgentModeRunService {
             hooks.queuedWorkRecovery.removeUnsentUserItem(session, itemID)
         }
 
-        let latestAttemptID = session.activeRunAttemptID ?? session.lastTerminalCommitRevision?.ownership.attemptID
-        if let reason,
-           returned.contains(where: { $0.isFromAgentRun && $0.targetRunAttemptID == latestAttemptID })
-        {
-            session.addUndeliveredAgentRunSteerNote(reason.agentRunNote)
-        }
         hooks.bindingObservation.updateBindings(session)
         hooks.persistence.scheduleSave(session)
         return returned
