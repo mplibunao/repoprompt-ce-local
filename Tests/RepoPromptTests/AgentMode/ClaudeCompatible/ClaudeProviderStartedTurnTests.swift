@@ -26,6 +26,53 @@ import XCTest
             try await super.tearDown()
         }
 
+        func testFollowUpOnTheSameProcessPublishesWithoutAnotherRoutingSignal() async throws {
+            try await checkFollowUp(changingPermission: false, expectsRoutingWait: false)
+        }
+
+        func testFollowUpAfterAnIdlePermissionChangeWaitsForTheNewProcessToRoute() async throws {
+            try await checkFollowUp(changingPermission: true, expectsRoutingWait: true)
+        }
+
+        private func checkFollowUp(changingPermission: Bool, expectsRoutingWait: Bool) async throws {
+            let fixture = makeFixture()
+            fixture.setPermission(.fullAccess)
+            try await fixture.runHostTurn("first", answer: "first answer")
+            let runID = try XCTUnwrap(fixture.session.runID)
+            let tabID = fixture.tabID
+            let firstRuntime = try fixture.runtime()
+
+            // The old route can still be visible when a replacement starts with the same run ID.
+            fixture.coordinator.test_runRouteIsCommitted = { $0 == runID && $1 == tabID }
+            if changingPermission {
+                fixture.setPermission(.requireApproval)
+            }
+
+            let turnID = try await fixture.sendHostTurn("second", routed: false)
+            let runtime = try fixture.runtime()
+            XCTAssertEqual(runtime !== firstRuntime, changingPermission)
+            XCTAssertEqual(fixture.session.runID, runID)
+
+            try await fixture.awaitNextPublication {
+                await fixture.answer(turnID, with: "second answer", on: runtime)
+                let reachedWaitOrCompletion = await MCPWindowTestSupport.waitUntil {
+                    if !fixture.session.runState.isActive {
+                        return true
+                    }
+                    return await MCPRoutingWaiter.debugContinuationCount(runID: runID) == 1
+                }
+                XCTAssertTrue(reachedWaitOrCompletion)
+
+                let waiting = await MCPRoutingWaiter.debugContinuationCount(runID: runID) == 1
+                XCTAssertEqual(waiting, expectsRoutingWait)
+                if waiting {
+                    XCTAssertEqual(fixture.assistantTexts, ["first answer"])
+                    await MCPRoutingWaiter.notifyRouted(runID: runID)
+                }
+            }
+            XCTAssertEqual(fixture.assistantTexts, ["first answer", "second answer"])
+        }
+
         /// Each turn Claude Code starts while the session is idle becomes its own attempt on the
         /// process run, under a related follow-up epoch, and publishes once. Nothing is sent and no
         /// user row is added.

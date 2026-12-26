@@ -153,6 +153,7 @@ final class ClaudeIntegratedAgentModeRunner {
         }
         let listener = reservation.listener
         let subscription = reservation.subscription
+        let previousInstallation = session.claudeController.flatMap { listener.liveInstallation(reading: $0) }
         let attachmentReservationID = hooks.attachments.reserveAttachmentsForTurn(attachments, session)
 
         if initialMessageForRun != initialUserMessage, let submissionID {
@@ -247,7 +248,17 @@ final class ClaudeIntegratedAgentModeRunner {
 
                     self.hooks.attachments.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session)
                     self.hooks.attachments.markAttachmentsConsumed(session, attachmentReservationID)
-                    _ = await lease.releaseWhenRouted()
+
+                    // A reused connection sends no second routing signal. A replacement can keep
+                    // the run ID, so check the stream again after the send and route lookup.
+                    if let previousInstallation,
+                       await self.claudeCoordinator.hasEstablishedRoute(runID: runID, tabID: tabID),
+                       listener.readsLiveStream(previousInstallation)
+                    {
+                        await lease.releaseWithoutRoutingWait()
+                    } else {
+                        _ = await lease.releaseWhenRouted()
+                    }
 
                     session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
                     switch await self.consumeEvents(
