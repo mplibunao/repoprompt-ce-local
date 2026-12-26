@@ -1049,12 +1049,14 @@ class OracleViewModel: ObservableObject {
         recomputeWorkspaceBusyAndFontFreeze()
     }
 
-    /// Whether `queryID` is still the turn that `sessionID` is answering. A replaced or stopped turn's
-    /// producer can keep running, so it checks this before it changes anything the chat shares between
-    /// turns. A turn owns the chat from the moment its placeholder exists, before it has a stream.
     @MainActor
     private func ownsActiveResponse(queryID: UUID, sessionID: UUID) -> Bool {
         runStateBySession[sessionID]?.activeQueryId == queryID && streamingSessions.contains(sessionID)
+    }
+
+    /// An empty Stop keeps the query ID for cleanup but removes the policy before publishing cancellation.
+    private func canProduceResponse(queryID: UUID, sessionID: UUID) -> Bool {
+        completionPolicies[queryID] != nil && ownsActiveResponse(queryID: queryID, sessionID: sessionID)
     }
 
     @MainActor
@@ -2339,6 +2341,7 @@ class OracleViewModel: ObservableObject {
         // If there's already a blank session with that name, just switch to it
         if let existingIndex = sessions.firstIndex(where: {
             $0.name == name &&
+                !deletingSessionIDs.contains($0.id) &&
                 $0.effectiveMessageCount == 0 &&
                 $0.composeTabID == resolvedTabID &&
                 $0.agentModeSessionID == agentModeSessionID &&
@@ -3407,12 +3410,7 @@ class OracleViewModel: ObservableObject {
         Task {
             var providerCleanupHandle: ProviderConversationCleanupHandle?
             do {
-                let shouldContinueStreaming: () async -> Bool = {
-                    await MainActor.run {
-                        self.ownsActiveResponse(queryID: aiResponseId, sessionID: targetSessionID)
-                    }
-                }
-                guard await shouldContinueStreaming() else {
+                guard canProduceResponse(queryID: aiResponseId, sessionID: targetSessionID) else {
                     throw CancellationError()
                 }
 
@@ -3446,7 +3444,7 @@ class OracleViewModel: ObservableObject {
                 #if DEBUG
                     await oracleTurnObserverForTesting?(aiResponseId, .promptPackaged)
                 #endif
-                guard await shouldContinueStreaming() else {
+                guard canProduceResponse(queryID: aiResponseId, sessionID: targetSessionID) else {
                     throw CancellationError()
                 }
                 #if DEBUG
@@ -3467,7 +3465,7 @@ class OracleViewModel: ObservableObject {
 
                 // Nothing may suspend between this check and the registration, or a turn replaced in
                 // between would register its stream over the replacement.
-                guard ownsActiveResponse(queryID: aiResponseId, sessionID: targetSessionID) else {
+                guard canProduceResponse(queryID: aiResponseId, sessionID: targetSessionID) else {
                     await aiQueriesService.cancelStream(id: streamID)
                     throw CancellationError()
                 }
@@ -3637,7 +3635,7 @@ class OracleViewModel: ObservableObject {
         partialBuffer: String,
         outcome: OracleMessageFinalizationOutcome
     ) async {
-        guard ownsActiveResponse(queryID: aiResponseId, sessionID: sessionID) else {
+        guard canProduceResponse(queryID: aiResponseId, sessionID: sessionID) else {
             await retireReplacedResponse(aiResponseId)
             return
         }
@@ -3729,7 +3727,7 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     private func handleSendMessageError(_ error: Error, aiResponseId: UUID, sessionID: UUID) async {
-        guard ownsActiveResponse(queryID: aiResponseId, sessionID: sessionID) else {
+        guard canProduceResponse(queryID: aiResponseId, sessionID: sessionID) else {
             await retireReplacedResponse(aiResponseId)
             return
         }
@@ -3952,21 +3950,14 @@ class OracleViewModel: ObservableObject {
     /// Called before compose tabs are closed. Cancels all running streams for those tabs.
     @MainActor
     private func handleComposeTabsWillClose(_ tabIDs: Set<UUID>) async {
+        let targets = Set(tabIDs.flatMap { sessions(forTabID: $0).map(\.id) })
         for tabID in tabIDs {
-            // 1. Cancel headless stream (plan/question generation) for this tab
             if headlessRuntime.hasActiveStream(for: tabID) {
                 await cancelHeadlessStream(forTabID: tabID)
             }
-
-            // 2. Cancel normal chat streaming sessions associated with this tab
-            let sessionsForTab = sessions.filter { $0.composeTabID == tabID }
-            for session in sessionsForTab {
-                while isSessionStreaming(session.id) {
-                    await cancelAIResponse(in: session.id, skipPartialParseAndSave: false)
-                }
-            }
-
-            // 3. Clear ephemeral drafts for this tab
+        }
+        await cancelSessionStreams(in: targets)
+        for tabID in tabIDs {
             ephemeralDrafts.removeValue(forKey: tabID)
         }
     }
@@ -4040,11 +4031,12 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func cancelAllActiveSessionStreams(skipPartialParseAndSave: Bool = false) async {
-        let activeSessions = Array(streamingSessions)
-        for sessionID in activeSessions {
-            while isSessionStreaming(sessionID) {
-                await cancelAIResponse(in: sessionID, skipPartialParseAndSave: skipPartialParseAndSave)
-            }
+        await cancelSessionStreams(in: streamingSessions, skipPartialParseAndSave: skipPartialParseAndSave)
+    }
+
+    private func cancelSessionStreams(in targets: Set<UUID>, skipPartialParseAndSave: Bool = false) async {
+        while let sessionID = streamingSessions.first(where: targets.contains) {
+            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: skipPartialParseAndSave)
         }
     }
 

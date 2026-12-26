@@ -6,6 +6,7 @@ I reproduced #507 in a controlled test. If I asked a second question while the a
 | --- | --- | --- |
 | 1. Protect the next reply and save interrupted turns | done | `fix(oracle): keep a cancelled turn from stopping the next reply` |
 | 2. Keep cancellation and deletion from saving the wrong transcript | done | `fix(oracle): protect chat history during cancellation and deletion` |
+| 3. Stop late streams and preserve new chats | done | `fix(oracle): stop late streams and preserve new chats` |
 
 ## 1. Protect the next reply and save interrupted turns
 
@@ -35,3 +36,13 @@ I reproduced each failure in `MCPOracleCompletionPolicyTests` before making the 
 I ran the four suites above and `WorkspaceSwitchPresentationTests`. All 51 tests passed. I haven't checked the debug app yet.
 
 I left #530 open. A save scheduled before deletion can still write its copy after I remove the chat and lift the restriction. In a temporary test I paused a rename after it captured the chat. I deleted the chat and verified that the file was gone before releasing the save. The renamed chat reappeared after a reload. Clear All Chats also leaves earlier saves pending.
+
+## 3. Stop late streams and preserve new chats
+
+While Stop was notifying the caller about a blank reply, I could still submit the cancelled prompt or start reading a stream that opened late. I now require the turn's completion policy for both operations and for handling errors or finishing the answer. Stop can still use the query ID to remove the blank reply.
+
+I also reproduced a missed cancellation by starting a follow-up in the first chat while the second was stopping. Tab close and Cancel All now recheck the original set of chats after each wait.
+
+I called `oracle_send` with `new_chat: true` while deleting a matching blank chat. It reused the chat I was deleting and lost the answer. After I excluded that chat from reuse, the call returned a different ID and I could read the new answer from disk after deletion.
+
+All 54 tests in the five suites passed. In a temporary check I also confirmed that the task manager recorded cancellation for the exact stream ID that opened late. I haven't checked a live provider.
