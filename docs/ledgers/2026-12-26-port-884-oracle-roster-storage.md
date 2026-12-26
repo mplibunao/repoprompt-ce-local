@@ -11,6 +11,7 @@ Base: `main` at `10d2b2c23`.
 | 1. Settings keep a saved roster, and only a malformed one blocks the file | done | engineer · Orchestrate 1/3: settings keep Oracle rosters | `feat(settings): keep a saved list of additional Oracle models` |
 | 2. Chats keep their group fields | done | pair · Orchestrate 2/3: chats keep group fields | `feat(chat): keep the Oracle group a chat belongs to` |
 | 3. The history limit counts conversations | done | pair · Orchestrate 3/3: history limit counts conversations | `fix(chat): count an Oracle group as one chat in the history limit` |
+| 4. Fixes after the final reviews | done | | `fix(chat): count a group once when one of its chats can't be read`; `fix(settings): refuse to import a damaged version 6 file`; `docs(settings): name no last build in the rollback text` |
 
 Terms used below:
 
@@ -25,7 +26,7 @@ Terms used below:
 - Decision: the settings file has two optional lists, `scalarPreferences.modelSelection.additionalOracleModels` and `additionalOracleModelRaws` on each workspace's Agent Models profile. A file with a nonempty list is stamped schema version 7, or 8 when it also has parameter pins. The names and numbers are the ones upstream uses. Source: approved plan.
 - Decision: a load trims entries and drops blank ones. It keeps order, duplicates, unknown identifiers and entries past the fourth, so it never discards a saved model. Source: approved plan.
 - Decision: a roster that isn't a list of strings still blocks the file, and the file's bytes don't change. The decoder reads such a value as no roster, because the compatible import decodes past the check and has to keep the other settings. Source: approved plan.
-- Decision: the cleanup that removes OpenAI service-tier prefixes maps over both lists, as it does over the other saved models. An entry that is only a prefix, with no model behind it, becomes blank there and is dropped on the next load. It names no model, and nothing writes one. Source: approved plan. A version that kept such an entry was removed in the refactor pass.
+- Decision: the cleanup that removes OpenAI service-tier prefixes maps over both lists, as it does over the other saved models. An entry like `openai_tier__flex__`, with no model behind the prefix, becomes blank there and is dropped on the next load. Nothing writes one. Source: approved plan. A version that kept such an entry was removed in the refactor pass.
 
 ### Tests
 
@@ -39,7 +40,7 @@ Terms used below:
 
 ### Reviews
 
-- Not applied, from the code review: a second running copy of the app that loaded its settings earlier can save over a roster that another copy has written since. Build 78 refuses to save over any roster it finds on disk. This change lifts that refusal, so a roster follows the same rule as every other setting, where the last save wins. Nothing writes a roster yet.
+- Known limit: if something else writes a roster to the file while the app runs, the app's next save replaces it with the settings it loaded earlier. Earlier builds refused to save over any roster. No build writes one yet, and item 4 says what has to land before one does.
 - Not applied, from the code review: a file with a roster under a workspace key that isn't a UUID loads, but the app ignores that roster and the next save drops it. The app writes only UUID keys, and every other field under such a key is dropped the same way.
 - Applied, from the refactor pass: the version rule reads the workspace profiles once, and the tests lost a repeated case and a repeated file read.
 - Not applied, from the refactor pass: renaming `unportedContentPreservationDetail`. It still covers parameter pins for providers the distribution doesn't have.
@@ -74,31 +75,43 @@ The app keeps the newest 50 chats of a workspace and deletes the older files whe
 
 ### What changed
 
-- Decision: above the limit, the app goes through the files from the newest until it has kept 50 conversations, and it keeps every file that a kept lane's group lists. It then reads each remaining file once and keeps the ones it can't read. Only after that does it go through the groups it could read, and it keeps a whole group when any of its chats is kept. It deletes what is left. Source: approved plan.
-- The order matters because an unreadable lane doesn't say which group it belongs to, and a readable lane of the same group can come before it. Source: a design review of the plan.
+- Decision: above the limit, the app first reads which group each file belongs to. It then keeps the newest 50 conversations, where a group counts once, and every conversation with a file it can't read. It deletes the other files. Source: approved plan, and item 4 for the order and the counting.
+- The reading comes first because an unreadable lane doesn't say which group it belongs to, and the lane that does can come before or after it.
 - Decision: a file above the limit that can't be read stays, where it was deleted before. The app can keep more files than the limit for that reason, and because a group counts once. Source: approved plan.
 - Decision: a file that the debug profile isolation refuses counts as unreadable, as in the other code that reads chats. Source: review finding.
-- A workspace at or under the limit opens no file for this check. Above it, every listing reads all the files except the lanes that another lane's group already kept.
+- A workspace with 50 chat files or fewer opens none of them for this check. With more, every listing reads them all.
 
 ### Tests
 
 - Added `testHistoryLimitKeepsOrDropsWholeOracleGroups` to `ChatHistoryJSONOnlyTests`. It writes real files, lists them twice, and checks after each listing which files are on disk and which were returned.
-- Evidence, with one step broken at a time:
+- Evidence, with one step of the first version broken at a time:
   - with a limit that counts files, all three cases failed
   - with unreadable files counted but not kept, the two cases with an unreadable lane failed
-  - with the groups checked before the unreadable files are kept, only the case failed where the readable lane comes first
 - Evidence, after the change: `ChatHistoryJSONOnlyTests` passes 6 of 6 and `DebugProfilePersistenceIsolationTests` 21 of 21. `make dev-lint` and the app build pass.
 
 ### Reviews
 
 - Not applied, from the code review: matching file names without regard to case. The app writes only uppercase IDs.
-- Not applied, from the refactor pass: leaving a file's own name out of the step that keeps its group, because the group lists it anyway. This code deletes chats, so the rule is written out in full.
+- Not applied, from the refactor pass: leaving a file's own name out of the names that belong to its group, because the group lists it anyway. This code deletes chats, so the rule is written out in full.
+
+## 4. Fixes after the final reviews
+
+- Defect: the limit counted while it read. With 48 ordinary chats, an unreadable lane, its readable sibling and one more ordinary chat, it counted the pair twice and deleted the last chat, which is the 50th conversation. A lane that lost its group fields to an older build had the same effect. Now the app reads every file's group before it counts.
+- Decision: a file that can't be read is kept but takes none of the 50 places. The plan counted it as one conversation. Two unreadable lanes of one group would then take two places, and the 50th conversation would be deleted. Source: review finding.
+- Defect: when a file couldn't be deleted, the app hid the error, deleted the rest of the group, and left all of its files out of the list. Now it logs the error, keeps the rest of that group, and lists every file that is still there. A lane deleted before the failure stays deleted.
+- Defect: the compatible import refused a settings file of version 6, but accepted it when the file also had content that blocks it, such as a damaged roster. Now it refuses both. #429 also asks for this for files from a newer version, which the app doesn't offer to import. That part is still open.
+- `testMalformedOracleRosterBlocksWithBytesUnchanged` only loaded the damaged file. It now also tries to save, once from a store that was blocked when it loaded and once from a store that loaded the file before the damage. Only the second save reaches the check of the file on disk.
+- `testHistoryLimitKeepsOrDropsWholeOracleGroups` has four more cases: the pair from the first defect in both orders, a group with no readable lane, and a group whose first file is locked. `testSameLineageV6IsRejectedOnLoadAndRefusedByCompatibleImport` has the damaged roster.
+- Evidence, before the fixes: the pair with the unreadable lane first lost the 50th conversation in both listings. The locked group lost its second file and was missing from the list. The import accepted the version 6 file. Without the check before a save, the damaged file was overwritten.
+- Evidence, with the rule for unreadable files taken out of the new code: the group past the limit whose second lane is unreadable was deleted. With unreadable files counted, the group with no readable lane pushed out the 50th conversation.
+- Evidence, after the fixes: `ChatHistoryJSONOnlyTests` passes 6 of 6 and `GlobalSettingsPersistenceSafetyTests` 12 of 12. `make dev-lint` and the app build pass.
+- Left out: a check that the settings file hasn't changed since the app loaded it. Upstream PR 973 has one. It belongs to every setting, so it's a port of its own and has to land before the part that writes a roster. Source: decision after the reviews.
 
 ## Saved data and rollback
 
-- Going back to build 78 needs no preparation while nothing writes a roster or a group. A later build that writes them can go back to a build with this change.
-- With a roster in the settings file, build 78 runs on default settings and saves no settings. `docs/architecture/settings-persistence.md` says how to go back that far.
-- With a group in the chat files, build 78 treats each lane as an ordinary chat. Saving a lane there drops its group fields. That build's history limit counts files, so it can delete some lanes of a group and keep the others. Copy the workspace's `Chats` folder first if its groups matter.
+- This change adds no preparation for going back to an earlier build while nothing writes a roster or a group. A later build that writes them can go back to a build with this change.
+- With a roster in the settings file, every build before this change, which includes build 79, runs on default settings and saves no settings. `docs/architecture/settings-persistence.md` says how to go back that far.
+- With a group in the chat files, every build before this change treats each lane as an ordinary chat. Saving a lane there drops its group fields. The history limit of those builds counts files, so it can delete some lanes of a group and keep the others. Copy each workspace's `Chats` folder before going back to one of them.
 - Decision: a build with this change is promoted before any build that writes a roster or a group, so that the usual rollback target can read them. Source: approved plan.
 
 ## Deferred: live checks
@@ -110,6 +123,7 @@ I haven't run these yet. Their results go into the pull request description.
 3. With one malformed list, the file's bytes don't change after a setting is saved, and the warning shows. The compatible import keeps the other list.
 4. With valid lists, one `oracle_send` returns one answer.
 5. A chat file with both group fields still has them, and its earlier message IDs, after another `oracle_send` in that chat.
+6. With 48 ordinary chats, a lane without its group fields, its sibling and two more ordinary chats, only the last chat is deleted, in both orders of the pair.
 
 ## Findings outside the port
 

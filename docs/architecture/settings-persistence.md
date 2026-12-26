@@ -107,14 +107,19 @@ refuses same-lineage v6. It keeps valid rosters and the pin fields that this bui
 represent, and leaves a malformed roster only in the backup. No general-purpose
 unknown-field storage backs these rules.
 
-A roster limits rollback. Local builds 42 to 78 don't read rosters. When the file has a
-nonempty one, such a build leaves the file unchanged and runs on in-memory defaults. It saves
-no settings, and every setting in the file looks reset. Restoring the older build from its
-[release archive](../releasing.md#rollback-unit) avoids this, because the restore also puts
-back the settings file from the archive. To go back and keep the current file, quit the app
-and delete `additionalOracleModels` and every `additionalOracleModelRaws` from the file
-before you launch the older build. That build's compatible import also works. It keeps the
-other settings and leaves the rosters only in the backup.
+A roster limits rollback. Every build made before the app could read rosters, which includes
+local build 79, leaves a file with a nonempty one unchanged and runs on in-memory defaults.
+It saves no settings, and every setting in the file looks reset. Restoring the older build
+from its [release archive](../releasing.md#rollback-unit) avoids this, because the restore
+also puts back the settings file from the archive.
+
+To go back and keep the current files, quit the app and copy each workspace's `Chats` folder
+first. An older build drops the group fields of an Oracle chat when it saves the chat, and it
+can delete some chats of a group and keep others. For local build 42 or later, then delete
+`additionalOracleModels` and every `additionalOracleModelRaws` from the settings file before
+you launch that build. Its compatible import also works. It keeps the other settings and
+leaves the rosters only in the backup. A build before 42 also refuses the file's schema
+version, so restore that one from its release archive.
 
 ## False-v4 normalization
 
