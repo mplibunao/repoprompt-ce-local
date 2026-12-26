@@ -500,9 +500,10 @@ import XCTest
                 let visibleAnswer: String?
                 let savedAnswer: String?
             }
+            let indented = "    return result\n"
             let cases = [
                 Case(name: "close before submission", closesTab: true, visibleAnswer: nil, savedAnswer: nil),
-                Case(name: "close with text", closesTab: true, visibleAnswer: "Partial", savedAnswer: "Partial"),
+                Case(name: "close with text", closesTab: true, visibleAnswer: indented, savedAnswer: indented),
                 Case(name: "close with blank text", closesTab: true, visibleAnswer: "  \n", savedAnswer: nil),
                 Case(name: "switch with text", closesTab: false, visibleAnswer: "Partial", savedAnswer: "Partial")
             ]
@@ -607,6 +608,8 @@ import XCTest
             turns.pauseStop = true
             turns.release(fixture.sessionID)
             try await turns.wait(until: "Deletion is stopping the provider") { turns.isHeld(late.queryID) }
+            let fresh = await oracle.startNewChatSession(name: "Fresh chat")
+            XCTAssertNotEqual(try XCTUnwrap(fresh), fixture.sessionID)
             continuation.finish(throwing: CancellationError())
             try await turns.waitUntilHandled(late)
             turns.release(late.queryID)
@@ -616,18 +619,128 @@ import XCTest
             XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
         }
 
+        func testReplyCompletedDuringDeletionCannotRecreateChat() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "completion-during-deletion")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let (late, fileURL) = try await startDuringDeletion(in: fixture, turns: turns)
+            try await finish(late, in: fixture, turns: turns)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            turns.release(fixture.sessionID)
+            try await turns.wait(until: "The chat is removed") { !oracle.sessions.contains { $0.id == fixture.sessionID } }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+        }
+
+        func testSendAbortsIfChatDisappearsWhileStoppingPreviousTurn() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "send-to-removed-chat")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let (late, _) = try await startDuringDeletion(in: fixture, turns: turns)
+            let publication = OracleTurnGate()
+            defer { publication.open() }
+            turns.emptyStop = publication
+            let send = Task {
+                await oracle.sendMessage("Follow-up", sessionID: fixture.sessionID, overrideModel: fixture.model)
+            }
+            try await turns.wait(until: "The send is stopping the previous turn") { publication.isHolding }
+            turns.release(fixture.sessionID)
+            try await turns.wait(until: "The chat is removed") { !oracle.sessions.contains { $0.id == fixture.sessionID } }
+            publication.open()
+            let queryID = await send.value
+            XCTAssertNil(queryID)
+            XCTAssertFalse(oracle.isSessionStreaming(fixture.sessionID))
+            turns.release(late.queryID)
+            try await turns.waitUntilHandled(late)
+        }
+
+        func testEmptyStopCannotSaveReplacementPlaceholder() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "empty-stop")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let first = try await turns.start("First question", in: fixture.sessionID)
+            let publication = OracleTurnGate()
+            defer { publication.open() }
+            turns.emptyStop = publication
+            let stop = Task { await oracle.cancelAIResponse(in: fixture.sessionID) }
+            try await turns.wait(until: "Stop published cancellation") { publication.isHolding }
+            try await assertCancelled(turns.outcome(of: first))
+            let second = try await turns.start("Second question", in: fixture.sessionID)
+            publication.open()
+            await stop.value
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let url = try XCTUnwrap(oracle.sessions.first { $0.id == fixture.sessionID }?.fileURL)
+            let saved = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["First question"])
+            turns.release(first.queryID)
+            try await turns.waitUntilHandled(first)
+            try await finish(second, in: fixture, turns: turns)
+        }
+
+        func testTabCloseAndCancelAllStopReplacementsInTheSameChat() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "stop-replacement")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            for closesTab in [false, true] {
+                let first = try await turns.startPartialAnswer("Partial")
+                turns.pauseStop = true
+                let stop = Task {
+                    if closesTab {
+                        _ = await fixture.window.promptManager.closeComposeTab(fixture.tabID)
+                    } else {
+                        await oracle.cancelAllActiveSessionStreams()
+                    }
+                }
+                try await turns.wait(until: "Stop is waiting for the provider") { turns.isHeld(first.queryID) }
+                turns.pauseStop = false
+                // Tab closure can already have unbound the MCP connection.
+                let response = await oracle.sendMessage("Follow-up", sessionID: fixture.sessionID, overrideModel: fixture.model)
+                let next = try XCTUnwrap(response)
+                try await turns.wait(until: "The replacement is ready") { turns.isHeld(next) }
+                turns.release(first.queryID)
+                await stop.value
+                if oracle.isSessionStreaming(fixture.sessionID) {
+                    XCTFail(closesTab ? "Tab close left the replacement running" : "Cancel all left the replacement running")
+                    await oracle.cancelAIResponse(in: fixture.sessionID)
+                }
+                turns.release(next)
+                await fixture.stream.finish()
+                try await turns.waitUntilHandled(first)
+            }
+        }
+
+        func testWorkspaceStopKeepsAnotherChatBusyIfItStartsDuringTheWait() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "workspace-stop")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let workspace = fixture.window.workspaceManager
+            let first = try await turns.startPartialAnswer("Partial")
+            turns.pauseStop = true
+            let stop = Task { await workspace.cancelActiveSessions() }
+            try await turns.wait(until: "Stop is waiting for the provider") { turns.isHeld(first.queryID) }
+            let newID = await oracle.startNewChatSession(name: "Another chat")
+            let chatID = try XCTUnwrap(newID)
+            let next = try await turns.start("Another question", in: chatID)
+            turns.release(first.queryID)
+            await stop.value
+            XCTAssertTrue(oracle.isSessionStreaming(chatID))
+            XCTAssertTrue(workspace.isChatBusy)
+            XCTAssertTrue(workspace.tabsWithActiveChat.contains(fixture.tabID))
+            await oracle.cancelAIResponse(in: chatID)
+            turns.release(next.queryID)
+        }
+
         func testLateStopCannotRewriteCompletedAnswerOrSaveReplacementPlaceholder() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "late-stop")
             addTeardownBlock { await fixture.cleanup() }
             let turns = makeTurnDriver(for: fixture)
             let oracle = fixture.window.oracleViewModel
-            let first = try await turns.start("First question", in: fixture.sessionID)
-            try await turns.submit(first, to: fixture.stream)
             let answer = "  Answer with indentation"
-            await fixture.stream.yield(ChatStreamOutput(text: answer, reasoning: nil, tokens: ChatTokenInfo()))
-            try await turns.wait(until: "The first answer is visible") {
-                oracle.messagesSnapshot(for: fixture.sessionID).last?.content == answer
-            }
+            let first = try await turns.startPartialAnswer(answer)
 
             turns.pauseStop = true
             let stop = Task { await oracle.cancelAIResponse(in: fixture.sessionID) }
@@ -792,6 +905,7 @@ import XCTest
 
         let submissions = TransportSubmissions()
         var pauseStop = false
+        var emptyStop: OracleTurnGate?
         private let fixture: MCPOracleCompletionPolicyFixture
         /// Keyed by the query ID of a held turn or the session ID of a held deletion.
         private var gates: [UUID: OracleTurnGate] = [:]
@@ -812,6 +926,10 @@ import XCTest
             }
             oracle.setOracleTurnObserverForTesting { [weak self] id, checkpoint in
                 switch checkpoint {
+                case .emptyCancellationPublished:
+                    let gate = self?.emptyStop
+                    self?.emptyStop = nil
+                    await gate?.hold()
                 case .providerStopReturned where self?.pauseStop != true:
                     return
                 case .promptPackaged, .chatFileDeleted, .providerStopReturned:
@@ -846,6 +964,16 @@ import XCTest
                 return await oracle.hasFinalisationWaiterForTesting(for: queryID)
             }
             return try OracleTurn(queryID: XCTUnwrap(oracle.activeQueryId(for: sessionID)), call: call)
+        }
+
+        func startPartialAnswer(_ answer: String) async throws -> OracleTurn {
+            let turn = try await start("First question", in: fixture.sessionID)
+            try await submit(turn, to: fixture.stream)
+            await fixture.stream.yield(ChatStreamOutput(text: answer, reasoning: nil, tokens: ChatTokenInfo()))
+            try await wait(until: "The first answer is visible") { [self] in
+                oracle.messagesSnapshot(for: fixture.sessionID).last?.content == answer
+            }
+            return turn
         }
 
         func isHeld(_ id: UUID) -> Bool {

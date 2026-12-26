@@ -462,6 +462,9 @@ class OracleViewModel: ObservableObject {
     /// Per-session stream state
     private var runStateBySession: [UUID: SessionRunState] = [:]
 
+    /// A chat can still be listed while deletion waits for its provider or file.
+    private var deletingSessionIDs: Set<UUID> = []
+
     /// Per-message routing
     private var sessionIDByMessageId: [UUID: UUID] = [:]
 
@@ -1131,6 +1134,7 @@ class OracleViewModel: ObservableObject {
             /// A chat's file is gone and the chat is still listed. Reported with the session ID.
             case chatFileDeleted
             case providerStopReturned
+            case emptyCancellationPublished
         }
 
         typealias OracleTurnObserver = @MainActor @Sendable (
@@ -1905,6 +1909,9 @@ class OracleViewModel: ObservableObject {
     /// 3) If this was the current session, switch to another or create a new one.
     @MainActor
     func deleteSession(_ session: ChatSession) async {
+        guard deletingSessionIDs.insert(session.id).inserted else { return }
+        defer { deletingSessionIDs.remove(session.id) }
+
         sessionSwitchGeneration += 1
         if isSessionStreaming(session.id) {
             await cancelAIResponse(in: session.id, skipPartialParseAndSave: true)
@@ -2887,6 +2894,8 @@ class OracleViewModel: ObservableObject {
     /// to avoid overwriting disk content with empty messages.
     @discardableResult
     func autosaveSession(_ session: ChatSession) async throws -> URL {
+        guard !deletingSessionIDs.contains(session.id) else { throw CancellationError() }
+
         // Must have a workspace
         guard let wsId = session.workspaceID,
               let ws = workspaceManager.workspaces.first(where: { $0.id == wsId })
@@ -2915,6 +2924,7 @@ class OracleViewModel: ObservableObject {
                 print("Warning: Failed to load full session for stub-safe save, skipping save: \(error)")
                 throw error
             }
+            guard !deletingSessionIDs.contains(session.id) else { throw CancellationError() }
         }
 
         return try await chatData.saveChatSession(sessionToSave, for: ws)
@@ -2941,7 +2951,7 @@ class OracleViewModel: ObservableObject {
         for session: ChatSession,
         operation: @escaping @MainActor () async -> Void
     ) {
-        guard let workspaceID = session.workspaceID else { return }
+        guard !deletingSessionIDs.contains(session.id), let workspaceID = session.workspaceID else { return }
         let taskID = UUID()
         let task = Task { @MainActor [weak self] in
             await operation()
@@ -2974,6 +2984,8 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func autosaveChatHistory(for sessionID: UUID, force: Bool = false) {
+        guard !deletingSessionIDs.contains(sessionID) else { return }
+
         // ------------------------------------------------------------------
         // 0️⃣  Preconditions
         // ------------------------------------------------------------------
@@ -3278,6 +3290,7 @@ class OracleViewModel: ObservableObject {
         while isSessionStreaming(targetSessionID) {
             await cancelAIResponse(in: targetSessionID, skipPartialParseAndSave: false)
         }
+        guard sessions.contains(where: { $0.id == targetSessionID }) else { return nil }
 
         ensureSessionStorage(targetSessionID)
 
@@ -3948,7 +3961,7 @@ class OracleViewModel: ObservableObject {
             // 2. Cancel normal chat streaming sessions associated with this tab
             let sessionsForTab = sessions.filter { $0.composeTabID == tabID }
             for session in sessionsForTab {
-                if streamingSessions.contains(session.id) {
+                while isSessionStreaming(session.id) {
                     await cancelAIResponse(in: session.id, skipPartialParseAndSave: false)
                 }
             }
@@ -3985,18 +3998,24 @@ class OracleViewModel: ObservableObject {
             await retireReplacedResponse(queryId)
             return
         }
+
+        let finalContent = messageStore[sessionID]?.first(where: { $0.id == queryId && !$0.isUser })?.content
+        let isEmpty = finalContent?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true
+        if isEmpty {
+            // A new send must still see this turn and remove its placeholder before adding another.
+            await concludeFinalisation(queryId, outcome: .cancelled)
+            #if DEBUG
+                await oracleTurnObserverForTesting?(queryId, .emptyCancellationPublished)
+            #endif
+            guard ownsActiveResponse(queryID: queryId, sessionID: sessionID) else { return }
+        }
+
         clearSessionStreaming(sessionID)
         clearMCPSessionUIState(for: sessionID)
         clearTurnTracking(for: queryId)
 
-        guard let idx = messageStore[sessionID]?.firstIndex(where: { $0.id == queryId && !$0.isUser }) else {
-            await concludeFinalisation(queryId, outcome: .cancelled)
-            return
-        }
-
-        let finalContent = messageStore[sessionID]?[idx].content.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if finalContent.isEmpty {
-            await concludeFinalisation(queryId, outcome: .cancelled)
+        guard let finalContent else { return }
+        if isEmpty {
             withSessionMessages(sessionID) { msgs in
                 if let index = msgs.firstIndex(where: { $0.id == queryId && !$0.isUser }) {
                     msgs.remove(at: index)
@@ -4023,7 +4042,9 @@ class OracleViewModel: ObservableObject {
     func cancelAllActiveSessionStreams(skipPartialParseAndSave: Bool = false) async {
         let activeSessions = Array(streamingSessions)
         for sessionID in activeSessions {
-            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: skipPartialParseAndSave)
+            while isSessionStreaming(sessionID) {
+                await cancelAIResponse(in: sessionID, skipPartialParseAndSave: skipPartialParseAndSave)
+            }
         }
     }
 

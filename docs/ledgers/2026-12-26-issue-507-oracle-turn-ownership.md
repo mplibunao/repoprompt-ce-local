@@ -5,6 +5,7 @@ I reproduced #507 in a controlled test. If I asked a second question while the a
 | Item | Outcome | Commit |
 | --- | --- | --- |
 | 1. Protect the next reply and save interrupted turns | done | `fix(oracle): keep a cancelled turn from stopping the next reply` |
+| 2. Keep cancellation and deletion from saving the wrong transcript | done | `fix(oracle): protect chat history during cancellation and deletion` |
 
 ## 1. Protect the next reply and save interrupted turns
 
@@ -20,4 +21,17 @@ I ran seven regression cases in [MCPOracleCompletionPolicyTests](../../Tests/Rep
 
 I ran that suite along with `OracleContextBuilderTimeoutPersistenceTests`, `OracleTransportActivityPropagationTests` and `MCPAskOracleWorktreeTests`. All 41 tests passed.
 
-An earlier save can still recreate a deleted file (#530). I haven't checked the debug app yet.
+## 2. Keep cancellation and deletion from saving the wrong transcript
+
+I could bring back a deleted chat by starting a fresh one while deletion was waiting for the provider. Starting a chat saves the outgoing one. I now refuse new saves for the chat being deleted until I remove it from memory. I also check that the chat still exists after a follow-up stops the previous turn.
+
+I reproduced each failure in `MCPOracleCompletionPolicyTests` before making the fixes.
+
+- Neither starting a fresh chat nor finishing a reply during deletion recreated the file. A follow-up that resumed after removal left the chat idle.
+- When I sent a follow-up while Stop was reporting cancellation, only the first question was on disk. The follow-up got its full answer.
+- Closing a tab and cancelling all streams both stopped a replacement in the same chat. A different chat started during workspace cancellation kept its busy indicator and active tab.
+- The saved partial answer kept its four leading spaces and trailing newline.
+
+I ran the four suites above and `WorkspaceSwitchPresentationTests`. All 51 tests passed. I haven't checked the debug app yet.
+
+I left #530 open. A save scheduled before deletion can still write its copy after I remove the chat and lift the restriction. In a temporary test I paused a rename after it captured the chat. I deleted the chat and verified that the file was gone before releasing the save. The renamed chat reappeared after a reload. Clear All Chats also leaves earlier saves pending.
