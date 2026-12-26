@@ -2384,14 +2384,17 @@ enum AgentTranscriptIO {
     private static let requestSummaryPrefix = "Work completed for "
 
     /// `transcript` without the request of a message that was never sent, or nil when it has none.
-    /// A full turn goes with its request, because its other rows are still source items. A compacted
-    /// turn is the only place left for its rows, so it stays as long as it has any. A summary line
-    /// that only quotes the request goes too.
+    /// A compacted turn is the only place left for its rows, so it stays as long as it has any. A
+    /// full turn's other rows are still source items, and the next rebuild adds them to the full turn
+    /// before it. Without one, the turn stays to hold their place, or they would end up after a later
+    /// request. A summary line that only quotes the request goes too.
     static func transcript(_ transcript: AgentTranscript, withoutRequest requestID: UUID) -> AgentTranscript? {
         guard let index = transcript.turns.firstIndex(where: { $0.request?.id == requestID }) else { return nil }
         var result = transcript
         let turn = transcript.turns[index]
-        if turn.retentionTier != .full, turn.hasStoredActivities || (turn.summary?.compactedActivityCount ?? 0) > 0 {
+        let holdsPlaceOfItsRows = turn.retentionTier != .full
+            || !transcript.turns[..<index].contains { $0.retentionTier == .full }
+        if holdsPlaceOfItsRows, turn.hasStoredActivities || (turn.summary?.compactedActivityCount ?? 0) > 0 {
             result.turns[index].request = nil
             if turn.summary?.middleSummaryText?.hasPrefix(requestSummaryPrefix) == true {
                 result.turns[index].summary?.middleSummaryText = nil

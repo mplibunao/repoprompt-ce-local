@@ -1269,6 +1269,91 @@ import XCTest
             }
         }
 
+        /// A part of the answer comes after the steer B. Stop overtakes B's write, the user sends the next
+        /// message, and only then does B come back. The old answer stays ahead of the next request, also
+        /// when the chat is opened again, and `agent_run` gets only the new answer. This holds when a long
+        /// chat has condensed every turn before B, and when none is condensed.
+        func testLateReturnKeepsTheOldAnswerAheadOfTheNextRequest() async throws {
+            for exchanges in [30, 0] {
+                let label = "\(exchanges) earlier exchanges"
+                let fixture = makeFixture()
+                let viewModel = fixture.viewModel
+                let session = fixture.session
+                let registration = try await fixture.activateMCPControl()
+                let service = AgentSessionDataService.shared
+                let savedChat = saveChatToDisk(of: viewModel, workspaceName: "Late return")
+                session.onSourceItemsChanged = { [weak viewModel] session, _ in
+                    viewModel?.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+                }
+                for number in 0 ..< exchanges {
+                    session.appendItem(.user("question \(number)"))
+                    session.appendItem(.assistant("reply \(number)"))
+                }
+                fixture.claude.steeringSupport = .duringReply
+                _ = try await fixture.sendHostTurn("first message")
+                fixture.claude.reportsTurnInFlight = true
+                let preparationHold = StartupTestHeldGate()
+                let sendHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates += [preparationHold, sendHold]
+                viewModel.test_beforeSteeringTextPreparation = { await preparationHold.wait() }
+                XCTAssertEqual(viewModel.submitUserTurn(text: "steer B", tabID: fixture.tabID), .submitted)
+                let rowB = try XCTUnwrap(fixture.userRowIDs.last)
+                try await startupTestEventually { preparationHold.isWaiting }
+                try await fixture.runtime().emit(Self.content("old answer"))
+                try await startupTestEventually { fixture.assistantTexts.last == "old answer" }
+                fixture.claude.sendHold = sendHold
+                preparationHold.release()
+                try await startupTestEventually { sendHold.isWaiting }
+                fixture.claude.sendHold = nil
+                let flush = try XCTUnwrap(session.claudeSteeringFlush?.task)
+                for steer in ["steer C", "steer D", "steer E"] {
+                    let delivery = try await viewModel.mcpDispatchInstruction(
+                        sessionID: fixture.sessionID,
+                        text: steer,
+                        allowStartingRun: false
+                    )
+                    XCTAssertEqual(delivery, .queuedClaudeInterrupt)
+                }
+
+                let stop = Task { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                fixture.cleanup.join(stop)
+                try await startupTestEventually { !session.runState.isActive }
+                let next = try fixture.submit("next message")
+                let fullTurns = session.transcript.turns.filter { $0.retentionTier == .full }
+                XCTAssertEqual(fullTurns.first?.id == rowB, exchanges == 30, "\(label): the turns before B are condensed")
+                XCTAssertEqual(fullTurns.suffix(2).map(\.request?.text), ["steer B", "next message"], label)
+                sendHold.release()
+                try await startupTestJoin(stop)
+                try await startupTestJoin(flush)
+                try await startupTestJoin(next.task)
+                try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+                try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(session.runID))
+                let nextTurn = try XCTUnwrap(fixture.claude.sentTurnIDs.last)
+                let runtime = try fixture.runtime()
+                try await fixture.awaitNextPublication {
+                    await fixture.answer(nextTurn, with: "new answer", on: runtime)
+                }
+                await viewModel.flushSave(for: fixture.tabID)
+
+                XCTAssertEqual(fixture.draftText, "steer B", label)
+                let result = await AgentRunSessionStore.snapshot(for: registration)
+                XCTAssertEqual(result?.status, .completed, label)
+                XCTAssertEqual(result?.latestAssistantPreview, "new answer", label)
+                let reopened = try await service.loadAgentSession(from: XCTUnwrap(savedChat.file))
+                for (place, transcript) in try [
+                    ("\(label): the chat", session.transcript),
+                    ("\(label): the reopened chat", XCTUnwrap(reopened.transcript))
+                ] {
+                    let rows = transcript.turns.flatMap { turn in
+                        (turn.request.map { [$0.text] } ?? [])
+                            + turn.allActivities.filter { $0.itemKind == .assistant }.map(\.text)
+                    }
+                    XCTAssertEqual(rows.suffix(4), ["first message", "old answer", "next message", "new answer"], place)
+                    XCTAssertEqual(rows.count, 2 * exchanges + 4, place)
+                }
+            }
+        }
+
         /// A change of execution location returns the queued follow-ups, and then the queued steer.
         /// When the editor receives only the last of the two restorations, each text is there once,
         /// the follow-ups in the order they were sent, above what was typed since.
@@ -1409,20 +1494,7 @@ import XCTest
             let viewModel = fixture.viewModel
             let registration = try await fixture.activateMCPControl()
             let service = AgentSessionDataService.shared
-            var workspace = WorkspaceModel(name: "Unsent steer", repoPaths: [])
-            workspace.customStoragePath = storageRoot
-            viewModel.test_setPersistenceWorkspace(workspace)
-            var savedFile: URL?
-            viewModel.test_setAgentSessionSaver { session, workspace, itemCount in
-                let file = try await service.saveAgentSession(
-                    session,
-                    for: workspace,
-                    preparation: .alreadyCanonicalTranscript,
-                    trustedCanonicalItemCount: itemCount
-                )
-                await MainActor.run { savedFile = file }
-                return file
-            }
+            let savedChat = saveChatToDisk(of: viewModel, workspaceName: "Unsent steer")
             fixture.claude.steeringSupport = .undetermined
             _ = try await fixture.sendHostTurn("first message")
             try await fixture.runtime().emit(Self.content("partial answer."))
@@ -1444,7 +1516,7 @@ import XCTest
             XCTAssertEqual(result?.latestAssistantPreview, "partial answer.")
             XCTAssertEqual(result?.statusText, "Run cancelled.")
 
-            let reopened = try await service.loadAgentSession(from: XCTUnwrap(savedFile))
+            let reopened = try await service.loadAgentSession(from: XCTUnwrap(savedChat.file))
             let rows = reopened.workingSourceItems()
             XCTAssertEqual(rows.filter { $0.text.contains("waiting steer") }.map(\.text), [
                 "This message wasn't sent:\nwaiting steer\nFiles: screenshot.png, Sources/Steer.swift"
@@ -1567,20 +1639,7 @@ import XCTest
                 let viewModel = fixture.viewModel
                 let session = fixture.session
                 _ = try await fixture.activateMCPControl()
-                var workspace = WorkspaceModel(name: "Condensed steers", repoPaths: [])
-                workspace.customStoragePath = storageRoot
-                viewModel.test_setPersistenceWorkspace(workspace)
-                var savedFile: URL?
-                viewModel.test_setAgentSessionSaver { session, workspace, itemCount in
-                    let file = try await service.saveAgentSession(
-                        session,
-                        for: workspace,
-                        preparation: .alreadyCanonicalTranscript,
-                        trustedCanonicalItemCount: itemCount
-                    )
-                    await MainActor.run { savedFile = file }
-                    return file
-                }
+                let savedChat = saveChatToDisk(of: viewModel, workspaceName: "Condensed steers")
                 session.onSourceItemsChanged = { [weak viewModel] session, _ in
                     viewModel?.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
                 }
@@ -1613,7 +1672,7 @@ import XCTest
                 try await startupTestJoin(stop)
                 try await startupTestJoin(flush)
                 await viewModel.flushSave(for: fixture.tabID)
-                let reopened = try await service.loadAgentSession(from: XCTUnwrap(savedFile, label))
+                let reopened = try await service.loadAgentSession(from: XCTUnwrap(savedChat.file, label))
                 await viewModel.stageResumeRecoveryHandoffIfNeeded(for: session)
 
                 let steers = ["steer B", "steer C", "steer D"]
@@ -2871,6 +2930,31 @@ import XCTest
                 }
                 XCTAssertEqual(session.runState, state, "errors: \(errorTexts)")
             }
+        }
+
+        @MainActor
+        private final class SavedChat {
+            fileprivate(set) var file: URL?
+        }
+
+        /// Makes `viewModel` save its chat to a file, as the app does. The result has the file of the
+        /// last save.
+        private func saveChatToDisk(of viewModel: AgentModeViewModel, workspaceName: String) -> SavedChat {
+            var workspace = WorkspaceModel(name: workspaceName, repoPaths: [])
+            workspace.customStoragePath = storageRoot
+            viewModel.test_setPersistenceWorkspace(workspace)
+            let savedChat = SavedChat()
+            viewModel.test_setAgentSessionSaver { session, workspace, itemCount in
+                let file = try await AgentSessionDataService.shared.saveAgentSession(
+                    session,
+                    for: workspace,
+                    preparation: .alreadyCanonicalTranscript,
+                    trustedCanonicalItemCount: itemCount
+                )
+                await MainActor.run { savedChat.file = file }
+                return file
+            }
+            return savedChat
         }
 
         private func makeFixture(
