@@ -223,10 +223,12 @@ import XCTest
 
         /// A steer sent while the first message is still being written waits until Claude Code has
         /// registered that message, so nothing is interrupted or written for the steer before then.
-        /// On a process that takes a steer only by interrupting, the first message then fails
-        /// because of the interrupt, and the run completes on the steer's answer.
+        /// On a process that takes a steer only by interrupting, Claude Code then stops the first
+        /// message before its prompt check and reports that as an error, which the chat shows. The run
+        /// completes on the steer's answer, and its result doesn't mention the error.
         func testEarlySteerSurvivesTheFirstMessageItInterrupts() async throws {
             let fixture = makeFixture()
+            let registration = try await fixture.activateMCPControl()
             let publications = StartupTestPublicationRecorder()
             publications.install(on: fixture.viewModel)
             fixture.claude.steeringSupport = .interruptOnly
@@ -255,14 +257,21 @@ import XCTest
             let runtime = try fixture.runtime()
             let firstTurn = fixture.claude.sentTurnIDs[0]
             let steerTurn = fixture.claude.sentTurnIDs[1]
+            let stoppedFirstMessage = try await Self.eventsOfAMessageStoppedBeforeItsPromptCheck(turnID: firstTurn)
             try await fixture.awaitNextPublication {
-                // Claude Code fails a message that an interrupt stops before its prompt check.
-                await runtime.emit(.turnsCompleted(turnIDs: [firstTurn], status: .failed))
+                for event in stoppedFirstMessage {
+                    await runtime.emit(event)
+                }
                 await fixture.answer(steerTurn, with: "steer answer", on: runtime)
             }
 
             XCTAssertEqual(publications.revisions.map(\.terminalState), [.completed])
             XCTAssertEqual(fixture.assistantTexts, ["steer answer"])
+            XCTAssertEqual(fixture.errorTexts, ["prompt_check: the turn was stopped before its prompt was checked"])
+            let result = await AgentRunSessionStore.snapshot(for: registration)
+            XCTAssertEqual(result?.status, .completed)
+            XCTAssertEqual(result?.latestAssistantPreview, "steer answer")
+            XCTAssertNil(result?.statusText)
         }
 
         /// The first message is answered while a steer waits for Claude Code to say how it takes
@@ -2314,6 +2323,54 @@ import XCTest
 
         private static func content(_ text: String) -> NativeAgentRuntimeEvent {
             .stream(AIStreamResult(type: "content", text: text))
+        }
+
+        /// What the real controller emits for the result Claude Code sends when an interrupt stops a
+        /// message before its prompt check. The message's turn is given as `turnID`.
+        private static func eventsOfAMessageStoppedBeforeItsPromptCheck(
+            turnID: UUID
+        ) async throws -> [NativeAgentRuntimeEvent] {
+            let controller = ClaudeNativeProcessSessionController(
+                runID: UUID(),
+                tabID: UUID(),
+                windowID: 1,
+                workspacePath: nil,
+                config: .discovery(commandName: "/usr/bin/false")
+            )
+            let input = await controller.test_beginTurnTracking()
+            _ = await controller.test_acknowledgePositionalInterrupt(sentFor: input)
+            let frames: [[String: Any]] = [
+                [
+                    "type": "system",
+                    "subtype": "init",
+                    "claude_code_version": "2.1.358",
+                    "capabilities": ["msg_lifecycle_v1"]
+                ],
+                [
+                    "type": "result",
+                    "subtype": "error_during_execution",
+                    "is_error": true,
+                    "user_message_uuid": input.uuidString,
+                    "user_message_uuids": [input.uuidString],
+                    "errors": ["prompt_check: the turn was stopped before its prompt was checked"]
+                ]
+            ]
+            for frame in frames {
+                try await controller.test_handleInboundLine(JSONSerialization.data(withJSONObject: frame))
+            }
+            await controller.shutdown()
+            var events: [NativeAgentRuntimeEvent] = []
+            var statuses: [NativeAgentRuntimeTurnStatus] = []
+            for await event in await controller.events {
+                if case let .turnsCompleted(turnIDs, status) = event, turnIDs == [input] {
+                    statuses.append(status)
+                    events.append(.turnsCompleted(turnIDs: [turnID], status: status))
+                } else {
+                    events.append(event)
+                }
+            }
+            XCTAssertEqual(statuses, [.failed], "the error result settles the stopped message as failed")
+            return events
         }
 
         /// Waits on the store for a run's result, as `agent_run wait` does in these tests: it passes
