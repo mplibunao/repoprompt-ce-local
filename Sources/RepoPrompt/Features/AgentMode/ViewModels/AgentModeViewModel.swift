@@ -1522,6 +1522,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         selectModel(rawModel: rawModel)
     }
 
+    /// Model parameters stay as they are during a run, and until the chat has loaded, because the
+    /// load replaces them with the saved ones.
+    func canChangeACPModelParameters(of session: TabSession) -> Bool {
+        !session.runState.isActive && session.isSavedChatLoaded
+    }
+
     func selectACPModelParameter(
         _ target: ACPModelParameterSelection,
         openCodeDiscoveryKey: OpenCodeACPModelParameterKey? = nil
@@ -1529,7 +1535,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard let providerID = selectedAgent.acpProviderID,
               providerID == target.providerID,
               let session = activeSession,
-              !session.runState.isActive,
+              canChangeACPModelParameters(of: session),
               !isMCPControlled(tabID: session.tabID)
         else { return }
 
@@ -1593,7 +1599,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Composer recovery: clear a saved pin whose value is no longer (or not yet) advertised.
     /// This is a local intent removal, not a provider selection — it never requires live
     /// parameter metadata and never invents a replacement value. Guards mirror the regular
-    /// setter (inactive, non-MCP-controlled session whose selected provider and model still
+    /// setter (inactive, loaded, non-MCP-controlled session whose selected provider and model still
     /// match the captured identity) so a stale menu action cannot clear a different target.
     /// Removing the identity advances its write revision, defeating an older MCP staging
     /// rollback that would otherwise restore the cleared pin.
@@ -1612,7 +1618,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async {
         guard selectedAgent.acpProviderID == providerID,
               let session = activeSession,
-              !session.runState.isActive,
+              canChangeACPModelParameters(of: session),
               !isMCPControlled(tabID: session.tabID),
               ACPModelParameterIdentity.canonicalBaseModelRaw(baseModelRaw, providerID: providerID)
               == ACPModelParameterIdentity.canonicalBaseModelRaw(selectedModelRaw, providerID: providerID)

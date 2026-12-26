@@ -20,7 +20,7 @@ extension AgentModeViewModel {
         }()
         let submitTarget = makeComposerSubmitTarget(tabID: tabID, session: session)
         let acpControls = acpModelParameterControls(session: session)
-        let acpRunLocksModelControls = session?.runState.isActive == true && !acpControls.isEmpty
+        let acpLocksModelControls = !acpControls.isEmpty && session.map { !canChangeACPModelParameters(of: $0) } == true
         return AgentComposerProps(
             currentTabID: tabID,
             agentSessionID: session?.activeAgentSessionID,
@@ -36,7 +36,7 @@ extension AgentModeViewModel {
             isWaitingForInstruction: isWaitingForInstruction,
             canUseLinkedAgentSession: hasLinkedAgentSession(for: tabID),
             isCurrentTabMCPControlled: isMCPControlled,
-            areModelControlsDisabled: isMCPControlled || acpRunLocksModelControls,
+            areModelControlsDisabled: isMCPControlled || acpLocksModelControls,
             providerControls: activeProviderControlsBinding,
             isCodexRunActive: isCodexRunActive,
             hasAvailableAgentProviders: hasAvailableAgentProviders,

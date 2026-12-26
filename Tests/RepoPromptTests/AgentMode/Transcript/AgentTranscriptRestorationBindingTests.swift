@@ -2,7 +2,7 @@
     import Combine
     import Foundation
     import MCP
-    @testable import RepoPromptApp
+    @_spi(TestSupport) @testable import RepoPromptApp
     import XCTest
 
     /// Activating a tab whose Agent session is saved on disk starts the session's persisted load.
@@ -768,6 +768,48 @@
             }
         }
 
+        /// A load replaces the chat's model parameters with the saved ones, so the composer doesn't
+        /// accept a choice until the chat has loaded. One made after that reaches the file.
+        func testModelParametersAreLockedUntilTheChatHasLoaded() async throws {
+            func effort(_ value: String) -> ACPModelParameterSelection {
+                ACPModelParameterSelection(
+                    providerID: .cursor,
+                    baseModelRaw: "grok-4.6",
+                    kind: .thinking,
+                    configID: "effort",
+                    valueRaw: value
+                )
+            }
+            AgentACPModelRegistry.shared.test_reset(providerID: .cursor)
+            defer { AgentACPModelRegistry.shared.test_reset(providerID: .cursor) }
+            try await withSavedTabFixture(selectsTab: true, savedCursorEffort: effort("medium")) { fixture in
+                let viewModel = fixture.viewModel
+                viewModel.test_agentAvailabilityContextOverride = .init(cursorAvailable: true)
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                // The sidebar's saved entry gives an unloaded chat its agent, model, and parameters.
+                held.session.selectedAgent = .cursor
+                held.session.selectedModelRaw = "grok-4.6"
+                held.session.acpModelParameterSelections = [effort("medium")]
+                viewModel.applySessionToBindings(held.session)
+                XCTAssertEqual(viewModel.selectedAgent, .cursor, "Precondition: the composer shows the chat's agent.")
+
+                XCTAssertTrue(viewModel.makeComposerProps(tabID: fixture.tabID).areModelControlsDisabled)
+                viewModel.selectACPModelParameter(effort("high"))
+                await viewModel.clearSavedACPModelParameter(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .thinking)
+                XCTAssertEqual(held.session.acpModelParameterSelections, [effort("medium")], "The chat isn't loaded yet.")
+
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the held load finishes")
+                XCTAssertEqual(held.session.acpModelParameterSelections, [effort("medium")], "The load applied the saved value.")
+                XCTAssertFalse(viewModel.ui.composer.props.areModelControlsDisabled)
+                viewModel.selectACPModelParameter(effort("high"))
+                XCTAssertEqual(held.session.acpModelParameterSelections, [effort("high")])
+                await viewModel.flushSave(for: fixture.tabID)
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: fixture.workspace)
+                XCTAssertEqual(saved?.acpModelParameterSelections, [effort("high")])
+            }
+        }
+
         /// After a workspace switch selects the tab and before Agent Mode activates it, an edit creates
         /// the tab's session while no load runs. No save may write the saved chat then.
         func testEditsBeforeALoadStartsLeaveTheSavedChatAlone() async throws {
@@ -1399,13 +1441,15 @@
             selectsTab: Bool = false,
             linksTab: Bool = true,
             savedAutoEditEnabled: Bool = false,
+            savedCursorEffort: ACPModelParameterSelection? = nil,
             _ body: (SavedTabFixture) async throws -> Void
         ) async throws {
             let fixture = try await makeSavedTabFixture(
                 savedFile: savedFile,
                 selectsTab: selectsTab,
                 linksTab: linksTab,
-                savedAutoEditEnabled: savedAutoEditEnabled
+                savedAutoEditEnabled: savedAutoEditEnabled,
+                savedCursorEffort: savedCursorEffort
             )
             var bodyError: Error?
             do {
@@ -1427,7 +1471,8 @@
             savedFile: SavedFile,
             selectsTab: Bool,
             linksTab: Bool,
-            savedAutoEditEnabled: Bool
+            savedAutoEditEnabled: Bool,
+            savedCursorEffort: ACPModelParameterSelection?
         ) async throws -> SavedTabFixture {
             let rootURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("AgentTranscriptRestorationBindingTests-\(UUID().uuidString)", isDirectory: true)
@@ -1501,6 +1546,9 @@
                     workspaceID: workspace.id,
                     composeTabID: tabID,
                     name: "Saved session",
+                    agentKind: savedCursorEffort.map { _ in AgentProviderKind.cursor.rawValue },
+                    agentModel: savedCursorEffort?.baseModelRaw,
+                    acpModelParameterSelections: savedCursorEffort.map { [$0] } ?? [],
                     lastRunState: AgentSessionRunState.completed.rawValue,
                     autoEditEnabled: savedAutoEditEnabled
                 ).withItems(savedFile == .empty ? [] : [savedRow])
