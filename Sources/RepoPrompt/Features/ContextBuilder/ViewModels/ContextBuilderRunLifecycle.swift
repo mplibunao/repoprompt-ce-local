@@ -308,6 +308,7 @@ struct ContextBuilderMCPRunConfiguration {
     let runBehavior: ContextBuilderRunBehavior
     let responseType: String?
     let planningModelRaw: String?
+    var additionalOracleModels: [String] = []
     let isSystemWorkspace: Bool
 
     var effectiveTokenBudget: Int {

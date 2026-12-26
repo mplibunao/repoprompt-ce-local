@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 struct ContextBuilderFollowUpFinalizationConfiguration: Equatable {
     let overallTimeout: TimeInterval
@@ -148,6 +149,7 @@ enum ContextBuilderFollowUpFinalizationMonitor {
         sleep: @escaping Sleep = { seconds in
             try await Task.sleep(for: .seconds(seconds))
         },
+        isOracleLane: Bool = false,
         waitForFinalization: @escaping WaitForFinalization,
         partialResponse: @escaping PartialResponse,
         cancelStreaming: @escaping CancelStreaming,
@@ -230,6 +232,9 @@ enum ContextBuilderFollowUpFinalizationMonitor {
             // Cancellation strips control tags from the partial; if nothing substantive remains
             // there is no partial answer to preserve, and a marker on its own is not a result.
             guard !partialText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                if isOracleLane {
+                    throw OracleLaneFailure(code: .timeout, message: timeout.message)
+                }
                 throw OracleContextBuilderCompletionError.emptyProcessedContent
             }
             return .timedOut(OraclePartialResponseTimeout(

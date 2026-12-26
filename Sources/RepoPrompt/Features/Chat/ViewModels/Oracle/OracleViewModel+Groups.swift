@@ -108,6 +108,21 @@ extension OracleViewModel {
         tabContext: OracleSendTabContext?,
         activateInUI: Bool
     ) async -> OracleGroupMembership {
+        await createOracleGroupChats(
+            modelRaws: modelRaws, name: name, tabID: tabContext?.tabID,
+            agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID,
+            activateInUI: activateInUI
+        )
+    }
+
+    func createOracleGroupChats(
+        modelRaws: [String],
+        name: String?,
+        tabID: UUID?,
+        agentModeSessionID: UUID?,
+        agentModeRunID: UUID?,
+        activateInUI: Bool
+    ) async -> OracleGroupMembership {
         let membership = OracleGroupMembership(
             groupID: UUID(),
             members: modelRaws.map { .init(chatID: UUID(), modelRaw: $0) }
@@ -118,9 +133,9 @@ extension OracleViewModel {
             await startNewChatSession(
                 id: member.chatID,
                 name: index == 0 ? base : "\(base) · \(OracleRosterContract.displayLabel(laneIndex: index))",
-                tabID: tabContext?.tabID,
-                agentModeSessionID: tabContext?.agentModeSessionID,
-                agentModeRunID: tabContext?.agentModeRunID,
+                tabID: tabID,
+                agentModeSessionID: agentModeSessionID,
+                agentModeRunID: agentModeRunID,
                 activateInUI: index == 0 && activateInUI,
                 setActiveForTab: index == 0,
                 oracleGroup: membership,
@@ -369,8 +384,9 @@ extension OracleViewModel {
         guard let index = currentIndex() else { return false }
         let messages = messagesSnapshot(for: chatID)
         let answer = messages.first { $0.id == queryID && !$0.isUser && $0.isFinalized }
-        // A silent stop removes the empty placeholder and saves only the question.
-        guard answer != nil || (lane.status == .cancelled && lane.error?.hasReadablePartialResponse != true) else { return false }
+        // Stopping a silent lane, including on timeout, removes its placeholder and saves only the question.
+        let stopped = lane.status == .cancelled || lane.error?.code == .timeout
+        guard answer != nil || (stopped && lane.error?.hasReadablePartialResponse != true) else { return false }
         let outcome = OracleLaneOutcome(
             turnID: turn.turnID,
             status: .init(rawValue: lane.status.rawValue) ?? .failed,

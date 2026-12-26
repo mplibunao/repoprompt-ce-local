@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 @MainActor
@@ -41,7 +42,6 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
                         selection: StoredSelection(),
                         reviewGitContext: .automaticOnly(base: "HEAD")
                     ),
-                    model: .gpt41,
                     mode: mode
                 )
                 let entry = try XCTUnwrap(message.conversationMessages.last(where: { $0.role == .user }))
@@ -277,7 +277,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         await saveGate.waitUntilSuspended()
         settlementTask.cancel()
         fixture.tabSession.isBackgroundPlanGenerating = false
-        fixture.tabSession.followUpOracleSessionID = nil
+        fixture.tabSession.followUpQueries.removeAll()
         fixture.tabSession.backgroundPlanResponseText = nil
         fixture.tabSession.backgroundPlanResponsePreviewText = nil
         fixture.tabSession.generatedAnswerRoute = nil
@@ -395,6 +395,313 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
     }
 
     #if DEBUG
+        private func makeGroup(
+            primary: String? = AIModel.gpt61SolHigh.rawValue
+        ) async throws -> (WindowStateComposition, ContextBuilderAgentViewModel.TabSession, GlobalSettingsStore) {
+            let suite = UUID().uuidString
+            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+            let store = GlobalSettingsStore(
+                defaults: defaults,
+                fileStore: GlobalSettingsFileStore(fileURL: chatWorkspaceRoot.appendingPathComponent("\(suite).json"))
+            )
+            let (window, workspace, tab) = try await makeCompositionWithComposeTab(
+                workspaceName: suite, settingsStore: store, prompt: "Check this."
+            )
+            await window.oracleViewModel.loadSessionsFromWorkspace()
+            let presets = GlobalSettingsStore.shared.mcpShowModelPresets()
+            GlobalSettingsStore.shared.setMCPShowModelPresets(false, commit: false)
+            addTeardownBlock { @MainActor in
+                defaults.removePersistentDomain(forName: suite)
+                GlobalSettingsStore.shared.setMCPShowModelPresets(presets, commit: false)
+            }
+            window.apiSettingsViewModel.isOpenAIKeyValid = true
+            window.apiSettingsViewModel.isCursorConnected = true
+            window.apiSettingsViewModel.test_completeContextBuilderProviderValidation(verifiedProviders: [.cursor])
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: .init(
+                planningModelRaw: primary, additionalOracleModelRaws: [AIModel.gpt5.rawValue, AIModel.gpt54.rawValue],
+                contextBuilderAgentRaw: AgentProviderKind.cursor.rawValue,
+                contextBuilderModelsByAgent: [AgentProviderKind.cursor.rawValue: "grok-4.6"]
+            ))
+            let builder = window.contextBuilderAgentViewModel
+            builder.refreshActiveSessionBindings()
+            let session = try XCTUnwrap(builder.sessions[tab])
+            var nested = MCPServerViewModel.TabContextSnapshot(
+                tabID: tab, windowID: window.mcpServer.windowID, workspaceID: workspace.id, promptText: "",
+                selection: StoredSelection(), selectedMetaPromptIDs: [], selectedContextBuilderPromptIDs: [],
+                tabName: "", runID: nil, explicitlyBound: true
+            )
+            nested.frozenLookupContext = .visibleWorkspace
+            let authority = try await builder.resolveMCPRunAuthority(
+                identity: .init(workspaceID: workspace.id, tabID: tab), nestedTabContext: nested,
+                workspaceContext: nil, responseType: "plan"
+            )
+            session.captureMCPFollowUp(authority.configuration, planModelName: nil)
+            return (window, session, store)
+        }
+
+        private func runMCP(
+            _ window: WindowStateComposition, _ tab: UUID, mode: HeadlessMode = .plan,
+            owner: UUID? = nil, progress: ContextBuilderMCPProgressReporter? = nil
+        ) async throws -> ChatSendReply {
+            try await window.contextBuilderAgentViewModel.runMCPPlanOrQuestion(
+                for: tab, oracleViewModel: window.oracleViewModel, agentModeSessionID: owner, agentModeRunID: owner,
+                mode: mode, prompt: "  Check cafe\u{301}.\r\n", selection: StoredSelection(),
+                reviewGitContext: .automaticOnly(base: "HEAD"), progressReporter: progress
+            )
+        }
+
+        private func output(_ text: String, completed: Bool = true) -> AsyncThrowingStream<ChatStreamOutput, Error> {
+            AsyncThrowingStream { stream in
+                stream.yield(ChatStreamOutput(text: text, reasoning: nil, tokens: ChatTokenInfo()))
+                if completed {
+                    stream.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                }
+                stream.finish()
+            }
+        }
+
+        func testMCPDoesNotReplaceAMissingDiscoveryPrimaryWithTheCurrentModel() async throws {
+            let (window, session, store) = try await makeGroup(primary: nil)
+            let id = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+            store.setWorkspaceAgentModelsProfile(workspaceID: id, profile: .init(planningModelRaw: AIModel.gpt5.rawValue))
+            let oracle = window.oracleViewModel
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in throw CancellationError() }
+            do {
+                _ = try await runMCP(window, session.tabID)
+                XCTFail("The follow-up used the current workspace choice")
+            } catch let error as ChatToolError {
+                XCTAssertEqual(error.code, .invalidParams)
+            }
+            XCTAssertFalse(oracle.sessions.contains { $0.oracleGroup != nil })
+        }
+
+        func testInactiveWorkspaceReducesOnlyAGroupToItsPrimary() async throws {
+            let oracle = try await makeGroup().0.oracleViewModel
+            let models = [AIModel.gpt5.rawValue, AIModel.gpt54.rawValue]
+            let group = try await oracle.headlessFollowUpModel(.group(models), mode: "review")
+            XCTAssertEqual(group.model, .gpt5)
+            XCTAssertTrue(group.reduced)
+            let single = OracleViewModel.SelectedModel(model: .gpt54, mcpControlInfo: "Preset", chatPresetID: UUID())
+            let preset = try await oracle.headlessFollowUpModel(.single(single), mode: "review")
+            XCTAssertEqual(preset.model, .gpt54)
+            XCTAssertFalse(preset.reduced)
+        }
+
+        func testEveryOracleReceivesTheSamePreparedFollowUpAndSavesTheUnwrappedQuestion() async throws {
+            let (window, session, store) = try await makeGroup()
+            let id = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+            store.setWorkspaceAgentModelsProfile(workspaceID: id, profile: .init(planningModelRaw: AIModel.gpt5.rawValue))
+            let oracle = window.oracleViewModel
+            let owner = UUID()
+            var messages: [AIMessage] = []
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] message, model in
+                messages.append(message)
+                return (UUID(), output(model.rawValue))
+            }
+            for mode in [HeadlessMode.plan, .review, .chat] {
+                messages.removeAll()
+                let reply = try await runMCP(window, session.tabID, mode: mode, owner: owner)
+                let group = try XCTUnwrap(reply.oracleGroup)
+                XCTAssertEqual(group.status, .completed)
+                XCTAssertEqual(group.oracleResults.compactMap(\.response), [AIModel.gpt61SolHigh, .gpt5, .gpt54].map(\.rawValue))
+                XCTAssertEqual(reply.response, AIModel.gpt61SolHigh.rawValue)
+                XCTAssertFalse(reply.reducedToPrimaryForInactiveWorkspace)
+                let prompt = ContextBuilderGroupedPrompt.prepare(mode: mode, prompt: "  Check cafe\u{301}.\r\n", oracleCount: 3)
+                let wrapped = Data("<user_instructions>\n\(prompt)\n</user_instructions>".utf8)
+                XCTAssertEqual(messages.count, 3)
+                let first = try XCTUnwrap(messages.first)
+                let evidence = Data(first.buildTail(embedSystemPrompt: true).utf8)
+                for message in messages {
+                    XCTAssertEqual(Data(message.buildTail(embedSystemPrompt: true).utf8), evidence)
+                    XCTAssertEqual(message.conversationMessages.map { Data($0.content.utf8) }, [wrapped])
+                    XCTAssertEqual(message.promptSectionsOrder, first.promptSectionsOrder)
+                    XCTAssertEqual(message.disabledPromptSections, first.disabledPromptSections)
+                    XCTAssertEqual(message.temperature, first.temperature)
+                }
+                let chats = oracle.sessions.filter { $0.oracleGroup?.groupID == group.groupID }
+                XCTAssertEqual(chats.count, 3)
+                for chat in chats {
+                    XCTAssertEqual(chat.agentModeSessionID, owner)
+                    XCTAssertEqual(chat.agentModeRunID, owner)
+                    XCTAssertEqual(chat.composeTabID, session.tabID)
+                    XCTAssertEqual(chat.workspaceID, window.workspaceManager.activeWorkspaceID)
+                    let saved = try await oracle.chatData.loadChatSession(from: XCTUnwrap(chat.fileURL))
+                    let question = try XCTUnwrap(saved.messages.first?.rawText)
+                    XCTAssertEqual(Data(question.utf8), Data(prompt.utf8))
+                }
+            }
+        }
+
+        func testPrimaryFailureKeepsTheContinuationAndShowsTheFirstCompletedLane() async throws {
+            let (window, session, _) = try await makeGroup()
+            let oracle = window.oracleViewModel
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] _, model in
+                (UUID(), output(model == .gpt61SolHigh ? "Primary draft" : model.displayName, completed: model != .gpt61SolHigh))
+            }
+            for mode in [HeadlessMode.plan, .review] {
+                for unavailable in [false, true] {
+                    session.mcpRoster?.primary = unavailable ? "missing-model" : AIModel.gpt61SolHigh.rawValue
+                    let reply = try await runMCP(window, session.tabID, mode: mode)
+                    let group = try XCTUnwrap(reply.oracleGroup)
+                    XCTAssertEqual(group.status, .failed)
+                    XCTAssertNil(reply.response)
+                    XCTAssertEqual(group.primary.error?.code, unavailable ? .modelUnavailable : .providerFailed)
+                    XCTAssertEqual(group.primary.error?.partialResponse, unavailable ? nil : "Primary draft")
+                    XCTAssertEqual(reply.shortId, group.primary.chatID)
+                    XCTAssertEqual(oracle.sessions.first { $0.id == reply.chatId }?.shortID, reply.shortId)
+                    XCTAssertEqual(group.oracleResults.compactMap(\.response), [AIModel.gpt5.displayName, AIModel.gpt54.displayName])
+                    XCTAssertEqual(session.generatedAnswerRoute?.chatID, group.oracleResults[1].chatID)
+                    XCTAssertEqual(session.backgroundPlanResponseText, AIModel.gpt5.displayName)
+                    XCTAssertTrue(try XCTUnwrap(session.backgroundPlanResponsePreviewText).contains("Oracle 2"))
+                }
+            }
+        }
+
+        func testSilentAndPartialTimeoutsKeepOnlyTheirOwnTextUntilGroupFinalization() async throws {
+            let (window, session, _) = try await makeGroup()
+            let builder = window.contextBuilderAgentViewModel
+            let oracle = window.oracleViewModel
+            var streams: [AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = []
+            defer { streams.forEach { $0.finish() } }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] _, model in
+                if model == .gpt61SolHigh {
+                    return (UUID(), output("Primary answer"))
+                }
+                let (stream, continuation) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+                streams.append(continuation)
+                if model == .gpt5 {
+                    continuation.yield(ChatStreamOutput(text: "Second draft", reasoning: nil, tokens: ChatTokenInfo()))
+                }
+                return (UUID(), stream)
+            }
+            var release = false
+            builder.followUpTimingForTesting = { query in
+                guard let chat = session.followUpQueries.first(where: { $0.value == query })?.key,
+                      let group = oracle.sessions.first(where: { $0.id == chat })?.oracleGroup,
+                      chat != group.members[0].chatID else { return .production }
+                while !release, !Task.isCancelled {
+                    await Task.yield()
+                }
+                return .init(overallTimeout: 0, inactivityTimeout: 0, checkInterval: 0)
+            }
+            defer { builder.followUpTimingForTesting = nil }
+            var phases: [ContextBuilderMCPProgressPhase] = []
+            let task = Task { try await runMCP(window, session.tabID, progress: { phases.append($0) }) }
+            defer { task.cancel() }
+            guard await MCPWindowTestSupport.waitUntil({
+                session.followUpQueries.count == 3 && session.backgroundPlanResponseText == "Primary answer" &&
+                    session.followUpQueries.keys.contains { oracle.messagesSnapshot(for: $0).last?.content == "Second draft" } &&
+                    session.followUpQueries.keys.filter { oracle.isSessionStreaming($0) }.count == 2
+            }) else { return XCTFail("The primary did not finish alongside both open lanes") }
+            XCTAssertTrue(session.isBackgroundPlanGenerating)
+            XCTAssertFalse(phases.contains(.messageFinalization))
+            release = true
+            let reply = try await task.value
+            let result = try XCTUnwrap(reply.oracleGroup)
+            XCTAssertEqual(phases.filter { $0 == .messageFinalization }.count, 1)
+            XCTAssertFalse(session.isBackgroundPlanGenerating)
+            XCTAssertEqual(result.status, .partialFailure)
+            XCTAssertEqual(result.oracleResults.map { $0.error?.code }, [nil, .timeout, .timeout])
+            XCTAssertEqual(result.oracleResults.map { $0.error?.partialResponse }, [nil, "Second draft", nil])
+            XCTAssertTrue(result.warnings.isEmpty)
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let membership = try XCTUnwrap(oracle.sessions.first { $0.id == reply.chatId }?.oracleGroup)
+            let partial = try await oracle.chatData.loadChatSession(id: membership.members[1].chatID, for: workspace)
+            let silent = try await oracle.chatData.loadChatSession(id: membership.members[2].chatID, for: workspace)
+            let saved = try XCTUnwrap(partial.messages.last?.rawText)
+            XCTAssertTrue(saved.hasPrefix("Second draft\n\n[RepoPrompt:"))
+            XCTAssertEqual(silent.messages.map(\.isUser), [true])
+            XCTAssertEqual(silent.oracleLaneOutcome?.status, .failed)
+        }
+
+        func testCancellingMCPStopsEveryFollowUpStreamAndSavesDrafts() async throws {
+            let (window, session, _) = try await makeGroup()
+            let oracle = window.oracleViewModel
+            var streams: [UUID: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
+            defer { streams.values.forEach { $0.finish() } }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
+                let id = UUID()
+                let (stream, continuation) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+                streams[id] = continuation
+                continuation.yield(ChatStreamOutput(text: model.rawValue, reasoning: nil, tokens: ChatTokenInfo()))
+                return (id, stream)
+            }
+            let task = Task { try await runMCP(window, session.tabID) }
+            defer { task.cancel() }
+            guard await MCPWindowTestSupport.waitUntil({
+                session.followUpQueries.count == 3 && session.followUpQueries.keys.allSatisfy {
+                    oracle.messagesSnapshot(for: $0).last?.content.isEmpty == false
+                }
+            }) else { return XCTFail("The three drafts did not start") }
+            let chats = Array(session.followUpQueries.keys)
+            task.cancel()
+            do {
+                _ = try await task.value
+                XCTFail("The cancelled call returned an answer")
+            } catch is CancellationError {}
+            XCTAssertNil(session.generatedAnswerRoute)
+            XCTAssertFalse(session.isBackgroundPlanGenerating)
+            XCTAssertEqual(streams.count, 3)
+            for id in streams.keys {
+                let stopped = await oracle.aiQueriesService.isStreamCancelledForTesting(id)
+                XCTAssertTrue(stopped)
+            }
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            for id in chats {
+                XCTAssertFalse(oracle.isSessionStreaming(id))
+                let saved = try await oracle.chatData.loadChatSession(id: id, for: workspace)
+                XCTAssertEqual(saved.messages.last?.rawText, saved.oracleGroup?.members.first { $0.chatID == id }?.modelRaw)
+            }
+        }
+
+        func testUIReplacementLeavesTheNextTurnAloneAndPublishesOnlyTheNewFallback() async throws {
+            let (window, session, store) = try await makeGroup()
+            let oracle = window.oracleViewModel
+            let builder = window.contextBuilderAgentViewModel
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            var streams: [AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = []
+            defer { streams.forEach { $0.finish() } }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] _, model in
+                if model == .gpt61SolHigh {
+                    return (UUID(), output("First"))
+                }
+                let (stream, continuation) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+                streams.append(continuation)
+                return (UUID(), stream)
+            }
+            builder.startBackgroundPlanGeneration(tabID: session.tabID, oracleViewModel: oracle)
+            let old = try XCTUnwrap(session.backgroundPlanTask)
+            defer { old.cancel() }
+            guard await MCPWindowTestSupport.waitUntil({
+                streams.count == 2 && session.followUpQueries.count == 3 && session.backgroundPlanResponseText == "First" &&
+                    session.followUpQueries.keys.filter { oracle.isSessionStreaming($0) }.count == 2
+            }) else { return XCTFail("The first answer did not finish") }
+            let chats = Array(session.followUpQueries.keys)
+            let primary = try XCTUnwrap(chats.first { !oracle.isSessionStreaming($0) })
+            let later = await oracle.sendMessage("New question", sessionID: primary, overrideModel: .gpt5)
+            guard await MCPWindowTestSupport.waitUntil({ streams.count == 3 }) else { return XCTFail("The later turn did not start") }
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: .init(
+                planningModelRaw: "missing-model", additionalOracleModelRaws: [AIModel.gpt54.rawValue]
+            ))
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] _, _ in (UUID(), output("Fallback")) }
+            builder.startBackgroundPlanGeneration(tabID: session.tabID, oracleViewModel: oracle, mode: .review)
+            await session.backgroundPlanTask?.value
+            await old.value
+            XCTAssertFalse(chats.contains { $0 != primary && oracle.isSessionStreaming($0) })
+            XCTAssertEqual(oracle.activeQueryId(for: primary), try XCTUnwrap(later))
+            for try await chunk in output("Later answer") {
+                streams[2].yield(chunk)
+            }
+            streams[2].finish()
+            guard await MCPWindowTestSupport.waitUntil({ !oracle.isSessionStreaming(primary) }) else { return XCTFail("The later turn did not finish") }
+            XCTAssertEqual(oracle.messagesSnapshot(for: primary).last?.content, "Later answer")
+            XCTAssertEqual(session.backgroundPlanResponseText, "Fallback")
+            XCTAssertTrue(try XCTUnwrap(session.backgroundPlanResponsePreviewText).contains("Oracle 2"))
+            let visible = try XCTUnwrap(oracle.sessions.first { $0.shortID == session.generatedAnswerRoute?.chatID })
+            let saved = try await oracle.chatData.loadChatSession(id: visible.id, for: workspace)
+            XCTAssertEqual(saved.messages.last?.rawText, "Fallback")
+        }
+
         func testReviewRefusesMissingOracleAndUsesWorkspaceChoiceAtRetryLaunch() async throws {
             let suite = UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -423,18 +730,19 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             XCTAssertEqual(window.promptManager.configuredChatModelRaw(), AIModel.gpt54.rawValue)
             let chatIDs = oracle.sessions.map(\.id)
             var submissions: [AIModel] = []
-            oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
+            let busy = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+            defer { busy.continuation.finish() }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] message, model in
+                if message.conversationMessages.last?.content.contains("Still answering") == true {
+                    return (UUID(), busy.stream)
+                }
                 submissions.append(model)
-                return (UUID(), AsyncThrowingStream { stream in
-                    stream.yield(ChatStreamOutput(text: "Reviewed", reasoning: nil, tokens: ChatTokenInfo()))
-                    stream.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
-                    stream.finish()
-                })
+                return (UUID(), output("Reviewed"))
             }
 
             builder.refreshActiveSessionBindings()
             let session = try XCTUnwrap(builder.sessions[tabID])
-            session.followUpOracleSessionID = saved.id
+            session.followUpQueries[saved.id] = UUID()
             session.generatedAnswerRoute = .init(workspaceID: workspace.id, tabID: tabID, chatID: saved.shortID)
             session.backgroundPlanResponseText = "Previous review"
             session.backgroundPlanResponsePreviewText = "Previous review"
@@ -444,7 +752,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             await refused.value
 
             XCTAssertEqual(session.backgroundPlanError, "Choose an Oracle for this follow-up.")
-            XCTAssertNil(session.followUpOracleSessionID)
+            XCTAssertTrue(session.followUpQueries.isEmpty)
             XCTAssertNil(session.generatedAnswerRoute)
             XCTAssertNil(session.backgroundPlanResponsePreviewText)
             XCTAssertNil(session.backgroundPlanTask)
@@ -455,6 +763,9 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             XCTAssertEqual(oracle.sessions.map(\.id), chatIDs)
             XCTAssertTrue(submissions.isEmpty)
 
+            let occupied = try await oracle.createSession(named: "Plan", tabID: tabID, activateInUI: false, setActiveForTab: false)
+            let query = await oracle.sendMessage("Still answering", sessionID: occupied.id, overrideModel: .gpt5)
+            XCTAssertEqual(oracle.sessions.first { $0.id == occupied.id }?.effectiveMessageCount, 0)
             profile.planningModelRaw = AIModel.gpt61SolHigh.rawValue
             store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: profile)
             builder.startBackgroundPlanGeneration(tabID: tabID, oracleViewModel: oracle, mode: .review)
@@ -464,6 +775,8 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             await retry.value
             await oracle.drainTrackedAutosaves(for: workspace.id)
 
+            XCTAssertEqual(oracle.activeQueryId(for: occupied.id), try XCTUnwrap(query))
+            await oracle.cancelStreaming(in: occupied.id)
             XCTAssertEqual(submissions, [.gpt61SolHigh])
             XCTAssertNil(session.backgroundPlanError)
             XCTAssertEqual(session.backgroundPlanResponseText, "Reviewed")
@@ -534,7 +847,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
 
         let tabSession = ContextBuilderAgentViewModel.TabSession(tabID: tabID)
         tabSession.isBackgroundPlanGenerating = true
-        tabSession.followUpOracleSessionID = created.session.id
+        tabSession.followUpQueries[created.session.id] = queryID
         tabSession.backgroundPlanResponseText = partialText
         tabSession.backgroundPlanResponsePreviewText = partialText
         tabSession.generatedAnswerRoute = ContextBuilderGeneratedAnswerRoute(
