@@ -5,16 +5,19 @@ import Foundation
 ///
 /// Schema v1 contains copy settings, chat settings, and cross-workspace global
 /// defaults. Schema v2 adds optional scalar preference groups. Schema v4 adds
-/// workspace-scoped Agent Models profiles. Schema v8 adds OpenCode-style ACP
-/// parameter pins to Agent Models profiles. Scalar fields stay optional so missing
-/// JSON fields fall back through the typed GlobalSettingsStore accessors without
-/// losing current default behavior.
+/// workspace-scoped Agent Models profiles. Schema v7 adds additional Oracle model
+/// rosters to the global model selection and Agent Models profiles. Schema v8 adds
+/// OpenCode-style ACP parameter pins to Agent Models profiles. Scalar fields stay
+/// optional so missing JSON fields fall back through the typed GlobalSettingsStore
+/// accessors without losing current default behavior.
 struct GlobalSettingsDocument: Codable {
     /// Fixed feature-version constants are permanent compatibility boundaries. Add a new
     /// constant for each schema-requiring feature; never infer an existing feature's minimum
     /// version from `currentSchemaVersion`.
     static let baselineSchemaVersion = 2
     static let workspaceAgentModelsSchemaVersion = 4
+    /// Additional Oracle rosters, global or on an Agent Models profile.
+    static let oracleRosterSchemaVersion = 7
     /// OpenCode-style ACP parameter pins stored on Agent Models profiles.
     static let agentModelParameterPinsSchemaVersion = 8
     /// Experimental schema versions this family never accepts, even with a valid lineage
@@ -84,9 +87,17 @@ struct GlobalSettingsDocument: Codable {
         if let agentModelsSettingsByWorkspaceID, !agentModelsSettingsByWorkspaceID.isEmpty {
             requiredVersion = max(requiredVersion, Self.workspaceAgentModelsSchemaVersion)
         }
+        let workspaceSettings = agentModelsSettings
+        let hasGlobalOracleRoster = scalarPreferences?.modelSelection?.additionalOracleModels?.isEmpty == false
+        let hasWorkspaceOracleRoster = workspaceSettings.values.contains { settings in
+            settings.profile?.additionalOracleModelRaws?.isEmpty == false
+        }
+        if hasGlobalOracleRoster || hasWorkspaceOracleRoster {
+            requiredVersion = max(requiredVersion, Self.oracleRosterSchemaVersion)
+        }
         let hasGlobalParameterPins = globalDefaults.mcpAgentRoleModelParameters?.isEmpty == false
             || globalDefaults.contextBuilderModelParametersByAgent?.isEmpty == false
-        let hasWorkspaceParameterPins = agentModelsSettings.values.contains { settings in
+        let hasWorkspaceParameterPins = workspaceSettings.values.contains { settings in
             settings.profile?.mcpAgentRoleModelParameters?.isEmpty == false
                 || settings.profile?.contextBuilderModelParametersByAgent?.isEmpty == false
         }
@@ -190,6 +201,7 @@ enum ContextBuilderSettingsWriteIntent {
 
 struct AgentModelsSettingsProfile: Codable, Equatable {
     var planningModelRaw: String?
+    var additionalOracleModelRaws: [String]?
     var preferredComposeModelRaw: String?
     var syncChatModelWithOracle: Bool
     var contextBuilderAgentRaw: String?
@@ -206,6 +218,7 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
 
     init(
         planningModelRaw: String? = nil,
+        additionalOracleModelRaws: [String]? = nil,
         preferredComposeModelRaw: String? = nil,
         syncChatModelWithOracle: Bool = false,
         contextBuilderAgentRaw: String? = nil,
@@ -216,6 +229,7 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
         contextBuilderModelParametersByAgent: [String: [ACPModelParameterSelection]]? = nil
     ) {
         self.planningModelRaw = Self.normalizedChatModelRaw(planningModelRaw)
+        self.additionalOracleModelRaws = Self.normalizedOracleRoster(additionalOracleModelRaws)
         self.preferredComposeModelRaw = Self.normalizedChatModelRaw(preferredComposeModelRaw)
         self.syncChatModelWithOracle = syncChatModelWithOracle
         self.contextBuilderAgentRaw = Self.normalizedAgentRaw(contextBuilderAgentRaw)
@@ -236,6 +250,7 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
 
     private enum CodingKeys: String, CodingKey {
         case planningModelRaw
+        case additionalOracleModelRaws
         case preferredComposeModelRaw
         case syncChatModelWithOracle
         case contextBuilderAgentRaw
@@ -254,6 +269,11 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
         mcpAgentRoleOverrides = roleOverrides
         planningModelRaw = try Self.normalizedChatModelRaw(
             container.decodeIfPresent(String.self, forKey: .planningModelRaw)
+        )
+        // A malformed roster decodes as nil instead of throwing: the file store blocks such a
+        // file before a load or a save, and a compatible import decodes it to keep the rest.
+        additionalOracleModelRaws = Self.normalizedOracleRoster(
+            try? container.decodeIfPresent([String].self, forKey: .additionalOracleModelRaws)
         )
         preferredComposeModelRaw = try Self.normalizedChatModelRaw(
             container.decodeIfPresent(String.self, forKey: .preferredComposeModelRaw)
@@ -464,6 +484,13 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
 
     private static func normalizedChatModelRaw(_ raw: String?) -> String? {
         trimmedNonEmpty(raw)
+    }
+
+    /// Trims each entry and drops blank ones; an empty list is no roster. Order, duplicates,
+    /// unknown identifiers and extra entries stay, so a load never discards a saved model.
+    static func normalizedOracleRoster(_ raws: [String]?) -> [String]? {
+        let normalized = (raws ?? []).compactMap { trimmedNonEmpty($0) }
+        return normalized.isEmpty ? nil : normalized
     }
 
     private static func normalizedAgentRaw(_ raw: String?) -> String? {
@@ -685,16 +712,37 @@ struct GlobalScalarPreferences: Codable, Equatable {
     struct ModelSelectionSettings: Codable, Equatable {
         var preferredComposeModel: String?
         var planningModel: String?
+        var additionalOracleModels: [String]?
         var syncChatModelWithOracle: Bool?
 
         init(
             preferredComposeModel: String? = nil,
             planningModel: String? = nil,
+            additionalOracleModels: [String]? = nil,
             syncChatModelWithOracle: Bool? = nil
         ) {
             self.preferredComposeModel = preferredComposeModel
             self.planningModel = planningModel
+            self.additionalOracleModels = AgentModelsSettingsProfile.normalizedOracleRoster(additionalOracleModels)
             self.syncChatModelWithOracle = syncChatModelWithOracle
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case preferredComposeModel
+            case planningModel
+            case additionalOracleModels
+            case syncChatModelWithOracle
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            try self.init(
+                preferredComposeModel: container.decodeIfPresent(String.self, forKey: .preferredComposeModel),
+                planningModel: container.decodeIfPresent(String.self, forKey: .planningModel),
+                // A malformed roster decodes as nil, as on `AgentModelsSettingsProfile`.
+                additionalOracleModels: try? container.decodeIfPresent([String].self, forKey: .additionalOracleModels),
+                syncChatModelWithOracle: container.decodeIfPresent(Bool.self, forKey: .syncChatModelWithOracle)
+            )
         }
     }
 

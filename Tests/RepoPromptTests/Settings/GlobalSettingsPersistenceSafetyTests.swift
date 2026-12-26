@@ -2,9 +2,9 @@ import Foundation
 @testable import RepoPromptApp
 import XCTest
 
-/// Guards the durable behavior of the schema-v8 parameter-pin admission and the Agent Models
-/// pin buckets: content-derived schema stamping, the rejected experimental v6, unported-content
-/// preservation, bucket coherence, and the frozen-codec rollback boundary.
+/// Guards the durable behavior of the Agent Models pin buckets and saved Oracle rosters:
+/// content-derived schema stamping, the rejected experimental v6, content preservation, bucket
+/// coherence, and the frozen-codec rollback boundary.
 @MainActor
 final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
     private var temporaryRoot: URL!
@@ -351,53 +351,144 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         XCTAssertNotNil(pinBuckets["engineer"])
     }
 
-    // MARK: - Unported-content preservation
+    // MARK: - Oracle rosters and unrepresentable content
 
-    /// Populated unported Oracle-roster fields block at either location with the original bytes
-    /// preserved; an empty roster carries nothing and passes.
-    func testPopulatedUnportedOracleRosterFieldsArePreservedNotRewritten() throws {
-        try assertContentBlockedAfterMutation { root in
-            var scalarPreferences = root["scalarPreferences"] as? [String: Any] ?? [:]
-            var modelSelection = scalarPreferences["modelSelection"] as? [String: Any] ?? [:]
-            modelSelection["additionalOracleModels"] = ["x-ai/grok-code"]
-            scalarPreferences["modelSelection"] = modelSelection
-            root["scalarPreferences"] = scalarPreferences
-        }
-        try assertContentBlockedAfterMutation { root in
-            let workspaceID = try XCTUnwrap((root["agentModelsSettingsByWorkspaceID"] as? [String: Any])?.keys.first)
-            var agentModels = root["agentModelsSettingsByWorkspaceID"] as? [String: Any] ?? [:]
-            var workspace = agentModels[workspaceID] as? [String: Any] ?? [:]
-            var profile = workspace["profile"] as? [String: Any] ?? [:]
-            profile["additionalOracleModelRaws"] = ["x-ai/grok-code"]
-            workspace["profile"] = profile
-            agentModels[workspaceID] = workspace
-            root["agentModelsSettingsByWorkspaceID"] = agentModels
-        }
+    /// A saved Oracle roster, global or on a workspace, stamps the file at the roster's schema
+    /// version and survives reloads, unrelated saves and whole-profile writes.
+    func testOracleRostersSurviveReloadAndUnrelatedSaves() throws {
+        let roster = ["x-ai/grok-code"]
 
-        // An empty roster carries no models and must not block; start from a clean document
-        // because the blocked-mutation sections above left the shared file unloadable.
-        try? FileManager.default.removeItem(at: fileURL)
-        let store = try makeStore()
-        store.setAgentModelsRoleModelParameter(
+        // A global list alone.
+        try makeStore().setAppearanceModeRaw("Light")
+        var root = try readJSONObject()
+        setGlobalOracleRoster(roster, in: &root)
+        try writeJSONObject(root)
+
+        try makeStore().setAppearanceModeRaw("Dark")
+
+        XCTAssertEqual(
+            try readJSONObject()["schemaVersion"] as? Int,
+            GlobalSettingsDocument.oracleRosterSchemaVersion
+        )
+        XCTAssertEqual(try makeStore().globalAgentModelsProfile().additionalOracleModelRaws, roster)
+
+        // A list alone on a workspace that inherits the global settings. An empty global list
+        // carries no roster and loads.
+        try FileManager.default.removeItem(at: fileURL)
+        let workspaceID = UUID()
+        let inheritingStore = try makeStore()
+        inheritingStore.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: .useWorkspaceOverrides)
+        inheritingStore.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: .useGlobalSettings)
+        root = try readJSONObject()
+        setGlobalOracleRoster([String](), in: &root)
+        try setWorkspaceOracleRoster(roster, in: &root)
+        try writeJSONObject(root)
+
+        let reopenedStore = try makeStore()
+        XCTAssertNil(reopenedStore.persistenceBlockReason)
+        reopenedStore.setAppearanceModeRaw("Dark")
+
+        XCTAssertEqual(
+            try readJSONObject()["schemaVersion"] as? Int,
+            GlobalSettingsDocument.oracleRosterSchemaVersion
+        )
+        XCTAssertEqual(
+            try makeStore().workspaceAgentModelsProfile(for: workspaceID)?.additionalOracleModelRaws,
+            roster
+        )
+
+        // Both lists beside parameter pins, carried through whole-profile writes.
+        try FileManager.default.removeItem(at: fileURL)
+        let globalRoster = ["future/unknown-model", "x-ai/grok-code", "x-ai/grok-code"]
+        let workspaceRoster = ["x-ai/grok-code", "future/unknown-model", "x-ai/grok-code"]
+        let seedingStore = try makeStore()
+        seedingStore.setAgentModelsRoleModelParameter(
             .set(makePin(valueRaw: "high")),
             roleRawValue: "engineer",
             displayedSelectionID: AgentModelSelectionID(agentRaw: "openCode", modelRaw: Self.modelRaw),
             scope: .global
         )
-        var rosterRoot = try readJSONObject()
-        var scalarPreferences = rosterRoot["scalarPreferences"] as? [String: Any] ?? [:]
-        var modelSelection = scalarPreferences["modelSelection"] as? [String: Any] ?? [:]
-        modelSelection["additionalOracleModels"] = []
-        scalarPreferences["modelSelection"] = modelSelection
-        rosterRoot["scalarPreferences"] = scalarPreferences
-        try writeJSONObject(rosterRoot)
+        seedingStore.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: .useWorkspaceOverrides)
+        root = try readJSONObject()
+        setGlobalOracleRoster(globalRoster, in: &root)
+        try writeJSONObject(root)
 
-        let rosterStore = try makeStore()
-        XCTAssertNil(rosterStore.persistenceBlockReason)
-        XCTAssertEqual(
-            rosterStore.globalAgentModelsProfile().mcpAgentRoleModelParameters?["engineer"],
-            [makePin(valueRaw: "high")]
+        let writingStore = try makeStore()
+        var workspaceProfile = try XCTUnwrap(writingStore.workspaceAgentModelsProfile(for: workspaceID))
+        workspaceProfile.additionalOracleModelRaws = workspaceRoster
+        writingStore.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: workspaceProfile)
+        writingStore.setGlobalAgentModelsProfile(
+            writingStore.globalAgentModelsProfile()
+                .replacingContextBuilderModel("anthropic/claude-sonnet", for: "openCode"),
+            contextBuilderWriteIntent: .userInitiated
         )
+
+        let reloadedStore = try makeStore()
+        var globalProfile = reloadedStore.globalAgentModelsProfile()
+        workspaceProfile = try XCTUnwrap(reloadedStore.workspaceAgentModelsProfile(for: workspaceID))
+        XCTAssertEqual(globalProfile.additionalOracleModelRaws, globalRoster)
+        XCTAssertEqual(workspaceProfile.additionalOracleModelRaws, workspaceRoster)
+        XCTAssertEqual(globalProfile.contextBuilderModelsByAgent?["openCode"], "anthropic/claude-sonnet")
+        XCTAssertEqual(
+            try readJSONObject()["schemaVersion"] as? Int,
+            GlobalSettingsDocument.agentModelParameterPinsSchemaVersion
+        )
+
+        // Once the lists and pins are cleared, only the workspace profile holds the version up.
+        globalProfile.additionalOracleModelRaws = nil
+        globalProfile.mcpAgentRoleModelParameters = nil
+        workspaceProfile.additionalOracleModelRaws = nil
+        workspaceProfile.mcpAgentRoleModelParameters = nil
+        reloadedStore.setGlobalAgentModelsProfile(globalProfile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        reloadedStore.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: workspaceProfile)
+
+        XCTAssertEqual(
+            try readJSONObject()["schemaVersion"] as? Int,
+            GlobalSettingsDocument.workspaceAgentModelsSchemaVersion
+        )
+    }
+
+    /// A roster that isn't a list of strings blocks the file with its bytes unchanged, so it is
+    /// never read as "no roster" and overwritten. The compatible import keeps everything else.
+    func testMalformedOracleRosterBlocksWithBytesUnchanged() throws {
+        let mixedRoster: [Any] = ["x-ai/grok-code", 7]
+        try assertContentBlockedAfterMutation { root in
+            setGlobalOracleRoster(mixedRoster, in: &root)
+        }
+        try assertContentBlockedAfterMutation { root in
+            try setWorkspaceOracleRoster(mixedRoster, in: &root)
+        }
+
+        // A plain string blocks in both places too, and the import decodes past it beside a valid
+        // list in the other.
+        let roster = ["x-ai/grok-code"]
+        let importCases: [(global: Any, workspace: Any)] = [("x-ai/grok-code", roster), (roster, "x-ai/grok-code")]
+        for lists in importCases {
+            let (workspaceID, blockedBytes) = try assertContentBlockedAfterMutation { root in
+                setGlobalOracleRoster(lists.global, in: &root)
+                try setWorkspaceOracleRoster(lists.workspace, in: &root)
+            }
+
+            XCTAssertTrue(GlobalSettingsFileStore(fileURL: fileURL).performUserInitiatedCompatibleImport())
+
+            let backups = try FileManager.default.contentsOfDirectory(
+                at: fileURL.deletingLastPathComponent().appendingPathComponent("Backups"),
+                includingPropertiesForKeys: nil
+            )
+            XCTAssertTrue(try backups.contains { try Data(contentsOf: $0) == blockedBytes })
+
+            let imported = try makeStore()
+            XCTAssertNil(imported.persistenceBlockReason)
+            XCTAssertEqual(imported.globalAgentModelsProfile().additionalOracleModelRaws, lists.global as? [String])
+            XCTAssertEqual(
+                imported.workspaceAgentModelsProfile(for: workspaceID)?.additionalOracleModelRaws,
+                lists.workspace as? [String]
+            )
+            XCTAssertEqual(
+                imported.globalAgentModelsProfile().mcpAgentRoleModelParameters?["engineer"],
+                [makePin(valueRaw: "high")]
+            )
+        }
     }
 
     /// Parameter structures naming a provider or kind this build cannot represent block, while
@@ -486,9 +577,10 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
     /// Writes a valid pinned document, applies a raw JSON mutation, and asserts the mutated
     /// content blocks the load with the bytes preserved. The shared per-test file is reset
     /// first so each call blocks on its own mutation, independent of earlier blocked state.
+    @discardableResult
     private func assertContentBlockedAfterMutation(
         _ mutate: (inout [String: Any]) throws -> Void
-    ) throws {
+    ) throws -> (workspaceID: UUID, blockedBytes: Data) {
         try? FileManager.default.removeItem(at: fileURL)
         let workspaceID = UUID()
         let store = try makeStore()
@@ -508,6 +600,27 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         let blockedStore = try makeStore()
         XCTAssertEqual(blockedStore.persistenceBlockReason, .incompatibleSchema)
         XCTAssertEqual(try Data(contentsOf: fileURL), blockedBytes)
+        return (workspaceID, blockedBytes)
+    }
+
+    private func setGlobalOracleRoster(_ value: Any, in root: inout [String: Any]) {
+        var scalarPreferences = root["scalarPreferences"] as? [String: Any] ?? [:]
+        var modelSelection = scalarPreferences["modelSelection"] as? [String: Any] ?? [:]
+        modelSelection["additionalOracleModels"] = value
+        scalarPreferences["modelSelection"] = modelSelection
+        root["scalarPreferences"] = scalarPreferences
+    }
+
+    /// Sets the roster on the document's only workspace profile.
+    private func setWorkspaceOracleRoster(_ value: Any, in root: inout [String: Any]) throws {
+        var agentModels = try XCTUnwrap(root["agentModelsSettingsByWorkspaceID"] as? [String: Any])
+        let workspaceKey = try XCTUnwrap(agentModels.keys.first)
+        var workspace = try XCTUnwrap(agentModels[workspaceKey] as? [String: Any])
+        var profile = try XCTUnwrap(workspace["profile"] as? [String: Any])
+        profile["additionalOracleModelRaws"] = value
+        workspace["profile"] = profile
+        agentModels[workspaceKey] = workspace
+        root["agentModelsSettingsByWorkspaceID"] = agentModels
     }
 
     private func readJSONObject() throws -> [String: Any] {

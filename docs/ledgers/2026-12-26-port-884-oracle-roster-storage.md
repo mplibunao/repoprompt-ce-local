@@ -1,0 +1,45 @@
+# Run ledger: Port upstream PR 884, part 1: keep saved Oracle rosters and group identity
+
+Request: none · Plan: `multiple-oracles-2026-12-25.md`, pull request 1 of 8
+
+Make the app read and keep the data that a later build will write for several Oracles, so that rolling back from that build loses nothing. Nothing in this part writes the data itself.
+
+Base: `main` at `10d2b2c23`.
+
+| Item | Outcome | Agent session | Commits |
+|------|---------|---------------|---------|
+| 1. Settings keep a saved roster, and only a malformed one blocks the file | done | engineer · Orchestrate 1/3: settings keep Oracle rosters | `feat(settings): keep a saved list of additional Oracle models` |
+| 2. Chats keep their group fields | pending | | |
+| 3. The history limit counts conversations | pending | | |
+
+Terms used below:
+
+- An *Oracle* is the model that answers a question, a plan or a review.
+- The *roster* is the saved list of Oracle models for one conversation: one primary and up to four additional ones. The settings file stores the additional ones as a list.
+- A *group* is one conversation held with a whole roster. A *lane* is one model's part of it, and each lane has its own chat file.
+
+## 1. Settings keep a saved roster, and only a malformed one blocks the file
+
+### What changed
+
+- Decision: the settings file has two optional lists, `scalarPreferences.modelSelection.additionalOracleModels` and `additionalOracleModelRaws` on each workspace's Agent Models profile. A file with a nonempty list is stamped schema version 7, or 8 when it also has parameter pins. The names and numbers are the ones upstream uses. Source: approved plan.
+- Decision: a load trims entries and drops blank ones. It keeps order, duplicates, unknown identifiers and extra entries, so it never discards a saved model. Source: approved plan.
+- Decision: a list that isn't a list of strings still blocks the file, and its bytes stay unchanged. The decoder reads such a list as no roster, because the compatible import decodes past the check and has to keep the other settings. Source: approved plan.
+- Decision: the cleanup that removes OpenAI service-tier prefixes maps over both lists, as it does over the other saved models. An entry that is only a prefix, with no model behind it, becomes blank there and is dropped on the next load. It names no model, and nothing writes one. Source: approved plan. A version that kept such an entry was removed in the refactor pass.
+
+### Tests
+
+- `testOracleRostersSurviveReloadAndUnrelatedSaves` replaces `testPopulatedUnportedOracleRosterFieldsArePreservedNotRewritten`, whose behavior this change reverses. `testMalformedOracleRosterBlocksWithBytesUnchanged` is new. Both are in `GlobalSettingsPersistenceSafetyTests`.
+- Evidence, with one edit removed or broken at a time:
+  - without the list in either rebuild of the profile, the first test failed on lost lists or on a version that stayed at 7 after clearing
+  - without the version rule, it failed on version 2 for a global list and version 4 for a workspace list
+  - with a check that accepts a string or a mixed list, the second test failed at the block check, for both places
+  - with a decoder that throws, the second test failed at the import
+- Evidence, after the change: `GlobalSettingsPersistenceSafetyTests` passes 12 of 12, `AutoRecommendationEngineScopedSettingsTests` 10 of 10 and `AgentModelsSettingsViewModelStaleEditTests` 9 of 9. `make dev-lint` and the app build pass.
+
+### Reviews
+
+- Not applied, from the code review: a second running copy of the app that loaded its settings earlier can save over a roster that another copy has written since. Build 78 refuses to save over any roster it finds on disk. This change lifts that refusal, so a roster follows the same rule as every other setting, where the last save wins. Nothing writes a roster yet.
+- Not applied, from the code review: a roster under a workspace key that isn't a UUID loads and is dropped on the next save. The app writes only UUID keys, and every other field under such a key is dropped the same way.
+- Applied, from the refactor pass: the version rule reads the workspace profiles once, and the tests lost a repeated case and a repeated file read.
+- Not applied, from the refactor pass: renaming `unportedContentPreservationDetail`. It still covers parameter pins for providers the distribution doesn't have.

@@ -41,13 +41,17 @@ representing its content. Schema-requiring features have fixed introduction cons
 
 - `baselineSchemaVersion = 2`
 - `workspaceAgentModelsSchemaVersion = 4`
+- `oracleRosterSchemaVersion = 7`
 - `agentModelParameterPinsSchemaVersion = 8`
 
 `requiredSchemaVersion` returns the maximum fixed feature version required by the
 document. It must never use `currentSchemaVersion` as the version of an existing feature:
 when another feature introduces v5, add a fixed constant for that feature and include it in
 the maximum. Baseline CE content is stamped v2. A document is stamped v4 only when
-`agentModelsSettingsByWorkspaceID` is nonempty. It is stamped v8 when any global or
+`agentModelsSettingsByWorkspaceID` is nonempty. An Oracle roster is a saved list of
+additional Oracle models, kept beside the Oracle model. A document is stamped v7 when the
+global settings or any workspace Agent Models profile has a nonempty roster, whatever that
+workspace's inheritance mode. It is stamped v8 when any global or
 workspace Agent Models profile carries ACP parameter pins (see
 [Parameter pins and unported-content preservation](#parameter-pins-and-unported-content-preservation)).
 Save, compatible import, recovery, and default creation all use this content-derived
@@ -77,8 +81,8 @@ agent. Coherence never rewrites unsupported saved values; they remain stored int
 the UI can display and a real run rejects.
 
 The v8 fence is the pin constant above; documents without pins keep their lower
-content-derived stamp. Numeric v5 and v7 were never written by this lineage and have no
-rejection fence: same-lineage v5/v7 files load as ordinary older documents. Numeric v6
+content-derived stamp. Numeric v5 was never written by this lineage and has no rejection
+fence: a same-lineage v5 file loads as an ordinary older document. Numeric v6
 (`rejectedExperimentalSchemaVersions = 6...6`) was written only by experimental builds and
 is rejected on load and refused by compatible import.
 
@@ -86,10 +90,10 @@ Alongside the header decision, `GlobalSettingsFileStore` runs a centralized cont
 before typed decode and before every save. It preserves (blocks) files containing content
 this build cannot fully represent:
 
-- populated unported Oracle-roster fields (global
+- an Oracle roster that isn't a list of strings (global
   `scalarPreferences.modelSelection.additionalOracleModels` and workspace
-  `profile.additionalOracleModelRaws`); missing, null, or empty arrays carry no roster and
-  pass, while an unrecognized shape for the field is itself a block;
+  `profile.additionalOracleModelRaws`); a missing value, null and any list of strings,
+  including an empty one, pass;
 - parameter structures containing provider or kind enum raw values this build cannot
   represent, in either pin field at either the global or workspace level.
 
@@ -97,9 +101,15 @@ Effort `valueRaw` strings are deliberately not scanned: an unadvertised saved va
 valid stored intent, not unrepresentable content. Legacy plain-string maps such as models
 by agent and role overrides predate parameters and keep their existing tolerance. Blocked
 content uses the incompatible-schema preservation path and banner. Compatible import
-remains a user action with a byte-for-byte backup: it decodes CE-known fields (roster
-content survives only in the backup) but still refuses same-lineage v6. No general-purpose
-unknown-field storage backs these rules.
+remains a user action with a byte-for-byte backup: it decodes CE-known fields but still
+refuses same-lineage v6. It keeps a valid roster, and a malformed roster is left only in the
+backup. No general-purpose unknown-field storage backs these rules.
+
+A roster limits rollback. Local build 78 doesn't read rosters. When the file has a nonempty
+one, that build leaves the file unchanged and runs on in-memory defaults. It saves nothing,
+and every setting looks reset. Before rolling back to it, remove every roster from the global
+settings and from each workspace profile. The other way out is that build's compatible
+import, which keeps the other settings and leaves the rosters only in the backup.
 
 ## False-v4 normalization
 
@@ -156,8 +166,8 @@ the preserved file until the user chooses an action:
 - **Incompatible/foreign JSON**: offer compatible import. Import backs up the original
   byte-for-byte, decodes CE-known fields, writes a current-schema CE file, and leaves
   unknown fields only in the backup. Files blocked by the unported-content scan use this
-  lane; imported pin fields that this build can represent survive, roster content stays in
-  the backup.
+  lane; the imported file keeps the pin fields and rosters that this build can represent, and
+  a malformed roster stays in the backup.
 - **Save failure**: offer retry before reset.
 
 Telemetry enablement has a `UserDefaults` mirror so startup can make a safe decision before
@@ -251,6 +261,7 @@ Context Builder `ask_user` calls without an explicit timeout use the Question Ti
 Agent Models settings cover the controls shown on Settings → Agent Models:
 
 - Oracle model (`planningModelRaw`)
+- Oracle roster (`additionalOracleModelRaws`), which has no control on that page
 - Built-in Chat model (`preferredComposeModelRaw`)
 - Oracle ↔ Built-in Chat sync toggle
 - Context Builder agent/model
@@ -267,6 +278,7 @@ The global Agent Models profile is not a separate JSON blob. It is projected fro
 | Profile field | Backing setting |
 | --- | --- |
 | `planningModelRaw` | `scalarPreferences.modelSelection.planningModel` |
+| `additionalOracleModelRaws` | `scalarPreferences.modelSelection.additionalOracleModels` |
 | `preferredComposeModelRaw` | `scalarPreferences.modelSelection.preferredComposeModel` |
 | `syncChatModelWithOracle` | `scalarPreferences.modelSelection.syncChatModelWithOracle` |
 | `contextBuilderAgentRaw` | `globalDefaults.discoverAgentRaw` |

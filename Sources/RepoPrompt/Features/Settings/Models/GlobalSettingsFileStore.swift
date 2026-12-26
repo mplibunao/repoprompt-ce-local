@@ -117,7 +117,7 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             }
         }
         if let detail = Self.unportedContentPreservationDetail(data: data) {
-            // Same-lineage documents whose content this build cannot fully represent (unported
+            // Same-lineage documents whose content this build cannot fully represent (malformed
             // Oracle rosters, parameter pins for providers/kinds absent here) are preserved with
             // the incompatible-schema banner: a typed re-encode would silently discard them.
             preservingUnsupportedFutureDocument = true
@@ -672,8 +672,8 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         if let reason = Self.preservationBlockReason(for: header) {
             return reason
         }
-        // The unported-content decision must also gate saves: an ordinary typed save would
-        // silently discard roster/pin content this build cannot represent.
+        // The content decision must also gate saves: an ordinary typed save would silently
+        // discard a malformed roster, or pin content this build cannot represent.
         return Self.unportedContentPreservationDetail(data: data) != nil ? .incompatibleSchema : nil
     }
 
@@ -723,14 +723,13 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         preservationBlockReason(schemaVersion: header.schemaVersion, schemaLineage: header.schemaLineage)
     }
 
-    // MARK: - Unported-content admission (schema v8)
+    // MARK: - Unrepresentable-content admission
 
     /// Centralized pre-decode/pre-save scan for same-lineage documents whose content this build
-    /// cannot fully represent. Raising the accepted schema version to v8 must not let the normal
-    /// typed save silently discard features this distribution never ported: upstream's
-    /// Oracle-roster fields, and parameter pins keyed by providers/kinds that do not exist here.
-    /// Effort `valueRaw` strings are deliberately NOT checked — an unadvertised saved value is
-    /// valid stored intent that the UI displays and a real run rejects honestly.
+    /// cannot fully represent. The normal typed save must not silently discard an Oracle roster
+    /// that isn't a list of strings, or parameter pins keyed by providers/kinds that do not exist
+    /// here. Effort `valueRaw` strings are deliberately NOT checked — an unadvertised saved value
+    /// is valid stored intent that the UI displays and a real run rejects honestly.
     ///
     /// Returns a human-readable block detail, or nil when the content is fully representable.
     /// Non-JSON input is not this scan's decision (the decode path owns that failure).
@@ -738,19 +737,18 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        if let detail = populatedUnportedOracleRosterDetail(root) {
+        if let detail = malformedOracleRosterDetail(root) {
             return detail
         }
         return unrepresentableParameterEnumDetail(root)
     }
 
-    /// Populated unported Oracle-roster fields block: a typed re-encode would drop the roster.
-    /// Missing, null, or empty arrays carry no roster and pass; an unrecognized shape for the
-    /// field is itself a preservation block, not something to rewrite.
-    private static func populatedUnportedOracleRosterDetail(_ root: [String: Any]) -> String? {
+    /// A roster that isn't a list of strings blocks: the typed decode reads it as no roster, so
+    /// the next save would drop it. A missing value, null and any list of strings pass.
+    private static func malformedOracleRosterDetail(_ root: [String: Any]) -> String? {
         if let scalarPreferences = root["scalarPreferences"] as? [String: Any],
            let modelSelection = scalarPreferences["modelSelection"] as? [String: Any],
-           let detail = unportedRosterArrayDetail(
+           let detail = malformedRosterArrayDetail(
                modelSelection["additionalOracleModels"],
                fieldPath: "scalarPreferences.modelSelection.additionalOracleModels"
            )
@@ -762,7 +760,7 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
                 guard let workspace = agentModels[workspaceID] as? [String: Any],
                       let profile = workspace["profile"] as? [String: Any]
                 else { continue }
-                if let detail = unportedRosterArrayDetail(
+                if let detail = malformedRosterArrayDetail(
                     profile["additionalOracleModelRaws"],
                     fieldPath: "agentModelsSettingsByWorkspaceID.\(workspaceID).profile.additionalOracleModelRaws"
                 ) {
@@ -773,14 +771,12 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         return nil
     }
 
-    private static func unportedRosterArrayDetail(_ value: Any?, fieldPath: String) -> String? {
+    private static func malformedRosterArrayDetail(_ value: Any?, fieldPath: String) -> String? {
         switch value {
-        case nil, is NSNull:
+        case nil, is NSNull, is [String]:
             nil
-        case let array as [Any]:
-            array.isEmpty ? nil : "populated unported Oracle roster at \(fieldPath)"
         default:
-            "unrecognized shape for unported Oracle roster at \(fieldPath)"
+            "malformed Oracle roster at \(fieldPath)"
         }
     }
 
