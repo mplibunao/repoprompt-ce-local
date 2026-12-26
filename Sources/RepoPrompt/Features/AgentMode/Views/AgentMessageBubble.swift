@@ -938,7 +938,7 @@ struct AgentMessageBubble: View {
 
     private var systemBubble: some View {
         HStack {
-            if let summaryLines = legacyTranscriptSummaryLines {
+            if let summaryLines = Self.legacyTranscriptSummaryLines(for: item) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text(summaryLines.primary)
@@ -1001,7 +1001,10 @@ struct AgentMessageBubble: View {
 
     // MARK: - Error Bubble
 
-    private var legacyTranscriptSummaryLines: (primary: String, secondary: String)? {
+    /// The two lines of a tool summary that an older version saved as a system row. It's recognized
+    /// by its words, which a returned message can have too.
+    static func legacyTranscriptSummaryLines(for item: AgentChatItem) -> (primary: String, secondary: String)? {
+        guard !item.isUnsentMessageNote else { return nil }
         let rawParts = item.text
             .components(separatedBy: " • ")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
