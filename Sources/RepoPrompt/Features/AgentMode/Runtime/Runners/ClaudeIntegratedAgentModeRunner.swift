@@ -82,16 +82,7 @@ final class ClaudeIntegratedAgentModeRunner {
         session.setRunningStatus("Thinking…", source: .transport)
         session.runState = .running
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
-        // A stopped or failed attempt ends its process, so the process run's connection policy and
-        // MCP routing go with it. A completed attempt keeps the live route.
-        let lease = session.claudeBootstrapLease
-        session.installRunAttemptTerminalResources(ownership: ownership) { [weak session, claudeCoordinator] terminalState in
-            {
-                guard let session, terminalState == .cancelled || terminalState == .failed else { return }
-                await lease?.cancelAndCleanup()
-                await claudeCoordinator.cleanupProviderRun(session: session, runID: runID)
-            }
-        }
+        installTerminalResources(for: session, ownership: ownership, runID: runID, adopted: true)
         hooks.presentation.setAgentRunActive(session, true)
         hooks.bindingObservation.updateBindings(session)
         hooks.persistence.scheduleSave(session)
@@ -179,23 +170,7 @@ final class ClaudeIntegratedAgentModeRunner {
         let ownership = session.beginRunAttempt(source: "claudeNative")
         session.claudeBootstrapLease = lease
         session.claudeProviderOutputBoundary = (ownership.attemptID, session.nextSequenceIndex)
-        session.installRunAttemptTerminalResources(ownership: ownership) { [weak session] terminalState in
-            let replacementPolicyID = session?.claudeReplacementPolicy.flatMap { $0.attemptID == ownership.attemptID ? $0.policyID : nil }
-            return {
-                switch terminalState {
-                case .failed:
-                    await lease.failAndRelease()
-                    // A lease that has already released ignores the call above.
-                    if let replacementPolicyID {
-                        await lease.removeReplacementPolicy(replacementPolicyID)
-                    }
-                case .cancelled:
-                    await lease.cancelAndCleanup()
-                default:
-                    break
-                }
-            }
-        }
+        installTerminalResources(for: session, ownership: ownership, runID: runID, adopted: false)
         let runAttemptID = ownership.attemptID
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
@@ -261,6 +236,9 @@ final class ClaudeIntegratedAgentModeRunner {
                         didSendToProvider = true
                         self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
                     case .failed, .targetLost:
+                        // A retry can fail before the first send. Finish its release before publishing
+                        // the failure, while the next message can't yet reuse this process run.
+                        await lease.failAndRelease()
                         nativeFailureMetadata = (errorText: nil, shouldShutdownSession: false)
                         throw NativeTerminalFailure()
                     case .superseded:
@@ -338,6 +316,35 @@ final class ClaudeIntegratedAgentModeRunner {
             } onCancel: {}
         }
         return true
+    }
+
+    private func installTerminalResources(
+        for session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        runID: UUID,
+        adopted: Bool
+    ) {
+        let lease = session.claudeBootstrapLease
+        session.installRunAttemptTerminalResources(ownership: ownership) { [weak session, claudeCoordinator] state in
+            guard state == .cancelled || state == .failed else { return nil }
+            let policyID = session?.claudeReplacementPolicy.flatMap {
+                $0.attemptID == ownership.attemptID ? $0.policyID : nil
+            }
+            let hadReply = session?.claudeAttemptHasRegisteredTurn == true && session?.claudeController != nil
+            return {
+                // Stop clears the process run ID before teardown. A cancellation reported by Claude
+                // keeps it, even if a later reply is already replacing the controller.
+                let cancelledRun = state == .cancelled && (!hadReply || session?.runID != runID)
+                if cancelledRun || (adopted && state == .failed) {
+                    await lease?.cancelAndCleanup()
+                    if adopted, let session {
+                        await claudeCoordinator.cleanupProviderRun(session: session, runID: runID)
+                    }
+                } else if let policyID {
+                    await lease?.removeReplacementPolicy(policyID)
+                }
+            }
+        }
     }
 
     private func consumeEvents(
