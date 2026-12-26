@@ -1025,8 +1025,8 @@ actor AgentSessionDataService {
         from sourceWorkspace: WorkspaceModel,
         to destinationWorkspace: WorkspaceModel
     ) async throws -> WorkspaceSessionSidecarPreparedBatch? {
-        let sourceFolder = try agentSessionsFolderURL(for: sourceWorkspace).standardizedFileURL
-        let destinationFolder = try agentSessionsFolderURL(for: destinationWorkspace).standardizedFileURL
+        let sourceFolder = try WorkspaceSessionLocation(sourceWorkspace, root: workspaceRootURL()).consolidationFolder()
+        let destinationFolder = try WorkspaceSessionLocation(destinationWorkspace, root: workspaceRootURL()).consolidationFolder()
         try WorkspaceSessionSidecarMigration.validateDistinctSessionFolders(
             source: sourceFolder,
             destination: destinationFolder

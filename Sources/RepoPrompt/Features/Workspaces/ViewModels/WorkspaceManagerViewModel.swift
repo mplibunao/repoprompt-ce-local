@@ -9503,7 +9503,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                             workspaceID: duplicate.id,
                             workspaceName: duplicate.name,
                             windowID: nil,
-                            reason: "sidecar_preflight_failed: \(error.localizedDescription)"
+                            reason: error is WorkspaceSessionLocation.SplitHistory ? "sibling_chat_history" : "sidecar_preflight_failed: \(error.localizedDescription)"
                         )
                     )
                     continue

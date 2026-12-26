@@ -276,8 +276,8 @@ actor ChatDataService {
         from sourceWorkspace: WorkspaceModel,
         to destinationWorkspace: WorkspaceModel
     ) async throws -> WorkspaceSessionSidecarPreparedBatch? {
-        let sourceFolder = try chatsFolderURL(for: sourceWorkspace).standardizedFileURL
-        let destinationFolder = try chatsFolderURL(for: destinationWorkspace).standardizedFileURL
+        let sourceFolder = try WorkspaceSessionLocation(sourceWorkspace, root: workspaceRootURL(), family: "Chats").consolidationFolder()
+        let destinationFolder = try WorkspaceSessionLocation(destinationWorkspace, root: workspaceRootURL(), family: "Chats").consolidationFolder()
         let canonicalWorkspaceID = destinationWorkspace.id
         return try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<WorkspaceSessionSidecarPreparedBatch?, Error>) in
