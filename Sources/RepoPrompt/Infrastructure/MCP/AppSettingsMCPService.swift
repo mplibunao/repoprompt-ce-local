@@ -209,7 +209,7 @@ final class AppSettingsMCPService: Service {
             "changed": .bool(result.changed),
             "applied": .bool(result.applied)
         ]
-        if let reason = result.persistenceBlockReason {
+        if let reason = result.persistenceBlockReason, AppSettingsMCPRegistry.usesSettingsFile(key) {
             response["persistence_blocked"] = .bool(true)
             response["persistence_block_reason"] = .string(Self.persistenceBlockReasonCode(reason))
             response["persistence_warning"] = .string(Self.persistenceBlockWarning(reason))
@@ -990,6 +990,10 @@ private enum AppSettingsMCPRegistry {
     #else
         private static let debugDefinitions: [AppSettingDefinition] = []
     #endif
+
+    static func usesSettingsFile(_ key: String) -> Bool {
+        !debugDefinitions.contains { $0.key == key }
+    }
 
     private static let definitionsByKey: [String: AppSettingDefinition] = Dictionary(
         uniqueKeysWithValues: definitions.map { ($0.key, $0) }

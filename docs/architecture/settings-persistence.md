@@ -1,6 +1,6 @@
 # Settings Persistence
 
-Current as of 2026-09-21. This document is contributor-facing: use it when changing durable settings, workspace overrides, Agent Models settings, or MCP settings surfaces.
+Use this guide when changing durable settings, workspace overrides, Agent Models settings or MCP settings.
 
 ## Durable settings file
 
@@ -107,15 +107,16 @@ refuses same-lineage v6. It keeps valid rosters and the pin fields that this bui
 represent, and leaves a malformed roster only in the backup. No general-purpose
 unknown-field storage backs these rules.
 
-A roster limits rollback. Every build made before the app could read rosters, which includes
-local build 79, leaves a file with a nonempty one unchanged and runs on in-memory defaults.
-It saves no settings, and every setting in the file looks reset. Restoring the older build
+Local build 78 was the last build without roster support. You can go back to
+build 79 without removing a roster. Earlier builds leave a file with a nonempty
+roster unchanged and run on in-memory defaults. Every setting in the file looks
+reset and changes won't persist. Restoring the older build
 from its [release archive](../releasing.md#rollback-unit) avoids this, because the restore
 also puts back the settings file from the archive.
 
 To go back and keep the current files, quit the app and copy each workspace's `Chats` folder
 first. An older build drops the group fields of an Oracle chat when it saves the chat, and it
-can delete some chats of a group and keep others. For local build 42 or later, then delete
+can delete some chats of a group and keep others. For local builds 42 through 78, delete
 `additionalOracleModels` and every `additionalOracleModelRaws` from the settings file before
 you launch that build. Its compatible import also works. It keeps the other settings and
 leaves the rosters only in the backup. A build before 42 also refuses the file's schema
@@ -163,10 +164,44 @@ a newer CE build.
 
 The settings persistence guardrail retains this frozen-ceiling behavior; the former timing-sensitive XCTest references were removed during the test cleanup.
 
+## Concurrent writes
+
+At startup, `GlobalSettingsFileStore` locks `globalSettings.json.lock` beside the
+settings file and reads the file once to decide what to load. It remembers the
+exact bytes, or that the file was absent. A font refresh decodes the document
+but uses only the text size. It leaves this record alone. The app ignores
+font refreshes while saves are blocked.
+
+Writers try to take the same lock without waiting. Before preparing a change,
+the store compares the file with the bytes it last loaded or wrote.
+Startup migration applies its changes to those checked bytes, preserving
+unrelated fields. Normalization, corrupt-file recovery, import and reset copy
+the original bytes to `Backups` before replacement. The store checks the
+file again immediately before replacing it atomically. A successful write
+records the bytes it wrote. The app never saves without the lock.
+
+The lock file stays in place when the JSON file is replaced. Older builds without
+this check, scripts and editors can ignore it. They can still race a save
+after its last comparison. Even a whitespace edit counts as a change.
+
 ## Recovery lanes
 
-When persistence is blocked, the app runs with in-memory settings and refuses to overwrite
-the preserved file until the user chooses an action:
+If one of these four reasons blocks a save, your changes stay in memory.
+Settings doesn't offer import or reset for these cases. Note any unsaved
+edits before quitting and reapply them after reopening.
+
+| Reason in `app_settings` | What to do |
+| --- | --- |
+| `settings_changed_on_disk` | Quit and reopen RepoPrompt to load the other writer's file. |
+| `settings_missing_on_disk` | Restore the missing file, then quit and reopen. A new launch treats an absent file as a new profile. |
+| `settings_load_failed` | Check access to the settings directory, then quit and reopen. This also covers lock failure at launch or a failed startup migration. |
+| `settings_writer_busy` | After the other writer finishes, choose **Try again** in Settings. The app checks the file again. |
+
+Returning the old bytes after a conflict or failed read doesn't enable saves.
+The app must load the file again at launch. If the file changes while another
+warning is active, the conflict takes precedence on the next write attempt.
+
+For other failures, the available actions depend on the file the app read.
 
 - **Same-lineage future CE**: show the file or reset after backing it up. Compatible import
   is intentionally unavailable because an older build cannot know how to preserve future CE
@@ -178,7 +213,13 @@ the preserved file until the user chooses an action:
   unknown fields only in the backup. Files blocked by the content scan use this lane too, and
   [Parameter pins and unported-content preservation](#parameter-pins-and-unported-content-preservation)
   says what the import keeps.
-- **Save failure**: offer retry before reset.
+- **Save failure**. Retry after fixing permissions or freeing disk space.
+  Reset requires a previously loaded file that still matches. A failed
+  first creation can retry only while the path remains empty.
+
+Import and reset reload settings only after a successful replacement. A
+failure before replacement leaves the primary file alone. A completed backup
+can remain in the Backups folder.
 
 Telemetry enablement has a `UserDefaults` mirror so startup can make a safe decision before
 the canonical JSON document is available. A successful settings load synchronizes that
@@ -188,9 +229,6 @@ load failures, including corrupt input, force the mirror off. Missing settings r
 stale mirror so the build default applies, and successful user-initiated recovery
 resynchronizes the mirror from the replacement current-schema document. None of these
 mirror decisions bypass the blocked file's byte-preservation and save latch.
-
-Every save re-checks the on-disk header before writing. This matters because CE dev builds
-can share the live app support folder; a future/foreign file may appear after launch.
 
 Blocked-persistence warnings may be dismissed in workspace windows for the current app
 session. The store owns dismissal across workspace windows and clears it when the reason
@@ -362,6 +400,13 @@ Payload keys are defined by `AgentModelsSettingsNotification`:
 Global changes refresh all Agent Models projections. Workspace changes should refresh only consumers bound to that workspace. Consumers should then re-read through `effectiveAgentModelsProfile(workspaceID:)`.
 
 ## MCP `app_settings` scope
+
+For settings stored in JSON, `set` can apply a change in memory while saving
+is blocked. The formatted reply includes one warning with the reason code.
+Raw JSON includes `persistence_blocked`, `persistence_block_reason` and
+`persistence_warning`, including on a repeat request for the same value.
+The `changed` and `applied` flags describe the live change. Debug settings
+stored only in `UserDefaults` don't inherit a warning about the JSON file.
 
 The MCP `app_settings` surface remains global for model-related keys such as:
 

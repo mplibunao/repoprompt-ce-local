@@ -1492,7 +1492,7 @@ extension ToolOutputFormatter {
             ?? trimmedAppSettingsString(args["key"]?.stringValue)
         let changed = object["changed"]?.boolValue
         let applied = object["applied"]?.boolValue
-        let warning = changed == true && applied == false
+        let warning = (changed == true && applied == false) || object["persistence_blocked"]?.boolValue == true
         var lines: [String] = []
         lines.append("## App Settings \(warning ? "⚠️" : "✅")")
         if let key {
@@ -1522,10 +1522,14 @@ extension ToolOutputFormatter {
         if let sideEffect = AppSettingValueFormatter.sideEffectLabel(object["side_effect"]?.stringValue) {
             lines.append("- **Side effect**: \(sideEffect)")
         }
-        if changed == true, applied == false {
+        if warning {
             lines.append("")
             lines.append("### Warning")
-            lines.append("**Warning**: change reported as unapplied.")
+            if let message = object["persistence_warning"]?.stringValue, let code = object["persistence_block_reason"]?.stringValue {
+                lines.append("\(message) (`\(code)`)")
+            } else {
+                lines.append("**Warning**: change reported as unapplied.")
+            }
         }
         return lines.joined(separator: "\n")
     }

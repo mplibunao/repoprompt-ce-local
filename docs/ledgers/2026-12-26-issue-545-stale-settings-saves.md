@@ -7,7 +7,7 @@ without replacing live settings in open windows.
 | --- | --- | --- |
 | 1. Refuse stale writes and explain recovery | Done | `fix(settings): refuse stale global settings writes` |
 | 2. Reload in place | Follow-up pull request under #545 | |
-| 3. Report blocked saves through `app_settings` | Pending | |
+| 3. Report blocked saves through `app_settings` | Done | `fix(mcp): report unsaved app settings in formatted replies` |
 
 ## Decisions from the design review
 
@@ -18,11 +18,11 @@ without replacing live settings in open windows.
 5. I use one locked startup read. Its result tells the store whether to sync, clear or preserve the telemetry preference, or turn it off.
 6. I copy the checked bytes for all four backup kinds. I compare the primary again before replacing it. I don't reread the backup.
 7. I replaced three preservation flags with one record of the file. A change takes precedence over a previous block. A font refresh can't adopt the file or overwrite a blocked edit. I refuse imports from newer CE schemas even if the file also contains a malformed roster.
-8. I will keep the existing five warning texts. The formatted `app_settings` reply will show one warning with its code, only for settings stored in the JSON file.
+8. I kept the existing five warning texts. The formatted `app_settings` reply shows one warning with its code, only for settings stored in the JSON file.
 9. I refuse writes if the volume can't lock the file. Installing settings must never call a getter that saves them.
 10. I started with two stores on one file. I also check contention during migration, an edit between comparisons and a second writer after failed creation.
 11. I will check recovery by relaunching the debug app. For each live change I first read the current Boolean and then send its opposite.
-12. I will document the limits of advisory locking and the rollback boundary. Build 78 was the last build without rosters. Build 79 reads them.
+12. I documented the limits of advisory locking and the rollback boundary. Build 78 was the last build without rosters. Build 79 reads them.
 
 ## 1. Refuse stale writes
 
@@ -41,3 +41,18 @@ profile isolation and the app settings service. All passed. The two-store test
 now preserves both lists and the exact bytes. The other cases cover retry after
 contention, a failed read followed by restored bytes, migration, recovery and
 the telemetry mirror. The live checks still require a debug build.
+
+## 3. Report blocked saves through `app_settings`
+
+I used the registry's existing list of debug settings to exclude writes that
+only touch `UserDefaults`. I kept the recovery message and code in one warning
+in the formatted reply. I left the existing meanings of `changed` and `applied`
+alone.
+
+Before the change, eight assertions failed across the two service tests.
+The normal reply hid the warning and a debug preference inherited it.
+`testStaleSettingWarnsInBothRepliesWithoutAffectingUserDefaults` now checks
+both formats, a repeat request, the saved debug preference and the bytes
+of the newer file. I ran formatting, lint and all 56 focused tests successfully.
+I also checked the rollback wording against the tags for local builds 78
+and 79.

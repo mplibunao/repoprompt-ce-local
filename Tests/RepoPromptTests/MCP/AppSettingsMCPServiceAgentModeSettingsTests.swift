@@ -391,6 +391,63 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         XCTAssertEqual(persisted.scalarPreferences?.modelSelection?.syncChatModelWithOracle, false)
     }
 
+    private func settingsText(_ result: Value, raw: Bool = false) throws -> String {
+        let blocks = ToolOutputFormatter.buildContentBlocks(
+            toolName: "app_settings",
+            args: ["op": .string("set"), "_rawJSON": .bool(raw)],
+            result: result,
+            emitResources: false
+        )
+        guard case let .text(text, _, _) = try XCTUnwrap(blocks.first) else {
+            XCTFail("Expected text from app_settings")
+            return ""
+        }
+        return text
+    }
+
+    func testStaleSettingWarnsInBothRepliesWithoutAffectingUserDefaults() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("globalSettings.json")
+        let suite = "AppSettings.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: url))
+        let service = AppSettingsMCPService(store: store)
+        let args: [String: Value] = ["op": .string("set"), "key": .string("ui.show_tooltips"), "value": .bool(false)]
+        let writer = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: url))
+        writer.setFontScaleBodySize(18)
+        let winner = try Data(contentsOf: url)
+
+        for changed in [true, false] {
+            let result = try await service.handleForTesting(args)
+            let response = try XCTUnwrap(result.objectValue)
+            XCTAssertEqual(response["changed"]?.boolValue, changed)
+            XCTAssertEqual(response["applied"]?.boolValue, changed)
+            XCTAssertEqual(response["new_value"]?.boolValue, false)
+            XCTAssertEqual(response["persistence_blocked"]?.boolValue, true)
+            XCTAssertEqual(response["persistence_block_reason"]?.stringValue, "settings_changed_on_disk")
+            let summary = try settingsText(result)
+            let raw = try settingsText(result, raw: true)
+            XCTAssertEqual(summary.components(separatedBy: "### Warning").count, 2)
+            XCTAssertTrue(summary.contains("settings_changed_on_disk"))
+            XCTAssertTrue(summary.contains("Quit and reopen"))
+            XCTAssertEqual(try JSONDecoder().decode(Value.self, from: Data(raw.utf8)), result)
+            XCTAssertEqual(try Data(contentsOf: url), winner)
+        }
+
+        #if DEBUG
+            let diagnostic = try await service.handleForTesting([
+                "op": .string("set"),
+                "key": .string("agent_mode.perf_diagnostics_enabled"),
+                "value": .bool(true)
+            ])
+            XCTAssertTrue(defaults.bool(forKey: "enableAgentModePerfDiagnostics"))
+            XCTAssertNil(diagnostic.objectValue?["persistence_warning"])
+            XCTAssertFalse(try settingsText(diagnostic).contains("### Warning"))
+        #endif
+    }
+
     func testSetWarnsWhenGlobalSettingsPersistenceIsBlocked() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("AppSettingsMCPServiceAgentModeSettingsTests-\(UUID().uuidString)", isDirectory: true)
@@ -428,6 +485,7 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         XCTAssertEqual(result.objectValue?["persistence_blocked"]?.boolValue, true)
         XCTAssertEqual(result.objectValue?["persistence_block_reason"]?.stringValue, "unsupported_future_schema")
         XCTAssertTrue(result.objectValue?["persistence_warning"]?.stringValue?.contains("will not persist") ?? false)
+        XCTAssertTrue(try settingsText(result).contains("unsupported_future_schema"))
         XCTAssertTrue(store.codexReasoningSummariesEnabled())
         XCTAssertEqual(try String(contentsOf: fileURL, encoding: .utf8), futureJSON)
     }
