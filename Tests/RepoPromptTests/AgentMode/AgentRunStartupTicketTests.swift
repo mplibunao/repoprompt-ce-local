@@ -287,10 +287,10 @@ import XCTest
             XCTAssertEqual(fixture.controller.startUserTurnTexts, ["head"])
         }
 
-        /// A message that waited for hydration without a startup ticket and finds a `/compact` in
-        /// flight when it resumes comes back instead of being lost: a typed one to the composer of its
-        /// background tab, above what was typed since, with its attachments and workflow, and a
-        /// steered one to its sender as the refusal.
+        /// A typed message that waited for hydration without a startup ticket and finds a `/compact` in
+        /// flight when it resumes comes back instead of being lost: to the composer of its background
+        /// tab, above what was typed since, with its attachments and workflow. A message steered during
+        /// the hydration doesn't wait. Its sender gets the refusal at once.
         func testMessageRefusedAfterHydrationComesBack() async throws {
             let fixture = makeFixture()
             let session = fixture.session
@@ -324,24 +324,16 @@ import XCTest
             XCTAssertNil(session.unresolvedStartupTicket)
             XCTAssertEqual(session.pendingImageAttachments, [])
 
-            let steerSubmitted = StartupTestCompletionFlag()
-            viewModel.test_afterMCPDispatchSubmission = { steerSubmitted.value = true }
-            let steer = DispatchOutcome()
-            let steerTask = Task { @MainActor in
-                do {
-                    _ = try await viewModel.mcpDispatchInstruction(
-                        sessionID: sessionID,
-                        text: "steered message",
-                        allowStartingRun: false
-                    )
-                } catch {
-                    steer.error = error
-                }
-                steer.finished = true
+            do {
+                _ = try await viewModel.mcpDispatchInstruction(
+                    sessionID: sessionID,
+                    text: "steered message",
+                    allowStartingRun: false
+                )
+                XCTFail("the steered message wasn't refused while the chat loads")
+            } catch let MCPError.invalidParams(message) {
+                XCTAssertEqual(message, AgentModeViewModel.TabSession.savedChatLoadingMessage)
             }
-            fixture.cleanup.join(steerTask)
-            try await eventually { steerSubmitted.value }
-            viewModel.test_afterMCPDispatchSubmission = nil
             viewModel.storeDraftText(for: fixture.tabID, "typed after sending")
 
             goalResume.release()
@@ -349,11 +341,6 @@ import XCTest
             XCTAssertEqual(viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID), .submittedControlPlaneCommand)
 
             messageHydration.release()
-            try await eventually { steer.finished }
-            guard case let .internalError(message)? = steer.error as? MCPError else {
-                return XCTFail("the steered message didn't get the refusal: \(String(describing: steer.error))")
-            }
-            XCTAssertEqual(message, AgentModeViewModel.codexCompactionRefusalMessage)
             try await eventually {
                 session.draftText.hasPrefix("typed message") && session.draftText.hasSuffix("typed after sending")
             }
@@ -1572,12 +1559,6 @@ import XCTest
     @MainActor
     private final class GateResult {
         var value: Bool?
-    }
-
-    @MainActor
-    private final class DispatchOutcome {
-        var error: Error?
-        var finished = false
     }
 
     @MainActor

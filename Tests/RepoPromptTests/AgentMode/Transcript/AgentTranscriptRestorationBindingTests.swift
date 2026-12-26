@@ -1,28 +1,45 @@
 #if DEBUG
+    import Combine
     import Foundation
-    @testable import RepoPromptApp
+    import MCP
+    @_spi(TestSupport) @testable import RepoPromptApp
     import XCTest
 
-    /// A workspace switch can activate a tab with a saved Agent session while the prompt shows no
-    /// tab, which starts the session's persisted load. These tests cover the later real selection of
-    /// that tab: it must publish the saved rows whether the load already finished or is still running.
-    /// They also cover the saved Auto Edit setting, which the session and the approval store share.
+    /// Activating a tab whose Agent session is saved on disk starts the session's persisted load.
+    /// These tests cover what the transcript publishes while that load runs and after it ends: the
+    /// saved rows, which state the pane shows, and Retry after a load that failed. Several start the
+    /// load from a workspace switch while the prompt doesn't show a tab, then select the tab. They also
+    /// cover the saved Auto Edit setting, which the session and the approval store share. The last group
+    /// covers what MCP callers and archiving do with a chat that isn't loaded.
     @MainActor
     final class AgentTranscriptRestorationBindingTests: XCTestCase {
         private static let waitTimeout: TimeInterval = 5
+        /// Truncated JSON, so decoding the saved session fails.
+        private static let unreadableFileBytes = Data(#"{"id": "#.utf8)
 
         func testSameTabSelectionAfterCompletedHydrationReappliesBindings() async throws {
             try await withSavedTabFixture { fixture in
                 let viewModel = fixture.viewModel
                 let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
 
+                let panesDuringSwitch = fixture.panes.entries.filter(\.isWorkspaceSwitchPending)
+                XCTAssertFalse(panesDuringSwitch.isEmpty, "Precondition: the switch published the transcript.")
+                XCTAssertEqual(
+                    panesDuringSwitch.map(\.tabID),
+                    Array(repeating: nil, count: panesDuringSwitch.count),
+                    "Precondition: no tab was selected during the switch."
+                )
+                XCTAssertEqual(
+                    panesDuringSwitch.map(\.pane),
+                    Array(repeating: .restoring, count: panesDuringSwitch.count),
+                    "With no tab selected, a pending switch describes the incoming workspace's saved tab."
+                )
+
                 fixture.gate.open()
                 await held.producer.value
-                // The creating activation clears the load task and runs its post-load check in one
-                // main-actor slice, so a cleared task means that check has run.
-                try await waitUntil("the creating activation finishes its persisted load") {
-                    held.session.persistedLoadTask == nil
-                }
+                // No tab is selected yet, so the creating activation is the only one. It clears the load
+                // task and runs its post-load check before it finishes.
+                await waitForActivations(1, in: fixture, description: "the creating activation finishes its persisted load")
 
                 XCTAssertTrue(held.session.hasLoadedPersistedState, "Precondition: hydration completed.")
                 XCTAssertNil(fixture.prompt.activeComposeTabID, "Precondition: no tab was selected during hydration.")
@@ -35,6 +52,13 @@
                 await fixture.prompt.switchComposeTab(fixture.tabID)
 
                 assertSavedTranscriptPublished(fixture, held)
+                // The session is loaded before its rows are published, so a pane that read only the
+                // loaded flag would show the new-chat screen in between.
+                let tabPanes = fixture.panes.panes(for: fixture.tabID)
+                XCTAssertTrue(
+                    tabPanes == [.transcript] || tabPanes == [.restoring, .transcript],
+                    "Panes published for the tab: \(tabPanes)"
+                )
             }
         }
 
@@ -54,21 +78,146 @@
                 XCTAssertFalse(viewModel.activeTranscriptPresentation.bindingsHydrated, "Precondition: the transcript shows loading.")
                 XCTAssertEqual(viewModel.activeTranscriptPresentation.workingRows.map(\.id), [], "Precondition: the transcript shows loading.")
                 XCTAssertEqual(viewModel.activeTranscriptPresentation.visibleRows.map(\.id), [], "Precondition: the transcript shows loading.")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.currentTabID, fixture.tabID)
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .restoring)
 
-                let bothActivationsFinished = fixture.recorder.expectation(
-                    forCompletions: 2,
-                    description: "the workspace-switch activation and the selection's activation of the tab both finish"
-                )
                 fixture.gate.open()
                 await held.producer.value
                 // A joining activation can publish before the creating one clears the load task, so
                 // the load-task assertion below waits for both activations.
-                await fulfillment(of: [bothActivationsFinished], timeout: Self.waitTimeout)
+                await waitForActivations(
+                    2,
+                    in: fixture,
+                    description: "the workspace-switch activation and the selection's activation of the tab both finish"
+                )
 
                 let generations = fixture.recorder.generations
                 XCTAssertEqual(generations.count, 2, "Finished activations of the tab, by generation: \(generations)")
                 XCTAssertEqual(Set(generations).count, generations.count, "Finished activations of the tab, by generation: \(generations)")
                 assertSavedTranscriptPublished(fixture, held)
+                XCTAssertEqual(fixture.panes.panes(for: fixture.tabID), [.restoring, .transcript])
+            }
+        }
+
+        /// The tab is selected while its load is held, and either activation can finish last. Each
+        /// case checks the pane after both finish.
+        func testFinishedLoadWithoutMessagesShowsWhy() async throws {
+            let cases: [(label: String, savedFile: SavedFile, expectedPane: AgentTranscriptPanePresentation)] = [
+                ("saved chat without messages", .empty, .welcome),
+                ("no saved file", .missing, .welcome),
+                ("unreadable saved file", .unreadable, .unavailable),
+                ("saved file in a folder that can't be searched", .unsearchable, .unavailable)
+            ]
+            for testCase in cases {
+                try await withSavedTabFixture(savedFile: testCase.savedFile) { fixture in
+                    let viewModel = fixture.viewModel
+                    let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
+                    await fixture.prompt.switchComposeTab(fixture.tabID)
+                    XCTAssertEqual(fixture.gate.entryCount, 1, "Precondition: the selection started no second load. \(testCase.label)")
+                    // The file exists, but looking it up fails without search permission on its folder.
+                    let folderPath = fixture.savedFileURL.deletingLastPathComponent().path
+                    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folderPath) }
+                    if testCase.savedFile == .unsearchable {
+                        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: folderPath)
+                    }
+
+                    fixture.gate.open()
+                    await held.producer.value
+                    await waitForActivations(
+                        2,
+                        in: fixture,
+                        description: "both activations of the tab finish: \(testCase.label)"
+                    )
+
+                    let transcriptUI = viewModel.ui.transcript.snapshot
+                    XCTAssertEqual(transcriptUI.currentTabID, fixture.tabID, testCase.label)
+                    XCTAssertEqual(transcriptUI.panePresentation, testCase.expectedPane, testCase.label)
+                    XCTAssertEqual(transcriptUI.presentation.visibleRows.map(\.id), [], testCase.label)
+                    XCTAssertNil(viewModel.activeSessionLoadInProgressTabID, testCase.label)
+
+                    guard testCase.savedFile == .unreadable else { return }
+                    // An error row and then Clear Chat change the chat's items, but its saved file is
+                    // still unread. The row isn't published, and the pane keeps saying so.
+                    held.session.appendItem(AgentChatItem(id: UUID(), timestamp: Date(), kind: .error, text: "Provider error"))
+                    viewModel.updateBindingsFromSession(held.session)
+                    XCTAssertEqual(viewModel.ui.transcript.snapshot.presentation.visibleRows.map(\.id), [], "An unloaded chat's rows aren't published.")
+                    XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable, "With the error row")
+                    viewModel.clearChat(tabID: fixture.tabID)
+                    // Clear Chat schedules a save, which this test doesn't cover.
+                    held.session.saveDebounceTask?.cancel()
+                    XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable, "After Clear Chat")
+                }
+            }
+        }
+
+        func testRetryLoadsTheChatOnceItsFileIsReadable() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the first load finishes")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable, "Precondition: the load failed.")
+
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                await waitForActivations(2, in: fixture, description: "Retry of the unreadable file finishes")
+                XCTAssertEqual(fixture.gate.entryCount, 2, "Retry loaded the file again.")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable)
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(
+                    try Data(contentsOf: fixture.savedFileURL),
+                    Self.unreadableFileBytes,
+                    "Showing the failure, Retry, and a save must leave the unreadable file alone."
+                )
+
+                // A file moved aside during a repair isn't a new chat: the failure stands, and an
+                // edit made before the next Retry isn't saved over the file once it's back.
+                try FileManager.default.removeItem(at: fixture.savedFileURL)
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                await waitForActivations(3, in: fixture, description: "Retry with the file moved aside finishes")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable, "Retry with the file moved aside")
+                try fixture.savedFileBytes.write(to: fixture.savedFileURL)
+                let nameBeforeRetry = "Renamed before Retry"
+                viewModel.renameSession(tabID: tabID, to: nameBeforeRetry)
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), fixture.savedFileBytes, "A save before Retry reads the repaired file")
+
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                await waitForActivations(4, in: fixture, description: "Retry of the repaired file finishes")
+                // Every load above, with one load shared by both of the last two Retry calls.
+                assertSavedTranscriptPublished(fixture, held, expectedLoadCount: 4)
+                await viewModel.flushSave(for: tabID)
+                try await assertFileHoldsSavedRow(fixture, named: nameBeforeRetry)
+            }
+        }
+
+        /// A deep-link route moves the session's binding transition before it reads its own file, so
+        /// a load already running for the same link can no longer apply its payload. That load must
+        /// still end in a state the user can act on.
+        func testLoadInvalidatedByRefusedRouteOffersRetry() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+
+                let routeResult = await viewModel.activateRoutedAgentSession(
+                    tabID: fixture.tabID,
+                    sessionID: UUID(),
+                    workspace: fixture.workspace
+                )
+                XCTAssertEqual(routeResult, .sessionNotFound, "Precondition: the route found no saved chat.")
+                XCTAssertEqual(held.session.persistentSessionBindingIdentity, held.binding, "Precondition: the route kept the link.")
+
+                fixture.gate.open()
+                await held.producer.value
+                await waitForActivations(1, in: fixture, description: "the held load finishes")
+                XCTAssertFalse(held.session.hasLoadedPersistedState, "Precondition: the route invalidated the held load.")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.currentTabID, fixture.tabID)
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable)
+
+                viewModel.retryTranscriptRestoration(tabID: fixture.tabID)
+                await waitForActivations(2, in: fixture, description: "Retry finishes")
+                assertSavedTranscriptPublished(fixture, held, expectedLoadCount: 2)
             }
         }
 
@@ -318,6 +467,779 @@
             }
         }
 
+        /// A deep link to a tab whose saved chat can't be read is refused, whether or not the link
+        /// names the chat. Reporting success would say the chat opened, and the window would read the
+        /// file a second time.
+        func testDeepLinkToAnUnreadableChatIsRefused() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                _ = try await activateSelectedTabAndFailLoad(fixture)
+                let linkedSessionID = try XCTUnwrap(fixture.workspace.composeTabs.first?.activeAgentSessionID)
+
+                for sessionID in [linkedSessionID, nil] {
+                    let routeResult = await fixture.viewModel.activateRoutedAgentSession(
+                        tabID: fixture.tabID,
+                        sessionID: sessionID,
+                        workspace: fixture.workspace
+                    )
+                    XCTAssertEqual(routeResult, .sessionNotFound, "The link names the chat: \(sessionID != nil)")
+                }
+            }
+        }
+
+        /// A chat that couldn't be loaded shows its own attachments and agent in the composer, not
+        /// those of the tab selected before it, and a change to its attachments shows at once.
+        func testUnloadedChatShowsItsOwnComposer() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let unloaded = try await activateSelectedTabAndFailLoad(fixture).session
+                @MainActor func assertComposer(shows session: AgentModeViewModel.TabSession, tags: [String], _ step: String) {
+                    let props = viewModel.ui.composer.props
+                    XCTAssertEqual(props.currentTabID, session.tabID, step)
+                    XCTAssertEqual(props.attachments.taggedFileAttachments.map(\.relativePath), tags, step)
+                    XCTAssertEqual(props.selectedAgent, session.selectedAgent, step)
+                    XCTAssertEqual(props.selectedModelRaw, session.selectedModelRaw, step)
+                }
+
+                let createdTabID = await viewModel.createAndActivateSessionTab()
+                let otherTabID = try XCTUnwrap(createdTabID, "Precondition: a second tab exists.")
+                let other = try XCTUnwrap(viewModel.sessions[otherTabID], "Precondition: the second tab has a session.")
+                other.selectedAgent = unloaded.selectedAgent == .codexExec ? .claudeCode : .codexExec
+                other.selectedModelRaw = viewModel.defaultModelRaw(for: other.selectedAgent)
+                viewModel.addPendingTaggedFile(tabID: otherTabID, relativePath: "Sources/Other.swift")
+                assertComposer(shows: other, tags: ["Sources/Other.swift"], "Precondition: the second tab's composer")
+
+                fixture.gate.close()
+                await fixture.prompt.switchComposeTab(fixture.tabID)
+                try await waitUntil("selecting the unreadable chat starts its load again") { fixture.gate.entryCount == 2 }
+                assertComposer(shows: unloaded, tags: [], "The chat is loading")
+                fixture.gate.open()
+                await waitForActivations(2, in: fixture, description: "the second load finishes")
+                XCTAssertFalse(unloaded.isSavedChatLoaded, "Precondition: the chat still isn't loaded.")
+                assertComposer(shows: unloaded, tags: [], "The load failed")
+
+                viewModel.addPendingTaggedFile(tabID: fixture.tabID, relativePath: "Sources/Unloaded.swift")
+                assertComposer(shows: unloaded, tags: ["Sources/Unloaded.swift"], "A tag is added")
+                let tag = try XCTUnwrap(unloaded.pendingTaggedFileAttachments.first)
+                viewModel.removePendingTaggedFile(tabID: fixture.tabID, attachmentID: tag.id)
+                assertComposer(shows: unloaded, tags: [], "The tag is removed")
+
+                await fixture.prompt.switchComposeTab(otherTabID)
+                assertComposer(shows: other, tags: ["Sources/Other.swift"], "The second tab is selected again")
+            }
+        }
+
+        /// "+" creates the chat and its tab together, so the chat has no file to read. Its pane goes
+        /// straight to the new-chat screen: a pass through the loading state would flash on every
+        /// new chat.
+        func testNewChatShowsWelcomeWithoutALoad() async throws {
+            try await withSavedTabFixture { fixture in
+                let viewModel = fixture.viewModel
+                viewModel.setAgentModeActive(true)
+                await viewModel.test_waitForSessionListCacheRefresh()
+
+                let createdTabID = await viewModel.createAndActivateSessionTab()
+
+                let newTabID = try XCTUnwrap(createdTabID, "Precondition: \"+\" created a tab.")
+                XCTAssertEqual(viewModel.currentTabID, newTabID, "Precondition: the new tab is selected.")
+                let session = try XCTUnwrap(viewModel.sessions[newTabID], "Precondition: the new tab has a session.")
+                XCTAssertNotNil(session.persistentSessionBindingIdentity, "Precondition: the new chat is linked.")
+                XCTAssertTrue(session.hasLoadedPersistedState)
+                XCTAssertNil(session.persistedLoadTask)
+                XCTAssertEqual(fixture.gate.entryCount, 0, "No load starts for a chat that has no file.")
+                XCTAssertEqual(fixture.panes.panes(for: newTabID), [.welcome])
+            }
+        }
+
+        /// The workspace value that reaches the handler names the tab that was selected when the switch
+        /// began. A tab picked since then has no other activation, because the switch deferred it, so
+        /// the handler loads that one. Loading the named tab would leave the picked tab on the loading
+        /// pane for good.
+        func testSwitchHandlerLoadsTheTabSelectedNow() async throws {
+            try await withSavedTabFixture { fixture in
+                let viewModel = fixture.viewModel
+                let manager = fixture.window.workspaceManager
+                let namedTabID = UUID()
+                let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                manager.workspaces[workspaceIndex].composeTabs.append(
+                    ComposeTabState(id: namedTabID, name: "Named by the workspace value", activeAgentSessionID: UUID())
+                )
+                var workspaceValue = manager.workspaces[workspaceIndex]
+                workspaceValue.activeComposeTabID = namedTabID
+
+                viewModel.setAgentModeActive(true)
+                // The prompt shows no tab here, so the override stands for the user's later pick.
+                viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+                defer { viewModel.test_setCurrentTabIDOverride(nil) }
+
+                let owner = viewModel.test_receiveWorkspaceSwitchNotification(workspaceValue)
+                await viewModel.test_handleWorkspaceSwitch(workspaceValue, owner: owner)
+                await fulfillment(of: [fixture.gate.firstEntry], timeout: Self.waitTimeout)
+
+                XCTAssertNil(viewModel.sessions[namedTabID], "The handler activated the tab the workspace value names.")
+                _ = try await heldActivation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the selected tab's load finishes")
+
+                let transcriptUI = viewModel.ui.transcript.snapshot
+                XCTAssertEqual(transcriptUI.currentTabID, fixture.tabID)
+                XCTAssertEqual(transcriptUI.panePresentation, .transcript)
+                XCTAssertEqual(transcriptUI.presentation.visibleRows.map(\.id), [fixture.savedRowID])
+                XCTAssertEqual(fixture.gate.entryCount, 1, "Only the selected tab's chat was loaded.")
+            }
+        }
+
+        /// A switch that is cancelled before it commits never runs the switch handler. A tab with a
+        /// saved chat that was picked while that switch was pending is deferred, so the end of the
+        /// switch has to load it. Without that, its pane says it is restoring and nothing loads.
+        func testTabSelectedDuringACancelledSwitchLoadsItsChat() async throws {
+            try await withSavedTabFixture { fixture in
+                let viewModel = fixture.viewModel
+                let manager = fixture.window.workspaceManager
+                let target = manager.createWorkspace(
+                    name: "Cancelled switch target",
+                    repoPaths: fixture.workspace.repoPaths,
+                    ephemeral: true
+                )
+                viewModel.setAgentModeActive(true)
+                await viewModel.test_waitForSessionListCacheRefresh()
+
+                var switchTask: Task<WorkspaceSwitchResult, Never>?
+                var phaseOfSelection: WorkspaceSwitchPhase?
+                manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting { phase in
+                    // The first phase after preparation comes before the switch unloads any roots,
+                    // so cancelling here leaves the previous workspace as it was.
+                    guard phaseOfSelection == nil else { return }
+                    phaseOfSelection = phase
+                    XCTAssertTrue(manager.isSwitchingWorkspace, "Precondition: the switch is pending.")
+                    fixture.prompt.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                        fixture.workspace.composeTabs,
+                        activeComposeTabID: fixture.tabID
+                    )
+                    switchTask?.cancel()
+                }
+                defer { manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting(nil) }
+                let task = Task { @MainActor in
+                    await manager.switchWorkspace(to: target, saveState: false, reason: "agentTranscriptRestorationBindingTests")
+                }
+                switchTask = task
+
+                let result = await task.value
+
+                XCTAssertEqual(phaseOfSelection, .loadingTargetWorkspace, "Precondition: the hook ran during the switch.")
+                XCTAssertFalse(result.didSwitch, "Precondition: the switch was cancelled. \(String(describing: result))")
+                XCTAssertEqual(manager.activeWorkspaceID, fixture.workspace.id, "Precondition: the previous workspace is still active.")
+                XCTAssertFalse(manager.isSwitchingWorkspace, "Precondition: the switch ended.")
+                XCTAssertFalse(viewModel.hasPendingWorkspaceSwitchDiscard, "Precondition: the switch handler never ran.")
+                XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.tabID, "Precondition: the tab stayed selected.")
+
+                await fulfillment(of: [fixture.gate.firstEntry], timeout: Self.waitTimeout)
+                let held = try await heldActivation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the selected tab's load finishes")
+
+                assertSavedTranscriptPublished(fixture, held)
+                XCTAssertEqual(fixture.recorder.generations.count, 1, "The tab was activated once.")
+            }
+        }
+
+        /// While Agent Mode is hidden, a late activation for a tab that is no longer selected can
+        /// replace the deferred tab. Showing Agent Mode has to load the tab on screen. The other tab
+        /// can't publish, so loading it instead would leave the pane restoring for good.
+        func testShowingAgentModeLoadsTheTabOnScreen() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                NotificationCenter.default.post(
+                    name: .activeComposeTabChanged,
+                    object: nil,
+                    userInfo: ["windowID": fixture.window.windowID, "tabID": UUID()]
+                )
+
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the tab on screen finishes loading")
+
+                assertSavedTranscriptPublished(fixture, held)
+            }
+        }
+
+        /// After a failed load the session in memory holds less than the saved file, so no save may
+        /// write it until a load succeeds: not after a refused message, a rename, or Clear Chat. The
+        /// refused send has no side effects, even with a new worktree chosen for the first turn.
+        func testFailedLoadKeepsItsFileUntilRetrySucceeds() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                viewModel.test_agentAvailabilityForRunOverride = { _ in true }
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the first load finishes")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable, "Precondition: the load failed.")
+
+                let draft = "Message for the chat that didn't load"
+                viewModel.storeDraftText(for: tabID, draft)
+                held.session.pendingInitialStartLocation = .newWorktree
+                let sendResult = await viewModel.submitUserTurnCreatingSessionIfNeeded(text: draft)
+                XCTAssertEqual(sendResult, .blocked(message: AgentModeViewModel.TabSession.savedChatLoadFailedMessage))
+                XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), draft, "The refused message stays in the composer.")
+                XCTAssertFalse(held.session.items.contains { $0.kind == .user }, "The refused message added no row.")
+                XCTAssertEqual(held.session.worktreeBindings, [], "The refused message bound no worktree.")
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes, "After the refused message")
+
+                viewModel.renameSession(tabID: tabID, to: "Renamed after the failed load")
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes, "After a rename")
+
+                viewModel.clearChat(tabID: tabID)
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes, "After Clear Chat")
+                XCTAssertTrue(held.session.isDirty, "Precondition: the rename and Clear Chat are still unsaved.")
+
+                try fixture.savedFileBytes.write(to: fixture.savedFileURL)
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                await waitForActivations(2, in: fixture, description: "Retry of the repaired file finishes")
+                // The first load, the read before the refused send, and Retry.
+                assertSavedTranscriptPublished(fixture, held, expectedLoadCount: 3)
+
+                let nameAfterRetry = "Renamed after Retry"
+                viewModel.renameSession(tabID: tabID, to: nameAfterRetry)
+                await viewModel.flushSave(for: tabID)
+                try await assertFileHoldsSavedRow(fixture, named: nameAfterRetry)
+            }
+        }
+
+        /// Edits made while a saved chat loads mark it changed while the session holds none of the
+        /// chat's messages yet. No save may write it until the load ends. The load keeps the edits,
+        /// including an Auto Edit switch, and saves them without waiting for another change.
+        func testEditsDuringALoadWaitForItAndThenReachTheFile() async throws {
+            let autoEditDefaultsKey = "agentModeAutoEditEnabled"
+            let previousAutoEditDefault = UserDefaults.standard.object(forKey: autoEditDefaultsKey)
+            defer {
+                // Switching Auto Edit also sets the default for new chats.
+                if let previousAutoEditDefault {
+                    UserDefaults.standard.set(previousAutoEditDefault, forKey: autoEditDefaultsKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: autoEditDefaultsKey)
+                }
+            }
+            // A new session starts with the global default. Setting it off matches the saved chat,
+            // so switching Auto Edit on below is a change the load must keep.
+            ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                // Compares with the bytes before each save, so a write by one edit's save doesn't
+                // also fail the next edit's check.
+                func assertSaveLeavesFileAlone(after edit: String) async throws {
+                    let bytesBefore = try Data(contentsOf: fixture.savedFileURL)
+                    await viewModel.flushSave(for: tabID)
+                    XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), bytesBefore, "A save after \(edit) during the load")
+                }
+
+                try await waitUntil("the session follows Auto Edit") { held.session.applyEditsApprovalSubscriptionID != nil }
+                XCTAssertFalse(held.session.autoEditEnabled, "Precondition: the session starts with Auto Edit off.")
+                XCTAssertFalse(held.session.isDirty, "Precondition: nothing has changed the chat yet.")
+                let autoEdit = true
+                viewModel.setAutoEditEnabled(autoEdit)
+                XCTAssertTrue(held.session.isDirty, "The switch counts as a change before the approval store reports it.")
+                try await waitUntil("the session takes the Auto Edit switch") { held.session.autoEditEnabled == autoEdit }
+                try await assertSaveLeavesFileAlone(after: "switching Auto Edit")
+
+                let newName = "Renamed while loading"
+                viewModel.renameSession(tabID: tabID, to: newName)
+                try await assertSaveLeavesFileAlone(after: "a rename")
+
+                let taggedPath = "Sources/Tagged.swift"
+                viewModel.addPendingTaggedFile(tabID: tabID, relativePath: taggedPath)
+                try await assertSaveLeavesFileAlone(after: "tagging a file")
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), fixture.savedFileBytes)
+
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the held load finishes")
+                assertSavedTranscriptPublished(fixture, held)
+                XCTAssertEqual(held.session.pendingTaggedFileAttachments.map(\.relativePath), [taggedPath])
+                XCTAssertEqual(held.session.autoEditEnabled, autoEdit, "The load kept the Auto Edit switch.")
+                XCTAssertEqual(viewModel.ownerValidatedSessionIndex[fixture.sessionID]?.name, newName, "The sidebar shows the new name.")
+                let saveAfterLoad = try XCTUnwrap(held.session.saveDebounceTask)
+                XCTAssertFalse(saveAfterLoad.isCancelled, "The load scheduled a save for the edits.")
+                await saveAfterLoad.value
+                try await assertFileHoldsSavedRow(fixture, named: newName, autoEditEnabled: autoEdit)
+            }
+        }
+
+        /// A load replaces the chat's model parameters with the saved ones, so the composer doesn't
+        /// accept a choice until the chat has loaded. One made after that reaches the file.
+        func testModelParametersAreLockedUntilTheChatHasLoaded() async throws {
+            func effort(_ value: String) -> ACPModelParameterSelection {
+                ACPModelParameterSelection(
+                    providerID: .cursor,
+                    baseModelRaw: "grok-4.6",
+                    kind: .thinking,
+                    configID: "effort",
+                    valueRaw: value
+                )
+            }
+            AgentACPModelRegistry.shared.test_reset(providerID: .cursor)
+            defer { AgentACPModelRegistry.shared.test_reset(providerID: .cursor) }
+            try await withSavedTabFixture(selectsTab: true, savedCursorEffort: effort("medium")) { fixture in
+                let viewModel = fixture.viewModel
+                viewModel.test_agentAvailabilityContextOverride = .init(cursorAvailable: true)
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                // The sidebar's saved entry gives an unloaded chat its agent, model, and parameters.
+                held.session.selectedAgent = .cursor
+                held.session.selectedModelRaw = "grok-4.6"
+                held.session.acpModelParameterSelections = [effort("medium")]
+                viewModel.applySessionToBindings(held.session)
+                XCTAssertEqual(viewModel.selectedAgent, .cursor, "Precondition: the composer shows the chat's agent.")
+
+                XCTAssertTrue(viewModel.makeComposerProps(tabID: fixture.tabID).areModelControlsDisabled)
+                viewModel.selectACPModelParameter(effort("high"))
+                await viewModel.clearSavedACPModelParameter(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .thinking)
+                XCTAssertEqual(held.session.acpModelParameterSelections, [effort("medium")], "The chat isn't loaded yet.")
+
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the held load finishes")
+                XCTAssertEqual(held.session.acpModelParameterSelections, [effort("medium")], "The load applied the saved value.")
+                XCTAssertFalse(viewModel.ui.composer.props.areModelControlsDisabled)
+                viewModel.selectACPModelParameter(effort("high"))
+                XCTAssertEqual(held.session.acpModelParameterSelections, [effort("high")])
+                await viewModel.flushSave(for: fixture.tabID)
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: fixture.workspace)
+                XCTAssertEqual(saved?.acpModelParameterSelections, [effort("high")])
+            }
+        }
+
+        /// After a workspace switch selects the tab and before Agent Mode activates it, an edit creates
+        /// the tab's session while no load runs. No save may write the saved chat then.
+        func testEditsBeforeALoadStartsLeaveTheSavedChatAlone() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                XCTAssertNil(viewModel.sessions[tabID], "Precondition: the tab has no session yet.")
+                @MainActor
+                func assertSaveLeavesFileAlone(after edit: String) async throws {
+                    await viewModel.flushSave(for: tabID)
+                    XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), fixture.savedFileBytes, "A save after \(edit)")
+                    XCTAssertTrue(viewModel.sessions[tabID]?.isDirty == true, "The refused save left \(edit) unsaved.")
+                    XCTAssertNil(viewModel.sessions[tabID]?.persistedLoadTask, "No load started after \(edit).")
+                    XCTAssertEqual(fixture.gate.entryCount, 0, "No load started after \(edit).")
+                }
+
+                let taggedPath = "Sources/Tagged.swift"
+                viewModel.addPendingTaggedFile(tabID: tabID, relativePath: taggedPath)
+                let session = try XCTUnwrap(viewModel.sessions[tabID], "The edit created the tab's session.")
+                XCTAssertEqual(session.activeAgentSessionID, fixture.sessionID)
+                XCTAssertFalse(session.hasLoadedPersistedState, "Precondition: the session holds none of the saved chat.")
+                XCTAssertEqual(session.pendingTaggedFileAttachments.map(\.relativePath), [taggedPath])
+                try await assertSaveLeavesFileAlone(after: "tagging a file")
+
+                viewModel.attachImages(tabID: tabID, urls: [fixture.rootURL.appendingPathComponent("missing.png")])
+                XCTAssertEqual(session.items.map(\.kind), [.error], "Precondition: the attach added its error row.")
+                try await assertSaveLeavesFileAlone(after: "a failed image attach")
+            }
+        }
+
+        /// A chat with no saved file counts as loaded once its load finds nothing. A rename made
+        /// while that load ran was refused a save, so the end of the load saves it.
+        func testNewChatSavesAnEditMadeWhileItsLoadRan() async throws {
+            try await withSavedTabFixture(savedFile: .missing, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                let name = "Named while loading"
+                viewModel.renameSession(tabID: fixture.tabID, to: name)
+                await viewModel.flushSave(for: fixture.tabID)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path), "Precondition: the save waited for the load.")
+
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the held load finishes")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .welcome)
+                let saveAfterLoad = try XCTUnwrap(held.session.saveDebounceTask)
+                XCTAssertFalse(saveAfterLoad.isCancelled, "The load scheduled a save for the edit.")
+                await saveAfterLoad.value
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: fixture.workspace)
+                XCTAssertEqual(saved?.name, name)
+            }
+        }
+
+        /// The sidebar index can name a saved chat for a tab that has no link. That's a guess, so a
+        /// rename renames the chat's file without linking the tab to a session that holds none of
+        /// the chat. A link installed for a saved chat leaves the session unloaded, while a session
+        /// whose ID was just created keeps saving after its first save.
+        func testRenameOfAnUnlinkedTabDoesNotLinkTheChatTheIndexGuesses() async throws {
+            try await withSavedTabFixture(selectsTab: true, linksTab: false) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                viewModel.upsertSessionIndex(
+                    sessionID: fixture.sessionID,
+                    tabID: tabID,
+                    name: "Saved session",
+                    lastUserMessageAt: nil,
+                    savedAt: Date(),
+                    lastRunStateRaw: nil,
+                    itemCount: 1,
+                    agentKindRaw: nil,
+                    agentModelRaw: nil,
+                    agentReasoningEffortRaw: nil,
+                    autoEditEnabled: false
+                )
+                XCTAssertEqual(viewModel.boundSessionID(for: tabID), fixture.sessionID, "Precondition: the sidebar index names the chat.")
+                let session = viewModel.session(for: tabID)
+                XCTAssertNil(session.activeAgentSessionID, "Precondition: the tab has no link.")
+
+                let renamed = "Renamed from the sidebar"
+                viewModel.renameSession(tabID: tabID, to: renamed)
+                XCTAssertNil(session.activeAgentSessionID, "The rename linked the tab.")
+                try await waitUntil("the chat's file takes the new name") {
+                    (try? Data(contentsOf: fixture.savedFileURL)) != fixture.savedFileBytes
+                }
+                try await assertFileHoldsSavedRow(fixture, named: renamed)
+
+                let renamedBytes = try Data(contentsOf: fixture.savedFileURL)
+                _ = viewModel.test_installPersistentSessionBinding(sessionID: fixture.sessionID, on: session, isNewSession: false)
+                XCTAssertFalse(session.hasLoadedPersistedState, "A link to a saved chat starts unloaded.")
+                viewModel.renameSession(tabID: tabID, to: "Renamed after linking")
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), renamedBytes, "A save after linking the saved chat")
+
+                _ = viewModel.test_installPersistentSessionBinding(sessionID: nil, on: session)
+                let newRow = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "First message of a new chat")
+                session.appendItem(newRow)
+                await viewModel.flushSave(for: tabID)
+                let newSessionID = try XCTUnwrap(session.activeAgentSessionID, "The first save linked a new chat.")
+                XCTAssertNotEqual(newSessionID, fixture.sessionID)
+                let newName = "New chat renamed"
+                viewModel.renameSession(tabID: tabID, to: newName)
+                await viewModel.flushSave(for: tabID)
+                let newChat = try await AgentSessionDataService.shared.loadAgentSession(id: newSessionID, for: fixture.workspace)
+                XCTAssertEqual(newChat?.name, newName, "The new chat's second save wrote too.")
+                XCTAssertEqual(newChat?.transcript.map { AgentTranscriptIO.workingSourceItems(from: $0).map(\.id) }, [newRow.id])
+            }
+        }
+
+        /// An image that can't be copied adds an error row, so a load running meanwhile can't apply
+        /// the saved chat. That load counts as failed, and no save may replace the file with the row.
+        func testFailedImageAttachDuringALoadKeepsTheSavedChat() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                let missingImageURL = fixture.rootURL.appendingPathComponent("missing.png")
+                viewModel.attachImages(tabID: tabID, urls: [missingImageURL])
+                XCTAssertEqual(held.session.items.map(\.kind), [.error], "Precondition: the attach added its error row.")
+                XCTAssertEqual(held.session.items.first?.text.hasPrefix("Failed to attach"), true, "Precondition: the image couldn't be copied.")
+
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the held load finishes")
+                XCTAssertFalse(held.session.hasLoadedPersistedState, "Precondition: the load couldn't apply the saved chat.")
+                XCTAssertEqual(viewModel.ui.transcript.snapshot.panePresentation, .unavailable)
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), fixture.savedFileBytes)
+
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                await waitForActivations(2, in: fixture, description: "Retry finishes")
+                assertSavedTranscriptPublished(fixture, held, expectedLoadCount: 2)
+                // The load schedules a save for the attach, which this test doesn't cover.
+                held.session.saveDebounceTask?.cancel()
+            }
+        }
+
+        /// A message sent while the chat loads waits for the load. When that load fails, the
+        /// message returns to the composer with the reason instead of running in a chat that holds
+        /// none of its saved messages, and the saved file stays as it was.
+        func testMessageSentDuringALoadThatFailsReturnsToTheComposer() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                viewModel.test_agentAvailabilityForRunOverride = { _ in true }
+                var startedRunCount = 0
+                viewModel.test_startAgentRunObserver = { _ in startedRunCount += 1 }
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+
+                let draft = "Message sent while the chat loads"
+                XCTAssertEqual(
+                    viewModel.submitUserTurn(text: draft, tabID: tabID, rawDraftText: draft),
+                    .submitted,
+                    "Precondition: the message waits for the load."
+                )
+                XCTAssertTrue(held.session.hasPendingStartup, "Precondition: the waiting message holds a pending start.")
+
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the load finishes")
+                try await waitUntil("the waiting message is settled") { !held.session.hasPendingStartup }
+
+                XCTAssertTrue(held.session.hasCurrentRestorationFailure, "Precondition: the load failed.")
+                XCTAssertEqual(viewModel.draftRestorationEvent?.tabID, tabID)
+                XCTAssertEqual(viewModel.draftRestorationEvent?.text, draft)
+                XCTAssertEqual(viewModel.draftRestorationEvent?.message, AgentModeViewModel.TabSession.savedChatLoadFailedMessage)
+                XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), draft)
+                XCTAssertFalse(held.session.items.contains { $0.kind == .user }, "The message added no row.")
+                XCTAssertEqual(startedRunCount, 0, "The message started no run.")
+                XCTAssertFalse(held.session.runState.isActive)
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes)
+            }
+        }
+
+        // MARK: - MCP and archiving
+
+        /// An MCP caller that resumes a chat whose file can't be read gets the reason, not a tab
+        /// that holds none of the chat. The tab made for the resume goes away again and the file
+        /// stays as it was. The file is matched to a tab by the tab ID it was saved under, and the
+        /// resume's tab has a new ID.
+        func testMCPResumeOfAChatThatCouldNotBeLoadedKeepsItsFile() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, linksTab: false) { fixture in
+                let viewModel = fixture.viewModel
+                let workspaceID = fixture.workspace.id
+                fixture.gate.open()
+                var resumeTabID: UUID?
+                viewModel.test_setAfterDurableChildTabCreation {
+                    resumeTabID = fixture.window.workspaceManager.workspace(withID: workspaceID)?.composeTabs
+                        .first { $0.activeAgentSessionID == fixture.sessionID }?.id
+                }
+                defer { viewModel.test_setAfterDurableChildTabCreation(nil) }
+
+                await assertRefused(AgentModeViewModel.TabSession.savedChatLoadFailedMessage, "resuming the chat") {
+                    let resumed = try await viewModel.mcpResolveOrCreateSessionTarget(
+                        tabID: nil,
+                        sessionID: fixture.sessionID,
+                        createIfNeeded: true,
+                        sessionName: nil,
+                        expectedWorkspaceID: workspaceID
+                    )
+                    // Only an unexpected success gets here. Its tab must not outlive the test.
+                    await viewModel.mcpDiscardSessionTarget(resumed)
+                }
+
+                let createdTabID = try XCTUnwrap(resumeTabID, "Precondition: the resume made a tab.")
+                XCTAssertNotEqual(createdTabID, fixture.tabID, "The resume's tab has a new ID, so the file's tab ID can't match it.")
+                XCTAssertNil(viewModel.sessions[createdTabID], "The resume's session is gone.")
+                let tabsAfter = fixture.window.workspaceManager.workspace(withID: workspaceID)?.composeTabs ?? []
+                XCTAssertFalse(tabsAfter.contains { $0.id == createdTabID }, "The resume's tab is gone.")
+                XCTAssertNil(viewModel.mcpControlledSession(sessionID: fixture.sessionID))
+                let hasRegistration = await AgentRunSessionStore.hasActiveRegistration(sessionID: fixture.sessionID)
+                XCTAssertFalse(hasRegistration, "The refusal registered no control.")
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes, "The saved file is untouched.")
+            }
+        }
+
+        /// A chat that couldn't be loaded can't be an MCP target, be put under MCP control, or be
+        /// configured, and no refused call leaves control behind.
+        func testMCPDoesNotTargetControlOrConfigureAChatThatCouldNotBeLoaded() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let sessionID = fixture.sessionID
+                let held = try await activateSelectedTabAndFailLoad(fixture)
+                let message = AgentModeViewModel.TabSession.savedChatLoadFailedMessage
+                let agentBefore = held.session.selectedAgent
+                let effortBefore = held.session.selectedReasoningEffortRaw
+
+                await assertRefused(message, "targeting the chat") {
+                    let target = try await viewModel.mcpResolveOrCreateSessionTarget(
+                        tabID: tabID,
+                        sessionID: sessionID,
+                        createIfNeeded: false,
+                        sessionName: nil,
+                        expectedWorkspaceID: fixture.workspace.id
+                    )
+                    // Only an unexpected success gets here. Its tab must not outlive the test.
+                    await viewModel.mcpDiscardSessionTarget(target)
+                }
+                await assertRefused(message, "putting the chat under control") {
+                    try await viewModel.mcpActivateControlContext(
+                        forTabID: tabID,
+                        sessionID: sessionID,
+                        originatingConnectionID: nil
+                    )
+                }
+                await assertRefused(message, "configuring the chat") {
+                    try await viewModel.mcpConfigureSession(
+                        tabID: tabID,
+                        agentRaw: nil,
+                        modelRaw: nil,
+                        reasoningEffortRaw: "high"
+                    )
+                }
+
+                XCTAssertNil(held.session.mcpControlContext)
+                XCTAssertNil(viewModel.mcpControlledSession(sessionID: sessionID))
+                let hasRegistration = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
+                XCTAssertFalse(hasRegistration, "A refused activation registered control.")
+                XCTAssertEqual(held.session.selectedAgent, agentBefore)
+                XCTAssertEqual(held.session.selectedReasoningEffortRaw, effortBefore, "The refused configuration was applied.")
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes)
+            }
+        }
+
+        /// An instruction for a controlled chat whose Retry is running is refused up front. Before,
+        /// it was accepted and reported as a started run, took the user's tagged file with it, and
+        /// the failed load then dropped it.
+        func testMCPInstructionIsRefusedWhileARetryOfAFailedChatRuns() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                viewModel.test_agentAvailabilityForRunOverride = { _ in true }
+                var startedRunCount = 0
+                viewModel.test_startAgentRunObserver = { _ in startedRunCount += 1 }
+                let held = try await activateSelectedTabAndFailLoad(fixture)
+                await installMCPControl(on: held.session, sessionID: fixture.sessionID)
+
+                let draft = "Draft the user is typing"
+                let taggedPath = "Sources/Tagged.swift"
+                viewModel.storeDraftText(for: tabID, draft)
+                viewModel.addPendingTaggedFile(tabID: tabID, relativePath: taggedPath)
+                fixture.gate.close()
+                viewModel.retryTranscriptRestoration(tabID: tabID)
+                try await waitUntil("Retry's load reaches preparation") { fixture.gate.entryCount == 2 }
+                XCTAssertNotNil(held.session.persistedLoadTask, "Precondition: Retry's load is running.")
+
+                await assertRefused(AgentModeViewModel.TabSession.savedChatLoadingMessage, "the instruction") {
+                    _ = try await viewModel.mcpDispatchInstruction(
+                        sessionID: fixture.sessionID,
+                        text: "Continue from where you stopped",
+                        allowStartingRun: true
+                    )
+                }
+                fixture.gate.open()
+                await waitForActivations(2, in: fixture, description: "Retry finishes")
+
+                XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), draft)
+                XCTAssertEqual(held.session.pendingTaggedFileAttachments.map(\.relativePath), [taggedPath], "The refused instruction took the user's attachment.")
+                XCTAssertFalse(held.session.items.contains { $0.kind == .user }, "The instruction added no row.")
+                XCTAssertEqual(startedRunCount, 0, "The instruction started no run.")
+                XCTAssertFalse(held.session.runState.isActive)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes)
+                await viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
+            }
+        }
+
+        /// A new /goal sent while a healthy Codex chat loads is refused, over MCP or not. Its row would
+        /// make the load of the saved chat fail.
+        func testNewGoalDuringALoadIsRefusedAndTheLoadSucceeds() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                viewModel.test_agentAvailabilityForRunOverride = { _ in true }
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                held.session.selectedAgent = .codexExec
+                XCTAssertEqual(
+                    viewModel.submitUserTurn(text: "/goal Make the build pass", tabID: fixture.tabID),
+                    .blocked(message: AgentModeViewModel.TabSession.savedChatLoadingMessage),
+                    "The /goal command outside MCP"
+                )
+                await installMCPControl(on: held.session, sessionID: fixture.sessionID)
+
+                await assertRefused(AgentModeViewModel.TabSession.savedChatLoadingMessage, "the /goal command") {
+                    _ = try await viewModel.mcpDispatchInstruction(
+                        sessionID: fixture.sessionID,
+                        text: "/goal Make the build pass",
+                        allowStartingRun: true
+                    )
+                }
+                XCTAssertEqual(held.session.items.map(\.id), [], "The refused command added a row to the loading chat.")
+
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "the held load finishes")
+                XCTAssertTrue(held.session.hasLoadedPersistedState, "The load of the saved chat succeeded.")
+                XCTAssertEqual(held.session.items.map(\.id), [fixture.savedRowID])
+                await viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
+            }
+        }
+
+        /// Reading the transcript of a chat that couldn't be loaded says so. Before, it returned an
+        /// empty chat, which reads as a chat that never had a message.
+        func testMCPTranscriptReadsOfAChatThatCouldNotBeLoadedRefuse() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let held = try await activateSelectedTabAndFailLoad(fixture)
+                let window = fixture.window
+                let service = AgentManageMCPToolService(
+                    toolName: MCPWindowToolName.agentManage,
+                    captureRequestMetadata: {
+                        MCPServerViewModel.RequestMetadata(
+                            connectionID: UUID(),
+                            clientName: "agent-transcript-restoration-tests",
+                            windowID: window.windowID
+                        )
+                    },
+                    requireTargetWindow: { window },
+                    resolveSpawnSourceTabID: { _ in nil },
+                    resolveSpawnParentSessionID: { _, _ in nil },
+                    bindCurrentRequestToTab: { _, _ in },
+                    restrictDiscoveryToRoleLabels: { _ in false }
+                )
+
+                for op in ["get_log", "extract_handoff"] {
+                    await assertRefused(AgentModeViewModel.TabSession.savedChatLoadFailedMessage, op) {
+                        _ = try await service.execute(args: [
+                            "op": .string(op),
+                            "session_id": .string(fixture.sessionID.uuidString)
+                        ])
+                    }
+                }
+            }
+        }
+
+        /// Archiving a chat that is still loading waits for the load, so the edits made meanwhile
+        /// reach the file the archive keeps. The same goes for a Retry that is running after a
+        /// failed load. Without the wait, archiving finishes at once and drops them.
+        func testArchivingAChatThatIsLoadingKeepsTheEditsMadeMeanwhile() async throws {
+            for isRetry in [false, true] {
+                let label = isRetry ? "during a Retry" : "during the first load"
+                try await withSavedTabFixture(savedFile: isRetry ? .unreadable : .oneRow, selectsTab: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    let tabID = fixture.tabID
+                    let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                    if isRetry {
+                        fixture.gate.open()
+                        await waitForActivations(1, in: fixture, description: "the first load finishes")
+                        XCTAssertTrue(held.session.hasCurrentRestorationFailure, "Precondition: the load failed.")
+                        try fixture.savedFileBytes.write(to: fixture.savedFileURL)
+                        fixture.gate.close()
+                        viewModel.retryTranscriptRestoration(tabID: tabID)
+                        try await waitUntil("Retry's load reaches preparation") { fixture.gate.entryCount == 2 }
+                    }
+                    let newName = "Renamed while loading"
+                    viewModel.renameSession(tabID: tabID, to: newName)
+
+                    var archiveHasFinished = false
+                    let archive = Task {
+                        defer { archiveHasFinished = true }
+                        return await fixture.prompt.stashTab(tabID)
+                    }
+                    // Gives archiving time to finish, which it must not do while the load is held.
+                    for _ in 0 ..< 200 {
+                        await Task.yield()
+                    }
+                    XCTAssertFalse(archiveHasFinished, "Archiving didn't wait \(label).")
+                    fixture.gate.open()
+                    let report = await archive.value
+
+                    XCTAssertEqual(report.rejections, [], label)
+                    XCTAssertEqual(report.removedComposeTabIDs, [tabID], "The chat was archived \(label).")
+                    try await assertFileHoldsSavedRow(fixture, named: newName)
+                }
+            }
+        }
+
+        /// A chat that couldn't be loaded is archived as it is: archiving doesn't wait for another
+        /// load of it, and the file stays as it was.
+        func testArchivingAChatThatCouldNotBeLoadedLeavesItsFile() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let held = try await activateSelectedTabAndFailLoad(fixture)
+                viewModel.renameSession(tabID: tabID, to: "Renamed after the failed load")
+                XCTAssertTrue(held.session.isDirty, "Precondition: the rename isn't saved.")
+
+                let report = await fixture.prompt.stashTab(tabID)
+
+                XCTAssertEqual(report.rejections, [])
+                XCTAssertEqual(report.removedComposeTabIDs, [tabID], "The chat was archived.")
+                XCTAssertEqual(fixture.gate.entryCount, 1, "Archiving started no other load.")
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes)
+            }
+        }
+
         // MARK: - Scenario steps
 
         private struct HeldActivation {
@@ -339,8 +1261,33 @@
             let owner = viewModel.test_receiveWorkspaceSwitchNotification(fixture.workspace)
             await viewModel.test_handleWorkspaceSwitch(fixture.workspace, owner: owner)
             await fulfillment(of: [fixture.gate.firstEntry], timeout: Self.waitTimeout)
+            return try await heldActivation(fixture)
+        }
 
-            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID], "Precondition: the switch created the tab's session.")
+        /// Shows Agent Mode with the saved tab already selected, then returns with the tab's persisted
+        /// load held before preparation.
+        private func activateSelectedTabAndHoldPreparation(_ fixture: SavedTabFixture) async throws -> HeldActivation {
+            XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.tabID, "Precondition: the prompt shows the tab.")
+            fixture.viewModel.setAgentModeActive(true)
+            await fulfillment(of: [fixture.gate.firstEntry], timeout: Self.waitTimeout)
+            let held = try await heldActivation(fixture)
+            XCTAssertEqual(fixture.viewModel.ui.transcript.snapshot.panePresentation, .restoring, "Precondition: the pane shows loading.")
+            return held
+        }
+
+        /// Shows Agent Mode with the saved tab selected and its unreadable file, then returns once the
+        /// load has failed. The gate is open afterward.
+        private func activateSelectedTabAndFailLoad(_ fixture: SavedTabFixture) async throws -> HeldActivation {
+            let held = try await activateSelectedTabAndHoldPreparation(fixture)
+            fixture.gate.open()
+            await waitForActivations(1, in: fixture, description: "the first load finishes")
+            XCTAssertTrue(held.session.hasCurrentRestorationFailure, "Precondition: the load failed.")
+            return held
+        }
+
+        private func heldActivation(_ fixture: SavedTabFixture) async throws -> HeldActivation {
+            let viewModel = fixture.viewModel
+            let session = try XCTUnwrap(viewModel.sessions[fixture.tabID], "Precondition: the activation created the tab's session.")
             let binding = try XCTUnwrap(session.persistentSessionBindingIdentity, "Precondition: the session is bound.")
             let producer = try XCTUnwrap(session.persistedLoadTask, "Precondition: the session's persisted load is running.")
             fixture.capturedProducer = producer
@@ -367,9 +1314,77 @@
             try await waitUntil(description) { held.session.autoEditEnabled == expected }
         }
 
+        /// Waits until the fixture tab has finished `count` activations in total, including any that
+        /// finished before the call, so a test can call it after the step that causes them.
+        private func waitForActivations(_ count: Int, in fixture: SavedTabFixture, description: String) async {
+            let finished = fixture.recorder.expectation(forCompletions: count, description: description)
+            await fulfillment(of: [finished], timeout: Self.waitTimeout)
+        }
+
+        /// Puts the session under MCP control without the activation's wait for a load, which a
+        /// test needs when the chat is loading or failed. It registers like a real activation.
+        private func installMCPControl(on session: AgentModeViewModel.TabSession, sessionID: UUID) async {
+            let registration = await AgentRunSessionStore.register(sessionID: sessionID)
+            session.mcpControlContext = AgentModeViewModel.AgentMCPControlContext(
+                sessionID: sessionID,
+                activationID: UUID(),
+                registration: registration,
+                currentEpoch: nil,
+                preparedEpoch: nil,
+                pendingEpochTransition: nil,
+                originatingConnectionID: nil,
+                interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil),
+                suppressUserNotifications: true,
+                forceAutoEditEnabled: false,
+                autoEditEnabledBeforeOverride: session.autoEditEnabled,
+                taskLabelKind: nil
+            )
+        }
+
+        /// Runs `work`, which must throw the MCP invalid-params error with exactly `message`.
+        private func assertRefused(
+            _ message: String,
+            _ description: String,
+            file: StaticString = #filePath,
+            line: UInt = #line,
+            _ work: () async throws -> Void
+        ) async {
+            do {
+                try await work()
+                XCTFail("\(description) was not refused.", file: file, line: line)
+            } catch let MCPError.invalidParams(actual) {
+                XCTAssertEqual(actual, message, description, file: file, line: line)
+            } catch {
+                XCTFail("\(description) failed with \(error) instead of the refusal.", file: file, line: line)
+            }
+        }
+
+        /// Reads the chat's file back: it must hold the saved row under `name`, and the Auto Edit
+        /// setting when one is given.
+        private func assertFileHoldsSavedRow(
+            _ fixture: SavedTabFixture,
+            named name: String,
+            autoEditEnabled: Bool? = nil,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async throws {
+            let loaded = try await AgentSessionDataService.shared.loadAgentSession(
+                id: fixture.sessionID,
+                for: fixture.workspace
+            )
+            let saved = try XCTUnwrap(loaded, "The chat's file can be read.", file: file, line: line)
+            XCTAssertEqual(saved.name, name, file: file, line: line)
+            if let autoEditEnabled {
+                XCTAssertEqual(saved.autoEditEnabled, autoEditEnabled, file: file, line: line)
+            }
+            let transcript = try XCTUnwrap(saved.transcript, "The file holds a transcript.", file: file, line: line)
+            XCTAssertEqual(AgentTranscriptIO.workingSourceItems(from: transcript).map(\.id), [fixture.savedRowID], file: file, line: line)
+        }
+
         private func assertSavedTranscriptPublished(
             _ fixture: SavedTabFixture,
             _ held: HeldActivation,
+            expectedLoadCount: Int = 1,
             file: StaticString = #filePath,
             line: UInt = #line
         ) {
@@ -394,11 +1409,18 @@
             let transcriptUI = viewModel.ui.transcript.snapshot
             XCTAssertTrue(transcriptUI.isHydrated, file: file, line: line)
             XCTAssertEqual(transcriptUI.currentTabID, tabID, file: file, line: line)
+            XCTAssertEqual(transcriptUI.panePresentation, .transcript, file: file, line: line)
             XCTAssertEqual(transcriptUI.presentation.workingRows.map(\.id), savedRowIDs, file: file, line: line)
             XCTAssertEqual(transcriptUI.presentation.visibleRows.map(\.id), savedRowIDs, file: file, line: line)
             XCTAssertNil(transcriptUI.activeSessionLoadInProgressTabID, file: file, line: line)
 
-            XCTAssertEqual(fixture.gate.entryCount, 1, "The saved session was loaded from disk more than once.", file: file, line: line)
+            XCTAssertEqual(
+                fixture.gate.entryCount,
+                expectedLoadCount,
+                "The saved session was loaded from disk a different number of times.",
+                file: file,
+                line: line
+            )
             XCTAssertNil(held.session.persistedLoadTask, file: file, line: line)
         }
 
@@ -420,10 +1442,20 @@
         }
 
         private func withSavedTabFixture(
+            savedFile: SavedFile = .oneRow,
+            selectsTab: Bool = false,
+            linksTab: Bool = true,
             savedAutoEditEnabled: Bool = false,
+            savedCursorEffort: ACPModelParameterSelection? = nil,
             _ body: (SavedTabFixture) async throws -> Void
         ) async throws {
-            let fixture = try await makeSavedTabFixture(savedAutoEditEnabled: savedAutoEditEnabled)
+            let fixture = try await makeSavedTabFixture(
+                savedFile: savedFile,
+                selectsTab: selectsTab,
+                linksTab: linksTab,
+                savedAutoEditEnabled: savedAutoEditEnabled,
+                savedCursorEffort: savedCursorEffort
+            )
             var bodyError: Error?
             do {
                 try await body(fixture)
@@ -437,8 +1469,16 @@
         }
 
         /// Builds a real window whose workspace has one compose tab bound to a saved Agent session,
-        /// with Agent Mode hidden, the prompt showing no tab, and both DEBUG hooks installed.
-        private func makeSavedTabFixture(savedAutoEditEnabled: Bool) async throws -> SavedTabFixture {
+        /// with Agent Mode hidden and both DEBUG hooks installed. The prompt shows a tab only when
+        /// `selectsTab` is true. `savedFile` decides what the session's file holds when the tab loads.
+        /// With `linksTab` false the tab doesn't name the session, though the session still names the tab.
+        private func makeSavedTabFixture(
+            savedFile: SavedFile,
+            selectsTab: Bool,
+            linksTab: Bool,
+            savedAutoEditEnabled: Bool,
+            savedCursorEffort: ACPModelParameterSelection?
+        ) async throws -> SavedTabFixture {
             let rootURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("AgentTranscriptRestorationBindingTests-\(UUID().uuidString)", isDirectory: true)
             let repoURL = rootURL.appendingPathComponent("repo", isDirectory: true)
@@ -481,7 +1521,7 @@
                 let sessionID = UUID()
                 let index = try XCTUnwrap(manager.workspaces.firstIndex(where: { $0.id == created.id }))
                 manager.workspaces[index].composeTabs = [
-                    ComposeTabState(id: tabID, name: "Saved", activeAgentSessionID: sessionID)
+                    ComposeTabState(id: tabID, name: "Saved", activeAgentSessionID: linksTab ? sessionID : nil)
                 ]
                 manager.workspaces[index].activeComposeTabID = tabID
                 // The switch handler activates the tab named by the workspace value it receives, so
@@ -489,7 +1529,7 @@
                 let workspace = manager.workspaces[index]
                 window.promptManager.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
                     workspace.composeTabs,
-                    activeComposeTabID: nil
+                    activeComposeTabID: selectsTab ? tabID : nil
                 )
                 viewModel.test_setSidebarIndexBuilders(
                     prioritized: { _ in
@@ -511,10 +1551,22 @@
                     workspaceID: workspace.id,
                     composeTabID: tabID,
                     name: "Saved session",
+                    agentKind: savedCursorEffort.map { _ in AgentProviderKind.cursor.rawValue },
+                    agentModel: savedCursorEffort?.baseModelRaw,
+                    acpModelParameterSelections: savedCursorEffort.map { [$0] } ?? [],
                     lastRunState: AgentSessionRunState.completed.rawValue,
                     autoEditEnabled: savedAutoEditEnabled
-                ).withItems([savedRow])
+                ).withItems(savedFile == .empty ? [] : [savedRow])
                 let savedFileURL = try await dataService.saveAgentSession(savedSession, for: workspace)
+                let savedFileBytes = try Data(contentsOf: savedFileURL)
+                switch savedFile {
+                case .oneRow, .empty, .unsearchable:
+                    break
+                case .missing:
+                    try FileManager.default.removeItem(at: savedFileURL)
+                case .unreadable:
+                    try Self.unreadableFileBytes.write(to: savedFileURL)
+                }
 
                 let fixture = SavedTabFixture(
                     window: window,
@@ -522,8 +1574,10 @@
                     displacedWorkspaceRootOverride: displacedWorkspaceRootOverride,
                     workspace: workspace,
                     tabID: tabID,
+                    sessionID: sessionID,
                     savedRowID: savedRow.id,
-                    savedFileURL: savedFileURL
+                    savedFileURL: savedFileURL,
+                    savedFileBytes: savedFileBytes
                 )
                 let gate = fixture.gate
                 let recorder = fixture.recorder
@@ -562,7 +1616,10 @@
                     viewModel.sessions[tabID]?.persistedLoadTask == nil
                 }
             }
-            if fixture.gate.entryCount > 0 {
+            // An unlinked tab never starts a load of its own. The loads the gate counts for it belong
+            // to other tabs, such as the one a resume creates, and have no activation of this tab.
+            let tabIsLinked = fixture.workspace.composeTabs.contains { $0.id == tabID && $0.activeAgentSessionID != nil }
+            if fixture.gate.entryCount > 0, tabIsLinked {
                 await cleanupStep("the activation that started the load finishes") {
                     try await self.waitUntil("the activation that started the load finishes") {
                         !fixture.recorder.generations.isEmpty
@@ -612,6 +1669,21 @@
         }
     }
 
+    /// What the session file of the saved tab holds when the tab loads it.
+    private enum SavedFile {
+        /// A saved chat with one user row.
+        case oneRow
+        /// A saved chat with no messages.
+        case empty
+        /// No file: the tab is linked to a session that was never saved, or whose file is gone.
+        case missing
+        /// A file that can't be decoded. The fixture saves the readable bytes in `savedFileBytes`,
+        /// and a test can write them back to repair the file.
+        case unreadable
+        /// A readable file whose folder the test makes unsearchable, so looking the file up fails.
+        case unsearchable
+    }
+
     @MainActor
     private final class SavedTabFixture {
         let window: WindowState
@@ -619,10 +1691,14 @@
         let displacedWorkspaceRootOverride: URL?
         let workspace: WorkspaceModel
         let tabID: UUID
+        let sessionID: UUID
         let savedRowID: UUID
         let savedFileURL: URL
+        /// The file's bytes as saved with one row, before `SavedFile` removed or replaced them.
+        let savedFileBytes: Data
         let gate = PreparationGate()
         let recorder: ActivationCompletionRecorder
+        let panes: PaneRecorder
         var capturedProducer: Task<Void, Never>?
 
         var prompt: PromptViewModel {
@@ -639,22 +1715,27 @@
             displacedWorkspaceRootOverride: URL?,
             workspace: WorkspaceModel,
             tabID: UUID,
+            sessionID: UUID,
             savedRowID: UUID,
-            savedFileURL: URL
+            savedFileURL: URL,
+            savedFileBytes: Data
         ) {
             self.window = window
             self.rootURL = rootURL
             self.displacedWorkspaceRootOverride = displacedWorkspaceRootOverride
             self.workspace = workspace
             self.tabID = tabID
+            self.sessionID = sessionID
             recorder = ActivationCompletionRecorder(tabID: tabID)
+            panes = PaneRecorder(window.agentModeViewModel)
             self.savedRowID = savedRowID
             self.savedFileURL = savedFileURL
+            self.savedFileBytes = savedFileBytes
         }
     }
 
     /// Holds persisted-load preparation until the test opens it and counts every preparation that
-    /// starts. Once opened it stays open and releases every held caller.
+    /// starts. Opening releases every held caller, and the gate stays open until a test closes it.
     @MainActor
     private final class PreparationGate {
         let firstEntry: XCTestExpectation
@@ -674,6 +1755,11 @@
             await withCheckedContinuation { continuation in
                 heldCallers.append(continuation)
             }
+        }
+
+        /// Holds the preparations that start from now on.
+        func close() {
+            isOpen = false
         }
 
         func open() {
@@ -713,6 +1799,44 @@
                 pending = (count: count, expectation: expectation)
             }
             return expectation
+        }
+    }
+
+    /// Records the tab and pane of every transcript snapshot the store publishes, including
+    /// snapshots for no tab. The store drops equal snapshots, so every change of pane is recorded.
+    @MainActor
+    private final class PaneRecorder {
+        struct Entry {
+            let tabID: UUID?
+            let pane: AgentTranscriptPanePresentation
+            /// Whether a workspace switch was pending when the snapshot was published.
+            let isWorkspaceSwitchPending: Bool
+        }
+
+        private(set) var entries: [Entry] = []
+        private var cancellable: AnyCancellable?
+
+        init(_ viewModel: AgentModeViewModel) {
+            cancellable = viewModel.ui.transcript.$snapshot.sink { [weak self, weak viewModel] snapshot in
+                MainActor.assumeIsolated {
+                    let isWorkspaceSwitchPending = viewModel?.hasPendingWorkspaceSwitchDiscard == true
+                        || viewModel?.workspaceManager?.isSwitchingWorkspace == true
+                    self?.entries.append(Entry(
+                        tabID: snapshot.currentTabID,
+                        pane: snapshot.panePresentation,
+                        isWorkspaceSwitchPending: isWorkspaceSwitchPending
+                    ))
+                }
+            }
+        }
+
+        /// The panes published for `tabID`, in order, with consecutive repeats collapsed.
+        func panes(for tabID: UUID?) -> [AgentTranscriptPanePresentation] {
+            entries.filter { $0.tabID == tabID }.map(\.pane).reduce(into: []) { panes, pane in
+                if panes.last != pane {
+                    panes.append(pane)
+                }
+            }
         }
     }
 #endif

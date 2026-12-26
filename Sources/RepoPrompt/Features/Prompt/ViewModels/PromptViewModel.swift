@@ -3054,9 +3054,8 @@ class PromptViewModel: ObservableObject {
 
     @discardableResult
     @MainActor
-    func createBlankComposeTab(createAgentSession: Bool = false) async -> ForegroundComposeTabCreationResult {
-        let blankAgentSessionID = createAgentSession ? UUID() : nil
-        return await createComposeTab(strategy: .blank, blankAgentSessionID: blankAgentSessionID)
+    func createBlankComposeTab(agentSessionID: UUID? = nil) async -> ForegroundComposeTabCreationResult {
+        await createComposeTab(strategy: .blank, blankAgentSessionID: agentSessionID)
     }
 
     /// Create a fork-duplicate tab in the background (without switching to it).
