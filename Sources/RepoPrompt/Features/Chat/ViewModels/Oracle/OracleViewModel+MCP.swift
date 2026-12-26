@@ -568,7 +568,7 @@ extension OracleViewModel {
         var parsedMessages: [AIChatMessage] = []
         parsedMessages.reserveCapacity(storedToProcess.count)
         for stored in storedToProcess {
-            await parsedMessages.append(Self.parseSingleRawMessage(stored))
+            parsedMessages.append(Self.parseSingleRawMessage(stored))
         }
         _ = includeDiffs
         return buildMCPMessageLog(from: parsedMessages)
@@ -604,12 +604,6 @@ extension OracleViewModel {
             return nil
         }
 
-        // Inactive headless generation deliberately avoids publishing into the active
-        // workspace's chat catalog. Load only an explicitly requested continuation;
-        // activation remains disabled for an inactive tab, so currentSession is untouched.
-        if !sessions.contains(where: { $0.id == persisted.id }) {
-            sessions.append(persisted)
-        }
         return persisted
     }
 
@@ -757,7 +751,7 @@ extension OracleViewModel {
         return session
     }
 
-    private static func sessionBelongsToResolvedTab(_ session: ChatSession, tabID: UUID?) -> Bool {
+    static func sessionBelongsToResolvedTab(_ session: ChatSession, tabID: UUID?) -> Bool {
         guard let tabID else { return true }
         return session.composeTabID == tabID
     }
@@ -902,7 +896,7 @@ extension OracleViewModel {
     }
 
     @MainActor
-    private func activateResolvedChatSession(
+    func activateResolvedChatSession(
         _ session: ChatSession,
         resolvedTabID: UUID?,
         activateInUI: Bool
@@ -922,33 +916,13 @@ extension OracleViewModel {
         }
     }
 
-    /// Ensure the requested chat exists (or create one) and make it active.
-    /// Defaults to resuming the most recent chat scoped to the resolved tab/owner.
-    @discardableResult
-    @MainActor
-    func locateOrCreateChat(
+    func oracleContinuation(
         _ idString: String?,
-        desiredName: String? = nil,
-        forceNew: Bool = false,
-        tabID: UUID? = nil,
-        activateInUI: Bool = true,
-        agentModeSessionID: UUID? = nil,
-        agentModeRunID: UUID? = nil
-    ) async throws -> UUID {
-        let resolvedTabID = tabID ?? promptViewModel.activeComposeTabID
-
-        if forceNew {
-            let new = try await createSession(
-                named: desiredName,
-                tabID: resolvedTabID,
-                activateInUI: activateInUI,
-                setActiveForTab: true,
-                agentModeSessionID: agentModeSessionID,
-                agentModeRunID: agentModeRunID
-            )
-            return new.id
-        }
-
+        tabID resolvedTabID: UUID?,
+        activateInUI: Bool,
+        agentModeSessionID: UUID?,
+        agentModeRunID: UUID?
+    ) async throws -> ChatSession? {
         if let idString = idString?.trimmingCharacters(in: .whitespacesAndNewlines), !idString.isEmpty {
             guard let existing = try await resolveSessionForExplicitContinuation(
                 id: idString,
@@ -967,21 +941,7 @@ extension OracleViewModel {
                 throw ChatToolError.invalidParams("Chat with ID '\(idString)' belongs to a different Agent Mode owner")
             }
 
-            await applyOracleOwnerIfNeeded(
-                sessionID: existing.id,
-                tabID: resolvedTabID,
-                agentModeSessionID: agentModeSessionID,
-                agentModeRunID: agentModeRunID
-            )
-            await activateResolvedChatSession(existing, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
-
-            if let newName = desiredName,
-               !newName.isEmpty,
-               newName != existing.name
-            {
-                renameSession(id: existing.id, newName: ChatSession.validatedName(newName))
-            }
-            return existing.id
+            return existing
         }
 
         func eligible(_ session: ChatSession, allowUnownedLegacy: Bool = true) -> Bool {
@@ -1031,11 +991,44 @@ extension OracleViewModel {
             return candidates.sorted(by: { $0.savedAt > $1.savedAt }).first
         }
 
-        let candidate = hasOwner
-            ? findCandidate(allowUnownedLegacy: false)
-            : findCandidate(allowUnownedLegacy: true)
+        return findCandidate(allowUnownedLegacy: !hasOwner)
+    }
 
-        if let candidate {
+    /// Ensure the requested chat exists (or create one) and make it active.
+    /// Defaults to resuming the most recent chat scoped to the resolved tab/owner.
+    @discardableResult
+    @MainActor
+    func locateOrCreateChat(
+        _ idString: String?,
+        desiredName: String? = nil,
+        forceNew: Bool = false,
+        tabID: UUID? = nil,
+        activateInUI: Bool = true,
+        agentModeSessionID: UUID? = nil,
+        agentModeRunID: UUID? = nil
+    ) async throws -> UUID {
+        let resolvedTabID = tabID ?? promptViewModel.activeComposeTabID
+
+        if forceNew {
+            let new = try await createSession(
+                named: desiredName,
+                tabID: resolvedTabID,
+                activateInUI: activateInUI,
+                setActiveForTab: true,
+                agentModeSessionID: agentModeSessionID,
+                agentModeRunID: agentModeRunID
+            )
+            return new.id
+        }
+
+        if let candidate = try await oracleContinuation(
+            idString, tabID: resolvedTabID, activateInUI: activateInUI,
+            agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID
+        ) {
+            guard candidate.oracleGroup == nil else { throw Self.oracleGroupBusy }
+            if !sessions.contains(where: { $0.id == candidate.id }) {
+                sessions.append(candidate)
+            }
             await applyOracleOwnerIfNeeded(
                 sessionID: candidate.id,
                 tabID: resolvedTabID,

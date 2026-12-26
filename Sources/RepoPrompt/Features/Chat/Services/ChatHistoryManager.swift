@@ -396,6 +396,11 @@ actor ChatDataService {
         }
     }
 
+    func loadChatSession(id: UUID, for workspace: WorkspaceModel) async throws -> ChatSession {
+        let url = try Self.chatsFolderURL(for: workspace).appendingPathComponent(Self.filename(forChatID: id))
+        return try await loadChatSession(from: url)
+    }
+
     /// Load a current ChatSession from disk.
     func loadChatSession(
         from fileURL: URL
@@ -611,7 +616,10 @@ actor ChatDataService {
         guard !trimmedID.isEmpty else { return .notFound }
 
         let targetUUID = UUID(uuidString: trimmedID)
-        let files = try await listChatSessions(for: workspace)
+        // An explicit lookup can still fail. It must not prune the conversation before checking it.
+        let files = try await Self.listChatSessionURLs(
+            in: ensureChatsFolder(for: workspace), limit: .unlimited, runningGroups: []
+        )
         var matchingFileURL: URL?
 
         for fileURL in files {

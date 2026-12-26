@@ -39,6 +39,54 @@ extension OracleViewModel {
         return membership
     }
 
+    static let oracleGroupBusy = ChatToolError.invalidParams(
+        "These Oracles are still answering. Wait for that reply before sending a follow-up."
+    )
+    static let oracleGroupUnavailable = ChatToolError.invalidParams(
+        "One of this conversation's Oracle chats is missing or can't be used here, so it can't continue. Set new_chat: true to start again."
+    )
+
+    func prepareOracleGroup(_ group: OracleGroupMembership, tabContext: OracleSendTabContext?) async throws {
+        let tabID = tabContext?.tabID ?? promptViewModel.activeComposeTabID
+        let ids = Set(group.members.map(\.chatID))
+        guard let workspace = workspaceManager.activeWorkspace,
+              tabContext?.workspaceID == nil || tabContext?.workspaceID == workspace.id,
+              OracleRosterContract.groupLaneCounts.contains(group.members.count),
+              ids.count == group.members.count
+        else { throw Self.oracleGroupUnavailable }
+        guard !Self.runningOracleGroupIDs.contains(group.groupID) else { throw Self.oracleGroupBusy }
+
+        pinOracleGroup(group)
+        do {
+            await drainTrackedAutosaves(for: workspace.id)
+            var chats: [ChatSession] = []
+            for member in group.members {
+                guard let chat = try? await chatData.loadChatSession(id: member.chatID, for: workspace),
+                      chat.id == member.chatID else { throw Self.oracleGroupUnavailable }
+                chats.append(chat)
+            }
+
+            func matches(_ chat: ChatSession) -> Bool {
+                chat.oracleGroup == group && chat.workspaceID == workspace.id &&
+                    Self.sessionBelongsToResolvedTab(chat, tabID: tabID) &&
+                    Self.sessionMatchesOracleOwnerForExplicitContinuation(
+                        chat, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID
+                    )
+            }
+            guard workspaceManager.activeWorkspaceID == workspace.id,
+                  chats.allSatisfy(matches),
+                  sessions.filter({ ids.contains($0.id) }).allSatisfy(matches)
+            else { throw Self.oracleGroupUnavailable }
+            guard !chats.contains(where: { isSessionStreaming($0.id) }) else { throw Self.oracleGroupBusy }
+            for chat in chats {
+                refreshOracleChat(chat)
+            }
+        } catch {
+            releaseOracleGroup(group, unload: false)
+            throw error
+        }
+    }
+
     func pinOracleGroup(_ membership: OracleGroupMembership) {
         Self.runningOracleGroupIDs.insert(membership.groupID)
         for member in membership.members {
@@ -46,9 +94,9 @@ extension OracleViewModel {
         }
     }
 
-    private func releaseOracleGroup(_ membership: OracleGroupMembership) {
+    func releaseOracleGroup(_ membership: OracleGroupMembership, unload: Bool = true) {
         for member in membership.members {
-            unpinSession(member.chatID)
+            unpinSession(member.chatID, unload: unload)
         }
         Self.runningOracleGroupIDs.remove(membership.groupID)
     }
