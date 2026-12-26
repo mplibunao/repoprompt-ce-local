@@ -506,6 +506,10 @@ class OracleViewModel: ObservableObject {
     /// Guard against tab-change reentry while switching sessions.
     private var isSwitchingTabsForSession: Bool = false
 
+    static var runningOracleGroupIDs: Set<UUID> = []
+    var latestOracleTurnIDs: [UUID: UUID] = [:]
+    private var oracleLaneQueryIDs: Set<UUID> = []
+
     // Sessions pinned in memory (e.g. MCP tool calls building a reply).
     private var pinnedSessionRefCounts: [UUID: Int] = [:]
     private var recentDisplayedSessionIDs: [UUID] = []
@@ -1741,7 +1745,7 @@ class OracleViewModel: ObservableObject {
     /// chat that still exists is rewritten from the live store and that write is awaited before
     /// the miss is reported: a scheduled autosave can be lost to a quit or a failed write and
     /// leave the removed answer on disk.
-    private func rewriteTranscriptAfterOwnershipMiss(
+    func rewriteTranscriptAfterOwnershipMiss(
         sessionID: UUID,
         saveSession: (@MainActor (ChatSession) async throws -> URL)?
     ) async throws {
@@ -1760,7 +1764,7 @@ class OracleViewModel: ObservableObject {
         }
     }
 
-    private static func storedMessages(from messages: [AIChatMessage]) -> [StoredMessage] {
+    static func storedMessages(from messages: [AIChatMessage]) -> [StoredMessage] {
         messages.map { message in
             StoredMessage(
                 id: message.id,
@@ -2329,18 +2333,22 @@ class OracleViewModel: ObservableObject {
     @MainActor
     @discardableResult
     func startNewChatSession(
+        id: UUID = UUID(),
         name: String = "New Chat",
         tabID: UUID? = nil,
         agentModeSessionID: UUID? = nil,
         agentModeRunID: UUID? = nil,
         activateInUI: Bool = true,
-        setActiveForTab: Bool = true
+        setActiveForTab: Bool = true,
+        oracleGroup: OracleGroupMembership? = nil,
+        reuseBlankSession: Bool = true
     ) async -> UUID? {
         let resolvedTabID = tabID ?? promptViewModel.activeComposeTabID
 
-        // If there's already a blank session with that name, just switch to it
-        if let existingIndex = sessions.firstIndex(where: {
-            $0.name == name &&
+        // Only an ordinary blank chat can be reused. Each Oracle lane has a reserved ID.
+        if reuseBlankSession, let existingIndex = sessions.firstIndex(where: {
+            $0.oracleGroup == nil &&
+                $0.name == name &&
                 !deletingSessionIDs.contains($0.id) &&
                 $0.effectiveMessageCount == 0 &&
                 $0.composeTabID == resolvedTabID &&
@@ -2393,6 +2401,7 @@ class OracleViewModel: ObservableObject {
         let selectedChatPresetId = promptViewModel.selectedChatPresetID
 
         let newSession = ChatSession(
+            id: id,
             workspaceID: workspaceManager.activeWorkspace?.id,
             composeTabID: resolvedTabID,
             agentModeSessionID: agentModeSessionID,
@@ -2401,7 +2410,8 @@ class OracleViewModel: ObservableObject {
             selectedFilePaths: currentSelectedPaths,
             selectedPromptIDs: currentSelectedPrompts,
             preferredAIModel: preferredModelName,
-            selectedChatPresetID: selectedChatPresetId
+            selectedChatPresetID: selectedChatPresetId,
+            oracleGroup: oracleGroup
         )
         sessions.append(newSession)
         if setActiveForTab, let resolvedTabID {
@@ -3125,6 +3135,8 @@ class OracleViewModel: ObservableObject {
                         updated.fileURL = fileURL
                         updated.savedAt = sessionCopy.savedAt
                     }
+                    // A newer group question may have cleared the previous outcome during this write.
+                    updated.oracleLaneOutcome = sessions[idx].oracleLaneOutcome
                     sessions[idx] = updated
                 }
                 unloadNonCurrentSessions()
@@ -3254,6 +3266,40 @@ class OracleViewModel: ObservableObject {
 
     // MARK: - Main Send/Receive Flow
 
+    private func appendQuestion(_ question: String, in sessionID: UUID, isOracleLane: Bool) {
+        if isOracleLane, let index = sessions.firstIndex(where: { $0.id == sessionID }) {
+            sessions[index].oracleLaneOutcome = nil
+        }
+        let message = AIChatMessage(
+            content: question,
+            isUser: true,
+            sequenceIndex: nextSequenceIndex(for: sessionID)
+        )
+        withSessionMessages(sessionID) { $0.append(message) }
+        registerMessage(message.id, sessionID: sessionID)
+    }
+
+    func recordFailedTurn(in sessionID: UUID, question: String, error: String, isOracleLane: Bool) async -> UUID {
+        appendQuestion(question, in: sessionID, isOracleLane: isOracleLane)
+        let message = appendChatError("Error: \(error)", in: sessionID)
+        clearMCPSessionUIState(for: sessionID)
+        autosaveChatHistory(for: sessionID)
+        await finalisationHub.fulfil(message.id, outcome: .failed(message: message.content))
+        return message.id
+    }
+
+    private func appendChatError(_ text: String, in sessionID: UUID) -> AIChatMessage {
+        let message = AIChatMessage(
+            content: text,
+            isUser: false,
+            isFinalized: true,
+            sequenceIndex: nextSequenceIndex(for: sessionID)
+        )
+        withSessionMessages(sessionID) { $0.append(message) }
+        registerMessage(message.id, sessionID: sessionID)
+        return message
+    }
+
     @MainActor
     @discardableResult
     func sendMessage(
@@ -3269,6 +3315,7 @@ class OracleViewModel: ObservableObject {
         reviewGitContextOverride: FrozenPromptGitReviewContext? = nil,
         overrideAIMessage: AIMessage? = nil,
         completionPolicy: OracleResponseCompletionPolicy = .interactive,
+        isOracleLane: Bool = false,
         onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil
     ) async -> UUID? {
         guard !newUserMessage.isEmpty else { return nil }
@@ -3292,52 +3339,24 @@ class OracleViewModel: ObservableObject {
         // Another send can take over the chat while this one waits for the active turn to stop.
         while isSessionStreaming(targetSessionID) {
             await cancelAIResponse(in: targetSessionID, skipPartialParseAndSave: false)
-            guard !MCPToolCallStop.isRequested else { return nil }
+            guard isOracleLane ? !Task.isCancelled : !MCPToolCallStop.isRequested else { return nil }
         }
-        guard sessions.contains(where: { $0.id == targetSessionID }) else { return nil }
-
-        ensureSessionStorage(targetSessionID)
-
-        // Create the user message
-        let userId = UUID()
-        let userMessage = AIChatMessage(
-            id: userId,
-            content: newUserMessage,
-            isUser: true,
-            sequenceIndex: nextSequenceIndex(for: targetSessionID)
-        )
-        withSessionMessages(targetSessionID) { msgs in
-            msgs.append(userMessage)
-        }
-        registerMessage(userId, sessionID: targetSessionID)
-
-        let conversation = buildConversationEntries(for: targetSessionID, markUnansweredQuestions: true)
-
-        // Gather currently selected file paths
-        let selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
+        guard !isOracleLane || !Task.isCancelled, sessions.contains(where: { $0.id == targetSessionID }) else { return nil }
 
         let presetModel = promptViewModel.modelFromCurrentChatPreset()
         let model = overrideModel ?? presetModel ?? promptViewModel.preferredAIModel
-
-        // Check if the selected model is actually available (provider configured)
         if !promptViewModel.isModelAvailable(model) {
-            // Show error in chat instead of silently falling back
-            let errorMessage = AIChatMessage(
-                content: "Error: The model '\(model.displayName)' is not available. Please check that the \(model.providerType.displayName) API key is configured in Settings.",
-                isUser: false,
-                isFinalized: true
+            return await recordFailedTurn(
+                in: targetSessionID,
+                question: newUserMessage,
+                error: "The model '\(model.displayName)' is not available. Please check that the \(model.providerType.displayName) API key is configured in Settings.",
+                isOracleLane: isOracleLane
             )
-            withSessionMessages(targetSessionID) { msgs in
-                msgs.append(errorMessage)
-            }
-            registerMessage(errorMessage.id, sessionID: targetSessionID)
-            autosaveChatHistory(for: targetSessionID)
-            await finalisationHub.fulfil(
-                errorMessage.id,
-                outcome: .failed(message: errorMessage.content)
-            )
-            return errorMessage.id
         }
+
+        appendQuestion(newUserMessage, in: targetSessionID, isOracleLane: isOracleLane)
+        let conversation = buildConversationEntries(for: targetSessionID, markUnansweredQuestions: true)
+        let selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
 
         let acceptedOverrideAIMessage: AIMessage?
         if let overrideAIMessage,
@@ -3354,16 +3373,7 @@ class OracleViewModel: ObservableObject {
                 // context, so a strict send fails here, before anything reaches the provider.
                 let rejection = "Context Builder prepared message was rejected: \(rejectionReason) "
                     + "No request was sent to the provider."
-                let errorMessage = AIChatMessage(
-                    content: "Error: \(rejection)",
-                    isUser: false,
-                    isFinalized: true,
-                    sequenceIndex: nextSequenceIndex(for: targetSessionID)
-                )
-                withSessionMessages(targetSessionID) { msgs in
-                    msgs.append(errorMessage)
-                }
-                registerMessage(errorMessage.id, sessionID: targetSessionID)
+                let errorMessage = appendChatError("Error: \(rejection)", in: targetSessionID)
                 clearMCPSessionUIState(for: targetSessionID)
                 autosaveChatHistory(for: targetSessionID)
                 // Chat display and the MCP reply each add their own "Error:" prefix.
@@ -3401,6 +3411,9 @@ class OracleViewModel: ObservableObject {
             msgs.append(aiPlaceholder)
         }
         registerMessage(aiResponseId, sessionID: targetSessionID)
+        if isOracleLane {
+            oracleLaneQueryIDs.insert(aiResponseId)
+        }
         completionPolicies[aiResponseId] = completionPolicy
         setSessionStreaming(targetSessionID, queryId: aiResponseId, streamId: nil)
 
@@ -3689,12 +3702,10 @@ class OracleViewModel: ObservableObject {
         // Clear MCP model info after response completes
         clearMCPSessionUIState(for: sessionID)
 
-        // Trigger notification when AI response is complete
-        let sessionName = sessions.first(where: { $0.id == sessionID })?.name
-        NotificationService.shared.notifyChatComplete(
-            chatName: sessionName,
-            fallbackToDockBounce: true
-        )
+        if !oracleLaneQueryIDs.contains(aiResponseId) {
+            let sessionName = sessions.first(where: { $0.id == sessionID })?.name
+            NotificationService.shared.notifyChatComplete(chatName: sessionName, fallbackToDockBounce: true)
+        }
 
         // 4️⃣ Persist the fully‑processed session state
         // When finalizing after a delegate‑edit retry, force autosave so XML results persist
@@ -3711,6 +3722,7 @@ class OracleViewModel: ObservableObject {
         _ id: UUID,
         outcome: OracleMessageFinalizationOutcome
     ) async {
+        oracleLaneQueryIDs.remove(id)
         completionPolicies.removeValue(forKey: id)
         await finalisationHub.fulfil(id, outcome: outcome)
     }
@@ -3797,19 +3809,10 @@ class OracleViewModel: ObservableObject {
                     msgs[idx].setIsFinalized(true)
                 }
             }
-            autosaveChatHistory(for: sessionID)
         } else {
-            let errorMessageModel = AIChatMessage(
-                content: errorMessage,
-                isUser: false,
-                isFinalized: true
-            )
-            withSessionMessages(sessionID) { msgs in
-                msgs.append(errorMessageModel)
-            }
-            registerMessage(errorMessageModel.id, sessionID: sessionID)
-            autosaveChatHistory(for: sessionID)
+            _ = appendChatError(errorMessage, in: sessionID)
         }
+        autosaveChatHistory(for: sessionID)
 
         clearSessionStreaming(sessionID)
         await concludeFinalisation(
@@ -4092,19 +4095,15 @@ class OracleViewModel: ObservableObject {
         if let extractedName = ChatNameExtractor
             .extractAndRemove(from: &mutableContent)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !extractedName.isEmpty
+           !extractedName.isEmpty,
+           let index = sessions.firstIndex(where: { $0.id == sessionID }),
+           sessions[index].name == "New Chat"
         {
-            if let idx = sessions.firstIndex(where: { $0.id == sessionID }) {
-                if sessions[idx].name == "New Chat" {
-                    sessions[idx].name = extractedName
-                    print("Chat session renamed to: \(extractedName)")
-                }
-                if let tabID = sessions[idx].composeTabID {
-                    promptViewModel.renameComposeTab(tabID, to: sessions[idx].name, onlyIfDefaultName: true)
-                }
-            }
-        } else if let session = sessions.first(where: { $0.id == sessionID }),
-                  let tabID = session.composeTabID
+            sessions[index].name = extractedName
+        }
+        if let session = sessions.first(where: { $0.id == sessionID }),
+           let tabID = session.composeTabID,
+           !oracleLaneQueryIDs.contains(queryId) || session.oracleGroup?.members.first?.chatID == sessionID
         {
             promptViewModel.renameComposeTab(tabID, to: session.name, onlyIfDefaultName: true)
         }

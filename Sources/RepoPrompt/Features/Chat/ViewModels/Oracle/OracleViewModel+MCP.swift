@@ -157,6 +157,20 @@ extension OracleViewModel {
         return "Please check that the required API keys are configured in Settings."
     }
 
+    /// Resolve a chat preset for the MCP mode even when the selected model preset
+    /// does not map one explicitly. Ensures UI display and prompt building stay in sync.
+    func resolveChatPreset(for mode: String, from mappings: ChatPresetMappings?) -> (id: UUID?, name: String?) {
+        if let id = mappings?.presetID(for: mode),
+           let preset = ChatPresetManager.shared.preset(with: id)
+        {
+            return (id, preset.name)
+        }
+        if let builtIn = findBuiltInPreset(for: mode) {
+            return (builtIn.id, builtIn.name)
+        }
+        return (nil, nil)
+    }
+
     /// 1) Presets OFF: use the configured MCP Oracle planning model.
     /// 2) Presets ON & no presets exist: use the configured MCP Oracle planning model.
     /// 3) Presets ON & presets exist: use a compatible available preset; if none available, fail loudly.
@@ -168,20 +182,6 @@ extension OracleViewModel {
         promptVM: PromptViewModel,
         planningModelRawOverride: String? = nil
     ) async throws -> ModelSelectionResult {
-        /// Resolve a chat preset for the MCP mode even when the selected model preset
-        /// does not map one explicitly. Ensures UI display and prompt building stay in sync.
-        func resolveChatPreset(for mode: String, from mappings: ChatPresetMappings?) -> (id: UUID?, name: String?) {
-            if let id = mappings?.presetID(for: mode),
-               let preset = ChatPresetManager.shared.preset(with: id)
-            {
-                return (id, preset.name)
-            }
-            if let builtIn = findBuiltInPreset(for: mode) {
-                return (builtIn.id, builtIn.name)
-            }
-            return (nil, nil)
-        }
-
         func norm(_ s: String) -> String {
             s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
@@ -1063,13 +1063,33 @@ extension OracleViewModel {
         return new.id
     }
 
+    static func oracleMode(_ args: [String: Value]) -> String {
+        args["mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "chat"
+    }
+
+    func oracleQuestion(args: [String: Value], promptVM: PromptViewModel, tabContext: OracleSendTabContext?) throws -> String {
+        if args["use_tab_prompt"]?.boolValue == true {
+            let base = tabContext?.packaging.promptText ?? promptVM.promptText
+            let message = base.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !message.isEmpty else {
+                throw ChatToolError.invalidParams("Active tab prompt is empty (use_tab_prompt=true)")
+            }
+            return message
+        }
+        guard let rawMessage = args["message"]?.stringValue, !rawMessage.isEmpty else {
+            throw ChatToolError.invalidParams("message cannot be empty")
+        }
+        return rawMessage
+    }
+
     /// Full implementation of the shared oracle send backend.
     @MainActor
     func tool_chatSend(
         args: [String: Value],
         promptVM: PromptViewModel,
         completionPolicy: OracleResponseCompletionPolicy,
-        tabContext: OracleSendTabContext? = nil
+        tabContext: OracleSendTabContext? = nil,
+        lane: OracleLaneSend? = nil
     ) async throws
         -> [String: Value]
     {
@@ -1081,25 +1101,8 @@ extension OracleViewModel {
             )
         }
 
-        let useTabPrompt = args["use_tab_prompt"]?.boolValue ?? false
-        let rawMessage = args["message"]?.stringValue ?? ""
-
-        // Resolve message: either from tab prompt or explicit message parameter
-        let message: String
-        if useTabPrompt {
-            let base = tabContext?.packaging.promptText ?? promptVM.promptText
-            message = base.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !message.isEmpty else {
-                throw ChatToolError.invalidParams("Active tab prompt is empty (use_tab_prompt=true)")
-            }
-        } else {
-            message = rawMessage
-            guard !message.isEmpty else {
-                throw ChatToolError.invalidParams("message cannot be empty")
-            }
-        }
-
-        let mode = args["mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "chat"
+        let message = try oracleQuestion(args: args, promptVM: promptVM, tabContext: tabContext)
+        let mode = Self.oracleMode(args)
         guard ["chat", "plan", "review"].contains(mode) else {
             throw ChatToolError.invalidParams("Invalid mode: \(mode). Valid modes: chat, plan, review")
         }
@@ -1114,15 +1117,19 @@ extension OracleViewModel {
         let reviewGitContextOverride = tabContext?.packaging.reviewGitContext
 
         // ────────── 2. Handle model selection ──────────
-        let presetsManager = ModelPresetsManager.shared
-        let allPresets = presetsManager.allPresets()
-
-        let modelSelection = try await selectModel(
-            modelParam: modelParam,
-            mode: mode,
-            allPresets: allPresets,
-            promptVM: promptVM
-        )
+        let modelSelection: ModelSelectionResult = if let lane {
+            .init(
+                model: lane.model, mcpControlInfo: lane.model.displayName,
+                isAutoSelected: true, chatPresetID: lane.chatPresetID
+            )
+        } else {
+            try await selectModel(
+                modelParam: modelParam,
+                mode: mode,
+                allPresets: ModelPresetsManager.shared.allPresets(),
+                promptVM: promptVM
+            )
+        }
 
         let selectedModel = modelSelection.model
         let mcpControlledModel = modelSelection.mcpControlInfo
@@ -1142,28 +1149,34 @@ extension OracleViewModel {
 
         // ────────── 3. Resolve chat session ──────────
         let tabID = tabContext?.tabID ?? promptVM.activeComposeTabID
-        let shouldActivate: Bool
-        if let tabContext {
-            let isFocusedTab = (promptVM.activeComposeTabID == tabContext.tabID)
-            let activeSessionID = workspaceManager.activeChatSessionID(forTabID: tabContext.tabID)
-                ?? currentSessionID.flatMap { currentID in
-                    sessions.first(where: { $0.id == currentID && $0.composeTabID == tabContext.tabID })?.id
-                }
-            let isUserStreaming = isSessionStreaming(activeSessionID)
-            shouldActivate = isFocusedTab && !isUserStreaming
+        let chatID: UUID
+        if let lane {
+            try Task.checkCancellation()
+            chatID = lane.chatID
         } else {
-            shouldActivate = true
+            let shouldActivate: Bool
+            if let tabContext {
+                let isFocusedTab = (promptVM.activeComposeTabID == tabContext.tabID)
+                let activeSessionID = workspaceManager.activeChatSessionID(forTabID: tabContext.tabID)
+                    ?? currentSessionID.flatMap { currentID in
+                        sessions.first(where: { $0.id == currentID && $0.composeTabID == tabContext.tabID })?.id
+                    }
+                let isUserStreaming = isSessionStreaming(activeSessionID)
+                shouldActivate = isFocusedTab && !isUserStreaming
+            } else {
+                shouldActivate = true
+            }
+            chatID = try await locateOrCreateChat(
+                chatIdIn,
+                desiredName: chatName,
+                forceNew: newChat,
+                tabID: tabID,
+                activateInUI: shouldActivate,
+                agentModeSessionID: tabContext?.agentModeSessionID,
+                agentModeRunID: tabContext?.agentModeRunID
+            )
+            guard !MCPToolCallStop.isRequested else { throw CancellationError() }
         }
-        let chatID = try await locateOrCreateChat(
-            chatIdIn,
-            desiredName: chatName,
-            forceNew: newChat,
-            tabID: tabID,
-            activateInUI: shouldActivate,
-            agentModeSessionID: tabContext?.agentModeSessionID,
-            agentModeRunID: tabContext?.agentModeRunID
-        )
-        guard !MCPToolCallStop.isRequested else { throw CancellationError() }
         pinSession(chatID)
         defer { unpinSession(chatID) }
 
@@ -1198,7 +1211,9 @@ extension OracleViewModel {
                 selectionOverride: selectionOverride,
                 lookupContextOverride: lookupContextOverride,
                 reviewGitContextOverride: reviewGitContextOverride,
-                completionPolicy: completionPolicy
+                completionPolicy: completionPolicy,
+                isOracleLane: lane != nil,
+                onProgress: lane?.onProgress
             )
         }
         let queryId: UUID?
@@ -1212,15 +1227,24 @@ extension OracleViewModel {
             queryId = await send()
         #endif
         guard let queryId else {
-            throw MCPToolCallStop.isRequested ? CancellationError() : OracleContextBuilderCompletionError.missingExactQuery
+            if !isSessionStreaming(chatID) {
+                clearMCPSessionUIState(for: chatID)
+            }
+            if lane != nil {
+                try Task.checkCancellation()
+            } else if MCPToolCallStop.isRequested {
+                throw CancellationError()
+            }
+            throw OracleContextBuilderCompletionError.missingExactQuery
         }
+        await lane?.onQueryStarted(queryId)
         let response: String
         do {
             response = try await waitForContextBuilderCompletion(queryId)
         } catch {
             // The turn outlives its call, so that a client that timed out or disconnected finds the
             // answer in the chat. A call that was stopped ends its turn too.
-            if MCPToolCallStop.isRequested {
+            if lane == nil, MCPToolCallStop.isRequested {
                 await cancelStreaming(in: chatID, ifActiveQueryIs: queryId)
             }
             throw error
