@@ -242,6 +242,8 @@ final class DomainWorkspacePresentationBridge {
     #if DEBUG
         private var defaultWorkspaceCreationWillBeginHandlerForTesting:
             (@MainActor (UUID) async -> Void)?
+        private var eventWillBeginHandlerForTesting:
+            (@MainActor (DomainWorkspaceEvent) async -> Void)?
     #endif
     private var projectedDigests: [UUID: String] = [:]
     private var projectedHealth: [UUID: DomainAuthorityHealth] = [:]
@@ -297,6 +299,14 @@ final class DomainWorkspacePresentationBridge {
             _ handler: (@MainActor (UUID) async -> Void)?
         ) {
             defaultWorkspaceCreationWillBeginHandlerForTesting = handler
+        }
+
+        /// Pauses event consumption before the echo check, so a test can commit from another
+        /// window while this window still holds the event it has not handled yet.
+        func setEventWillBeginHandlerForTesting(
+            _ handler: (@MainActor (DomainWorkspaceEvent) async -> Void)?
+        ) {
+            eventWillBeginHandlerForTesting = handler
         }
     #endif
 
@@ -366,6 +376,11 @@ final class DomainWorkspacePresentationBridge {
 
     private func consume(_ event: DomainWorkspaceEvent) async {
         guard event.sequence > lastPublicationSequence else { return }
+        #if DEBUG
+            if let handler = eventWillBeginHandlerForTesting {
+                await handler(event)
+            }
+        #endif
         let gap = lastPublicationSequence != 0 && event.sequence != lastPublicationSequence &+ 1
         if !gap, await suppressSelfEcho(for: event) {
             return
@@ -394,6 +409,15 @@ final class DomainWorkspacePresentationBridge {
               workspace.health.acceptsMutations,
               let model = workspaceManager?.workspace(withID: workspaceID)
         else { return false }
+        // The echo names the working revision this window's own commit produced. If another window
+        // has committed since, the current document is newer than the echo and carries that window's
+        // change, which was never projected here. Recording it as already projected would skip its
+        // tab list, so hand it to the normal projection path instead.
+        if let committedRevisions = event.revisions,
+           committedRevisions.workingRevision != workspace.revisions.workingRevision
+        {
+            return false
+        }
         // A same-window commit can be accepted just before a newer local edit is captured. Keep the
         // local model in both the manager and bridge cache: advancing the baseline below lets the
         // newer edit commit from the accepted revision, and explicit failed-save reconciliation
