@@ -2,6 +2,7 @@ import Foundation
 import JSONSchema
 import MCP
 import Ontology
+import RepoPromptDomainRuntime
 import RepoPromptShared
 
 @MainActor
@@ -67,11 +68,7 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
         runtime.tool(
             name: MCPWindowToolName.setStatus,
             freshnessPolicy: .none,
-            description: """
-            Rename the current agent session/tab.
-
-            Use this tool near session start to set a helpful session title.
-            """,
+            description: MCPSetStatusDescriptions.description,
             annotations: .repoPromptLocalEphemeralState,
             inputSchema: .object(
                 properties: [
@@ -167,22 +164,21 @@ final class MCPAgentSessionControlToolProvider: MCPAppToolProviding {
         let target = try await dependencies.resolveAgentModeTabID(args, connectionID, .setStatus)
 
         // Invariant: background status updates are tab-scoped and must not steal tab focus.
-        try await MainActor.run {
-            if let sessionNameToApply {
-                try targetWindow.agentModeViewModel.renameSession(
-                    target: target,
-                    to: sessionNameToApply
-                )
-            }
+        let appliedName = try await MainActor.run { () throws -> String? in
+            guard let sessionNameToApply else { return nil }
+            return try targetWindow.agentModeViewModel.renameSession(
+                target: target,
+                to: sessionNameToApply
+            )
         }
 
         var result: [String: Value] = [
             "ok": .bool(true),
             "context_id": .string(target.tabID.uuidString),
-            "session_name_applied": .bool(sessionNameToApply != nil)
+            "session_name_applied": .bool(appliedName != nil)
         ]
-        if let sessionNameToApply {
-            result["session_name"] = .string(sessionNameToApply)
+        if let appliedName {
+            result["session_name"] = .string(appliedName)
         }
         return .object(result)
     }

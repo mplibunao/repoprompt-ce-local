@@ -4578,7 +4578,7 @@ extension MCPServerViewModel {
             {
                 let sanitized = sanitizeTaskName(taskName)
                 if !sanitized.isEmpty {
-                    renameComposeTabIfNeeded(tabID: context.tabID, newName: sanitized)
+                    promptVM.renameComposeTab(context.tabID, to: sanitized, onlyIfDefaultName: true)
                 }
             }
         }
@@ -4753,16 +4753,6 @@ extension MCPServerViewModel {
             return String(filtered[..<end])
         }
         return filtered
-    }
-
-    @MainActor
-    private func renameComposeTabIfNeeded(tabID: UUID, newName: String) {
-        if let existing = promptVM.currentComposeTabs.first(where: { $0.id == tabID }),
-           existing.name == newName
-        {
-            return
-        }
-        promptVM.renameComposeTab(tabID, to: newName)
     }
 
     @MainActor

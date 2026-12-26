@@ -352,6 +352,65 @@ import XCTest
             XCTAssertEqual(submissions.messages.count, 0)
             XCTAssertNil(fixture.window.oracleViewModel.activeQueryId(for: fixture.sessionID))
         }
+
+        func testOracleReplyNamesOnlyADefaultTab() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "reply-names-default-tab")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            // Only a chat named exactly "New Chat" takes a title from a reply, so every turn goes to the
+            // fixture's own chat rather than one made with `new_chat`.
+            let chatID = fixture.sessionID.uuidString
+            func sendReply(_ reply: String) async throws {
+                let send = Task { @MainActor in
+                    try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+                        try await fixture.window.mcpServer.executeOracleSendForTesting(args: [
+                            "message": .string("Question"),
+                            "mode": .string("chat"),
+                            "chat_id": .string(chatID)
+                        ])
+                    }
+                }
+                // A send that ends before it opens the stream also ends the wait, so its error fails the test.
+                let openedOrEnded = expectation(description: "The stream opened or the send ended")
+                openedOrEnded.assertForOverFulfill = false
+                Task {
+                    await fixture.stream.waitUntilReady()
+                    openedOrEnded.fulfill()
+                }
+                Task {
+                    _ = await send.result
+                    openedOrEnded.fulfill()
+                }
+                await fulfillment(of: [openedOrEnded], timeout: 60)
+                await fixture.stream.yield(ChatStreamOutput(text: reply, reasoning: nil, tokens: ChatTokenInfo()))
+                await fixture.stream.yield(ChatStreamOutput(
+                    text: "",
+                    reasoning: nil,
+                    tokens: ChatTokenInfo(),
+                    terminalOutcome: .completed
+                ))
+                await fixture.stream.finish()
+                _ = try await send.value
+            }
+            func chatName() -> String? {
+                oracle.sessions.first { $0.id == fixture.sessionID }?.name
+            }
+            XCTAssertTrue(fixture.window.promptManager.renameComposeTab(fixture.tabID, to: "T2"))
+            XCTAssertEqual(chatName(), "New Chat")
+
+            try await sendReply("An answer without a title.")
+            XCTAssertEqual(manager.composeTabName(with: fixture.tabID), "T2", "The chat's placeholder name is not a title")
+            XCTAssertEqual(chatName(), "New Chat")
+
+            try await sendReply("<chatName=\"Useful title\"/>\nAn answer with a title.")
+            XCTAssertEqual(chatName(), "Useful title")
+            XCTAssertEqual(manager.composeTabName(with: fixture.tabID), "Useful title")
+
+            XCTAssertTrue(fixture.window.promptManager.renameComposeTab(fixture.tabID, to: "Chosen"))
+            try await sendReply("<chatName=\"Another title\"/>\nAn answer after a rename by hand.")
+            XCTAssertEqual(manager.composeTabName(with: fixture.tabID), "Chosen")
+        }
     }
 
     @MainActor

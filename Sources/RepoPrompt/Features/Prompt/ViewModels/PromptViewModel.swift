@@ -3842,14 +3842,22 @@ class PromptViewModel: ObservableObject {
         }
     }
 
+    /// Renames a tab in the active workspace and returns whether it wrote the name. With
+    /// `onlyIfDefaultName`, an automatic name replaces only a default name and is never itself a default.
+    /// A refusal writes, saves, and posts nothing.
     @MainActor
-    func renameComposeTab(_ id: UUID, to newName: String) {
+    @discardableResult
+    func renameComposeTab(_ id: UUID, to newName: String, onlyIfDefaultName: Bool = false) -> Bool {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
               let manager = workspaceManager,
               let workspace = manager.activeWorkspace,
               let index = manager.workspaces.firstIndex(where: { $0.id == workspace.id }),
-              let tabIndex = manager.workspaces[index].composeTabs.firstIndex(where: { $0.id == id }) else { return }
+              let tabIndex = manager.workspaces[index].composeTabs.firstIndex(where: { $0.id == id }) else { return false }
+        if onlyIfDefaultName {
+            let currentName = manager.workspaces[index].composeTabs[tabIndex].name
+            guard ComposeTabState.isDefaultName(currentName), !ComposeTabState.isDefaultName(trimmed) else { return false }
+        }
         manager.workspaces[index].composeTabs[tabIndex].name = trimmed
         manager.workspaces[index].composeTabs[tabIndex].lastModified = Date()
         manager.markWorkspaceDirty()
@@ -3864,6 +3872,7 @@ class PromptViewModel: ObservableObject {
                 "name": trimmed
             ]
         )
+        return true
     }
 
     @MainActor

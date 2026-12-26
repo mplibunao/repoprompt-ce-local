@@ -481,6 +481,217 @@ final class ManageSelectionSliceValidationTests: XCTestCase {
     }
 }
 
+/// An automatic name replaces a tab's name only while the tab still has a default name.
+@MainActor
+final class AutomaticTabNamingTests: XCTestCase {
+    func testAutomaticNameReplacesOnlyADefaultName() async throws {
+        let fixture = try await makeSelectionFixture(name: "default-names")
+        defer { fixture.cleanup() }
+        let promptManager = fixture.window.promptManager
+        let manager = fixture.window.workspaceManager
+
+        // One background tab per row, because the rename can't set an empty name.
+        func makeTab(named name: String) async throws -> UUID {
+            let created = await promptManager.createBackgroundComposeTab(strategy: .blank, name: name)
+            return try XCTUnwrap(created).id
+        }
+        func storedTab(_ id: UUID) throws -> ComposeTabState {
+            try XCTUnwrap(manager.composeTab(with: id))
+        }
+
+        let defaultNames = [
+            "", " \n\t", "T17", "New Chat", "  new   CHAT\n", "Untitled Chat", "Untitled", "Agent Session", "New Session"
+        ]
+        for name in defaultNames {
+            let id = try await makeTab(named: name)
+            XCTAssertTrue(promptManager.renameComposeTab(id, to: "Review plan", onlyIfDefaultName: true), "\(name.debugDescription) is a default name")
+            XCTAssertEqual(try storedTab(id).name, "Review plan", name.debugDescription)
+        }
+
+        let chosenNames = ["Chosen", "T", "T2 review", "T2 (handoff)", "New Chat about support", "Untitled Chat about support"]
+        for name in chosenNames {
+            let id = try await makeTab(named: name)
+            let before = try storedTab(id)
+            XCTAssertFalse(promptManager.renameComposeTab(id, to: "Review plan", onlyIfDefaultName: true), "\(name) is a chosen name")
+            let after = try storedTab(id)
+            XCTAssertEqual(after.name, name)
+            XCTAssertEqual(after.lastModified, before.lastModified, "A refusal writes nothing: \(name)")
+        }
+
+        let numbered = try await makeTab(named: "T17")
+        XCTAssertFalse(promptManager.renameComposeTab(numbered, to: "New Chat", onlyIfDefaultName: true))
+        XCTAssertFalse(promptManager.renameComposeTab(numbered, to: "T5", onlyIfDefaultName: true))
+        XCTAssertEqual(try storedTab(numbered).name, "T17")
+
+        XCTAssertFalse(promptManager.renameComposeTab(UUID(), to: "Review plan", onlyIfDefaultName: true))
+        XCTAssertFalse(promptManager.renameComposeTab(UUID(), to: "Review plan"))
+
+        let chosen = try await makeTab(named: "Chosen")
+        XCTAssertTrue(promptManager.renameComposeTab(chosen, to: "Renamed by hand"))
+        XCTAssertEqual(try storedTab(chosen).name, "Renamed by hand")
+    }
+
+    func testTaskNameKeepsANameChosenAfterTheRunStarted() async throws {
+        let fixture = try await makeSelectionFixture(name: "task-name")
+        defer { fixture.cleanup() }
+        let promptManager = fixture.window.promptManager
+
+        // The run's context copies the tab's name, so the name I choose comes after it.
+        XCTAssertTrue(promptManager.renameComposeTab(fixture.tabID, to: "T2"))
+        _ = try fixture.installContext(selection: StoredSelection())
+        XCTAssertTrue(promptManager.renameComposeTab(fixture.tabID, to: "Chosen"))
+
+        let first = "<taskname=\"Generated\"/>\nReview saving."
+        try await storePrompt(first, in: fixture)
+        XCTAssertEqual(tabName(fixture), "Chosen")
+        XCTAssertEqual(tabPrompt(fixture), first, "The prompt is stored with its tag whether or not the name applied")
+
+        // An unchanged prompt skips the task name, so this prompt differs from the first.
+        XCTAssertTrue(promptManager.renameComposeTab(fixture.tabID, to: "T3"))
+        let second = "<taskname=\"Second\"/>\nReview saving again."
+        try await storePrompt(second, in: fixture)
+        XCTAssertEqual(tabName(fixture), "Second", "The same call names a tab that has a default name")
+        XCTAssertEqual(tabPrompt(fixture), second)
+    }
+
+    func testSetStatusNamesADefaultSessionOnceAndARefusalChangesNothing() async throws {
+        let fixture = try await makeSelectionFixture(name: "set-status")
+        defer { fixture.cleanup() }
+        let sessionID = UUID()
+        let session = try installSession(sessionID, in: fixture)
+        _ = try fixture.installContext(selection: StoredSelection(), activeAgentSessionID: sessionID)
+        // The tool asks the network manager, not the request metadata, whether this is an Agent Mode run.
+        await ServerNetworkManager.shared.setRunPurpose(.agentModeRun, for: fixture.connectionID)
+        addTeardownBlock { @MainActor [connectionID = fixture.connectionID] in
+            session.saveDebounceTask?.cancel()
+            await ServerNetworkManager.shared.setRunPurpose(.unknown, for: connectionID)
+        }
+        let tools = await fixture.window.mcpServer.windowMCPTools
+        let setStatus = try XCTUnwrap(tools.first { $0.name == MCPWindowToolName.setStatus })
+        func reply(to name: String) async throws -> Value {
+            try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+                try await setStatus(["session_name": .string(name)])
+            }
+        }
+        let contextID = Value.string(fixture.tabID.uuidString)
+        func assertRefused(_ name: String, line: UInt = #line) async throws {
+            let before = settledState(fixture, session, sessionID)
+            let answer = try await reply(to: name)
+            XCTAssertEqual(answer, ["ok": true, "context_id": contextID, "session_name_applied": false], line: line)
+            XCTAssertEqual(namingState(fixture, session, sessionID), before, line: line)
+        }
+
+        try await assertRefused("Generated title")
+        XCTAssertTrue(fixture.window.promptManager.renameComposeTab(fixture.tabID, to: "T2"))
+        try await assertRefused("New Chat")
+        try await assertRefused("")
+        let applied = try await reply(to: "  Review   plan ")
+        XCTAssertEqual(applied, ["ok": true, "context_id": contextID, "session_name_applied": true, "session_name": "Review plan"])
+        XCTAssertEqual(tabName(fixture), "Review plan")
+        XCTAssertEqual(fixture.window.agentModeViewModel.ownerValidatedSessionIndex[sessionID]?.name, "Review plan")
+        try await assertRefused("Second title")
+
+        XCTAssertNotNil(fixture.window.agentModeViewModel.test_installPersistentSessionBinding(
+            sessionID: UUID(), on: session, updateWorkspaceMetadata: true
+        ))
+        do {
+            _ = try await reply(to: "After replacement")
+            XCTFail("A call for a replaced session throws")
+        } catch MCPError.invalidParams {}
+    }
+
+    func testSetStatusMatchesTheSessionIDCheckBeforeARename() async throws {
+        let fixture = try await makeSelectionFixture(name: "session-id")
+        defer { fixture.cleanup() }
+        let agentMode = fixture.window.agentModeViewModel
+        let server = fixture.window.mcpServer
+        XCTAssertTrue(fixture.window.promptManager.renameComposeTab(fixture.tabID, to: "T2"))
+        _ = try fixture.installContext(selection: StoredSelection())
+        let target = try await server.resolveAgentSessionLifecycleMutationTargetForTesting(connectionID: fixture.connectionID)
+        XCTAssertNil(target.identity)
+        XCTAssertEqual(try agentMode.renameSession(target: target, to: "First title"), "First title", "A tab without a session can be named")
+        XCTAssertEqual(tabName(fixture), "First title")
+
+        XCTAssertTrue(fixture.window.promptManager.renameComposeTab(fixture.tabID, to: "T2"))
+        let sessionID = UUID()
+        let session = try installSession(sessionID, in: fixture)
+        addTeardownBlock { @MainActor in session.saveDebounceTask?.cancel() }
+        let before = settledState(fixture, session, sessionID)
+        XCTAssertNil(try agentMode.renameSession(target: target, to: "Review plan"), "The session IDs don't match")
+        XCTAssertEqual(namingState(fixture, session, sessionID), before)
+
+        do {
+            _ = try await server.resolveAgentSessionLifecycleMutationTargetForTesting(connectionID: fixture.connectionID)
+            XCTFail("The session IDs don't match")
+        } catch MCPError.invalidParams {}
+    }
+
+    private func tabName(_ fixture: Fixture) -> String? {
+        fixture.window.workspaceManager.composeTab(for: fixture.identity)?.name
+    }
+
+    private func tabPrompt(_ fixture: Fixture) -> String? {
+        fixture.window.workspaceManager.composeTab(for: fixture.identity)?.promptText
+    }
+
+    private struct NamingState: Equatable {
+        let tabName: String?
+        let indexName: String?
+        let isDirty: Bool
+        let hasPendingSave: Bool
+        let saveRequestGeneration: UInt64
+    }
+
+    private func namingState(_ fixture: Fixture, _ session: AgentModeViewModel.TabSession, _ sessionID: UUID) -> NamingState {
+        NamingState(
+            tabName: tabName(fixture),
+            indexName: fixture.window.agentModeViewModel.ownerValidatedSessionIndex[sessionID]?.name,
+            isDirty: session.isDirty,
+            hasPendingSave: session.saveDebounceTask != nil,
+            saveRequestGeneration: session.saveRequestGeneration
+        )
+    }
+
+    /// Drops a pending save first, because one that finishes between two calls changes the state they compare.
+    private func settledState(_ fixture: Fixture, _ session: AgentModeViewModel.TabSession, _ sessionID: UUID) -> NamingState {
+        session.saveDebounceTask?.cancel()
+        session.saveDebounceTask = nil
+        session.isDirty = false
+        return namingState(fixture, session, sessionID)
+    }
+
+    /// Gives the fixture's tab a live session whose ID is also on the stored tab and in the session index.
+    private func installSession(_ sessionID: UUID, in fixture: Fixture) throws -> AgentModeViewModel.TabSession {
+        let agentMode = fixture.window.agentModeViewModel
+        let session = AgentModeViewModel.TabSession(tabID: fixture.tabID)
+        session.hasLoadedPersistedState = true
+        agentMode.test_installLiveSession(session)
+        XCTAssertNotNil(agentMode.test_installPersistentSessionBinding(sessionID: sessionID, on: session, updateWorkspaceMetadata: true))
+        let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+        let entry = AgentSessionIndexEntry(
+            id: sessionID, tabID: fixture.tabID, name: "Indexed", lastUserMessageAt: nil, savedAt: Date(),
+            lastRunStateRaw: nil, itemCount: 0, agentKindRaw: nil, agentModelRaw: nil, agentReasoningEffortRaw: nil,
+            autoEditEnabled: false, parentSessionID: nil, hasUnknownConversationContent: false, isMCPOriginated: false,
+            worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+        )
+        // The high epoch keeps the workspace activation the fixture leaves pending from replacing this index.
+        let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 999)
+        agentMode.test_installSessionIndexSnapshot([sessionID: entry], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+        return session
+    }
+
+    /// Sets the tab's prompt through the `prompt` tool, as a Context Builder run does.
+    private func storePrompt(_ text: String, in fixture: Fixture) async throws {
+        fixture.window.mcpServer.setRequestMetadataOverrideForTesting(fixture.metadata)
+        defer { fixture.window.mcpServer.setRequestMetadataOverrideForTesting(nil) }
+        let tools = await fixture.window.mcpServer.windowMCPToolCatalogService.tools
+        let tool = try XCTUnwrap(tools.first { $0.name == MCPWindowToolName.prompt })
+        _ = try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+            try await tool(["op": .string("set"), "text": .string(text)])
+        }
+    }
+}
+
 @MainActor
 private func makeSelectionFixture(name: String, gitBacked: Bool = false) async throws -> Fixture {
     let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
@@ -574,13 +785,13 @@ private struct Fixture {
         XCTAssertEqual(canonicalSelection, selection)
     }
 
-    func installContext(selection: StoredSelection) throws -> MCPServerViewModel.TabContextSnapshot {
-        let context = try makeContext(selection: selection)
+    func installContext(selection: StoredSelection, activeAgentSessionID: UUID? = nil) throws -> MCPServerViewModel.TabContextSnapshot {
+        let context = try makeContext(selection: selection, activeAgentSessionID: activeAgentSessionID)
         window.mcpServer.tabContextByConnectionID[connectionID] = context
         return context
     }
 
-    func makeContext(selection: StoredSelection) throws -> MCPServerViewModel.TabContextSnapshot {
+    func makeContext(selection: StoredSelection, activeAgentSessionID: UUID? = nil) throws -> MCPServerViewModel.TabContextSnapshot {
         let tab = try XCTUnwrap(window.workspaceManager.composeTab(for: identity))
         return MCPServerViewModel.TabContextSnapshot(
             tabID: tabID,
@@ -593,6 +804,7 @@ private struct Fixture {
             selectedContextBuilderPromptIDs: tab.contextBuilder.selectedContextBuilderPromptIDs,
             tabName: tab.name,
             runID: runID,
+            activeAgentSessionID: activeAgentSessionID,
             explicitlyBound: false
         )
     }

@@ -1153,6 +1153,15 @@ package enum MCPDomainCanonicalToolDefinitions {
         if definition.name == MCPWindowToolName.oracleSend {
             return describeOracleSendChatID(definition)
         }
+        if definition.name == MCPWindowToolName.setStatus {
+            return MCPDomainToolDefinition(
+                name: definition.name,
+                description: MCPSetStatusDescriptions.description,
+                inputSchema: definition.inputSchema,
+                annotations: definition.annotations,
+                isEnabledByDefault: definition.isEnabledByDefault
+            )
+        }
         if definition.name == MCPGlobalToolName.manageWorkspaces {
             return describeManageWorkspaces(definition)
         }
@@ -1420,6 +1429,16 @@ package enum MCPManageWorkspacesPropertyDescriptions {
 /// and the app-side raw Tool registration both publish.
 package enum MCPOracleSendPropertyDescriptions {
     package static let chatID = "Continue a specific chat. App-backed: the follow-up uses the chat's tab and binds this connection to it."
+}
+
+/// Single source for the `set_status` description that the canonical definition and the
+/// app-side raw Tool registration both publish.
+package enum MCPSetStatusDescriptions {
+    package static let description = """
+    Name the current agent session/tab near session start.
+
+    In the app, the name applies only while the tab still has a default name, such as T2; otherwise the tab keeps its name and `session_name_applied` is false.
+    """
 }
 
 /// Single source for the `context_builder` text that the canonical schema override and the

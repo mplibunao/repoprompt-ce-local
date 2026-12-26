@@ -383,6 +383,21 @@ struct ComposeTabState: Codable, Identifiable, Equatable {
     /// Active Context Builder tab config. Encodes/decodes under the legacy JSON key `discover`.
     var contextBuilder: ContextBuilderTabConfig
 
+    /// Whether the app gives this name to a tab that nobody has named, so an automatic name may replace it:
+    /// empty, a chat or session placeholder, or `T<number>`. Case and repeated whitespace don't matter.
+    static func isDefaultName(_ name: String) -> Bool {
+        let collapsed = name.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        if placeholderNames.contains(collapsed.lowercased()) {
+            return true
+        }
+        guard collapsed.count >= 2, collapsed.first == "T" || collapsed.first == "t" else { return false }
+        return Int(collapsed.dropFirst()) != nil
+    }
+
+    private static let placeholderNames: Set<String> = [
+        "", "new chat", "untitled chat", "untitled", "agent session", "new session"
+    ]
+
     init(
         id: UUID = UUID(),
         name: String = "T1",

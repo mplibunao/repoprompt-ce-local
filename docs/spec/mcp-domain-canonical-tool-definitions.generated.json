@@ -1814,7 +1814,7 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Rename the current agent session/tab.\n\nUse this tool near session start to set a helpful session title.",
+      "description" : "Name the current agent session/tab near session start.\n\nIn the app, the name applies only while the tab still has a default name, such as T2; otherwise the tab keeps its name and `session_name_applied` is false.",
       "inputSchema" : {
         "properties" : {
           "session_name" : {
