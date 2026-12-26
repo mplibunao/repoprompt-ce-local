@@ -24,6 +24,55 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         try await super.tearDown()
     }
 
+    func testSingleOraclePreservesPreparedUserEntryBytes() async throws {
+        let (window, _, tabID) = try await makeCompositionWithComposeTab(workspaceName: "Single Oracle")
+        let prompt = "  Check cafe\u{301}.\r\n\tKeep this line.  \n"
+        let wrapped = "<user_instructions>\n\(prompt)\n</user_instructions>"
+
+        for mode in [HeadlessMode.plan, .review, .chat] {
+            for input in [prompt, wrapped] {
+                let prepared = ContextBuilderGroupedPrompt.prepare(mode: mode, prompt: input, oracleCount: 1)
+                XCTAssertEqual(Data(prepared.utf8), Data(input.utf8), "\(mode)")
+
+                let message = try await window.promptManager.buildHeadlessAIMessage(
+                    from: HeadlessContextSnapshot(
+                        tabID: tabID,
+                        promptText: prepared,
+                        selection: StoredSelection(),
+                        reviewGitContext: .automaticOnly(base: "HEAD")
+                    ),
+                    model: .gpt41,
+                    mode: mode
+                )
+                let entry = try XCTUnwrap(message.conversationMessages.last(where: { $0.role == .user }))
+                XCTAssertEqual(Data(entry.content.utf8), Data(wrapped.utf8), "\(mode)")
+            }
+        }
+    }
+
+    func testGroupedPromptAppendsOnlyTheInstructionsForItsMode() {
+        let prompt = "  Check cafe\u{301}.\r\n\tKeep this line.  \n"
+        let citations = """
+        Cite each important factual claim with one or more tool-ready `path:start-end` references drawn from the frozen Context Builder evidence. Label each cited claim as a direct observation or an inference. For an inference, identify and cite the supporting observations. Ground important recommendations in those cited claims.
+        """
+        let review = """
+        Review the frozen package independently. Check the task's exact requirements against observed evidence.
+        Treat command and test output as stronger evidence than claims of success, and flag unresolved errors or failed verification.
+        Report concrete correctness, regression, state-safety, and test gaps with file references. Do not synthesize other Oracle answers.
+
+        \(citations)
+        """
+
+        for (mode, expected) in [
+            (HeadlessMode.plan, prompt + "\n\n" + citations),
+            (.review, prompt + "\n\n" + review),
+            (.chat, prompt)
+        ] {
+            let prepared = ContextBuilderGroupedPrompt.prepare(mode: mode, prompt: prompt, oracleCount: 3)
+            XCTAssertEqual(Data(prepared.utf8), Data(expected.utf8), "\(mode)")
+        }
+    }
+
     func testInactivityTimeoutPreservesPartialResponseAndAddsMarker() async throws {
         let clock = ContextBuilderFollowUpFinalizationTestClock()
         let cancellationRecorder = ContextBuilderFollowUpCancellationRecorder()
