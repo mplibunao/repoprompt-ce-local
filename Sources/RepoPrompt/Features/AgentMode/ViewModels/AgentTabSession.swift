@@ -2460,12 +2460,6 @@ final class AgentTabSession: ObservableObject {
     func removeItem(at index: Int) -> AgentChatItem? {
         guard items.indices.contains(index) else { return nil }
         let removed = items[index]
-        // Each rebuild starts from the transcript and keeps a turn that no source item belongs to any
-        // more. So the turn that a removed message began goes with it. Rows that came after the
-        // message are still source items, so the rebuild keeps them.
-        if removed.kind == .user {
-            transcript.turns.removeAll { $0.retentionTier == .full && $0.request?.id == removed.id }
-        }
         suppressSourceItemsChanged = true
         items.remove(at: index)
         suppressSourceItemsChanged = false

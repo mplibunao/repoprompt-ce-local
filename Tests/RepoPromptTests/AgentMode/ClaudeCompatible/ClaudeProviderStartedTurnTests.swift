@@ -1549,6 +1549,21 @@ import XCTest
             }
         }
 
+        /// Codex can have accepted a message whose row it removes when it's stopped, so the removal that
+        /// every provider shares keeps the message's request in the chat.
+        func testRemovingARowKeepsItsRequestInTheChat() {
+            let fixture = makeFixture()
+            let session = fixture.session
+            session.appendItem(.user("first message"))
+            session.appendItem(.user("accepted message"))
+            fixture.viewModel.refreshDerivedTranscriptState(for: session)
+
+            XCTAssertEqual(session.removeItem(at: 1)?.text, "accepted message")
+            fixture.viewModel.refreshDerivedTranscriptState(for: session)
+
+            XCTAssertEqual(session.transcript.turns.compactMap(\.request?.text), ["first message", "accepted message"])
+        }
+
         /// A steer that came back unsent and is then sent again shows one row, not two.
         func testReturnedSteerSentAgainShowsOneRow() async throws {
             let fixture = makeFixture(claudeSteeringDeliveryTimeoutSeconds: 0.2)

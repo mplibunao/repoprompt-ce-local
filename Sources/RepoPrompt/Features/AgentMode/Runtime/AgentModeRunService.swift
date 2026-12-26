@@ -1549,6 +1549,10 @@ final class AgentModeRunService {
         let itemIDs = returned.compactMap(\.optimisticUserItemID)
         session.removeQueuedUserInputTokenEstimates(forSubmissions: itemIDs)
         for itemID in itemIDs {
+            // A transcript rebuild keeps a turn that no row belongs to any more, so the turn that the
+            // steer began goes first. Only this caller may do that, because Claude Code never got the
+            // steer. Codex can have accepted a message whose row it removes.
+            session.transcript.turns.removeAll { $0.retentionTier == .full && $0.request?.id == itemID }
             hooks.queuedWorkRecovery.removeUnsentUserItem(session, itemID)
         }
         for steer in typed {
