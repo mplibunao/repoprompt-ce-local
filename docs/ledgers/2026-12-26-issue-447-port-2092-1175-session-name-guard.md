@@ -8,7 +8,7 @@ The defect was visible in build 76 on December 26, 2026. Seven of eight sessions
 
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
-| 1. Guard the rename, and use it for Context Builder task names and Oracle titles | done | engineer (Claude Sonnet 5.5) | `fix(tabs): keep a chosen tab name when a task name or chat title arrives` |
+| 1. Guard the rename, and use it for Context Builder task names and Oracle titles | done | engineer (Claude Sonnet 5.5) | `fix(tabs): keep a chosen tab name when a task name or chat title arrives`, `test(oracle): fail the tab name test when its send ends early` |
 | 2. Guard `set_status`, and report whether the name applied | done | pair (Claude Opus 5.5) | `fix(agent-mode): keep a chosen session name when an agent calls set_status` |
 
 ## Scope and differences from upstream
@@ -23,6 +23,8 @@ The defect was visible in build 76 on December 26, 2026. Seven of eight sessions
 ## 1. Guard the rename, and use it for Context Builder task names and Oracle titles
 
 - Evidence: `AutomaticTabNamingTests` (2 tests), `MCPOracleCompletionPolicyTests` (7), `ContextBuilderSelectionTransactionTests` (6), and `AgentChatTitlebarSafetyTests` (14) pass. With the guard off at the three call sites, `testTaskNameKeepsANameChosenAfterTheRunStarted` reads `Generated` instead of `Chosen`, and `testOracleReplyNamesOnlyADefaultTab` reads `New Chat` instead of `T2` and `Useful title` instead of `Chosen`. The correctness review found no defects.
+- Decision: `testOracleReplyNamesOnlyADefaultTab` waits until the reply's stream opens or the send ends, whichever comes first. Before, a send that failed before it opened the stream left the test waiting forever. Source: review finding.
+- Evidence: with an unknown chat ID, the test now fails with the send's own error, and its suite ends in 6 seconds.
 - Decision: keep the two branches of `OracleViewModel.processAIResponse`, one for a reply with a title and one without. A refactor review suggested merging them. They had this shape before the port, and merging them doesn't change what the port does. Source: orchestrator judgment.
 - Decision: keep the table of default names as a test of the rename, not of the name check alone. The refactor review suggested splitting it to avoid creating a tab for each row. The whole table runs in about 0.07 seconds. Source: orchestrator judgment.
 

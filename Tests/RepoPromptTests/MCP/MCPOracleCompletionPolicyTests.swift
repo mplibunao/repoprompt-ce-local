@@ -371,7 +371,18 @@ import XCTest
                         ])
                     }
                 }
-                await fixture.stream.waitUntilReady()
+                // A send that ends before it opens the stream also ends the wait, so its error fails the test.
+                let openedOrEnded = expectation(description: "The stream opened or the send ended")
+                openedOrEnded.assertForOverFulfill = false
+                Task {
+                    await fixture.stream.waitUntilReady()
+                    openedOrEnded.fulfill()
+                }
+                Task {
+                    _ = await send.result
+                    openedOrEnded.fulfill()
+                }
+                await fulfillment(of: [openedOrEnded], timeout: 60)
                 await fixture.stream.yield(ChatStreamOutput(text: reply, reasoning: nil, tokens: ChatTokenInfo()))
                 await fixture.stream.yield(ChatStreamOutput(
                     text: "",
