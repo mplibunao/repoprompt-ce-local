@@ -161,6 +161,13 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
             "two groups that claim the same chat"
         )
 
+        try await assertTwoListings(
+            of: makeOrdinaryChats(50) + lanesPastLimit,
+            running: lanesPastLimit[0].oracleGroup,
+            keepNewest: 50,
+            "running group survives only the first listing"
+        )
+
         let lockedLanes = makeGroup(laneCount: 2)
         try await assertTwoListings(
             of: makeOrdinaryChats(50) + lockedLanes,
@@ -269,10 +276,12 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
 
     /// Saves `chats`, given newest first, in a workspace of their own, lists it twice, and checks after
     /// each listing which files are left on disk and which it returned. Positions count from 1.
+    @MainActor
     private func assertTwoListings(
         of chats: [ChatSession],
         unreadable: [ChatSession] = [],
         locked: ChatSession? = nil,
+        running: OracleGroupMembership? = nil,
         keepNewest keptCount: Int,
         _ label: String,
         line: UInt = #line
@@ -303,18 +312,28 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
 
         let chatsFolder = try XCTUnwrap(folder)
         for listing in 1 ... 2 {
+            let active = listing == 1 ? running : nil
+            if let active {
+                OracleViewModel.runningOracleGroupIDs.insert(active.groupID)
+            }
+            defer {
+                if let active {
+                    OracleViewModel.runningOracleGroupIDs.remove(active.groupID)
+                }
+            }
             let listed = try await service.listChatSessions(for: workspace)
+            let expected = active == nil ? keptCount : chats.count
             let onDisk = try FileManager.default.contentsOfDirectory(atPath: chatsFolder.path)
             let deletedPositions = names.indices.filter { !onDisk.contains(names[$0]) }.map { $0 + 1 }
             XCTAssertEqual(
                 deletedPositions,
-                (keptCount ..< chats.count).map { $0 + 1 },
+                (expected ..< chats.count).map { $0 + 1 },
                 "Deleted after listing \(listing): \(label)",
                 line: line
             )
             XCTAssertEqual(
                 listed.map(\.lastPathComponent),
-                Array(names.prefix(keptCount)),
+                Array(names.prefix(expected)),
                 "Returned by listing \(listing): \(label)",
                 line: line
             )

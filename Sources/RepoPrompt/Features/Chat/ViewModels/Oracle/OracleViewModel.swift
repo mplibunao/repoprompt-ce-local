@@ -962,14 +962,16 @@ class OracleViewModel: ObservableObject {
     }
 
     @MainActor
-    func unpinSession(_ sessionID: UUID) {
+    func unpinSession(_ sessionID: UUID, unload: Bool = true) {
         let newCount = (pinnedSessionRefCounts[sessionID] ?? 0) - 1
         if newCount <= 0 {
             pinnedSessionRefCounts.removeValue(forKey: sessionID)
         } else {
             pinnedSessionRefCounts[sessionID] = newCount
         }
-        unloadNonCurrentSessions()
+        if unload {
+            unloadNonCurrentSessions()
+        }
     }
 
     @MainActor
@@ -1114,6 +1116,7 @@ class OracleViewModel: ObservableObject {
             stream: AsyncThrowingStream<ChatStreamOutput, Error>
         )
 
+        var oracleProfileForTesting: AgentModelsSettingsProfile?
         var oracleReviewPackagingTraceObserverForTesting:
             OracleReviewPackagingTraceContext.Observer?
         private var oraclePostPackagingTransportOverrideForTesting:
@@ -1137,6 +1140,7 @@ class OracleViewModel: ObservableObject {
             case promptPackaged
             /// The turn's error handler or stream-end finalizer returned.
             case completionHandlerReturned
+            case groupMemberLoaded
             /// A chat's file is gone and the chat is still listed. Reported with the session ID.
             case chatFileDeleted
             case providerStopReturned
@@ -1148,7 +1152,7 @@ class OracleViewModel: ObservableObject {
             _ checkpoint: OracleTurnCheckpoint
         ) async -> Void
 
-        private var oracleTurnObserverForTesting: OracleTurnObserver?
+        private(set) var oracleTurnObserverForTesting: OracleTurnObserver?
 
         func setOracleTurnObserverForTesting(_ observer: OracleTurnObserver?) {
             oracleTurnObserverForTesting = observer
@@ -2832,6 +2836,48 @@ class OracleViewModel: ObservableObject {
         }
     }
 
+    /// A lane can be deleted while another loads. The window's list can also omit chats that still exist.
+    func oracleChatStillExists(_ chat: ChatSession) -> Bool {
+        guard !deletingSessionIDs.contains(chat.id), let url = chat.fileURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
+    }
+
+    @MainActor
+    func refreshOracleChat(_ chat: ChatSession) {
+        if let index = sessions.firstIndex(where: { $0.id == chat.id }) {
+            let cached = sessions[index]
+            // An unloaded list stub has no local edits. A loaded chat can have an unsaved question or edit.
+            if !cached.isListStub, let live = messageStore[chat.id],
+               !live.elementsEqual(cached.messages, by: { $0.id == $1.id && $0.content == $1.rawText })
+            {
+                return
+            }
+            sessions[index] = chat
+        } else {
+            sessions.append(chat)
+        }
+
+        let loaded = chat.messages.sorted { $0.sequenceIndex < $1.sequenceIndex }.map(Self.parseSingleRawMessage)
+        nextSequenceIndexBySession[chat.id] = (loaded.last?.sequenceIndex ?? -1) + 1
+        installMessages(loaded, for: chat)
+        if currentSessionID == chat.id {
+            setDisplayedSession(chat.id)
+        }
+    }
+
+    private func installMessages(_ newSortedMessages: [AIChatMessage], for session: ChatSession) {
+        if let existing = messageStore[session.id] {
+            for message in existing {
+                sessionIDByMessageId.removeValue(forKey: message.id)
+            }
+        }
+        messageStore[session.id] = newSortedMessages
+        messageStoreRevision &+= 1
+        for msg in newSortedMessages {
+            registerMessage(msg.id, sessionID: session.id)
+        }
+    }
+
     @MainActor
     private func reloadSessionFromMemory(_ session: ChatSession) async {
         let shouldAffectDisplayed = (session.id == currentSessionID)
@@ -2850,7 +2896,7 @@ class OracleViewModel: ObservableObject {
         await withTaskGroup(of: AIChatMessage?.self) { group in
             for storedMsg in sortedMessages {
                 group.addTask {
-                    await Self.parseSingleRawMessage(storedMsg)
+                    Self.parseSingleRawMessage(storedMsg)
                 }
             }
             for await parsedResult in group {
@@ -2861,16 +2907,7 @@ class OracleViewModel: ObservableObject {
         }
 
         let newSortedMessages = newMessages.sorted { $0.sequenceIndex < $1.sequenceIndex }
-        if let existing = messageStore[session.id] {
-            for message in existing {
-                sessionIDByMessageId.removeValue(forKey: message.id)
-            }
-        }
-        messageStore[session.id] = newSortedMessages
-        messageStoreRevision &+= 1
-        for msg in newSortedMessages {
-            registerMessage(msg.id, sessionID: session.id)
-        }
+        installMessages(newSortedMessages, for: session)
 
         if shouldAffectDisplayed {
             currentQueryId = nil
@@ -4062,7 +4099,7 @@ class OracleViewModel: ObservableObject {
         }
     }
 
-    nonisolated static func parseSingleRawMessage(_ stored: StoredMessage) async -> AIChatMessage {
+    nonisolated static func parseSingleRawMessage(_ stored: StoredMessage) -> AIChatMessage {
         var message = AIChatMessage(
             id: stored.id,
             content: stored.rawText,

@@ -18,6 +18,7 @@ struct ChatSessionMeta {
     let lastModified: Date
     let selectedFilePaths: [String]
     let messageCount: Int
+    let oracleGroup: OracleGroupMembership?
 }
 
 /// Failure information for a chat session stub load in a batch.
@@ -135,7 +136,8 @@ actor ChatDataService {
 
     private nonisolated static func listChatSessionURLs(
         in folder: URL,
-        limit: ChatHistoryLimit
+        limit: ChatHistoryLimit,
+        runningGroups: Set<UUID>
     ) async throws -> [URL] {
         let maximumCount = limit == .unlimited ? nil : limit.rawValue
         return try await withCheckedThrowingContinuation {
@@ -166,7 +168,8 @@ actor ChatDataService {
                     }
                     continuation.resume(returning: enforceHistoryLimit(
                         maximumCount,
-                        onNewestFirst: sortedFiles
+                        onNewestFirst: sortedFiles,
+                        runningGroups: runningGroups
                     ))
                 } catch {
                     continuation.resume(throwing: error)
@@ -182,7 +185,8 @@ actor ChatDataService {
     /// Call it on `fileSaveQueue`, so that no chat is saved between reading the files and deleting them.
     private nonisolated static func enforceHistoryLimit(
         _ maximumCount: Int,
-        onNewestFirst files: [URL]
+        onNewestFirst files: [URL],
+        runningGroups: Set<UUID>
     ) -> [URL] {
         // A lane that can't be read, or that lost its group fields to an older build, doesn't say which
         // group it belongs to. Only its siblings do, and they can come after it. So every file is read
@@ -217,6 +221,8 @@ actor ChatDataService {
         }
         keptConversations.formUnion(unreadableNames.map(conversation(of:)))
         keptConversations.formUnion(conflictingGroupIDs)
+        // A continuation may not have written its new answers yet. Recheck the limit on the next listing.
+        keptConversations.formUnion(runningGroups.map(\.uuidString))
 
         var remainingFiles: [URL] = []
         for url in files {
@@ -390,6 +396,11 @@ actor ChatDataService {
         }
     }
 
+    func loadChatSession(id: UUID, for workspace: WorkspaceModel) async throws -> ChatSession {
+        let url = try Self.chatsFolderURL(for: workspace).appendingPathComponent(Self.filename(forChatID: id))
+        return try await loadChatSession(from: url)
+    }
+
     /// Load a current ChatSession from disk.
     func loadChatSession(
         from fileURL: URL
@@ -529,9 +540,11 @@ actor ChatDataService {
     /// Returns a list of "ChatSession-xxx.json" files in the workspace’s Chats folder, sorted by mod date desc.
     func listChatSessions(for workspace: WorkspaceModel) async throws -> [URL] {
         let chatsFolder = try ensureChatsFolder(for: workspace)
+        let runningGroups = await OracleViewModel.runningOracleGroupIDs
         return try await Self.listChatSessionURLs(
             in: chatsFolder,
-            limit: chatHistoryLimit
+            limit: chatHistoryLimit,
+            runningGroups: runningGroups
         )
     }
 
@@ -563,7 +576,8 @@ actor ChatDataService {
                     name: session.name,
                     lastModified: lastModified,
                     selectedFilePaths: session.selectedFilePaths,
-                    messageCount: session.effectiveMessageCount
+                    messageCount: session.effectiveMessageCount,
+                    oracleGroup: session.oracleGroup
                 )
                 metadataList.append(meta)
 
@@ -602,7 +616,10 @@ actor ChatDataService {
         guard !trimmedID.isEmpty else { return .notFound }
 
         let targetUUID = UUID(uuidString: trimmedID)
-        let files = try await listChatSessions(for: workspace)
+        // An explicit lookup can still fail. It must not prune the conversation before checking it.
+        let files = try await Self.listChatSessionURLs(
+            in: ensureChatsFolder(for: workspace), limit: .unlimited, runningGroups: []
+        )
         var matchingFileURL: URL?
 
         for fileURL in files {

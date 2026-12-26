@@ -63,6 +63,8 @@ final class MCPOracleToolProvider: MCPAppToolProviding {
             Pass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.
 
             Use `oracle_chat_log` after compaction to recover recent oracle messages.
+
+            \(MCPOracleSendPropertyDescriptions.group)
             """,
             annotations: .repoPromptLocalEphemeralState,
             inputSchema: .object(
@@ -77,13 +79,13 @@ final class MCPOracleToolProvider: MCPAppToolProviding {
                         enum: ["chat", "plan", "review"]
                     ),
                     "chat_id": .string(
-                        description: "Continue a specific chat in the current agent tab"
+                        description: MCPOracleSendPropertyDescriptions.agentChatID
                     ),
                     "new_chat": .boolean(
-                        description: "Start a new chat session (default: false; discouraged)"
+                        description: MCPOracleSendPropertyDescriptions.newChat
                     ),
                     "export_response": .boolean(
-                        description: "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."
+                        description: MCPOracleSendPropertyDescriptions.exportResponse
                     )
                 ],
                 required: ["message"]
@@ -106,6 +108,8 @@ final class MCPOracleToolProvider: MCPAppToolProviding {
             Pass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.
 
             Build context first with file reads, `manage_selection`, or `workspace_context`.
+
+            \(MCPOracleSendPropertyDescriptions.group)
             """,
             annotations: .repoPromptLocalEphemeralState,
             inputSchema: .object(
@@ -123,13 +127,13 @@ final class MCPOracleToolProvider: MCPAppToolProviding {
                         description: MCPOracleSendPropertyDescriptions.chatID
                     ),
                     "new_chat": .boolean(
-                        description: "Start a new chat session (default: false; discouraged)"
+                        description: MCPOracleSendPropertyDescriptions.newChat
                     ),
                     "model": .string(
                         description: "Model preset ID or name override"
                     ),
                     "export_response": .boolean(
-                        description: "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."
+                        description: MCPOracleSendPropertyDescriptions.exportResponse
                     )
                 ],
                 required: ["message"]

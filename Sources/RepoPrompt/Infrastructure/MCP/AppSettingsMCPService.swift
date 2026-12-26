@@ -67,7 +67,10 @@ final class AppSettingsMCPService: Service {
                         "group": .string(description: "Settings group.", enum: ["ui", "prompt_packaging", "models", "context_builder", "mcp", "code_maps", "file_system", "agent_mode"]),
                         "key": .string(description: "Allowlisted setting key (required for set/options)."),
                         "keys": .array(description: "Multiple keys (get only).", items: .string()),
-                        "value": .anyOf([.boolean(), .integer(), .number(), .string(), .null]),
+                        "value": .anyOf([
+                            .boolean(), .integer(), .number(), .string(), .null,
+                            .array(description: MCPOracleSendPropertyDescriptions.roster, items: .string())
+                        ]),
                         "agent": .string(description: "Filter options by CLI backend."),
                         "limit": .integer(description: "Maximum options returned (1–200)."),
                         "detailed": .boolean(description: "Include descriptions and model metadata.")
@@ -435,6 +438,7 @@ private enum AppSettingValueType: String {
     case boolean
     case string
     case optionalString = "string|null"
+    case stringArray = "string[]"
     case number
 }
 
@@ -590,6 +594,7 @@ private enum AppSettingsMCPRegistry {
     private static let filePathDisplayOptions = ["Full", "Relative"]
     private static let selectedFilesSortMethods = ["nameAscending", "nameDescending", "tokenAscending", "tokenDescending"]
     private static let modelRawMaxLength = 512
+    private static let additionalOracles = "models.additional_oracle_models"
     private static let freeformStringMaxLength = 20000
     private static let globalIgnoreDefaultsMaxLength = 20000
     private static let promptSectionsOrderMaxLength = 10000
@@ -717,6 +722,31 @@ private enum AppSettingsMCPRegistry {
                 honorSync: true
             ) },
             afterWrite: postRecommendationsDidApply,
+            candidateProvider: aiModelRawCandidates
+        ),
+        AppSettingDefinition(
+            key: additionalOracles,
+            group: "models",
+            valueType: .stringArray,
+            label: "Additional Oracles",
+            description: "Additional Oracle models for new conversations, in order. This changes the global Agent Models profile. Workspaces with their own profile keep their own list.",
+            allowedValues: nil,
+            read: { .array(($0.globalAgentModelsProfile().additionalOracleModelRaws ?? []).map(Value.string)) },
+            validate: { value in
+                guard case let .array(items) = value, items.count <= OracleRosterContract.maximumAdditionalCount else {
+                    throw MCPError.invalidParams("Setting '\(additionalOracles)' requires a list of up to four model IDs.")
+                }
+                return try .array(items.map { item in
+                    let id = try validateTrimmedString(item, key: additionalOracles, maxLength: modelRawMaxLength, allowEmpty: false)
+                    try validateSavedModel(id, key: additionalOracles)
+                    return id
+                })
+            },
+            write: { store, value in
+                guard case let .array(ids) = value else { throw MCPError.invalidParams("Expected an Oracle model list.") }
+                try store.setAdditionalOracleModelRaws(ids.map(requiredString))
+            },
+            afterWrite: nil,
             candidateProvider: aiModelRawCandidates
         ),
         boolSetting(
@@ -1110,6 +1140,14 @@ private enum AppSettingsMCPRegistry {
         )
     }
 
+    private static func validateSavedModel(_ value: Value, key: String) throws {
+        if case let .string(raw) = value, CodexModelSpecifier.isScopedToOneChat(modelRaw: raw) {
+            throw MCPError.invalidParams(
+                "Setting '\(key)' can't save '\(raw)': its effort is chosen for one chat, so it can't be a saved default. Name it in an agent run instead."
+            )
+        }
+    }
+
     private static func optionalModelRawSetting(
         key: String,
         group: String,
@@ -1133,13 +1171,8 @@ private enum AppSettingsMCPRegistry {
             write: { store, value in
                 // Without `defaultOptionsAgent` the setting holds a Built-in Chat raw, whose
                 // `codex_custom_` prefix already names Codex.
-                if case let .string(raw) = value,
-                   (defaultOptionsAgent?(store) ?? .codexExec) == .codexExec,
-                   CodexModelSpecifier.isScopedToOneChat(modelRaw: raw)
-                {
-                    throw MCPError.invalidParams(
-                        "Setting '\(key)' can't save '\(raw)': its effort is chosen for one chat, so it can't be a saved default. Name it in an agent run instead."
-                    )
+                if (defaultOptionsAgent?(store) ?? .codexExec) == .codexExec {
+                    try validateSavedModel(value, key: key)
                 }
                 try write(store, value)
             },
@@ -1528,7 +1561,7 @@ private enum AppSettingsMCPRegistry {
             }
 
             allCandidates.append(AppSettingCandidate(
-                value: .string(trimmedRaw),
+                value: request.key == additionalOracles ? .array([.string(trimmedRaw)]) : .string(trimmedRaw),
                 label: model.displayName,
                 description: nil,
                 group: providerRaw,
@@ -1542,11 +1575,14 @@ private enum AppSettingsMCPRegistry {
         let truncated = totalCount > clampedLimit
         let options = truncated ? Array(allCandidates.prefix(clampedLimit)) : allCandidates
 
-        let notes = [
+        var notes = [
             "These are current AIModel raw-value candidates; custom raw identifiers may still be accepted by app_settings op='set'.",
             "Task labels such as explore/engineer/pair/design and agent compound IDs are not valid values for this setting."
         ]
 
+        if request.key == additionalOracles {
+            notes.append("Combine up to four model IDs in one list. Pass [] to clear it.")
+        }
         return AppSettingCandidatesResult(
             source: "ai_model_catalog",
             exhaustive: false,

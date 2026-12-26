@@ -429,6 +429,60 @@ import XCTest
             }
         }
 
+        func testOracleExportUsesTheRequestedReplyFormatAndNeverDropsAnswers() async throws {
+            try await withLeasedFixture { fixture, endpoint in
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                let context = fixture.contextA
+                let server = context.window.mcpServer
+                let folder = context.rootURL.appendingPathComponent("prompt-exports")
+                let first = "Primary" + String(repeating: "x", count: 42000)
+                let last = "Additional"
+                let group = try OracleGroupResult(groupID: UUID(), oracleResults: [
+                    XCTUnwrap(OracleLaneResult(lane: .init(laneIndex: 0, chatID: "a", modelID: "one"), response: first)),
+                    OracleLaneResult(lane: .init(laneIndex: 1, chatID: "b", modelID: "two"), error: .init(
+                        code: .providerFailed, message: "Stopped", partialResponse: "Unfinished"
+                    )),
+                    XCTUnwrap(OracleLaneResult(lane: .init(laneIndex: 2, chatID: "c", modelID: "three"), response: last))
+                ])
+                server.setOracleChatSendOverrideForTesting { _, _, _, _ in OracleGroupMCPCodec.groupFields(group) }
+                defer { server.setOracleChatSendOverrideForTesting(nil) }
+
+                @MainActor
+                func ask(export: Bool?, raw: Bool) async throws -> String {
+                    var args: [String: Any] = ["message": "Ask", "_rawJSON": raw, "new_chat": true]
+                    args["export_response"] = export
+                    let response = try await endpoint.callTool(name: MCPWindowToolName.oracleSend, arguments: args)
+                    return try Self.toolResultText(response)
+                }
+                let markdown = try await ask(export: nil, raw: false)
+                XCTAssertTrue(markdown.contains(first))
+                XCTAssertFalse(markdown.contains("responses_exported"))
+                let inline = try await ask(export: false, raw: true)
+                XCTAssertTrue(inline.contains(first))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+                for (index, flag) in [nil, true].enumerated() {
+                    let short = try await ask(export: flag, raw: true)
+                    XCTAssertTrue(short.contains("responses_exported"))
+                    XCTAssertFalse(short.contains(first) || short.contains(last) || short.contains("Unfinished"))
+                    let object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(short.utf8)) as? [String: Any])
+                    let path = try Self.assertExportReportsWrittenFile(object, promptExportsDirectory: folder.path, contains: first)
+                    let contents = try String(contentsOfFile: path, encoding: .utf8)
+                    XCTAssertTrue(contents.contains(last) && contents.contains("Unfinished"))
+                    XCTAssertTrue(contents.contains("End of Oracle group: 3 lanes above."))
+                    XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).count, index + 1)
+                }
+                if FileManager.default.fileExists(atPath: folder.path) {
+                    try FileManager.default.removeItem(at: folder)
+                }
+                try Data().write(to: folder)
+                for flag in [nil, true] {
+                    let failed = try await ask(export: flag, raw: true)
+                    XCTAssertTrue(failed.contains(first) && failed.contains(last) && failed.contains("Unfinished"))
+                    XCTAssertFalse(failed.contains("responses_exported"))
+                }
+            }
+        }
+
         func testBackgroundContextBuilderRefreshesBoundCallerPromptAndExport() async throws {
             let builderPrompt = "builder-final-prompt-\(UUID().uuidString)"
             let provider = ContextBuilderRoutedReplyProvider(reply: builderPrompt)

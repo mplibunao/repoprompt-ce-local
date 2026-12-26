@@ -11,6 +11,97 @@ extension OracleViewModel {
         let onProgress: (String, String?) -> Void
     }
 
+    func tool_oracleSend(
+        args: [String: Value],
+        promptVM: PromptViewModel,
+        completionPolicy: OracleResponseCompletionPolicy,
+        tabContext: OracleSendTabContext?
+    ) async throws -> [String: Value] {
+        guard !MCPToolCallStop.isRequested else { throw CancellationError() }
+        let tabID = tabContext?.tabID ?? promptVM.activeComposeTabID
+        let activate = shouldActivateOracleChat(tabContext)
+        let chatID = args["chat_id"]?.stringValue
+        let newChat = args["new_chat"]?.boolValue == true
+        let candidate = newChat ? nil : try await oracleContinuation(
+            chatID, tabID: tabID, activateInUI: activate,
+            agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID
+        )
+        let group: OracleGroupMembership
+        if let candidate, let saved = candidate.oracleGroup {
+            guard args["model"]?.stringValue == nil else {
+                throw ChatToolError.invalidParams(
+                    "This chat was started with several Oracles, and a follow-up keeps them. Omit model, or set new_chat: true."
+                )
+            }
+            guard saved.members.contains(where: { $0.chatID == candidate.id }) else { throw Self.oracleGroupUnavailable }
+            let primary = try await prepareOracleGroup(saved, tabContext: tabContext)
+            group = saved
+            await activateResolvedChatSession(primary, resolvedTabID: tabID, activateInUI: activate)
+        } else {
+            let start = candidate == nil || (chatID == nil && liveMessageCount(for: candidate?.id) == 0)
+            let profile = start ? oracleGroupProfile(workspaceID: tabContext?.workspaceID ?? workspaceManager.activeWorkspaceID) : nil
+            let extra = profile?.additionalOracleModelRaws ?? []
+            let selection = try await selectModel(
+                modelParam: args["model"]?.stringValue, mode: Self.oracleMode(args),
+                allPresets: ModelPresetsManager.shared.allPresets(), promptVM: promptVM,
+                planningModelRawOverride: extra.isEmpty ? nil : profile?.planningModelRaw ?? "",
+                additionalOracleModels: extra
+            )
+            switch selection {
+            case let .single(selected):
+                return try await tool_chatSend(
+                    args: args, promptVM: promptVM, completionPolicy: completionPolicy, tabContext: tabContext, selected: selected
+                )
+            case let .group(models):
+                guard !MCPToolCallStop.isRequested else { throw CancellationError() }
+                group = await createOracleGroupChats(
+                    modelRaws: models, name: args["chat_name"]?.stringValue, tabContext: tabContext, activateInUI: activate
+                )
+            }
+        }
+
+        guard !MCPToolCallStop.isRequested else {
+            releaseOracleGroup(group)
+            throw CancellationError()
+        }
+        // The caller can stop waiting without cancelling the task that saves the answers.
+        let (replies, sender) = AsyncThrowingStream<OracleGroupResult, Error>.makeStream()
+        let worker = Task { @MainActor in
+            do {
+                let turn = try await runOracleGroup(membership: group, turnID: UUID()) { member, started in
+                    try await self.executeOracleLane(
+                        member, args: args, completionPolicy: completionPolicy, tabContext: tabContext, onQueryStarted: started
+                    )
+                }
+                await sender.yield(settleOracleGroup(turn))
+                sender.finish()
+            } catch {
+                sender.finish(throwing: error)
+            }
+        }
+        var iterator = replies.makeAsyncIterator()
+        guard let result = try await iterator.next(), !Task.isCancelled else {
+            if MCPToolCallStop.isRequested {
+                worker.cancel()
+                await worker.value
+            }
+            throw CancellationError()
+        }
+        guard !result.oracleResults.allSatisfy({ $0.status == .cancelled }) else { throw CancellationError() }
+        var fields = OracleGroupMCPCodec.groupFields(result)
+        fields["mode"] = .string(Self.oracleMode(args))
+        return oracleReply(fields, tabID: tabID, tabContext: tabContext)
+    }
+
+    private func oracleGroupProfile(workspaceID: UUID?) -> AgentModelsSettingsProfile {
+        #if DEBUG
+            if let oracleProfileForTesting {
+                return oracleProfileForTesting
+            }
+        #endif
+        return GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: workspaceID)
+    }
+
     func createOracleGroupChats(
         modelRaws: [String],
         name: String?,
@@ -21,7 +112,7 @@ extension OracleViewModel {
             groupID: UUID(),
             members: modelRaws.map { .init(chatID: UUID(), modelRaw: $0) }
         )
-        let base = ChatSession.validatedName(name ?? "")
+        let base = ChatSession.validatedName(name ?? "New Chat")
         pinOracleGroup(membership)
         for (index, member) in membership.members.enumerated() {
             await startNewChatSession(
@@ -39,6 +130,59 @@ extension OracleViewModel {
         return membership
     }
 
+    static let oracleGroupBusy = ChatToolError.invalidParams(
+        "These Oracles are still answering. Wait for that reply before sending a follow-up."
+    )
+    static let oracleGroupUnavailable = ChatToolError.invalidParams(
+        "One of this conversation's Oracle chats is missing or can't be used here, so it can't continue. Set new_chat: true to start again."
+    )
+
+    @discardableResult
+    func prepareOracleGroup(_ group: OracleGroupMembership, tabContext: OracleSendTabContext?) async throws -> ChatSession {
+        let tabID = tabContext?.tabID ?? promptViewModel.activeComposeTabID
+        let ids = Set(group.members.map(\.chatID))
+        guard let workspace = workspaceManager.activeWorkspace,
+              tabContext?.workspaceID == nil || tabContext?.workspaceID == workspace.id,
+              OracleRosterContract.groupLaneCounts.contains(group.members.count),
+              ids.count == group.members.count
+        else { throw Self.oracleGroupUnavailable }
+        guard !Self.runningOracleGroupIDs.contains(group.groupID) else { throw Self.oracleGroupBusy }
+
+        pinOracleGroup(group)
+        do {
+            await drainTrackedAutosaves(for: workspace.id)
+            var chats: [ChatSession] = []
+            for member in group.members {
+                guard let chat = try? await chatData.loadChatSession(id: member.chatID, for: workspace),
+                      chat.id == member.chatID else { throw Self.oracleGroupUnavailable }
+                chats.append(chat)
+                #if DEBUG
+                    await oracleTurnObserverForTesting?(chat.id, .groupMemberLoaded)
+                #endif
+            }
+
+            func matches(_ chat: ChatSession) -> Bool {
+                chat.oracleGroup == group && chat.workspaceID == workspace.id &&
+                    Self.sessionBelongsToResolvedTab(chat, tabID: tabID) &&
+                    Self.sessionMatchesOracleOwnerForExplicitContinuation(
+                        chat, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID
+                    )
+            }
+            guard workspaceManager.activeWorkspaceID == workspace.id,
+                  chats.allSatisfy({ matches($0) && oracleChatStillExists($0) }),
+                  sessions.filter({ ids.contains($0.id) }).allSatisfy(matches)
+            else { throw Self.oracleGroupUnavailable }
+            guard !chats.contains(where: { isSessionStreaming($0.id) }) else { throw Self.oracleGroupBusy }
+            for chat in chats {
+                refreshOracleChat(chat)
+            }
+            return chats[0]
+        } catch {
+            releaseOracleGroup(group, unload: false)
+            throw error
+        }
+    }
+
     func pinOracleGroup(_ membership: OracleGroupMembership) {
         Self.runningOracleGroupIDs.insert(membership.groupID)
         for member in membership.members {
@@ -46,9 +190,9 @@ extension OracleViewModel {
         }
     }
 
-    private func releaseOracleGroup(_ membership: OracleGroupMembership) {
+    func releaseOracleGroup(_ membership: OracleGroupMembership, unload: Bool = true) {
         for member in membership.members {
-            unpinSession(member.chatID)
+            unpinSession(member.chatID, unload: unload)
         }
         Self.runningOracleGroupIDs.remove(membership.groupID)
     }
@@ -185,6 +329,7 @@ extension OracleViewModel {
 
     func settleOracleGroup(
         _ turn: OracleGroupTurn,
+        notify: @MainActor (String?) -> Void = { NotificationService.shared.notifyChatComplete(chatName: $0) },
         saveSession: (@MainActor (ChatSession) async throws -> URL)? = nil
     ) async -> OracleGroupResult {
         defer { releaseOracleGroup(turn.membership) }
@@ -201,8 +346,9 @@ extension OracleViewModel {
                 continue
             }
         }
-        let name = sessions.first { $0.id == turn.membership.members.first?.chatID }?.name
-        NotificationService.shared.notifyChatComplete(chatName: name, fallbackToDockBounce: true)
+        if result.oracleResults.contains(where: { $0.status == .completed }) {
+            notify(sessions.first { $0.id == turn.membership.members.first?.chatID }?.name)
+        }
         return result
     }
 
@@ -231,6 +377,12 @@ extension OracleViewModel {
             message: lane.error?.message,
             answerMessageID: answer?.id
         )
+        if lane.laneIndex > 0, let primary = sessions.first(where: { $0.id == turn.membership.members.first?.chatID }) {
+            let suffix = " · \(OracleRosterContract.displayLabel(laneIndex: lane.laneIndex))"
+            if sessions[index].name == "New Chat" + suffix {
+                sessions[index].name = primary.name + suffix
+            }
+        }
         sessions[index].oracleLaneOutcome = outcome
         var snapshot = sessions[index]
         // A later question can already be streaming. Keep its placeholder out of the saved transcript.

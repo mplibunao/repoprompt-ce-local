@@ -753,6 +753,8 @@ enum AppSettingValueFormatter {
             return "`\(double)`"
         case let .string(string):
             return quotedString(string, maxChars: maxChars, markdown: true)
+        case let .array(items) where items.allSatisfy { $0.stringValue != nil }:
+            return "[" + items.map { summaryForMarkdown($0, maxChars: maxChars) }.joined(separator: ", ") + "]"
         case let .array(array):
             return "`[\(array.count) item\(array.count == 1 ? "" : "s")]`"
         case let .object(object):
@@ -2311,7 +2313,10 @@ extension ToolOutputFormatter {
                     let shortContext = contextID.count > 8 ? "\(contextID.prefix(8))…" : contextID
                     return " — context=\(shortContext)"
                 }()
-                let markerText = markers.isEmpty ? "" : " [\(markers)]"
+                var markerText = markers.isEmpty ? "" : " [\(markers)]"
+                if let index = o["lane_index"]?.intValue, let count = o["oracle_count"]?.intValue {
+                    markerText += " — lane \(index + 1) of \(count), a follow-up asks all \(count)"
+                }
                 out.append("• [\(id)] \(name)\(markerText) — \(msgs) msgs — \(filesPreviewText)\(contextPreview) — \(last)")
             }
         }
@@ -4558,7 +4563,8 @@ extension ToolOutputFormatter {
 
     static func oracleGroupExceedsReplyLimit(toolName: String, value: Value) -> Bool {
         guard OracleGroupPayload(value) != nil else { return false }
-        return TokenCalculationService.estimateTokens(for: oracleReplyText(toolName: toolName, value: value)) > 20000
+        let output = ServerNetworkManager.currentRawJSON ? rawJSONString(value) : oracleReplyText(toolName: toolName, value: value)
+        return TokenCalculationService.estimateTokens(for: output) > 20000
     }
 
     static func oracleReplyText(toolName: String, value: Value) -> String {
