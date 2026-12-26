@@ -45,6 +45,67 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         XCTAssertEqual(loaded.messages[0].rawText, "assistant reply")
     }
 
+    func testOracleGroupFieldsSurviveSaveListingAndReload() async throws {
+        let question = StoredMessage(isUser: true, rawText: "question", sequenceIndex: 0)
+        let answer = StoredMessage(isUser: false, rawText: "partial answer", sequenceIndex: 1)
+        let laneID = UUID()
+        let group = OracleGroupMembership(
+            groupID: UUID(),
+            members: [
+                .init(chatID: UUID(), modelRaw: "primary-model"),
+                .init(chatID: laneID, modelRaw: "additional-model")
+            ]
+        )
+        let outcome = OracleLaneOutcome(
+            turnID: UUID(),
+            status: .cancelled,
+            message: "Stopped by the user",
+            answerMessageID: answer.id
+        )
+        let lane = ChatSession(
+            id: laneID,
+            name: "Lane",
+            messages: [question, answer],
+            oracleGroup: group,
+            oracleLaneOutcome: outcome
+        )
+        let workspace = WorkspaceModel(name: "Oracle Group", repoPaths: ["/tmp/root"])
+        let service = ChatDataService()
+        let fileURL = try await service.saveChatSession(lane, for: workspace)
+
+        let listed = try await service.loadChatSessionStub(from: fileURL)
+        XCTAssertEqual(listed.oracleGroup, group)
+        XCTAssertEqual(listed.oracleLaneOutcome, outcome)
+
+        var loaded = try await service.loadChatSession(from: fileURL)
+        let stub = loaded.listStub()
+        XCTAssertEqual(stub.oracleGroup, group)
+        XCTAssertEqual(stub.oracleLaneOutcome, outcome)
+
+        loaded.name = "Renamed lane"
+        _ = try await service.saveChatSession(loaded, for: workspace)
+        let reloaded = try await service.loadChatSession(from: fileURL)
+        XCTAssertEqual(reloaded.name, "Renamed lane")
+        XCTAssertEqual(reloaded.messages.map(\.id), [question.id, answer.id])
+        XCTAssertEqual(reloaded.oracleGroup, group)
+        XCTAssertEqual(reloaded.oracleLaneOutcome, outcome)
+
+        // Stands in for a file saved by a later build that has a status this one doesn't.
+        try String(contentsOf: fileURL, encoding: .utf8)
+            .replacingOccurrences(of: #""status":"cancelled""#, with: #""status":"superseded""#)
+            .write(to: fileURL, atomically: true, encoding: .utf8)
+        let readAsFailed = OracleLaneOutcome(
+            turnID: outcome.turnID,
+            status: .failed,
+            message: outcome.message,
+            answerMessageID: outcome.answerMessageID
+        )
+        let listedUnknown = try await service.loadChatSessionStub(from: fileURL)
+        XCTAssertEqual(listedUnknown.oracleLaneOutcome, readAsFailed)
+        let loadedUnknown = try await service.loadChatSession(from: fileURL)
+        XCTAssertEqual(loadedUnknown.oracleLaneOutcome, readAsFailed)
+    }
+
     func testStoredMessageOmitsLegacyDelegateAndCombinedTextFields() throws {
         let original = StoredMessage(
             isUser: false,

@@ -9,7 +9,7 @@ Base: `main` at `10d2b2c23`.
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. Settings keep a saved roster, and only a malformed one blocks the file | done | engineer · Orchestrate 1/3: settings keep Oracle rosters | `feat(settings): keep a saved list of additional Oracle models` |
-| 2. Chats keep their group fields | pending | | |
+| 2. Chats keep their group fields | done | pair · Orchestrate 2/3: chats keep group fields | `feat(chat): keep the Oracle group a chat belongs to` |
 | 3. The history limit counts conversations | pending | | |
 
 Terms used below:
@@ -43,3 +43,26 @@ Terms used below:
 - Not applied, from the code review: a roster under a workspace key that isn't a UUID loads and is dropped on the next save. The app writes only UUID keys, and every other field under such a key is dropped the same way.
 - Applied, from the refactor pass: the version rule reads the workspace profiles once, and the tests lost a repeated case and a repeated file read.
 - Not applied, from the refactor pass: renaming `unportedContentPreservationDetail`. It still covers parameter pins for providers the distribution doesn't have.
+
+## 2. Chats keep their group fields
+
+### What changed
+
+- Decision: a chat file has two optional fields. `oracleGroup` has the group's ID and the ordered list of its chats with their models. `oracleLaneOutcome` says how the lane's latest request ended: the request's ID, a status, a message and the ID of the answer's message. The full load, the list load and the save keep both. Source: approved plan.
+- Decision: a status this build doesn't know reads as `failed`, so that a status added later can't make a chat unreadable after a rollback. The next save of that chat then writes `failed`. Source: approved plan.
+- Copies made with a chat's Fork command or by forking a session have neither field. They are ordinary chats. Source: approved plan.
+
+### Tests
+
+- Added `testOracleGroupFieldsSurviveSaveListingAndReload` to `ChatHistoryJSONOnlyTests`.
+- Evidence, with one edit removed at a time: without the fields in the list load, the test failed on the listed chat. Without them in the full load, it failed on the list stub and on the renamed chat. With an unknown status that throws, the list load failed.
+- Evidence, after the change: `ChatHistoryJSONOnlyTests` passes 5 of 5. `make dev-lint` and the app build pass.
+
+### Reviews
+
+- Not applied, from the code review: the test finds the status to replace by its exact JSON text. If the encoder's spacing changed, the test would fail, not pass by mistake.
+- Not applied, from the refactor pass: removing the explicit list of coding keys in `ChatSession`. It was there before this change and doesn't affect it.
+
+### For later parts
+
+- `OracleViewModel.autosaveSession` takes both fields from the file when a chat is unloaded, and ignores a value set in memory. The part that writes outcomes has to load the chat first or extend that merge.

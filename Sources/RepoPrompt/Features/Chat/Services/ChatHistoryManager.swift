@@ -264,6 +264,8 @@ actor ChatDataService {
         let selectedChatPresetID: UUID?
         let messageCount: Int?
         let messages: [StoredMessageHeader]?
+        let oracleGroup: OracleGroupMembership?
+        let oracleLaneOutcome: OracleLaneOutcome?
     }
 
     /// Read the chat history limit setting
@@ -437,7 +439,9 @@ actor ChatDataService {
                 preferredAIModel: header.preferredAIModel,
                 selectedChatPresetID: header.selectedChatPresetID,
                 messageCount: count,
-                shortID: shortID
+                shortID: shortID,
+                oracleGroup: header.oracleGroup,
+                oracleLaneOutcome: header.oracleLaneOutcome
             )
         } catch {
             throw ChatDataError.loadFailed(error)
