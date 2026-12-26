@@ -50,9 +50,8 @@ final class AgentModeRunService {
         case replaceIfEmpty
         /// Always prepend the restored text, even if the user has started typing.
         case prependAlways
-        /// Replace the composer content with the restored text. Used when the
-        /// caller has already composed the restored draft together with any
-        /// newer typing, so applying the event again must not re-prepend.
+        /// Merge what the editor holds into the tab's draft, which already has
+        /// the restored text, and show the result. Merging again changes nothing.
         case replaceAlways
     }
 
@@ -1070,7 +1069,11 @@ final class AgentModeRunService {
             session.claudeSteersBeingSent[beingSent.steering.id] = nil
             session.pendingClaudeSteeringInstructions.insert(beingSent.steering, at: 0)
         }
-        returnQueuedClaudeSteers(session: session, reason: .runEnded)
+        let returned = returnQueuedClaudeSteers(session: session, reason: .runEnded)
+        if let beingSent {
+            session.claudeSteersBeingSent[beingSent.steering.id]?
+                .typedSteersReturnedFirst = returned.filter { !$0.isFromAgentRun }
+        }
         if let beingSent, beingSent.inputWasAttempted, beingSent.steering.isFromAgentRun,
            beingSent.steering.binding == session.persistentSessionBindingIdentity
         {
@@ -1294,9 +1297,8 @@ final class AgentModeRunService {
                 }
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush send completed id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) outcome=\(String(describing: sendOutcome))")
                 // The end of the run already returned a steer whose write hadn't begun.
-                guard let inputWasAttempted = session.claudeSteersBeingSent
-                    .removeValue(forKey: steering.id)?.inputWasAttempted
-                else { return }
+                guard let sent = session.claudeSteersBeingSent.removeValue(forKey: steering.id) else { return }
+                let inputWasAttempted = sent.inputWasAttempted
                 // Why the steer wasn't sent, and the error row's text for a steer typed in the app.
                 let unsent: (reason: ClaudeUnsentSteerReason, composerMessage: String)
                 switch sendOutcome {
@@ -1314,7 +1316,12 @@ final class AgentModeRunService {
                     // carry by now. The published result already said that this steer's delivery
                     // isn't known, so its caller gets no second note.
                     if !inputWasAttempted {
-                        returnUnsentClaudeSteers([steering], session: session, reason: nil)
+                        returnUnsentClaudeSteers(
+                            [steering],
+                            session: session,
+                            reason: nil,
+                            afterTypedSteers: sent.typedSteersReturnedFirst
+                        )
                     }
                     return
                 }
@@ -1463,15 +1470,18 @@ final class AgentModeRunService {
     /// the steer was sent in; otherwise nothing is written for it. A steer typed in the app returns
     /// its text above anything typed since, with its images and tagged files, in one restoration for
     /// all of them. One that returns alone also brings back the workflow it was sent with. Several
-    /// bring back none, because a workflow wraps the whole message. One sent through `agent_run`
-    /// stays out of the message box, and `reason` becomes the note its caller reads, unless a newer
-    /// attempt has begun. Either way its transcript row and token estimate go, so sending it again
-    /// shows one row. Returns the steers that went back.
+    /// bring back none, because a workflow wraps the whole message. That counts the typed steers in
+    /// `returnedFirst` too, which the same end of the run returned earlier.
+    ///
+    /// One sent through `agent_run` stays out of the message box, and `reason` becomes the note its
+    /// caller reads, unless a newer attempt has begun. Either way its transcript row and token
+    /// estimate go, so sending it again shows one row. Returns the steers that went back.
     @discardableResult
     private func returnUnsentClaudeSteers(
         _ steers: [AgentTabSession.ClaudeSteeringInstruction],
         session: AgentTabSession,
-        reason: ClaudeUnsentSteerReason?
+        reason: ClaudeUnsentSteerReason?,
+        afterTypedSteers returnedFirst: [AgentTabSession.ClaudeSteeringInstruction] = []
     ) -> [AgentTabSession.ClaudeSteeringInstruction] {
         // The run of a removed tab still publishes a result, so its caller gets the note although
         // the session isn't live any more.
@@ -1504,13 +1514,19 @@ final class AgentModeRunService {
                 taggedFiles.append(file)
             }
         }
+        if !typed.isEmpty, returnedFirst.count == 1, let restored = returnedFirst[0].workflowSelection,
+           session.selectedWorkflow == restored.workflow,
+           session.userWorkflowSelectionMutationGeneration == restored.mutationGeneration
+        {
+            session.selectedWorkflow = nil
+        }
         if !draftText.isEmpty || !images.isEmpty || !taggedFiles.isEmpty {
             hooks.queuedWorkRecovery.restoreUnsentSubmissions(
                 session,
                 draftText,
                 images,
                 taggedFiles,
-                typed.count == 1 ? typed[0].workflowSelection : nil,
+                returnedFirst.isEmpty && typed.count == 1 ? typed[0].workflowSelection : nil,
                 "Restored queued steering messages"
             )
         }
@@ -1538,8 +1554,14 @@ final class AgentModeRunService {
         )
         .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         .filter { !$0.isEmpty }
-        if !drafts.isEmpty {
-            hooks.queuedWorkRecovery.restoreDraftText(tabID, drafts.joined(separator: "\n"), "Restored queued messages after changing execution location", strategy)
+        guard !drafts.isEmpty else { return }
+        let text = drafts.joined(separator: "\n")
+        let message = "Restored queued messages after changing execution location"
+        if session.selectedAgent.acpProviderID == nil {
+            // The session's other queued messages come back right after these, by the same way.
+            hooks.queuedWorkRecovery.restoreUnsentSubmissions(session, text, [], [], nil, message)
+        } else {
+            hooks.queuedWorkRecovery.restoreDraftText(tabID, text, message, strategy)
         }
     }
 
@@ -1605,9 +1627,8 @@ final class AgentModeRunService {
         hooks.interactions.cancelPendingWorktreeMergeReview(session, "Run cancelled")
 
         // A cwd-changing cancellation restores every queued, undelivered draft once without
-        // replaying the already-delivered active prompt. Claude steers come back after it: the
-        // restored draft replaces the stored draft text, and their return composes above whatever
-        // the draft is then, so they end up first.
+        // replaying the already-delivered active prompt. Claude steers come back after it, above
+        // what the draft holds then, so they end up first.
         if case .executionLocationChange = intent {
             restoreQueuedDraftsForExecutionLocationChange(tabID: tabID, session: session, strategy: .prependAlways)
         }

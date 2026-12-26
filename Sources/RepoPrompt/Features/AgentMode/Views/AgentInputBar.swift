@@ -13,7 +13,7 @@ import UniformTypeIdentifiers
 
 struct AgentComposerActions {
     let storeDraft: (_ tabID: UUID, _ text: String) -> Void
-    let retrieveDraft: (_ tabID: UUID) -> String
+    let mergeDraft: (_ tabID: UUID, _ editorText: String?) -> String
     let claimSubmit: (_ attempt: AgentComposerSubmitAttempt) -> AgentModeViewModel.AgentComposerSubmitClaimResult
     let executeSubmit: (_ claim: AgentModeViewModel.AgentComposerSubmitClaim, _ text: String) async -> AgentModeViewModel.UserTurnSubmissionResult
     let cancelRun: (_ target: AgentRunCancelTarget) async -> Void
@@ -110,8 +110,8 @@ struct AgentInputBar: View {
 
     private var composerActions: AgentComposerActions {
         AgentComposerActions(
-            storeDraft: { tabID, text in agentModeVM.storeDraftText(for: tabID, text) },
-            retrieveDraft: { tabID in agentModeVM.retrieveDraftText(for: tabID) },
+            storeDraft: { tabID, text in agentModeVM.storeEditorDraftText(for: tabID, text) },
+            mergeDraft: { tabID, editorText in agentModeVM.mergeDraftForEditor(tabID: tabID, editorText: editorText) },
             claimSubmit: { attempt in agentModeVM.claimComposerSubmitAttempt(attempt) },
             executeSubmit: { claim, text in
                 await agentModeVM.executeComposerSubmitAttempt(text: text, claim: claim)
@@ -278,7 +278,6 @@ struct AgentComposerView: View, Equatable {
 
     @State private var localInputText: String = ""
     @State private var submissionLatch = AgentComposerSubmissionLatch()
-    @State private var lastAppliedDraftRestorationEventIDByTab: [UUID: UUID] = [:]
     @State private var editorTextFieldHeight: CGFloat = ResizableTextField.height(forPresetIndex: 0, preset: .normal)
     @State private var isInputEmpty: Bool = true
     @State private var chromeOcclusion: CGFloat = 0
@@ -562,7 +561,11 @@ struct AgentComposerView: View, Equatable {
             actions.storeDraft(tabID, newValue)
         }
         .onChange(of: props.draftRestorationEvent) { _, event in
-            guard let event, event.tabID == currentTabID else { return }
+            // An event about another tab can have replaced one about this tab, so this tab merges
+            // its draft for it too.
+            guard let event, let currentTabID,
+                  event.tabID == currentTabID || event.strategy == .replaceAlways
+            else { return }
             isSyncingDraftFromSession = true
             let restoredText: String
             switch event.strategy {
@@ -581,23 +584,14 @@ struct AgentComposerView: View, Equatable {
                     restoredText = event.text + "\n" + existing
                 }
             case .replaceAlways:
-                if let operation = event.operation {
-                    restoredText = AgentComposerDraftRestorationReducer.apply(
-                        operation,
-                        to: localInputText,
-                        lastAppliedRestorationEventID: lastAppliedDraftRestorationEventIDByTab[event.tabID]
-                    )
-                } else {
-                    restoredText = event.text
-                }
+                restoredText = actions.mergeDraft(currentTabID, localInputText)
             }
-            lastAppliedDraftRestorationEventIDByTab[event.tabID] = event.id
-            setLocalInputText(restoredText, forceRevision: true)
-            actions.storeDraft(event.tabID, restoredText)
+            setLocalInputText(restoredText, forceRevision: event.tabID == currentTabID)
+            actions.storeDraft(currentTabID, restoredText)
             DispatchQueue.main.async {
                 isSyncingDraftFromSession = false
             }
-            if !event.message.isEmpty {
+            if event.tabID == currentTabID, !event.message.isEmpty {
                 showSteeringUnsupportedNotice(event.message)
             }
         }
@@ -1776,7 +1770,7 @@ struct AgentComposerView: View, Equatable {
 
     private func loadDraftFromSession(for tabID: UUID) {
         isSyncingDraftFromSession = true
-        setLocalInputText(actions.retrieveDraft(tabID), forceRevision: true)
+        setLocalInputText(actions.mergeDraft(tabID, nil), forceRevision: true)
         DispatchQueue.main.async {
             isSyncingDraftFromSession = false
         }

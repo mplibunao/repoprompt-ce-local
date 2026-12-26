@@ -1135,7 +1135,7 @@ import XCTest
                 let expected = testCase.text.isEmpty ? "typed since" : "\(testCase.text)\ntyped since"
                 XCTAssertEqual(fixture.draftText, expected, testCase.label)
                 if testCase.visible {
-                    let shown = try fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration)
+                    let shown = fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration)
                     XCTAssertEqual(shown, expected, testCase.label)
                 }
                 XCTAssertEqual(fixture.session.pendingImageAttachments, [image], testCase.label)
@@ -1148,12 +1148,25 @@ import XCTest
         /// Stop overtakes the steer B while it's being sent, with C queued behind it. When B's write
         /// hasn't begun, both come back at once. When it has, C comes back at once and B a moment
         /// later, when its send reports that it wrote nothing. Either way B ends up above C, above
-        /// what was typed since, in a background tab and in a visible one.
+        /// what was typed since, each of them once. That holds in a background tab and in a visible
+        /// one, also when its editor receives only the last restoration, or leaves the tab with the
+        /// older text before it receives one.
         func testStopReturnsTheQueuedAndTheOvertakenSteerInOrder() async throws {
-            for (visible, writeHasBegun) in [(false, true), (true, true), (false, false), (true, false)] {
-                let label = "\(visible ? "visible" : "background") tab, B's write \(writeHasBegun ? "has" : "hasn't") begun"
+            enum Editor {
+                case background, receivesEach, receivesOnlyTheLast, leavesBeforeTheFirst
+            }
+            let cases: [(editor: Editor, writeHasBegun: Bool)] = [
+                (.background, true),
+                (.receivesEach, true),
+                (.receivesOnlyTheLast, true),
+                (.leavesBeforeTheFirst, true),
+                (.background, false),
+                (.receivesEach, false)
+            ]
+            for (editor, writeHasBegun) in cases {
+                let label = "editor \(editor), B's write \(writeHasBegun ? "has" : "hasn't") begun"
                 let fixture = makeFixture()
-                if visible {
+                if editor != .background {
                     fixture.viewModel.test_setCurrentTabIDOverride(fixture.tabID)
                 }
                 var sendHold = try await fixture.sendFirstMessageHoldingLaterSends(
@@ -1174,20 +1187,102 @@ import XCTest
                 let stop = Task { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
                 fixture.cleanup.join(stop)
                 try await startupTestEventually { !fixture.session.runState.isActive }
+                if editor == .leavesBeforeTheFirst {
+                    // The departing editor stores what it still holds.
+                    fixture.type("typed since")
+                }
                 sendHold.release()
                 try await startupTestJoin(stop)
                 try await startupTestJoin(flush)
 
                 XCTAssertEqual(fixture.restorations.count - firstRestoration, writeHasBegun ? 2 : 1, label)
                 XCTAssertEqual(fixture.draftText, "B\nC\ntyped since", label)
-                if visible {
-                    let shown = try fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration)
+                switch editor {
+                case .background:
+                    break
+                case .receivesEach:
+                    let shown = fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration)
                     XCTAssertEqual(shown, "B\nC\ntyped since", label)
+                case .receivesOnlyTheLast:
+                    let shown = fixture.visibleDraftText(
+                        typed: "typed since, and more",
+                        restorationsFrom: firstRestoration,
+                        onlyLast: true
+                    )
+                    XCTAssertEqual(shown, "B\nC\ntyped since, and more", label)
+                case .leavesBeforeTheFirst:
+                    let shown = fixture.viewModel.mergeDraftForEditor(tabID: fixture.tabID, editorText: nil)
+                    XCTAssertEqual(shown, "B\nC\ntyped since", label)
+                    let shownAfterTheEvents = fixture.visibleDraftText(typed: shown, restorationsFrom: firstRestoration)
+                    XCTAssertEqual(shownAfterTheEvents, "B\nC\ntyped since", label)
                 }
                 fixture.expectWithdrawn(rowB, label)
                 fixture.expectWithdrawn(rowC, label)
                 XCTAssertEqual(fixture.claude.sentMessages.count, 1, label)
             }
+        }
+
+        /// Stop returns C with the workflow it was sent with, and B comes back a moment later. The
+        /// message box then holds two messages, so C's workflow is taken off again, unless the user
+        /// has chosen one since.
+        func testSteerReturnedLateTakesOffTheWorkflowOfTheOneReturnedBefore() async throws {
+            for choosesSince in [false, true] {
+                let fixture = makeFixture()
+                fixture.viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+                let sendHold = try await fixture.sendFirstMessageHoldingLaterSends().sendHold
+                let (_, flush) = try await fixture.submitSteerUntilItsSendHolds("B", at: sendHold)
+                let sent = AgentWorkflow.build.definition
+                fixture.viewModel.selectWorkflow(sent)
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "C", tabID: fixture.tabID), .submitted)
+
+                let stop = Task { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                fixture.cleanup.join(stop)
+                try await startupTestEventually { !fixture.session.runState.isActive }
+                XCTAssertEqual(fixture.session.selectedWorkflow?.id, sent.id)
+                let chosenSince = AgentWorkflow.review.definition
+                if choosesSince {
+                    fixture.viewModel.selectWorkflow(chosenSince)
+                }
+                sendHold.release()
+                try await startupTestJoin(stop)
+                try await startupTestJoin(flush)
+
+                XCTAssertEqual(fixture.draftText, "B\nC")
+                let expected = choosesSince ? chosenSince.id : nil
+                XCTAssertEqual(fixture.session.selectedWorkflow?.id, expected)
+                XCTAssertEqual(fixture.viewModel.selectedWorkflow?.id, expected)
+            }
+        }
+
+        /// A change of execution location returns the queued follow-ups, and then the queued steer.
+        /// When the editor receives only the last of the two restorations, each text is there once,
+        /// the follow-ups in the order they were sent, above what was typed since.
+        func testExecutionLocationChangeReturnsFollowUpsAndSteersOnce() async throws {
+            let fixture = makeFixture()
+            fixture.viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+            fixture.claude.steeringSupport = .undetermined
+            _ = try await fixture.sendHostTurn("first message")
+            fixture.claude.reportsTurnInFlight = true
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            fixture.session.pendingInstructions = ["follow-up 1", "follow-up 2"].map { text in
+                AgentQueuedInstruction(
+                    text: text,
+                    submissionID: nil,
+                    constituentSubmissionIDs: [],
+                    restorationDraftText: text
+                )
+            }
+            fixture.type("typed since")
+            let firstRestoration = fixture.restorations.count
+
+            await fixture.viewModel.test_cancelAgentRunForExecutionLocationChange(tabID: fixture.tabID)
+
+            let expected = "steer\nfollow-up 1\nfollow-up 2\ntyped since"
+            XCTAssertEqual(fixture.restorations.count - firstRestoration, 2)
+            XCTAssertEqual(fixture.draftText, expected)
+            let shown = fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration, onlyLast: true)
+            XCTAssertEqual(shown, expected)
+            XCTAssertEqual(fixture.claude.sentMessages.count, 1)
         }
 
         /// A steer that comes back by itself brings back the workflow it was sent with, so sending
@@ -2199,24 +2294,17 @@ import XCTest
 
             /// Types `text` into the message box, as the input bar stores it.
             func type(_ text: String) {
-                viewModel.storeDraftText(for: tabID, text)
+                viewModel.storeEditorDraftText(for: tabID, text)
             }
 
-            /// What a visible message box holding `typed` shows after each restoration from
-            /// `restorations[first...]`, applied as the input bar applies one when it arrives.
-            func visibleDraftText(typed: String, restorationsFrom first: Int) throws -> String {
-                var text = typed
-                var lastApplied: UUID?
-                for event in restorations[first...] {
-                    let operation = try XCTUnwrap(event.operation, "a returned steer's restoration composes in the view model")
-                    text = AgentComposerDraftRestorationReducer.apply(
-                        operation,
-                        to: text,
-                        lastAppliedRestorationEventID: lastApplied
-                    )
-                    lastApplied = event.id
+            /// What a visible message box holding `typed` shows after it receives the restorations
+            /// from `restorations[first...]`, or only the last of them. It handles each as the input
+            /// bar does.
+            func visibleDraftText(typed: String, restorationsFrom first: Int, onlyLast: Bool = false) -> String {
+                restorations[first...].suffix(onlyLast ? 1 : .max).reduce(typed) { text, restoration in
+                    XCTAssertEqual(restoration.strategy, .replaceAlways, "the input bar merges only for this strategy")
+                    return viewModel.mergeDraftForEditor(tabID: restoration.tabID, editorText: text)
                 }
-                return text
             }
 
             /// The steer's user row is gone and its token estimate with it.

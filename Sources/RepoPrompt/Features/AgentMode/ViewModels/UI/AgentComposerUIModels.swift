@@ -1,12 +1,5 @@
 import Foundation
 
-struct AgentComposerDraftRestorationOperation: Equatable {
-    let rejectedDraftText: String
-    let draftTextBeforeRestoration: String
-    let composedDraftText: String
-    let previousRestorationEventID: UUID?
-}
-
 enum AgentComposerDraftRestorationReducer {
     static func compose(restoredText: String, above existingText: String) -> String {
         let restoredIsEmpty = restoredText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -14,22 +7,6 @@ enum AgentComposerDraftRestorationReducer {
         let existingIsEmpty = existingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         guard !existingIsEmpty else { return restoredText }
         return restoredText + "\n" + existingText
-    }
-
-    static func apply(
-        _ operation: AgentComposerDraftRestorationOperation,
-        to currentLocalText: String,
-        lastAppliedRestorationEventID: UUID?
-    ) -> String {
-        if currentLocalText == operation.composedDraftText
-            || currentLocalText == operation.draftTextBeforeRestoration
-        {
-            return operation.composedDraftText
-        }
-        if operation.previousRestorationEventID == lastAppliedRestorationEventID {
-            return compose(restoredText: operation.rejectedDraftText, above: currentLocalText)
-        }
-        return compose(restoredText: operation.composedDraftText, above: currentLocalText)
     }
 }
 
@@ -45,7 +22,6 @@ struct AgentDraftRestorationProps: Equatable {
     let text: String
     let message: String
     let strategy: AgentModeRunService.DraftRestorationStrategy
-    let operation: AgentComposerDraftRestorationOperation?
 
     init(_ event: AgentModeViewModel.DraftRestorationEvent) {
         id = event.id
@@ -53,7 +29,6 @@ struct AgentDraftRestorationProps: Equatable {
         text = event.text
         message = event.message
         strategy = event.strategy
-        operation = event.operation
     }
 }
 

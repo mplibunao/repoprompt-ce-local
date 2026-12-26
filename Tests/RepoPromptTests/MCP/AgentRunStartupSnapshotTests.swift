@@ -980,6 +980,43 @@ import XCTest
             }
         }
 
+        /// Two turns in a row each return a follow-up. The editor receives only the second return, or
+        /// leaves the tab before the first arrives and gets both late. Either way each text is there
+        /// once, above what was typed.
+        func testReturnedFollowUpsAreThereOnceWhenTheEditorReceivesThemLate() async throws {
+            for leavesTheTab in [false, true] {
+                let label = leavesTheTab ? "leaves the tab" : "receives only the last"
+                let fixture = makeFixture()
+                let viewModel = fixture.viewModel
+                showTab(of: fixture)
+                for (message, followUp) in [("first", "second"), ("next", "third")] {
+                    let ticket = try fixture.submit(message)
+                    try await startupTestJoin(ticket.task)
+                    try await queueTypedFollowUp(followUp, on: fixture)
+                    if followUp == "second" {
+                        viewModel.storeEditorDraftText(for: fixture.tabID, "typed since")
+                    }
+                    try await completeTurnWithoutID(on: fixture)
+                    try await eventually {
+                        !fixture.session.runState.isActive
+                            && viewModel.retrieveDraftText(for: fixture.tabID).hasPrefix(followUp)
+                    }
+                    if leavesTheTab {
+                        // The departing editor stores what it still holds.
+                        viewModel.storeEditorDraftText(for: fixture.tabID, "typed since")
+                    }
+                }
+
+                var shown = viewModel.mergeDraftForEditor(
+                    tabID: fixture.tabID,
+                    editorText: leavesTheTab ? nil : "typed since"
+                )
+                XCTAssertEqual(shown, "third\nsecond\ntyped since", label)
+                shown = viewModel.mergeDraftForEditor(tabID: fixture.tabID, editorText: shown)
+                XCTAssertEqual(shown, "third\nsecond\ntyped since", label)
+            }
+        }
+
         /// An agent whose `steer` was acknowledged as queued learns that it was never sent. The run it
         /// waited behind reports a failure that has the message, although its own turn completed. That
         /// also holds when Codex's report of that turn was missed and the watchdog, after a reconnect that

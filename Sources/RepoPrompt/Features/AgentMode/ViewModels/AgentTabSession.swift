@@ -290,6 +290,8 @@ final class AgentTabSession: ObservableObject {
         /// Set right before the write, and cleared again when the send reports that it wrote
         /// nothing. While it's set, Claude Code may have the steer.
         var inputWasAttempted = false
+        /// The typed steers behind this one that the end of the run already returned.
+        var typedSteersReturnedFirst: [ClaudeSteeringInstruction] = []
     }
 
     /// The Claude steers being sent, by steer ID. The end of a run takes a steer whose write hasn't
@@ -840,6 +842,12 @@ final class AgentTabSession: ObservableObject {
     }
 
     private(set) var draftMutationGeneration: UInt64 = 0
+
+    /// Returned text in `draftText` that the tab's editor hasn't shown yet. The editor can receive
+    /// one restoration event for several returns, and it can leave the tab before one arrives. Until
+    /// it shows this text, what it stores goes below it, so the older draft it holds can't overwrite
+    /// what came back.
+    var returnedDraftTextNotShown = ""
 
     /// Selected workflow template for next message
     var selectedWorkflow: AgentWorkflowDefinition?
