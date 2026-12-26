@@ -1277,12 +1277,15 @@ package enum MCPDomainCanonicalToolDefinitions {
     ) -> MCPDomainToolDefinition {
         guard case var .object(schema) = definition.inputSchema,
               case var .object(properties)? = schema["properties"],
-              case var .object(responseType)? = properties["response_type"]
+              case var .object(responseType)? = properties["response_type"],
+              case var .object(export)? = properties["export_response"]
         else {
             return definition
         }
         responseType["description"] = .string(MCPContextBuilderDescriptions.responseType)
         properties["response_type"] = .object(responseType)
+        export["description"] = .string(MCPContextBuilderDescriptions.exportResponse)
+        properties["export_response"] = .object(export)
         schema["properties"] = .object(properties)
         let agentOnlyLines = "**Workflow**: Continue with `ask_oracle(chat_id: \"<returned_id>\", new_chat: false)`. Refine with `manage_selection`.\n\n**Agent mode behavior**: If this tool is invoked during an Agent Mode run, it reuses the current agent tab instead of creating a new tab."
         return MCPDomainToolDefinition(
@@ -1483,6 +1486,9 @@ package enum MCPSetStatusDescriptions {
 /// app-side raw Tool registration both publish.
 package enum MCPContextBuilderDescriptions {
     package static let workflow = "**Workflow**: Runs in the tab this connection is bound to, in that tab's worktree if it has one. An unbound connection gets a new tab and is bound to it; an Agent Mode run uses its own tab. To target a worktree without an Agent session, first create a tab scoped to it with `manage_workspaces` `create_tab`. Refine with `manage_selection`."
+        + " App-backed: when the user has configured several Oracles, `question`, `plan` and `review` return each one's answer separately. For a workspace that isn't open in the window, only the first one answers."
+    package static let exportResponse = "When true, export the generated response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Requires a response_type that generates a response. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."
+        + " Omit it, and a reply from several Oracles that is too long for one reply is still written to a file. False prevents that."
     package static let responseType = "Optional: 'plan' to generate implementation plan, 'question' to ask a question, or 'review' to generate a code review. Omit or 'clarify' to just return context. For review, select the files under review first: discovery's git calls default to their repositories."
 }
 

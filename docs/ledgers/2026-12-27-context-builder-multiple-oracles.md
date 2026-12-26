@@ -6,7 +6,7 @@ I ported the Context Builder changes from upstream PR 884 and its follow-ups so 
 | --- | --- | --- |
 | 1. Prepare the prompt | done | `feat(context-builder): prepare one prompt for several Oracles` |
 | 2. Run and stop the Oracles | done | `feat(context-builder): run and settle each Oracle separately` |
-| 3. Deliver the answers through MCP | pending | |
+| 3. Deliver the answers through MCP | done | `feat(mcp): return every Context Builder answer and export large replies` |
 | 4. Show the result on the card | pending | |
 
 ## 1. Prepare the prompt
@@ -26,3 +26,13 @@ I used the code at `4039458b4` as the starting point. #451 had already replaced 
 I also checked for an active query or unsaved messages before reusing an empty chat. Without that check the Review retry missed the transport and didn’t return an answer. I kept this rule local to Context Builder. I left ordinary Oracle sends alone because they have different rules for continuing a chat.
 
 All 19 tests in `ContextBuilderFollowUpFinalizationMonitorTests` and 51 in `MCPOracleCompletionPolicyTests` passed. I checked the packaged messages and saved questions for three Oracles in all three modes, an unavailable or failed primary, silent and partial timeouts, and cancellation during a later turn. The inactive workspace test covered model selection. The window switch and actual provider shutdown still need a live check.
+
+## 3. Deliver the answers through MCP
+
+I keep the primary chat ID in the continuation hint, even when only the other Oracles answered. For a group I name the number of Oracles and the tool that continues the conversation. I add the note about an inactive workspace only when that restriction left the primary to answer alone.
+
+I measure the whole formatted reply against the limit of 20,000 estimated tokens. Above it, I write one file to the destination I captured before discovery and send the path first. An explicit `false` prevents the export. If writing fails, I return every answer unless the call was cancelled or lost its tab. A request to export one Oracle’s answer still reports a write error.
+
+At `4039458b4`, `MCPContextBuilderDescriptions.workflow` was at `MCPDomainCanonicalToolDefinitions.swift:1485`. I changed the canonical schema as well as the tool registration because the canonical definition supplies the text in `tools/list`. The export instruction already took the lane count at `MCPContextBuilderToolProvider.swift:952`. I reused the formatter in `ToolOutputFormatter.swift`. The limit on reading back one chat message was at `OracleViewModel+MCP.swift:1394`.
+
+All 25 tests in `OracleGroupReplyTests`, `DirectHeadlessCompositionTests` and `MCPDomainStandaloneCompositionTests` passed. I checked the failed primary, both continuation hints, the export options and cancellation during a write. I regenerated the schema, checked it again without the update marker and verified the catalog fingerprint. Only the `context_builder` entry changed.
