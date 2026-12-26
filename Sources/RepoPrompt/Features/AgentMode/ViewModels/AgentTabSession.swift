@@ -1038,6 +1038,10 @@ final class AgentTabSession: ObservableObject {
     /// the first message's prompt fails that message. The expected and accepted sets don't show it,
     /// because both are empty again once an adopted turn has been answered.
     var claudeAttemptHasRegisteredTurn = false
+    /// The lease of the chat's last Claude run start. Replacement processes and turns Claude Code starts itself use it.
+    var claudeBootstrapLease: MCPBootstrapLease?
+    /// The connection policy that `attemptID`'s latest replacement process got.
+    var claudeReplacementPolicy: (attemptID: UUID, policyID: UUID)?
 
     /// Records a host input Claude accepted. A host input that `supersedes` replaces the provider
     /// turns the attempt read before it, so those stop holding the attempt open. A steer delivered

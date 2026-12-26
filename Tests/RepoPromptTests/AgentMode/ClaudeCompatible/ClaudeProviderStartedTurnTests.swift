@@ -886,41 +886,258 @@ import XCTest
             XCTAssertEqual(publications.revisions.map(\.terminalState), [.completed])
         }
 
-        /// A steer that finds the launch settings already changed when its delivery is chosen goes
-        /// the interrupt path, which restarts the live process with the new settings. The steer
-        /// goes once, the standard way, to the new process, and the run ends on its answer. This
-        /// holds during a reply to a message and during a turn Claude Code started by itself.
+        /// A steer that finds the permission setting already changed when its delivery is chosen goes
+        /// the interrupt path, which restarts the live process with the new setting. The new process
+        /// starts with one connection policy, for the same run and conversation. The steer goes to it
+        /// once, the standard way, and the run ends on its answer. A steer sent without another
+        /// change starts no process and leaves no policy. This holds in both directions of the
+        /// change, and during a turn Claude Code started by itself.
         func testSteerAfterAnEarlierSettingsChangeRestartsTheProcess() async throws {
-            for duringProviderTurn in [false, true] {
-                let label = duringProviderTurn ? "a turn Claude Code started" : "a reply to a message"
+            typealias Level = ClaudeAgentToolPreferences.PermissionLevel
+            let cases: [(label: String, duringProviderTurn: Bool, before: Level, after: Level)] = [
+                ("Full Access to Require Approval", false, .fullAccess, .requireApproval),
+                ("Require Approval to Full Access", false, .requireApproval, .fullAccess),
+                ("during a turn Claude Code started", true, .fullAccess, .requireApproval)
+            ]
+            for testCase in cases {
+                let label = testCase.label
                 let fixture = makeFixture()
                 let publications = StartupTestPublicationRecorder()
                 publications.install(on: fixture.viewModel)
                 fixture.claude.steeringSupport = .duringReply
-                if duringProviderTurn {
-                    try await fixture.runHostTurn("first message", answer: "first answer")
-                    let wakeUp = UUID()
-                    try await fixture.runtime().emit(.providerTurnStarted(turnID: wakeUp))
-                    try await startupTestEventually { fixture.session.claudeExpectedTurnIDs.contains(wakeUp) }
-                } else {
-                    _ = try await fixture.sendHostTurn("first message")
-                }
-                fixture.session.permissionProfile = .providerOverride(.claude(.autoApproveEdits))
+                fixture.setPermission(testCase.before)
+                let runID = try await fixture.startReplyRunningATool(duringProviderTurn: testCase.duringProviderTurn)
+                let userRowsBefore = fixture.userRowIDs.count
+                let shutdownHold = fixture.holdShutdowns()
 
+                fixture.setPermission(testCase.after)
                 XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, label)
+                try await startupTestEventually { shutdownHold.isWaiting }
+                XCTAssertEqual(fixture.claude.controls, [.interrupt], label)
+                shutdownHold.release()
                 try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
-                XCTAssertEqual(fixture.claude.runtimesCreated, 2, label)
+                XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 1], label)
+                XCTAssertEqual(fixture.claude.runtimeRunIDs, [runID, runID], label)
+                XCTAssertEqual(fixture.claude.sessionStartTargets, [nil, "startup-test-claude"], label)
+                XCTAssertEqual(
+                    fixture.claude.launchSettings.map { $0?.permissionMode },
+                    [testCase.before.permissionMode, testCase.after.permissionMode],
+                    label
+                )
                 XCTAssertEqual(fixture.claude.sentDeliveries, [.standard, .standard], label)
-                XCTAssertEqual(fixture.claude.events.filter { $0 == .messageSent(runtime: 0) }.count, 1, label)
-                XCTAssertEqual(fixture.claude.events.filter { $0 == .messageSent(runtime: 1) }.count, 1, label)
+                XCTAssertEqual(fixture.claude.events.last, .messageSent(runtime: 1), label)
                 XCTAssertTrue(fixture.claude.sentMessages[1].contains("steer"), fixture.claude.sentMessages[1])
+                XCTAssertEqual(fixture.userRowIDs.count, userRowsBefore + 1, label)
+
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "second steer", tabID: fixture.tabID), .submitted, label)
+                try await startupTestEventually { fixture.claude.sentMessages.count == 3 }
+                XCTAssertEqual(fixture.claude.sentDeliveries.last, .duringReply, label)
+                XCTAssertEqual(fixture.claude.runtimesCreated, 2, label)
+                let remaining = await fixture.claude.pendingPolicyCount(runID: runID)
+                XCTAssertEqual(remaining, 0, label)
+
+                let runtime = try fixture.runtime()
+                let steerTurns = Array(fixture.claude.sentTurnIDs.suffix(2))
+                try await startupTestEventually { fixture.session.claudeExpectedTurnIDs.isSuperset(of: steerTurns) }
+                try await fixture.awaitNextPublication {
+                    await runtime.emit(.stream(AIStreamResult(type: "final_content", text: "steer answer")))
+                    await runtime.emit(.turnsCompleted(turnIDs: steerTurns, status: .completed))
+                }
+                let answers = testCase.duringProviderTurn ? ["first answer", "steer answer"] : ["steer answer"]
+                XCTAssertEqual(fixture.assistantTexts, answers, label)
+                XCTAssertEqual(publications.revisions.map(\.terminalState), answers.map { _ in .completed }, label)
+            }
+        }
+
+        func testProviderCancellationKeepsTheLeaseForTheNextAdoptedTurn() async throws {
+            let fixture = makeFixture()
+            let (runID, cancelled) = try await fixture.startReplacementWithUnusedPolicy(adopted: true)
+            let runtime = try fixture.runtime()
+            try await fixture.awaitNextPublication(ending: .cancelled) {
+                await runtime.emit(.turnsCompleted(turnIDs: [cancelled], status: .cancelled))
+            }
+            try await fixture.awaitLastRunTeardown()
+            let left = await fixture.claude.pendingPolicyCount(runID: runID)
+            XCTAssertEqual(left, 0)
+
+            fixture.claude.processStartsUsePolicies = true
+            let next = UUID()
+            await runtime.emit(.providerTurnStarted(turnID: next))
+            try await startupTestEventually { fixture.session.claudeExpectedTurnIDs.contains(next) }
+            fixture.claude.reportsTurnInFlight = true
+            fixture.setPermission(.fullAccess)
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "second steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually { fixture.claude.sentMessages.count == 3 }
+            XCTAssertEqual(fixture.claude.runtimeRunIDs, [runID, runID, runID])
+            XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 1, 1])
+            let steer = try XCTUnwrap(fixture.claude.sentTurnIDs.last)
+            let replacement = try fixture.runtime()
+            try await fixture.awaitNextPublication {
+                await fixture.answer(steer, with: "steer answer", on: replacement)
+            }
+            XCTAssertEqual(fixture.assistantTexts, ["first answer", "steer answer"])
+        }
+
+        func testLateCleanupAfterProviderCancellationKeepsTheNextMessageRunning() async throws {
+            for adopted in [false, true] {
+                let fixture = makeFixture()
+                let (runID, steer) = try await fixture.startReplacementWithUnusedPolicy(adopted: adopted)
+                let runtime = try fixture.runtime()
+                let finishCleanup = try fixture.holdAttemptCleanup()
+                try await fixture.awaitNextPublication(ending: .cancelled) {
+                    await runtime.emit(.turnsCompleted(turnIDs: [steer], status: .cancelled))
+                }
+
+                try await fixture.checkNextMessageDuringCleanup(finishCleanup)
+                XCTAssertEqual(fixture.session.runID, runID)
+                XCTAssertEqual(fixture.claude.runtimesCreated, 2)
+            }
+        }
+
+        func testLateCleanupAfterFailedResumeLeavesTheNextStartAlone() async throws {
+            let fixture = makeFixture()
+            fixture.session.providerSessionID = "saved-session"
+            fixture.claude.processStartsUsePolicies = false
+            fixture.claude.failingStarts = [.processNotRunning, .processNotRunning, .processNotRunning]
+            let setup = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(setup)
+            fixture.claude.eventSetupHolds[2] = setup
+            _ = try fixture.submit("resume")
+            try await startupTestEventually { setup.isWaiting }
+            let finishCleanup = try fixture.holdAttemptCleanup()
+            try await fixture.awaitNextPublication(ending: .failed) {
+                setup.release()
+            }
+            XCTAssertEqual(fixture.claude.sessionStartTargets, ["saved-session", "saved-session", nil])
+            try await fixture.checkNextMessageDuringCleanup(finishCleanup)
+        }
+
+        /// Hiding Agent Mode while the old process exits after a settings change doesn't end the
+        /// reply. The new process starts without a connection policy and gets the steer once, and the
+        /// run ends on its answer.
+        func testHidingAgentModeDuringARestartKeepsTheReply() async throws {
+            let fixture = makeFixture()
+            fixture.claude.steeringSupport = .duringReply
+            fixture.setPermission(.fullAccess)
+            _ = try await fixture.startReplyRunningATool(duringProviderTurn: false)
+            let shutdownHold = fixture.holdShutdowns()
+            fixture.setPermission(.requireApproval)
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually { shutdownHold.isWaiting }
+
+            fixture.viewModel.setAgentModeActive(false)
+            shutdownHold.release()
+
+            try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+            XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 0])
+            XCTAssertTrue(fixture.claude.sentMessages[1].contains("steer"), fixture.claude.sentMessages[1])
+            let runtime = try fixture.runtime()
+            let steerTurn = fixture.claude.sentTurnIDs[1]
+            try await fixture.awaitNextPublication {
+                await fixture.answer(steerTurn, with: "steer answer", on: runtime)
+            }
+            XCTAssertEqual(fixture.claude.sentMessages.count, 2)
+            XCTAssertEqual(fixture.assistantTexts, ["steer answer"])
+        }
+
+        /// A run start waits up to 10 seconds for its MCP connection and then looks for the run's
+        /// route, which revokes the run when there is none. A steer after a settings change keeps the
+        /// old process until that is decided, so the decision can't revoke the new process's policy.
+        /// The first case ends an open wait. In the second the wait is over and the lookup is held.
+        func testSettingsChangeWaitsForTheRoutingDecision() async throws {
+            let network = ServerNetworkManager.shared
+            let cases: [(label: String, lookupIsHeld: Bool, decision: MCPRoutingWaitOutcome)] = [
+                ("the wait is open", false, .routed),
+                ("the lookup is held", true, .timedOutBeforeConnection)
+            ]
+            for testCase in cases {
+                let label = testCase.label
+                let fixture = makeFixture()
+                fixture.claude.steeringSupport = .duringReply
+                fixture.setPermission(.fullAccess)
+                if testCase.lookupIsHeld {
+                    addTeardownBlock { await network.debugResumeConfirmOrFence() }
+                    await network.debugSuspendNextConfirmOrFence()
+                }
+                _ = try await fixture.sendHostTurn("first message", routed: false)
+                let runID = try XCTUnwrap(fixture.session.runID, label)
+                try await fixture.runtime().emit(Self.runningTool(invocationID: UUID()))
+                fixture.claude.reportsTurnInFlight = true
+                let reachedTheWait = await MCPWindowTestSupport.waitUntil(timeout: .seconds(15)) {
+                    if testCase.lookupIsHeld {
+                        return await network.debugIsConfirmOrFenceSuspended()
+                    }
+                    return await MCPRoutingWaiter.debugContinuationCount(runID: runID) == 1
+                }
+                XCTAssertTrue(reachedTheWait, label)
+                let firstController = fixture.session.claudeController
+                let shutdownHold = fixture.holdShutdowns()
+
+                fixture.setPermission(.requireApproval)
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, label)
+                if testCase.lookupIsHeld {
+                    let endedTheWait = await MCPWindowTestSupport.waitUntil {
+                        guard fixture.claude.controls == [.interrupt] else { return false }
+                        return await MCPRoutingWaiter.currentTerminalOutcome(runID: runID) == .routed
+                    }
+                    XCTAssertTrue(endedTheWait, label)
+                    let leftTheProcess = await startupTestWaitBounded(seconds: 0.3) {
+                        fixture.session.claudeController !== firstController || fixture.claude.shutdownsStarted > 0
+                    }
+                    XCTAssertFalse(leftTheProcess, "\(label): the old process went before the decision")
+                    await network.debugResumeConfirmOrFence()
+                }
+                try await startupTestEventually { shutdownHold.isWaiting }
+                let openWaits = await MCPRoutingWaiter.debugContinuationCount(runID: runID)
+                XCTAssertEqual(openWaits, 0, label)
+                let decision = await fixture.session.claudeBootstrapLease?.currentRoutingTerminalOutcome()
+                XCTAssertEqual(decision, testCase.decision, label)
+                shutdownHold.release()
+
+                try await startupTestEventually { fixture.claude.sentMessages.count == 2 }
+                XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 1], label)
                 let runtime = try fixture.runtime()
                 let steerTurn = fixture.claude.sentTurnIDs[1]
                 try await fixture.awaitNextPublication {
                     await fixture.answer(steerTurn, with: "steer answer", on: runtime)
                 }
-                let expected: [AgentSessionRunState] = duringProviderTurn ? [.completed, .completed] : [.completed]
-                XCTAssertEqual(publications.revisions.map(\.terminalState), expected, label)
+                XCTAssertEqual(fixture.assistantTexts, ["steer answer"], label)
+            }
+        }
+
+        /// Stop after a new process got its connection policy and before its MCP helper connects
+        /// leaves no policy for the stopped run, during a reply to a message and during a turn Claude
+        /// Code started by itself. The next message is sent while the stopped process still shuts
+        /// down. Its process starts with its own policy only, and that teardown leaves it alone.
+        func testStoppedReplacementLeavesNoPolicy() async throws {
+            for duringProviderTurn in [false, true] {
+                let label = duringProviderTurn ? "a turn Claude Code started" : "a reply to a message"
+                let fixture = makeFixture()
+                let (stoppedRunID, _) = try await fixture.startReplacementWithUnusedPolicy(adopted: duringProviderTurn)
+
+                let shutdownHold = fixture.holdShutdowns()
+                let stop = Task { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID, completion: .terminalTeardownCompleted) }
+                fixture.cleanup.join(stop)
+                // The stopped attempt's own cleanup is done when its process starts to shut down. The
+                // next message's policy would replace one left in this tab, so this comes before it.
+                try await startupTestEventually { shutdownHold.isWaiting }
+                let left = await fixture.claude.pendingPolicyCount(runID: stoppedRunID)
+                XCTAssertEqual(left, 0, label)
+
+                let next = try fixture.submit("next message")
+                try await startupTestJoin(next.task)
+                let nextRunID = try XCTUnwrap(fixture.session.runID, label)
+                XCTAssertNotEqual(nextRunID, stoppedRunID, label)
+                let nextIsArmed = await MCPWindowTestSupport.waitUntil {
+                    await fixture.claude.pendingPolicyCount(runID: nextRunID) == 1
+                }
+                XCTAssertTrue(nextIsArmed, label)
+                shutdownHold.release()
+                try await startupTestJoin(stop)
+                try await startupTestEventually { fixture.claude.sentMessages.count == 3 }
+                XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 1, 1], label)
+                let kept = await fixture.claude.pendingPolicyCount(runID: nextRunID)
+                XCTAssertEqual(kept, 1, label)
             }
         }
 
@@ -998,8 +1215,8 @@ import XCTest
 
         /// A steer restarts the process because the launch settings changed, and the new process
         /// fails to start. Nothing is left to answer the first message, so the run ends once as
-        /// failed for that reason. A steer typed in the app comes back once, unsent. One sent through
-        /// `agent_run` is reported next to the reason.
+        /// failed for that reason, and leaves no connection policy. A steer typed in the app comes back
+        /// once, unsent. One sent through `agent_run` is reported next to the reason.
         func testSteerWhoseRestartFailsToStartEndsTheRun() async throws {
             for fromAgentRun in [false, true] {
                 let label = fromAgentRun ? "sent through agent_run" : "typed in the app"
@@ -1009,9 +1226,12 @@ import XCTest
                 try await fixture.activateMCPControl()
                 fixture.claude.steeringSupport = .duringReply
                 _ = try await fixture.sendHostTurn("first message")
-                fixture.session.permissionProfile = .providerOverride(.claude(.autoApproveEdits))
+                let runID = try XCTUnwrap(fixture.session.runID, label)
+                fixture.setPermission(.autoApproveEdits)
                 // A new process can't fix this failure, so the start isn't retried.
                 fixture.claude.failingStarts = [.liveModelSwitchRequiresRestart]
+                // The failed process's helper never connects.
+                fixture.claude.processStartsUsePolicies = false
 
                 try await fixture.awaitNextPublication(ending: .failed) {
                     if fromAgentRun {
@@ -1035,6 +1255,10 @@ import XCTest
                 let note = AgentModeRunService.ClaudeUnsentSteerReason.sendFailed(failure).agentRunNote
                 let published = try XCTUnwrap(publications.revisions.last?.mcpPublicationEnvelope?.snapshot, label)
                 XCTAssertEqual(published.statusText, fromAgentRun ? "\(failure) \(note)" : failure, label)
+                XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 1], label)
+                try await fixture.awaitLastRunTeardown()
+                let remaining = await fixture.claude.pendingPolicyCount(runID: runID)
+                XCTAssertEqual(remaining, 0, label)
             }
         }
 
@@ -2648,6 +2872,17 @@ import XCTest
             .stream(AIStreamResult(type: "content", text: text))
         }
 
+        /// A Bash call whose result hasn't arrived.
+        private static func runningTool(invocationID: UUID) -> NativeAgentRuntimeEvent {
+            .stream(AIStreamResult(
+                type: "tool_call",
+                text: nil,
+                toolName: "Bash",
+                toolInvocationID: invocationID,
+                toolArgsJSON: #"{"command":"sleep 20"}"#
+            ))
+        }
+
         /// What the real controller emits for the result Claude Code sends when an interrupt stops a
         /// message before its prompt check. The message's turn is given as `turnID`.
         private static func eventsOfAMessageStoppedBeforeItsPromptCheck(
@@ -2790,14 +3025,109 @@ import XCTest
                 try XCTUnwrap(claude.runtimes.last)
             }
 
-            /// Sends `text` and waits until the process has it and its run is routed. Returns the
-            /// input's turn ID.
-            func sendHostTurn(_ text: String) async throws -> UUID {
+            /// Chooses the chat's Claude permission setting.
+            func setPermission(_ level: ClaudeAgentToolPreferences.PermissionLevel) {
+                session.permissionProfile = .providerOverride(.claude(level))
+            }
+
+            func startReplacementWithUnusedPolicy(adopted: Bool) async throws -> (runID: UUID, turnID: UUID) {
+                claude.steeringSupport = .duringReply
+                setPermission(.fullAccess)
+                let runID = try await startReplyRunningATool(duringProviderTurn: adopted)
+                claude.processStartsUsePolicies = false
+                setPermission(.requireApproval)
+                XCTAssertEqual(viewModel.submitUserTurn(text: "steer", tabID: tabID), .submitted)
+                try await startupTestEventually { self.claude.sentMessages.count == 2 }
+                let unused = await claude.pendingPolicyCount(runID: runID)
+                XCTAssertEqual(unused, 1)
+                return try (runID, XCTUnwrap(claude.sentTurnIDs.last))
+            }
+
+            /// Let the barrier prepare the real teardown at publication, then hold its async work.
+            func holdAttemptCleanup() throws -> @MainActor () async throws -> Void {
+                let resources = try XCTUnwrap(session.runAttemptTerminalResources)
+                let hold = StartupTestHeldGate()
+                cleanup.heldGates.append(hold)
+                var finished = false
+                session.installRunAttemptTerminalResources(ownership: resources.ownership) { state in
+                    let teardown = resources.claim(for: resources.ownership, terminalState: state)
+                    return {
+                        await hold.wait()
+                        await teardown?()
+                        finished = true
+                    }
+                }
+                return {
+                    try await startupTestEventually { hold.isWaiting }
+                    hold.release()
+                    try await startupTestEventually { finished }
+                }
+            }
+
+            func checkNextMessageDuringCleanup(_ finishCleanup: @MainActor () async throws -> Void) async throws {
+                let turn = try await sendHostTurn("next message", routed: false)
+                let runID = try XCTUnwrap(session.runID)
+                let waiting = await MCPWindowTestSupport.waitUntil {
+                    await MCPRoutingWaiter.debugContinuationCount(runID: runID) == 1
+                }
+                XCTAssertTrue(waiting)
+                func pendingID() async -> UUID? {
+                    await ServerNetworkManager.shared.soleUnreservedPendingPolicyID(
+                        for: AgentProviderKind.claudeMCPClientID, runID: runID, windowID: viewModel.windowID
+                    )
+                }
+                let before = await pendingID()
+                XCTAssertNotNil(before)
+                try await finishCleanup()
+                let after = await pendingID()
+                let waits = await MCPRoutingWaiter.debugContinuationCount(runID: runID)
+                XCTAssertEqual(after, before)
+                XCTAssertEqual(waits, 1)
+
+                await MCPRoutingWaiter.notifyRouted(runID: runID)
+                let process = try runtime()
+                try await awaitNextPublication {
+                    await self.answer(turn, with: "next answer", on: process)
+                }
+                XCTAssertEqual(assistantTexts.last, "next answer")
+            }
+
+            /// Holds every process's shutdown until the returned gate opens.
+            func holdShutdowns() -> StartupTestHeldGate {
+                let hold = StartupTestHeldGate()
+                cleanup.heldGates.append(hold)
+                claude.shutdownHold = hold
+                return hold
+            }
+
+            /// Starts a reply that has a tool running, to a message or, with `duringProviderTurn`, to
+            /// a turn Claude Code starts by itself. Returns the process run ID.
+            func startReplyRunningATool(duringProviderTurn: Bool) async throws -> UUID {
+                if duringProviderTurn {
+                    try await runHostTurn("first message", answer: "first answer")
+                    let wakeUp = UUID()
+                    try await runtime().emit(.providerTurnStarted(turnID: wakeUp))
+                    try await startupTestEventually { self.session.claudeExpectedTurnIDs.contains(wakeUp) }
+                } else {
+                    _ = try await sendHostTurn("first message")
+                }
+                let invocationID = UUID()
+                try await runtime().emit(ClaudeProviderStartedTurnTests.runningTool(invocationID: invocationID))
+                try await startupTestEventually { self.session.items.contains { $0.toolInvocationID == invocationID } }
+                claude.reportsTurnInFlight = true
+                return try XCTUnwrap(session.runID)
+            }
+
+            /// Sends `text` and waits until the process has it and, unless `routed` is false, its run
+            /// is routed. Returns the input's turn ID.
+            func sendHostTurn(_ text: String, routed: Bool = true) async throws -> UUID {
                 let sentBefore = claude.sentMessages.count
                 let ticket = try submit(text)
                 try await startupTestJoin(ticket.task)
                 try await startupTestEventually { self.claude.sentMessages.count == sentBefore + 1 }
-                try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(session.runID))
+                if routed {
+                    try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(session.runID))
+                }
                 return try XCTUnwrap(claude.sentTurnIDs.last)
             }
 

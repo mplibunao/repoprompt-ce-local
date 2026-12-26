@@ -817,12 +817,12 @@ final class ClaudeAgentModeCoordinator {
             if case .reconnect = intent, runtimeVariantChanged {
                 return .failed(message: "Claude reconnect requires a fresh session after the runtime provider changed.")
             }
-            await recycleClaudeControllerForLaunchSettingsChange(
+            guard await recycleClaudeControllerForLaunchSettingsChange(
                 session: session,
+                intent: intent,
                 existingController: existingController,
                 runtimeVariantChanged: runtimeVariantChanged
-            )
-            guard intentIsCurrent(intent, for: session) else { return .superseded }
+            ) else { return .superseded }
         }
 
         let runtimeWorkspacePath: String?
@@ -977,17 +977,26 @@ final class ClaudeAgentModeCoordinator {
         return controllerLaunchSettingsByTabID[session.tabID].map { $0.runtimeVariant != runtimeVariant } ?? false
     }
 
+    /// Returns whether the caller may go on and start the replacement.
     private func recycleClaudeControllerForLaunchSettingsChange(
         session: AgentTabSession,
+        intent: NativeSessionIntent,
         existingController: any NativeAgentRuntimeControlling,
         runtimeVariantChanged: Bool
-    ) async {
+    ) async -> Bool {
+        // Between two replies, the policy of the run start covers the replacement.
+        let duringReply = session.activeRunOwnership != nil && session.claudeAttemptHasRegisteredTurn
+        if duringReply {
+            // Done while the old process has its route, so the old wait can't revoke the new policy.
+            await session.claudeBootstrapLease?.settleRouting()
+            guard intentIsCurrent(intent, for: session) else { return false }
+        }
         guard let detached = detachClaudeController(
             existingController,
             from: session,
             removeToolTracking: true
         ) else {
-            return
+            return false
         }
         if runtimeVariantChanged {
             // Provider session IDs are backend-specific. Reusing a standard Claude
@@ -998,11 +1007,34 @@ final class ClaudeAgentModeCoordinator {
             session.isDirty = true
             hostCapabilities.scheduleSave(session)
         }
-        _ = await retireClaudeController(
+        let retired = await retireClaudeController(
             detached,
             for: session,
             captureProviderSessionID: !runtimeVariantChanged
         )
+        guard duringReply else { return intentIsCurrent(intent, for: session) }
+        // Hiding Agent Mode also makes `retired` false. The replacement then starts without a policy.
+        guard retired else { return intentIsCurrent(intent, for: session) && session.claudeController == nil }
+        return await installReplacementPolicy(for: session, intent: intent)
+    }
+
+    /// Gives the run's next process a connection policy, unless the lease declines. Returns false and
+    /// leaves no policy behind when the intent has ended or the session has another controller.
+    private func installReplacementPolicy(for session: AgentTabSession, intent: NativeSessionIntent) async -> Bool {
+        func mayStartNext() -> Bool {
+            intentIsCurrent(intent, for: session) && session.claudeController == nil
+        }
+        guard mayStartNext() else { return false }
+        guard case let .runAttempt(ownership, runID) = intent,
+              let lease = session.claudeBootstrapLease,
+              let policyID = await lease.reinstallPolicyForReplacementProcess(runID: runID)
+        else { return mayStartNext() }
+        guard mayStartNext() else {
+            await lease.removeReplacementPolicy(policyID)
+            return false
+        }
+        session.claudeReplacementPolicy = (ownership.attemptID, policyID)
+        return true
     }
 
     /// Creates a controller for `runID` and attaches it to `session` with `launchSettings`. Every
@@ -1479,7 +1511,7 @@ final class ClaudeAgentModeCoordinator {
                 throw ControllerLifecycleError.superseded
             }
             await detached.controller.shutdown()
-            guard intentIsCurrent(intent, for: session) else {
+            guard await installReplacementPolicy(for: session, intent: intent) else {
                 throw ControllerLifecycleError.superseded
             }
             let launchSettings = try ControllerLaunchSettings(
@@ -1495,6 +1527,9 @@ final class ClaudeAgentModeCoordinator {
                 launchSettings: launchSettings
             )
             await reconcileEventListener(for: session, controller: replacement)
+            guard intentIsCurrent(intent, for: session), sessionOwnsClaudeController(replacement, for: session) else {
+                throw ControllerLifecycleError.superseded
+            }
             return replacement
         }
 
@@ -1773,16 +1808,13 @@ final class ClaudeAgentModeCoordinator {
                     )
                 }
                 guard intentIsCurrent(intent, for: session),
-                      sessionOwnsClaudeController(controller, for: session)
-                else {
-                    return .superseded
-                }
-                await recycleClaudeControllerForLaunchSettingsChange(
-                    session: session,
-                    existingController: controller,
-                    runtimeVariantChanged: effectiveClaudeRuntimeVariantChanged(for: session)
-                )
-                guard intentIsCurrent(intent, for: session) else { return .superseded }
+                      sessionOwnsClaudeController(controller, for: session),
+                      await recycleClaudeControllerForLaunchSettingsChange(
+                          session: session,
+                          intent: intent,
+                          existingController: controller,
+                          runtimeVariantChanged: effectiveClaudeRuntimeVariantChanged(for: session)
+                      ) else { return .superseded }
                 await ensureClaudeToolTrackingIfNeeded(for: session, runID: intent.runID)
                 handler = toolHandler(for: session)
                 continue
@@ -1856,12 +1888,12 @@ final class ClaudeAgentModeCoordinator {
             // intentionally no suspension between this check and sendUserMessage, so a
             // Safe Managed tightening cannot enqueue a turn on the stale controller.
             if hasEffectiveClaudeControllerLaunchSettingsMismatch(for: session) {
-                await recycleClaudeControllerForLaunchSettingsChange(
+                guard await recycleClaudeControllerForLaunchSettingsChange(
                     session: session,
+                    intent: intent,
                     existingController: controller,
                     runtimeVariantChanged: effectiveClaudeRuntimeVariantChanged(for: session)
-                )
-                guard intentIsCurrent(intent, for: session) else { return .superseded }
+                ) else { return .superseded }
                 await ensureClaudeToolTrackingIfNeeded(for: session, runID: intent.runID)
                 handler = toolHandler(for: session)
                 continue
