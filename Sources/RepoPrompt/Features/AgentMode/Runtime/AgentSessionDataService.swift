@@ -172,6 +172,7 @@ actor AgentSessionDataService {
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private let diskWriter = AgentSessionDiskWriter()
+    private let reportListingIssue: @Sendable (String) -> Void
     private static let sidebarStreamMetadataIndexReconciliationDelaySeconds: TimeInterval = 2.0
 
     private struct MetadataIndexReconciliationTaskState {
@@ -188,6 +189,10 @@ actor AgentSessionDataService {
     #endif
     private var metadataIndexReconciliationTasksByFolder: [URL: MetadataIndexReconciliationTaskState] = [:]
     private var metadataIndexReconciledThisProcess: Set<URL> = []
+
+    init(reportListingIssue: @escaping @Sendable (String) -> Void = { print($0) }) {
+        self.reportListingIssue = reportListingIssue
+    }
 
     enum FastMetadataRecordsSource: String {
         case memoryIndex
@@ -918,10 +923,8 @@ actor AgentSessionDataService {
         streaming: Bool = false
     ) async throws -> [AgentSessionMetadataRecord] {
         let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL())
-        if let error = location.lookupError, location.folders.isEmpty {
-            throw error
-        }
-        let selected = try location.folders.count > 1 ? location.selectedFiles() : nil
+        let needsSelection = location.folders.count > 1 || location.lookupError != nil
+        let selected = try needsSelection ? location.selectedFiles(report: reportListingIssue) : nil
         let contributingFolders = selected.map { Set($0.values.map { $0.deletingLastPathComponent() }) }
         var records: [AgentSessionMetadataRecord] = []
         for folder in location.folders {
@@ -929,18 +932,29 @@ actor AgentSessionDataService {
                 continue
             }
             let index: AgentSessionMetadataIndex
-            if let cached = await readMetadataIndexIfAvailable(folder: folder),
-               try selected == nil || !metadataIndexNeedsFilenameReconciliation(cached, folder: folder)
-            {
-                scheduleMetadataIndexReconciliationIfNeeded(
-                    folder: folder,
-                    delaySeconds: streaming ? Self.sidebarStreamMetadataIndexReconciliationDelaySeconds : 0,
-                    reason: streaming ? "sidebarStreamHotIndex" : "metadataIndexBackfill",
-                    workspaceID: workspace.id
-                )
-                index = cached
-            } else {
-                index = try await rebuildMetadataIndex(folder: folder)
+            do {
+                if let cached = await readMetadataIndexIfAvailable(folder: folder),
+                   try selected == nil || !metadataIndexNeedsFilenameReconciliation(cached, folder: folder)
+                {
+                    scheduleMetadataIndexReconciliationIfNeeded(
+                        folder: folder,
+                        delaySeconds: streaming ? Self.sidebarStreamMetadataIndexReconciliationDelaySeconds : 0,
+                        reason: streaming ? "sidebarStreamHotIndex" : "metadataIndexBackfill",
+                        workspaceID: workspace.id
+                    )
+                    index = cached
+                } else {
+                    index = try await rebuildMetadataIndex(folder: folder)
+                }
+            } catch {
+                // A second directory scan can fail while the chosen files are still readable by name.
+                let files = try selected ?? location.selectedFiles(report: reportListingIssue)
+                for file in files.values where file.deletingLastPathComponent() == folder {
+                    guard let stub = try? await loadAgentSessionStub(from: file),
+                          stub.workspaceID == nil || stub.workspaceID == workspace.id else { continue }
+                    records.append(metadataRecord(from: stub, fileURL: file))
+                }
+                continue
             }
             let entries = self.records(in: index, for: workspace.id)
             if let selected {
@@ -1247,7 +1261,8 @@ actor AgentSessionDataService {
 
     /// Select one file per chat before sorting by modification date.
     func listAgentSessions(for workspace: WorkspaceModel) async throws -> [URL] {
-        let jsonFiles = try WorkspaceSessionLocation(workspace, root: workspaceRootURL()).selectedFiles().values
+        let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL())
+        let jsonFiles = try location.selectedFiles(report: reportListingIssue).values
         let datedFiles = jsonFiles.map { url in
             let modificationDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
             return (url: url, modificationDate: modificationDate)

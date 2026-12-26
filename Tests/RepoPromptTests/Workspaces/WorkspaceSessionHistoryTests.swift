@@ -1,3 +1,4 @@
+import os
 @testable import RepoPromptApp
 import XCTest
 
@@ -243,6 +244,42 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
             let index = try JSONDecoder().decode(AgentSessionMetadataIndex.self, from: Data(contentsOf: folder.appendingPathComponent("AgentSessionIndex.json")))
             XCTAssertEqual(index.entries.map(\.id), ids)
         }
+    }
+
+    func testListingReportsWrongWorkspaceDocumentOnceAndKeepsReadableChats() async throws {
+        let reports = OSAllocatedUnfairLock(initialState: [String]())
+        let store = AgentSessionDataService { message in reports.withLock { $0.append(message) } }
+        await store.test_setWorkspaceRootOverride(root)
+        let valid = try makeFolder("Earlier", document: workspace)
+        let wrong = try makeFolder(workspace.name, document: WorkspaceModel(name: "Other", repoPaths: []))
+        _ = try write(AgentSession(name: "Readable"), in: valid)
+        _ = try write(AgentSession(name: "Unrelated"), in: wrong)
+
+        let rows = try await store.listAgentSessionsMeta(for: workspace)
+        XCTAssertEqual(rows.map(\.name), ["Readable"])
+        XCTAssertEqual(reports.withLock { $0 }, ["[Workspace] Some chats could not be listed for \(workspace.id)."])
+    }
+
+    func testRecentSessionsKeepsSelectedFilesWhenIndexScanFails() async throws {
+        let primary = try makeFolder("Earlier", document: workspace)
+        let sibling = try makeFolder(workspace.name)
+        let id = UUID()
+        _ = try write(AgentSession(id: id, name: "Hidden"), in: primary)
+        _ = try write(AgentSession(id: id, name: "Shown"), in: sibling)
+        _ = try write(AgentSession(name: "Earlier"), in: primary)
+
+        // The duplicate notice comes after selection in the sibling. Keep its files
+        // readable by name but make the index rebuild's directory scan fail.
+        let store = AgentSessionDataService { _ in
+            do {
+                try FileManager.default.setAttributes([.posixPermissions: 0o111], ofItemAtPath: sibling.path)
+            } catch { XCTFail("Could not restrict the fixture directory: \(error)") }
+        }
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sibling.path) }
+        await store.test_setWorkspaceRootOverride(root)
+        let rows = try await store.recentSessions(for: workspace)
+        XCTAssertThrowsError(try FileManager.default.contentsOfDirectory(atPath: sibling.path))
+        XCTAssertEqual(rows.map(\.name).sorted(), ["Earlier", "Shown"])
     }
 
     func testUnreadableSiblingBlocksTheBoundChatButKeepsOtherRows() async throws {

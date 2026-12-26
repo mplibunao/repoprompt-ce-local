@@ -150,7 +150,7 @@ struct WorkspaceSessionLocation {
             }
         }
         if let failure {
-            if id != nil || requireComplete || chosen.isEmpty {
+            if id != nil || requireComplete || folders.isEmpty {
                 throw failure
             }
             report("[Workspace] Some chats could not be listed for \(workspaceID).")
