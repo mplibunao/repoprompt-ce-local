@@ -1701,24 +1701,39 @@ import XCTest
         }
 
         /// The workspace is switched, or the tab is removed, while a steer sent through `agent_run`
-        /// waits or is being sent. Both cancel the steer's flush first and stop the run later, so the
-        /// flush can end while the run still counts as active. The run's result says that the run
-        /// ended, not that it waits for an answer or that the send failed.
-        func testTeardownReportsThatTheRunEndedBeforeItsAgentRunSteer() async throws {
-            let cases: [(label: String, beingSent: Bool, removesTab: Bool)] = [
-                ("switch, waiting", false, false),
-                ("switch, being sent", true, false),
-                ("removed tab, waiting", false, true)
+        /// waits or is being sent. Both can end the steer's flush while the run still counts as
+        /// active. The run's result says that the run ended first, not that it waits for an answer
+        /// or that the send failed. Once the write has begun, it says that the delivery isn't known.
+        func testTeardownReportsWhatHappenedToTheAgentRunSteer() async throws {
+            enum Steer {
+                case waiting, beforeItsWrite, beingWritten
+            }
+            let notDelivered = AgentModeRunService.ClaudeUnsentSteerReason.runEnded.agentRunNote
+            let uncertain = AgentModeRunService.uncertainAgentRunSteerNote
+            let cases: [(label: String, steer: Steer, removesTab: Bool, note: String)] = [
+                ("switch, waiting", .waiting, false, notDelivered),
+                ("switch, before its write", .beforeItsWrite, false, notDelivered),
+                ("removed tab, waiting", .waiting, true, notDelivered),
+                ("removed tab, before its write", .beforeItsWrite, true, notDelivered),
+                ("removed tab, being written", .beingWritten, true, uncertain)
             ]
             for testCase in cases {
                 let fixture = makeFixture()
                 let registration = try await fixture.activateMCPControl()
-                fixture.claude.steeringSupport = testCase.beingSent ? .interruptOnly : .undetermined
-                _ = try await fixture.sendHostTurn("first message")
-                fixture.claude.reportsTurnInFlight = true
                 let hold = StartupTestHeldGate()
                 fixture.cleanup.heldGates.append(hold)
-                fixture.claude.turnInFlightHold = hold
+                _ = try await fixture.sendHostTurn("first message")
+                fixture.claude.reportsTurnInFlight = true
+                switch testCase.steer {
+                case .waiting:
+                    fixture.claude.steeringSupport = .undetermined
+                case .beforeItsWrite:
+                    fixture.claude.steeringSupport = .interruptOnly
+                    fixture.claude.turnInFlightHold = hold
+                case .beingWritten:
+                    fixture.claude.steeringSupport = .duringReply
+                    fixture.claude.sendHold = hold
+                }
                 let epoch = try XCTUnwrap(fixture.session.activeRunOwnership?.turnEpoch, testCase.label)
                 _ = try await fixture.viewModel.mcpDispatchInstruction(
                     sessionID: fixture.sessionID,
@@ -1726,19 +1741,25 @@ import XCTest
                     allowStartingRun: false
                 )
                 let flush = try XCTUnwrap(fixture.session.claudeSteeringFlush?.task, testCase.label)
-                if testCase.beingSent {
+                if testCase.steer != .waiting {
                     try await startupTestEventually { !fixture.session.claudeSteersBeingSent.isEmpty && hold.isWaiting }
                 }
                 let waiter = Task { await Self.awaitResult(registration: registration, epoch: epoch) }
 
                 if testCase.removesTab {
+                    fixture.viewModel.test_setComposeTabRemovalTeardownObserver { _ in
+                        // Another removed chat is torn down here. This one is no longer its tab's.
+                        guard testCase.steer != .waiting else { return }
+                        hold.release()
+                        try? await startupTestJoin(flush)
+                    }
                     _ = await fixture.viewModel.handleComposeTabsDidRemove(
                         [fixture.tabID],
                         reason: .close,
                         workspaceID: UUID()
                     )
                 } else {
-                    if testCase.beingSent {
+                    if testCase.steer != .waiting {
                         // Cancelled by itself first, so the send returns before the run ends.
                         flush.cancel()
                         hold.release()
@@ -1746,7 +1767,6 @@ import XCTest
                     }
                     _ = fixture.viewModel.test_prepareWorkspaceSwitchSessionDiscard(fixture.session)
                     // The switch stops another chat's run here.
-                    hold.release()
                     try await startupTestJoin(flush)
                     await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
                 }
@@ -1754,13 +1774,13 @@ import XCTest
                 let waitedFor = await waiter.value
                 let waited = try XCTUnwrap(waitedFor, testCase.label)
                 XCTAssertEqual(waited.status, .cancelled, testCase.label)
+                XCTAssertEqual(waited.statusText, "Run cancelled. \(testCase.note)", testCase.label)
+                XCTAssertEqual(fixture.errorTexts, [], testCase.label)
                 XCTAssertEqual(
-                    waited.statusText,
-                    "Run cancelled. \(AgentModeRunService.ClaudeUnsentSteerReason.runEnded.agentRunNote)",
+                    fixture.claude.sentMessages.count,
+                    testCase.steer == .beingWritten ? 2 : 1,
                     testCase.label
                 )
-                XCTAssertEqual(fixture.errorTexts, [], testCase.label)
-                XCTAssertEqual(fixture.claude.sentMessages.count, 1, testCase.label)
             }
         }
 

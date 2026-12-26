@@ -290,8 +290,9 @@ final class AgentTabSession: ObservableObject {
         /// Set right before the write, and cleared again when the send reports that it wrote
         /// nothing. While it's set, Claude Code may have the steer.
         var inputWasAttempted = false
-        /// The typed steers behind this one that the end of the run already returned.
-        var typedSteersReturnedFirst: [ClaudeSteeringInstruction] = []
+        /// The typed steers behind this one that the end of the run already returned. Nil until the
+        /// end of the run has settled this steer.
+        var typedSteersReturnedFirst: [ClaudeSteeringInstruction]?
     }
 
     /// The Claude steers being sent, by steer ID. The end of a run takes a steer whose write hasn't

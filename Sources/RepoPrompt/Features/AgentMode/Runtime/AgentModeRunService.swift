@@ -1074,11 +1074,26 @@ final class AgentModeRunService {
             session.claudeSteersBeingSent[beingSent.steering.id]?
                 .typedSteersReturnedFirst = returned.filter { !$0.isFromAgentRun }
         }
-        if let beingSent, beingSent.inputWasAttempted, beingSent.steering.isFromAgentRun,
-           beingSent.steering.binding == session.persistentSessionBindingIdentity
-        {
-            session.addUndeliveredAgentRunSteerNote(Self.uncertainAgentRunSteerNote)
+        if let beingSent, beingSent.inputWasAttempted {
+            addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [beingSent.steering], session: session)
         }
+    }
+
+    /// Adds `note` for the callers of the `agent_run` steers among `steers`, unless a newer attempt
+    /// has begun or the session shows another conversation. The session doesn't have to be live: the
+    /// run of a removed tab still publishes a result.
+    private func addAgentRunNote(
+        _ note: String,
+        about steers: [AgentTabSession.ClaudeSteeringInstruction],
+        session: AgentTabSession
+    ) {
+        let latestAttemptID = session.activeRunAttemptID ?? session.lastTerminalCommitRevision?.ownership.attemptID
+        guard steers.contains(where: {
+            $0.isFromAgentRun
+                && $0.targetRunAttemptID == latestAttemptID
+                && $0.binding == session.persistentSessionBindingIdentity
+        }) else { return }
+        session.addUndeliveredAgentRunSteerNote(note)
     }
 
     /// Returns the queued steers unsent when no flush is running to send them, because a queued
@@ -1314,14 +1329,19 @@ final class AgentModeRunService {
                     // The run ended once the write had begun, and nothing was written after all.
                     // Whatever ended the attempt put back the handoff, which a newer message may
                     // carry by now. The published result already said that this steer's delivery
-                    // isn't known, so its caller gets no second note.
+                    // isn't known, so its caller gets no second note. When the tab was removed, the
+                    // send returns before the end of the run has settled the steer, and the note is
+                    // still missing.
+                    let isSettled = sent.typedSteersReturnedFirst != nil
                     if !inputWasAttempted {
                         returnUnsentClaudeSteers(
                             [steering],
                             session: session,
-                            reason: nil,
-                            afterTypedSteers: sent.typedSteersReturnedFirst
+                            reason: isSettled ? nil : .runEnded,
+                            afterTypedSteers: sent.typedSteersReturnedFirst ?? []
                         )
+                    } else if !isSettled {
+                        addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [steering], session: session)
                     }
                     return
                 }
@@ -1467,12 +1487,13 @@ final class AgentModeRunService {
     /// protection itself.
     ///
     /// A steer goes back only while `session` is its tab's live session and shows the conversation
-    /// the steer was sent in; otherwise nothing is written for it. A steer typed in the app returns
-    /// its text above anything typed since, with its images and tagged files, in one restoration for
-    /// all of them. One that returns alone also brings back the workflow it was sent with. Several
-    /// bring back none, because a workflow wraps the whole message. That counts the typed steers in
-    /// `returnedFirst` too, which the same end of the run returned earlier. The message box isn't
-    /// saved with the chat, so the chat keeps a copy of a typed steer, marked as not sent.
+    /// the steer was sent in; otherwise the message box and the chat get nothing. A steer typed in
+    /// the app returns its text above anything typed since, with its images and tagged files, in one
+    /// restoration for all of them. One that returns alone also brings back the workflow it was sent
+    /// with. Several bring back none, because a workflow wraps the whole message. That counts the
+    /// typed steers in `returnedFirst` too, which the same end of the run returned earlier. The
+    /// message box isn't saved with the chat, so the chat keeps a copy of a typed steer, marked as
+    /// not sent.
     ///
     /// One sent through `agent_run` stays out of the message box, and `reason` becomes the note its
     /// caller reads, unless a newer attempt has begun. Either way its transcript row and token
@@ -1484,15 +1505,8 @@ final class AgentModeRunService {
         reason: ClaudeUnsentSteerReason?,
         afterTypedSteers returnedFirst: [AgentTabSession.ClaudeSteeringInstruction] = []
     ) -> [AgentTabSession.ClaudeSteeringInstruction] {
-        // The run of a removed tab still publishes a result, so its caller gets the note although
-        // the session isn't live any more.
-        let latestAttemptID = session.activeRunAttemptID ?? session.lastTerminalCommitRevision?.ownership.attemptID
-        if let reason, steers.contains(where: {
-            $0.isFromAgentRun
-                && $0.targetRunAttemptID == latestAttemptID
-                && $0.binding == session.persistentSessionBindingIdentity
-        }) {
-            session.addUndeliveredAgentRunSteerNote(reason.agentRunNote)
+        if let reason {
+            addAgentRunNote(reason.agentRunNote, about: steers, session: session)
         }
         let returned = steers.filter { hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0.binding) }
         guard !returned.isEmpty else { return [] }
