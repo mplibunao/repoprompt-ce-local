@@ -358,6 +358,35 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
         }
 
+        /// A start that was to open a saved conversation timed out, and nothing replaced the
+        /// conversation. A request sent before `thread/resume`, such as `initialize`, fails before
+        /// Codex opens the conversation, so its timeout isn't reported as a failed resume.
+        /// `thread/turns/list` reads the resumed thread, so its timeout is.
+        @MainActor
+        static func resumeTimeout(_ error: Error, consecutiveTimeouts: Int) -> CodexStartupFailure {
+            var request: String?
+            if case let CodexAppServerClient.ClientError.requestFailed(failure) = error {
+                let method = failure.method.trimmingCharacters(in: .whitespacesAndNewlines)
+                // The client reports `<unknown>` for a timed-out request it has no record of.
+                if !method.isEmpty, method != "<unknown>" {
+                    request = method
+                }
+            }
+            let failedOnTheThread = request == "thread/resume" || request == "thread/turns/list"
+            let opening = failedOnTheThread ? "Codex native resume failed:" : "Codex startup failed:"
+            let detail = request.map { "\($0): \(error.localizedDescription)" } ?? error.localizedDescription
+            let guidance = consecutiveTimeouts >= 2
+                ? "Codex has timed out repeatedly. Use Handoff to New Chat on a message to continue in a new chat, or try again later."
+                : "Try again, or use Handoff to New Chat on a message to continue in a new chat."
+            // `isTimeoutError` accepts any error whose text contains "timed out after". That text
+            // can be long, so it is cut.
+            return CodexStartupFailure(
+                phase: failedOnTheThread ? .nativeResume : .nativeStart,
+                message: "\(opening) \(String(detail.prefix(120))). No new thread was started, and the saved conversation is kept. \(guidance)",
+                failureReason: .resumeTimedOut
+            )
+        }
+
         /// Whether a failed start leaves its controller unusable, so the controller is retired rather
         /// than reused for the next attempt. A binding response that named no thread came from an
         /// app-server process this controller started. A controller whose transport was lost ends in
@@ -514,7 +543,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
     private enum CodexNativeSessionFallbackReason {
         case missingRollout
-        case repeatedResumeTimeout
     }
 
     private enum LiveBashRunningApplyResult {
@@ -579,7 +607,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         let processIDs: Set<String>
     }
 
-    private static let repeatedResumeTimeoutFallbackThreshold = 2
     private let preferenceDefaults: UserDefaults
 
     init(
@@ -2671,8 +2698,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         let controller: any CodexSessionControlling
         switch await ensureCodexNativeSession(
             session: session,
-            allowMissingRolloutFallback: false,
-            allowResumeTimeoutFallback: false
+            allowMissingRolloutFallback: false
         ) {
         case let .ready(ready):
             controller = ready.controller
@@ -2787,7 +2813,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         let readiness = await ensureCodexNativeSession(
             session: session,
-            allowResumeTimeoutFallback: false,
             deferReconnectForCurrentActiveTurn: effectiveRunState.isActive,
             semanticRunState: effectiveRunState
         )
@@ -4405,9 +4430,21 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         stopCodexToolTracking(for: session)
     }
 
+    /// An error of the fresh attempt that follows a missing rollout. That attempt asked Codex for a
+    /// new thread, so its failure isn't a failed resume. The description is the original error's, so
+    /// checks that read the text, such as the sign-in check, still see it.
+    private struct CodexFreshStartFallbackFailure: LocalizedError {
+        let underlyingError: Error
+
+        var errorDescription: String? {
+            underlyingError.localizedDescription
+        }
+    }
+
     /// Starts or resumes the thread on `controller`. A resume that failed because Codex cannot find
     /// its rollout retries as a fresh thread when the caller allows it and `canRetryWithoutResume`
-    /// still holds once the failure arrives; otherwise the resume's own error is thrown.
+    /// still holds once the failure arrives; otherwise the resume's own error is thrown. An error of
+    /// that fresh attempt is thrown as `CodexFreshStartFallbackFailure`, except a cancellation.
     private func startCodexNativeSession(
         controller: any CodexSessionControlling,
         existingRef: CodexNativeSessionController.SessionRef?,
@@ -4439,18 +4476,24 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 throw error
             }
             logCodex("[AgentModeVM][CodexReconnect] resume failed due to missing rollout path; retrying with a fresh thread start")
-            let ref = try await controller.startOrResume(
-                existing: nil,
-                baseInstructions: baseInstructions,
-                model: model,
-                reasoningEffort: reasoningEffort,
-                serviceTier: serviceTier
-            )
-            return CodexNativeSessionStartResult(
-                sessionRef: ref,
-                fallbackReason: .missingRollout,
-                disposition: .resumeFellBackToFresh
-            )
+            do {
+                let ref = try await controller.startOrResume(
+                    existing: nil,
+                    baseInstructions: baseInstructions,
+                    model: model,
+                    reasoningEffort: reasoningEffort,
+                    serviceTier: serviceTier
+                )
+                return CodexNativeSessionStartResult(
+                    sessionRef: ref,
+                    fallbackReason: .missingRollout,
+                    disposition: .resumeFellBackToFresh
+                )
+            } catch let cancellation as CancellationError {
+                throw cancellation
+            } catch {
+                throw CodexFreshStartFallbackFailure(underlyingError: error)
+            }
         }
     }
 
@@ -4586,28 +4629,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         return count
     }
 
-    private func shouldSkipResumeAfterRepeatedTimeouts(
-        session: AgentTabSession,
-        existingRef: CodexNativeSessionController.SessionRef?,
-        allowResumeTimeoutFallback: Bool
-    ) -> Bool {
-        guard allowResumeTimeoutFallback,
-              let existingRef,
-              let target = Self.normalizedCodexResumeTimeoutTarget(
-                  conversationID: existingRef.conversationID,
-                  rolloutPath: existingRef.rolloutPath
-              )
-        else {
-            return false
-        }
-        let timeoutState = session.codexResumeTimeoutState
-        guard timeoutState.consecutiveTimeouts >= Self.repeatedResumeTimeoutFallbackThreshold else {
-            return false
-        }
-        return timeoutState.conversationID == target.conversationID
-            && timeoutState.rolloutPath == target.rolloutPath
-    }
-
     @discardableResult
     private func recordCodexResumeTimeoutIfNeeded(
         session: AgentTabSession,
@@ -4618,18 +4639,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             return nil
         }
         return recordCodexResumeTimeout(for: session, existingRef: existingRef)
-    }
-
-    private func shouldRetryFreshStartAfterResumeTimeout(
-        timeoutCount: Int?,
-        allowResumeTimeoutFallback: Bool
-    ) -> Bool {
-        guard allowResumeTimeoutFallback,
-              let timeoutCount
-        else {
-            return false
-        }
-        return timeoutCount >= Self.repeatedResumeTimeoutFallbackThreshold
     }
 
     private func makeCodexRunLease(
@@ -4663,16 +4672,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         "Codex couldn't resume the previous thread because its rollout file was missing. Started a fresh thread."
     }
 
-    private static func repeatedResumeTimeoutRecoveryMessage() -> String {
-        "Codex couldn't resume the previous thread after repeated timeout. Started a fresh thread."
-    }
-
     private static func recoveryMessage(for fallbackReason: CodexNativeSessionFallbackReason) -> String {
         switch fallbackReason {
         case .missingRollout:
             resumeRecoveryMessage()
-        case .repeatedResumeTimeout:
-            repeatedResumeTimeoutRecoveryMessage()
         }
     }
 
@@ -5649,7 +5652,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             session: session,
             policyAlreadyInstalled: false,
             allowMissingRolloutFallback: false,
-            allowResumeTimeoutFallback: false,
             preserveExistingRunID: true
         )
 
@@ -5864,8 +5866,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         let readiness = await ensureCodexNativeSession(
             session: session,
             policyAlreadyInstalled: false,
-            allowMissingRolloutFallback: false,
-            allowResumeTimeoutFallback: false
+            allowMissingRolloutFallback: false
         )
         switch readiness {
         case .cancelled, .superseded:
@@ -5893,14 +5894,24 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
               controller.hasActiveThread,
               let replayTurn = session.codexPendingAuthRetryTurn
         else {
+            // A failure its own path settled, or a run that took the session during the refresh or
+            // the reconnect, is not this recovery's to mark or finish.
+            if readiness.failure?.isSettled == true || session.activeRunOwnership != ownershipBeforeRefresh {
+                return true
+            }
             _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-no-controller")
+            // The refresh succeeded, so a reconnect that timed out reports the timeout rather than
+            // asking the user to sign in.
+            let timedOutReconnect = readiness.failure.flatMap { $0.failureReason == .resumeTimedOut ? $0 : nil }
             await finalizeCodexRun(
                 session,
                 turnStatus: .failed,
                 reason: "managed-auth-recovery-no-controller",
-                errorMessage: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage,
+                errorMessage: timedOutReconnect?.message ?? CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage,
+                failureReason: timedOutReconnect?.failureReason,
                 notifyOnCompleted: false,
-                deleteDeferredFilesWhenFailureHasNoInFlight: true
+                deleteDeferredFilesWhenFailureHasNoInFlight: true,
+                expectedOwnership: ownershipBeforeRefresh
             )
             return true
         }
@@ -6443,7 +6454,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         policyAlreadyInstalled: Bool = false,
         deferPublicationUntilRouting: Bool = false,
         allowMissingRolloutFallback: Bool = true,
-        allowResumeTimeoutFallback: Bool = true,
         deferReconnectForCurrentActiveTurn: Bool = false,
         preserveExistingRunID: Bool = false,
         skipResumeWhenNoPriorCodexHistory: Bool = false,
@@ -6511,7 +6521,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     policyAlreadyInstalled: policyAlreadyInstalled,
                     deferPublicationUntilRouting: deferPublicationUntilRouting,
                     allowMissingRolloutFallback: allowMissingRolloutFallback,
-                    allowResumeTimeoutFallback: allowResumeTimeoutFallback,
                     skipResumeWhenNoPriorCodexHistory: false,
                     semanticRunState: semanticRunState,
                     startupClaimToken: claimToken
@@ -6834,7 +6843,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 policyAlreadyInstalled: policyAlreadyInstalled,
                 deferPublicationUntilRouting: deferPublicationUntilRouting,
                 allowMissingRolloutFallback: allowMissingRolloutFallback,
-                allowResumeTimeoutFallback: allowResumeTimeoutFallback,
                 skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
                 semanticRunState: semanticRunState,
                 startupClaimToken: claimToken
@@ -6876,14 +6884,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             session.codexNativeStartupDisposition = nil
             // Only a start whose routing wait runs is staged. An inactive caller awaits no routing and
             // publishes its start as it always has; its run state is passed down unchanged so the
-            // recursion cannot take it for an active one and install a second lease.
+            // recursion cannot take it for an active one and install a second lease. Without the
+            // caller's run ID, recovery takes a reconnect that timed out for a stale one and never
+            // ends the run.
             let defersPublication = effectiveRunState.isActive
             let nativeStartup = await ensureCodexNativeSession(
                 session: session,
                 policyAlreadyInstalled: true,
                 deferPublicationUntilRouting: defersPublication,
                 allowMissingRolloutFallback: allowMissingRolloutFallback,
-                allowResumeTimeoutFallback: allowResumeTimeoutFallback,
+                preserveExistingRunID: preserveExistingRunID,
                 skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
                 semanticRunState: effectiveRunState,
                 startupClaimToken: claimToken
@@ -7090,19 +7100,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             taskLabelKind: session.mcpControlContext?.taskLabelKind,
             codeMapsDisabled: GlobalSettingsStore.shared.globalCodeMapsDisabled()
         )
-        let resumeCandidate = Self.codexResumeCandidate(
+        let existingRef = Self.codexResumeCandidate(
             for: session,
             skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory
         )
-        let shouldSkipTimedOutResumeTarget = shouldSkipResumeAfterRepeatedTimeouts(
-            session: session,
-            existingRef: resumeCandidate,
-            allowResumeTimeoutFallback: allowResumeTimeoutFallback
-        )
-        if shouldSkipTimedOutResumeTarget {
-            logCodex("[AgentModeVM][CodexReconnect] skipping repeated timed-out resume target for tab \(session.tabID) and starting a fresh thread")
-        }
-        let existingRef = shouldSkipTimedOutResumeTarget ? nil : resumeCandidate
         guard let startController = session.codexController else {
             return codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry)
         }
@@ -7211,7 +7212,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
         }
         do {
-            var startResult = try await startCodexNativeSession(
+            let startResult = try await startCodexNativeSession(
                 controller: startController,
                 existingRef: existingRef,
                 baseInstructions: basePrompt,
@@ -7221,23 +7222,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 allowMissingRolloutFallback: allowMissingRolloutFallback,
                 canRetryWithoutResume: { startIsCurrent(on: startController, generation: startControllerGeneration) }
             )
-            if shouldSkipTimedOutResumeTarget, startResult.fallbackReason == nil {
-                startResult = CodexNativeSessionStartResult(
-                    sessionRef: startResult.sessionRef,
-                    fallbackReason: .repeatedResumeTimeout,
-                    disposition: .resumeFellBackToFresh
-                )
-            }
             return await completeStart(startResult, on: startController, generation: startControllerGeneration)
         } catch {
             guard failedCandidateIsCurrent(
                 failedCandidateController,
                 generation: failedCandidateControllerGeneration
             ) else { return .superseded }
-            var effectiveError: Error = error
-            // What the failed controller itself reported. Guidance from an unsuccessful refresh
-            // replaces the error the user sees, but this one decides whether to retire the controller.
+            // What Codex or the controller reported last. It decides whether the controller is
+            // retired and whether the start timed out.
             var controllerError: Error = error
+            // What the user sees instead when a refresh couldn't restore the sign-in.
+            var signInGuidance: Error?
             if session.runState.isActive,
                let runID = session.runID,
                CodexManagedAuthRecoveryClassifier.isRecoverable(message: error.localizedDescription),
@@ -7255,9 +7250,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 switch refresh {
                 case let .requiresUserLogin(guidance):
                     _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-required-during-start")
-                    effectiveError = AIProviderError.invalidConfiguration(detail: guidance)
+                    signInGuidance = AIProviderError.invalidConfiguration(detail: guidance)
                 case let .executableUnavailable(message):
-                    effectiveError = AIProviderError.invalidConfiguration(detail: message)
+                    signInGuidance = AIProviderError.invalidConfiguration(detail: message)
                 case .recovered:
                     _ = invalidateCodexControllerForReconnect(
                         session: session,
@@ -7278,7 +7273,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     failedCandidateControllerGeneration = session.codexControllerGeneration
                     let recoveredControllerGeneration = failedCandidateControllerGeneration
                     do {
-                        var recoveredStartResult = try await startCodexNativeSession(
+                        let recoveredStartResult = try await startCodexNativeSession(
                             controller: recoveredController,
                             existingRef: existingRef,
                             baseInstructions: basePrompt,
@@ -7288,20 +7283,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                             allowMissingRolloutFallback: allowMissingRolloutFallback,
                             canRetryWithoutResume: { startIsCurrent(on: recoveredController, generation: recoveredControllerGeneration) }
                         )
-                        if shouldSkipTimedOutResumeTarget, recoveredStartResult.fallbackReason == nil {
-                            recoveredStartResult = CodexNativeSessionStartResult(
-                                sessionRef: recoveredStartResult.sessionRef,
-                                fallbackReason: .repeatedResumeTimeout,
-                                disposition: .resumeFellBackToFresh
-                            )
-                        }
                         return await completeStart(
                             recoveredStartResult,
                             on: recoveredController,
                             generation: recoveredControllerGeneration
                         )
                     } catch {
-                        effectiveError = error
                         controllerError = error
                     }
                 }
@@ -7311,67 +7298,24 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 failedCandidateController,
                 generation: failedCandidateControllerGeneration
             ) else { return .superseded }
-            let attemptedResume = Self.isCodexResumeAttempt(existingRef)
+            // Both starts in this block can end in the fresh attempt, whose failure is a failed
+            // start whichever request failed.
+            let freshStartFailure = controllerError as? CodexFreshStartFallbackFailure
+            if let freshStartFailure {
+                controllerError = freshStartFailure.underlyingError
+            }
+            let attemptedResume = freshStartFailure == nil && Self.isCodexResumeAttempt(existingRef)
+            // A timeout doesn't show that the saved conversation is gone. The conversation stays the
+            // next start's resume target, and the count only chooses the message.
             let resumeTimeoutCount: Int? = {
-                guard attemptedResume, let existingRef else { return nil }
+                guard attemptedResume, signInGuidance == nil, let existingRef else { return nil }
                 return recordCodexResumeTimeoutIfNeeded(
                     session: session,
                     existingRef: existingRef,
-                    error: effectiveError
+                    error: controllerError
                 )
             }()
-            if shouldRetryFreshStartAfterResumeTimeout(
-                timeoutCount: resumeTimeoutCount,
-                allowResumeTimeoutFallback: allowResumeTimeoutFallback
-            ) {
-                logCodex("[AgentModeVM][CodexReconnect] repeated resume timeout for tab \(session.tabID); retrying with a fresh thread start")
-                let expectedController = session.codexController
-                _ = invalidateCodexControllerForReconnect(
-                    session: session,
-                    expectedController: expectedController,
-                    source: "resume-timeout-fallback",
-                    preserveRunID: true
-                )
-                let freshController: any CodexSessionControlling
-                switch await prepareCodexController() {
-                case let .prepared(controller):
-                    freshController = controller
-                case let .stopped(stop):
-                    return stop.readinessOutcome
-                }
-                let freshControllerGeneration = session.codexControllerGeneration
-                do {
-                    var retryResult = try await startCodexNativeSession(
-                        controller: freshController,
-                        existingRef: nil,
-                        baseInstructions: basePrompt,
-                        model: selection.model,
-                        reasoningEffort: selection.reasoningEffort,
-                        serviceTier: selection.serviceTier,
-                        allowMissingRolloutFallback: false,
-                        canRetryWithoutResume: { startIsCurrent(on: freshController, generation: freshControllerGeneration) }
-                    )
-                    if retryResult.fallbackReason == nil {
-                        retryResult = CodexNativeSessionStartResult(
-                            sessionRef: retryResult.sessionRef,
-                            fallbackReason: .repeatedResumeTimeout,
-                            disposition: .resumeFellBackToFresh
-                        )
-                    }
-                    return await completeStart(retryResult, on: freshController, generation: freshControllerGeneration)
-                } catch {
-                    guard failedCandidateIsCurrent(
-                        freshController,
-                        generation: freshControllerGeneration
-                    ) else { return .superseded }
-                    retireOrMarkFailedStartup(error: error, candidate: freshController, timeoutSource: "fresh-start-timeout")
-                    if error is CancellationError {
-                        return .cancelled
-                    }
-                    return .failed(.nativeSession(error, attemptedResume: false))
-                }
-            }
-            if !shouldSkipTimedOutResumeTarget, resumeTimeoutCount == nil {
+            if resumeTimeoutCount == nil {
                 resetCodexResumeTimeoutState(for: session)
             }
             retireOrMarkFailedStartup(
@@ -7379,10 +7323,14 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 candidate: failedCandidateController,
                 timeoutSource: attemptedResume ? "resume-timeout" : "start-timeout"
             )
-            if effectiveError is CancellationError {
+            let reportedError = signInGuidance ?? controllerError
+            if reportedError is CancellationError {
                 return .cancelled
             }
-            return .failed(.nativeSession(effectiveError, attemptedResume: attemptedResume))
+            if let resumeTimeoutCount {
+                return .failed(.resumeTimeout(controllerError, consecutiveTimeouts: resumeTimeoutCount))
+            }
+            return .failed(.nativeSession(reportedError, attemptedResume: attemptedResume))
         }
     }
 

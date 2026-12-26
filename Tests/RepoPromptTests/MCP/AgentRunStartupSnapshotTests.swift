@@ -1485,7 +1485,7 @@ import XCTest
                 session.codexNeedsReconnect = true
                 switch failure {
                 case .resumeTimedOut:
-                    fixture.controller.scriptedStarts = [.resumeTimeout]
+                    fixture.controller.scriptedStarts = [.requestTimeout(method: "thread/resume")]
                 case .controllerUnusable:
                     fixture.controller.startupError = CodexSessionControllerError.invalidLifecycleState("terminated")
                 }

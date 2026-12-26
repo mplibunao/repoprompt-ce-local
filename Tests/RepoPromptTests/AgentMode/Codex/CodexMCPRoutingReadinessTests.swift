@@ -250,47 +250,115 @@ import XCTest
             }
         }
 
-        /// Two resume timeouts make the next start fresh; when that fresh start never routes, the
-        /// saved thread and the timeout count both stay, so the send after it starts fresh again
-        /// instead of resuming either the timed-out thread or the unrouted one.
-        func testRoutingFailureAfterResumeTimeoutsKeepsTheSavedTupleAndLaterSendStartsFresh() async throws {
-            let controllers = StartupTestCodexControllerRecorder()
-            controllers.scriptedStartsByController = [
-                [.resumeTimeout],
-                [.resumeTimeout],
-                [.succeed(threadID: "unrouted-fresh-thread")],
-                [.succeed(threadID: "later-fresh-thread")]
+        /// A timeout while Codex opens the saved conversation never replaces it, however often it
+        /// happens and whichever request timed out. Each failed send reports the timeout once and
+        /// keeps the saved thread, and the next send resumes that thread under its own admission
+        /// and its own route.
+        func testRepeatedResumeTimeoutsKeepTheSavedThreadAndTheNextSendResumesIt() async throws {
+            let cases: [(label: String, method: String, opening: String, underMCPControl: Bool)] = [
+                ("thread/resume times out", "thread/resume", "Codex native resume failed:", true),
+                ("skills/extraRoots/set times out", "skills/extraRoots/set", "Codex startup failed:", false)
             ]
-            try await withRoutingFixture(routesOnPolicyInstall: false, controllers: controllers) { fixture in
-                installSavedThread(on: fixture.session)
-                let first = try fixture.submit("first")
-                try await startupTestJoin(first.task)
-                XCTAssertEqual(fixture.session.codexResumeTimeoutState.consecutiveTimeouts, 1)
+            for testCase in cases {
+                let label = testCase.label
+                let controllers = StartupTestCodexControllerRecorder()
+                controllers.scriptedStartsByController = [
+                    [.requestTimeout(method: testCase.method)],
+                    [.requestTimeout(method: testCase.method)],
+                    [.succeed(threadID: savedThreadID, rolloutPath: savedRolloutPath)]
+                ]
+                let failure = "\(testCase.opening) \(testCase.method): Request timed out after 120.0s. "
+                    + "No new thread was started, and the saved conversation is kept."
+                let expectedErrors = [
+                    "\(failure) Try again, or use Handoff to New Chat on a message to continue in a new chat.",
+                    "\(failure) Codex has timed out repeatedly. Use Handoff to New Chat on a message to continue in a new chat, or try again later."
+                ]
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: false,
+                    routingTimeoutMs: 60000,
+                    controllers: controllers
+                ) { fixture in
+                    installSavedThread(on: fixture.session)
+                    var registration: AgentRunSessionStore.Registration?
+                    if testCase.underMCPControl {
+                        registration = try await fixture.activateMCPControl(startPending: false)
+                    }
+                    if testCase.method == "thread/resume" {
+                        // The first send's helper connects before its resume times out.
+                        let policies = fixture.policies
+                        fixture.controller.startupHook = { _ in
+                            guard let firstRunID = policies.runIDs.first else {
+                                return XCTFail("\(label): the first send installed no run policy")
+                            }
+                            await MCPRoutingWaiter.notifyRouted(runID: firstRunID)
+                        }
+                    }
 
-                let second = try fixture.submit("second")
-                try await startupTestJoin(second.task)
+                    for (index, text) in ["first", "second"].enumerated() {
+                        let send = try XCTUnwrap(fixture.submit(text).task)
+                        // A start that replaced the thread would wait for its own route, so the join
+                        // is bounded and the targets show what the send started.
+                        let finished = await startupTestJoinBounded(send, "\(label): the \(text) send did not finish")
+                        XCTAssertEqual(
+                            controllers.controllers.map { $0.startOrResumeTargets.map { $0?.conversationID } },
+                            Array(repeating: [savedThreadID], count: index + 1),
+                            "\(label): the \(text) send started something other than a resume of the saved thread"
+                        )
+                        guard finished else { return }
+                        XCTAssertEqual(fixture.errorTexts, Array(expectedErrors.prefix(index + 1)), label)
+                        XCTAssertEqual(fixture.session.codexResumeTimeoutState.consecutiveTimeouts, index + 1, label)
+                        XCTAssertEqual(fixture.session.lastTerminalCommitRevision?.failureReason, .resumeTimedOut, label)
+                        if let registration {
+                            XCTAssertEqual(
+                                fixture.viewModel.mcpSnapshot(sessionID: fixture.sessionID)?.failureReason,
+                                .resumeTimedOut,
+                                "\(label): the live snapshot after the \(text) send"
+                            )
+                            let stored = await AgentRunSessionStore.snapshot(for: registration)
+                            XCTAssertEqual(stored?.failureReason, .resumeTimedOut, "\(label): the stored snapshot after the \(text) send")
+                        }
+                        await assertSavedThreadKept(fixture, "\(label), after the \(text) send")
+                    }
+                    for errorText in fixture.errorTexts {
+                        XCTAssertEqual(
+                            AgentRunMCPSnapshot.FailureReason.classify(status: .failed, statusText: errorText),
+                            .resumeTimedOut,
+                            "\(label): the text rule doesn't recognize \(errorText)"
+                        )
+                    }
 
-                XCTAssertEqual(
-                    controllers.controllers.map { $0.startOrResumeTargets.map { $0?.conversationID } },
-                    [[savedThreadID], [savedThreadID], [nil]]
-                )
-                await assertSavedThreadKept(fixture)
-                XCTAssertEqual(fixture.session.codexResumeTimeoutState.consecutiveTimeouts, 2)
-                XCTAssertFalse(fixture.session.codexNeedsReconnect)
-                XCTAssertEqual(fixture.errorTexts.last, routingTimeoutMessage)
-                XCTAssertEqual(freshThreadNoticeCount(fixture), 0)
+                    let coordinator = fixture.viewModel.test_codexCoordinator
+                    let third = try fixture.submit("third")
+                    try await startupTestEventually {
+                        controllers.controllers.count == 3 && coordinator.test_hasPendingCodexStart(for: fixture.session)
+                    }
+                    let thirdRunID = try XCTUnwrap(fixture.policies.runIDs.last)
+                    XCTAssertEqual(fixture.policies.runIDs.count, 3, label)
+                    XCTAssertEqual(Set(fixture.policies.runIDs).count, 3, "\(label): two sends shared one admission")
+                    _ = try await awaitRoutingWait(fixture, runID: thirdRunID)
+                    XCTAssertEqual(
+                        controllers.controllers.flatMap(\.startUserTurnTexts),
+                        [],
+                        "\(label): a turn was sent before the third send's route was confirmed"
+                    )
+                    await MCPRoutingWaiter.notifyRouted(runID: thirdRunID)
+                    try await startupTestJoin(third.task)
 
-                let later = try fixture.submit("later")
-                try await startupTestJoin(later.task)
-
-                XCTAssertEqual(controllers.controllers.count, 4)
-                XCTAssertEqual(
-                    controllers.controllers.last?.startOrResumeTargets.map { $0?.conversationID },
-                    [nil],
-                    "the later send resumed a thread"
-                )
-                await assertSavedThreadKept(fixture, "after the later send")
-                XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), [])
+                    await coordinator.pendingCodexRetirementTask(for: fixture.tabID)?.value
+                    XCTAssertEqual(
+                        controllers.controllers.prefix(2).map(\.shutdownCount),
+                        [1, 1],
+                        "\(label): a timed-out controller wasn't shut down exactly once"
+                    )
+                    let targets = controllers.controllers.flatMap(\.startOrResumeTargets)
+                    XCTAssertEqual(targets.map { $0?.conversationID }, Array(repeating: savedThreadID, count: 3), label)
+                    XCTAssertEqual(targets.map { $0?.rolloutPath }, Array(repeating: savedRolloutPath, count: 3), label)
+                    XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["third"], label)
+                    XCTAssertEqual(fixture.errorTexts, expectedErrors, label)
+                    XCTAssertEqual(fixture.session.codexResumeTimeoutState.consecutiveTimeouts, 0, label)
+                    XCTAssertEqual(freshThreadNoticeCount(fixture), 0, label)
+                    await assertSavedThreadKept(fixture, "\(label), after the third send")
+                }
             }
         }
 
@@ -470,6 +538,99 @@ import XCTest
                 XCTAssertEqual(fixture.errorTexts, [replayBlockedMessage])
                 XCTAssertEqual(fixture.session.codexConversationID, "startup-ticket-test")
                 XCTAssertNotEqual(fixture.session.codexConversationID, "competing-start-thread")
+            }
+        }
+
+        /// After a successful refresh, a reconnect that times out reports the timeout instead of
+        /// asking the user to sign in, and the turn that waited for the refresh isn't sent again.
+        func testManagedAuthRecoveryReportsATimedOutReconnect() async throws {
+            let controllers = StartupTestCodexControllerRecorder()
+            controllers.scriptedStartsByController = [
+                [],
+                [.requestTimeout(method: "thread/resume")]
+            ]
+            let message = "auth retry turn"
+            let expectedError = "Codex native resume failed: thread/resume: Request timed out after 120.0s. "
+                + "No new thread was started, and the saved conversation is kept. "
+                + "Try again, or use Handoff to New Chat on a message to continue in a new chat."
+
+            try await withRoutingFixture(
+                routesOnPolicyInstall: true,
+                controllers: controllers,
+                authRecovery: CountingAuthRecovery()
+            ) { fixture in
+                let first = try fixture.submit(message)
+                try await startupTestJoin(first.task)
+                let threadID = try XCTUnwrap(fixture.session.codexConversationID)
+
+                let authIssue = CodexNativeSessionController.ServerRequestIssue(
+                    requestID: .int(2),
+                    method: "account/chatgptAuthTokens/refresh",
+                    kind: .authTokensRefreshFailed,
+                    message: "token refresh failed"
+                )
+                try await startupTestSettle(on: fixture) {
+                    await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                        .serverRequestIssue(authIssue),
+                        session: fixture.session,
+                        sourceController: fixture.controller
+                    )
+                }
+
+                XCTAssertEqual(
+                    controllers.controllers.map { $0.startOrResumeTargets.map { $0?.conversationID } },
+                    [[nil], [threadID]],
+                    "the reconnect didn't resume the run's thread"
+                )
+                XCTAssertEqual(fixture.publishedStates, [.failed])
+                XCTAssertEqual(fixture.session.lastTerminalCommitRevision?.failureReason, .resumeTimedOut)
+                XCTAssertEqual(fixture.errorTexts, [expectedError])
+                XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), [message], "the turn was sent again")
+                XCTAssertEqual(fixture.session.codexConversationID, threadID)
+            }
+        }
+
+        /// When Codex's process ends during a compaction and the reconnect's resume times out, the run
+        /// keeps its ID through the failed start, so the recovery ends it with the timeout. The chat
+        /// then takes the next message, which resumes the saved thread under a run of its own.
+        func testTimedOutReconnectDuringACompactionEndsTheRun() async throws {
+            let controllers = StartupTestCodexControllerRecorder()
+            controllers.scriptedStartsByController = [
+                [.succeed(threadID: savedThreadID, rolloutPath: savedRolloutPath)],
+                [.requestTimeout(method: "thread/resume")],
+                [.succeed(threadID: savedThreadID, rolloutPath: savedRolloutPath)]
+            ]
+            try await withRoutingFixture(routesOnPolicyInstall: true, controllers: controllers) { fixture in
+                let session = fixture.session
+                installSavedThread(on: session)
+                fixture.controller.liveEvents = AsyncStream.makeStream()
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                    .submittedControlPlaneCommand
+                )
+                try await startupTestEventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
+                let compactionRunID = try XCTUnwrap(session.runID)
+
+                fixture.controller.loseTransport()
+                let runEnded = await startupTestWaitBounded {
+                    controllers.controllers.count == 2 && !session.runState.isActive && !session.terminalCommitInProgress
+                }
+                XCTAssertTrue(runEnded, "the run didn't end after the reconnect timed out")
+                XCTAssertEqual(fixture.publishedStates, [.failed])
+                XCTAssertEqual(fixture.errorTexts.count, 1, "\(fixture.errorTexts)")
+                XCTAssertEqual(session.lastTerminalCommitRevision?.failureReason, .resumeTimedOut)
+                XCTAssertNil(session.activeRunOwnership)
+
+                let next = try fixture.submit("after the reconnect timed out")
+                try await startupTestJoin(next.task)
+                XCTAssertEqual(controllers.controllers.count, 3)
+                let nextTarget = controllers.controllers.last?.startOrResumeTargets.first ?? nil
+                XCTAssertEqual(nextTarget?.conversationID, savedThreadID)
+                XCTAssertEqual(nextTarget?.rolloutPath, savedRolloutPath)
+                XCTAssertEqual(controllers.controllers.last?.startUserTurnTexts, ["after the reconnect timed out"])
+                let nextRunID = try XCTUnwrap(fixture.policies.runIDs.last)
+                XCTAssertNotEqual(nextRunID, compactionRunID, "the next send reused the compaction's run ID")
+                XCTAssertEqual(session.runID, nextRunID)
             }
         }
 
