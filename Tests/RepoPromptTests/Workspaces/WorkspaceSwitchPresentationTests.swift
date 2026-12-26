@@ -4,6 +4,39 @@ import XCTest
 
 @MainActor
 final class WorkspaceSwitchPresentationTests: XCTestCase {
+    func testFlushingDuringWorkspaceSwitchPreservesTheOutgoingSelection() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("Selected.swift")
+        try "struct Selected {}".write(to: file, atomically: true, encoding: .utf8)
+
+        let window = makeComposition()
+        let manager = window.workspaceManager
+        let coordinator = window.selectionCoordinator
+        await manager.awaitInitialized()
+        let source = manager.createWorkspace(name: "Source", repoPaths: [root.path], ephemeral: true)
+        let target = manager.createWorkspace(name: "Target", repoPaths: [], ephemeral: true)
+        let opened = await manager.switchWorkspace(to: source, saveState: false)
+        XCTAssertEqual(opened, .switched)
+        await window.workspaceFilesViewModel.selectFiles(withPaths: [file.path])
+        let outgoing = try XCTUnwrap(coordinator.activeSelectionIdentity())
+        let selection = coordinator.activeSelectionSnapshot().selection
+        XCTAssertEqual(selection.selectedPaths, [file.path])
+
+        var flushedSelection: StoredSelection?
+        manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting { phase in
+            guard phase == .loadingTargetWorkspace else { return }
+            flushedSelection = coordinator.activeSelectionSnapshot(flushPendingUI: true).selection
+        }
+        defer { manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting(nil) }
+
+        let switched = await manager.switchWorkspace(to: target)
+        XCTAssertEqual(switched, .switched)
+        XCTAssertEqual(flushedSelection, selection)
+        XCTAssertEqual(manager.composeTab(for: outgoing)?.selection, selection)
+    }
+
     func testBlockedResultsPublishSharedNoticeAndStaleDismissalCannotClearReplacement() async throws {
         let manager = makeComposition().workspaceManager
         await manager.awaitInitialized()

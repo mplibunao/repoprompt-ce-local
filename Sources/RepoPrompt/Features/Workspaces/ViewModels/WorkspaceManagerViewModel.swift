@@ -5986,6 +5986,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// This does NOT write to disk.
     @MainActor
     func publishActiveComposeTabSnapshot(commitToMemory: Bool = true, touchModified: Bool = false) {
+        // While the roots unload, the file view stops representing the outgoing tab.
+        let phase = activeWorkspaceSwitch?.phase
+        guard phase != .unloadingRoots, phase != .loadingTargetWorkspace else { return }
+
         let (name, base) = activeComposeTabContext()
 
         // NEW: Suppress snapshot emissions for non-target tabs while an MCP tab-context apply is running
