@@ -175,47 +175,58 @@ actor ChatDataService {
         }
     }
 
-    /// Keeps the newest `maximumCount` conversations, deletes the other files and returns the kept ones
-    /// newest first. There can be more of them than `maximumCount`, because a group is one conversation
-    /// and a file that can't be read is never deleted.
+    /// Keeps the newest `maximumCount` conversations, deletes the other files and returns the files that
+    /// are left, newest first. There can be more of them than `maximumCount`, because a group is one
+    /// conversation, a file that can't be read is never deleted, and a deletion can fail.
     /// Call it on `fileSaveQueue`, so that no chat is saved between reading the files and deleting them.
     private nonisolated static func enforceHistoryLimit(
         _ maximumCount: Int,
         onNewestFirst files: [URL]
     ) -> [URL] {
-        var keptNames: Set<String> = []
-        var conversationCount = 0
-        for url in files where !keptNames.contains(url.lastPathComponent) {
-            guard conversationCount < maximumCount else { break }
-            conversationCount += 1
-            keptNames.insert(url.lastPathComponent)
-            if let group = try? oracleGroup(in: url) {
-                keptNames.formUnion(filenames(of: group))
-            }
-        }
-
         // A lane that can't be read, or that lost its group fields to an older build, doesn't say which
-        // group it belongs to. Only its siblings do, and they can come before it in the order. So every
-        // unreadable file is kept before any membership is compared with the kept files.
-        var remainingGroups: [(name: String, laneNames: Set<String>)] = []
-        for url in files where !keptNames.contains(url.lastPathComponent) {
+        // group it belongs to. Only its siblings do, and they can come after it. So every file is read
+        // before any conversation is counted, or such a lane would take a place of its own.
+        // A file that can't be read takes no place, because it can be one of several such lanes.
+        var groupIDs: [String: String] = [:]
+        var unreadableNames: Set<String> = []
+        for url in files {
+            let name = url.lastPathComponent
             do {
-                if let group = try oracleGroup(in: url) {
-                    remainingGroups.append((url.lastPathComponent, filenames(of: group)))
+                guard let group = try oracleGroup(in: url) else { continue }
+                for laneName in filenames(of: group).union([name]) {
+                    groupIDs[laneName] = group.groupID.uuidString
                 }
             } catch {
-                keptNames.insert(url.lastPathComponent)
+                unreadableNames.insert(name)
             }
         }
-        for (name, laneNames) in remainingGroups where !keptNames.isDisjoint(with: laneNames) {
-            keptNames.insert(name)
-            keptNames.formUnion(laneNames)
+        func conversation(of name: String) -> String {
+            groupIDs[name] ?? name
         }
 
-        for url in files where !keptNames.contains(url.lastPathComponent) {
-            try? FileManager.default.removeItem(at: url)
+        var keptConversations: Set<String> = []
+        for name in files.map(\.lastPathComponent) where !unreadableNames.contains(name) {
+            guard keptConversations.count < maximumCount else { break }
+            keptConversations.insert(conversation(of: name))
         }
-        return files.filter { keptNames.contains($0.lastPathComponent) }
+        keptConversations.formUnion(unreadableNames.map(conversation(of:)))
+
+        var remainingFiles: [URL] = []
+        for url in files {
+            let name = url.lastPathComponent
+            if !keptConversations.contains(conversation(of: name)) {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                    continue
+                } catch {
+                    // The rest of the group stays with the file that couldn't be deleted.
+                    keptConversations.insert(conversation(of: name))
+                    print("⚠️ Failed to delete old chat \(name): \(error)")
+                }
+            }
+            remainingFiles.append(url)
+        }
+        return remainingFiles
     }
 
     /// Returns `nil` for a chat without a group, and throws when the file or its membership can't be read.

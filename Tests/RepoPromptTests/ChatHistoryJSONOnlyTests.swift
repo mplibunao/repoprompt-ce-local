@@ -116,7 +116,7 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         let lanesAcrossLimit = makeGroup(laneCount: 2)
         try await assertTwoListings(
             of: makeOrdinaryChats(49) + lanesAcrossLimit,
-            unreadable: lanesAcrossLimit[0],
+            unreadable: [lanesAcrossLimit[0]],
             keepNewest: 51,
             "unreadable lane at position 50, readable sibling at 51"
         )
@@ -124,9 +124,36 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         let lanesPastLimit = makeGroup(laneCount: 2)
         try await assertTwoListings(
             of: makeOrdinaryChats(50) + lanesPastLimit,
-            unreadable: lanesPastLimit[1],
+            unreadable: [lanesPastLimit[1]],
             keepNewest: 52,
             "readable lane at position 51, unreadable sibling at 52"
+        )
+
+        // The pair is conversation 49, so the ordinary chat behind it is the 50th and the last one is not.
+        for unreadableIndex in 0 ... 1 {
+            let lanesInsideLimit = makeGroup(laneCount: 2)
+            try await assertTwoListings(
+                of: makeOrdinaryChats(48) + lanesInsideLimit + makeOrdinaryChats(2),
+                unreadable: [lanesInsideLimit[unreadableIndex]],
+                keepNewest: 51,
+                "50th conversation behind a pair whose lane \(unreadableIndex + 1) is unreadable"
+            )
+        }
+
+        let unreadableLanes = makeGroup(laneCount: 2)
+        try await assertTwoListings(
+            of: makeOrdinaryChats(48) + unreadableLanes + makeOrdinaryChats(1),
+            unreadable: unreadableLanes,
+            keepNewest: 51,
+            "50th conversation behind a group with no readable lane"
+        )
+
+        let lockedLanes = makeGroup(laneCount: 2)
+        try await assertTwoListings(
+            of: makeOrdinaryChats(50) + lockedLanes,
+            locked: lockedLanes[0],
+            keepNewest: 52,
+            "group past the limit whose first lane can't be deleted"
         )
 
         try await assertTwoListings(
@@ -231,7 +258,8 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
     /// each listing which files are left on disk and which it returned. Positions count from 1.
     private func assertTwoListings(
         of chats: [ChatSession],
-        unreadable: ChatSession? = nil,
+        unreadable: [ChatSession] = [],
+        locked: ChatSession? = nil,
         keepNewest keptCount: Int,
         _ label: String,
         line: UInt = #line
@@ -243,13 +271,19 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         var folder: URL?
         for (index, chat) in chats.enumerated() {
             let fileURL = try await service.saveChatSession(chat, for: workspace)
-            if chat.id == unreadable?.id {
+            if unreadable.contains(where: { $0.id == chat.id }) {
                 try Data("{".utf8).write(to: fileURL)
             }
             try FileManager.default.setAttributes(
                 [.modificationDate: newestDate.addingTimeInterval(TimeInterval(-60 * index))],
                 ofItemAtPath: fileURL.path
             )
+            if chat.id == locked?.id {
+                try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: fileURL.path)
+                addTeardownBlock {
+                    try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
+                }
+            }
             names.append(fileURL.lastPathComponent)
             folder = fileURL.deletingLastPathComponent()
         }
