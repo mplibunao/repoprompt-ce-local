@@ -1,12 +1,14 @@
+import Darwin
 import Foundation
 
 protocol GlobalSettingsFileStoring {
     var fileURL: URL { get }
-    /// Non-nil when the on-disk file is blocked (unreadable or a newer schema); surfaced to the user.
     var blockReason: GlobalSettingsPersistenceBlockReason? { get }
 
     func load() throws -> GlobalSettingsDocument
-    func loadOrCreateDefault() -> GlobalSettingsDocument
+    func loadOrCreateDefault() -> (document: GlobalSettingsDocument, origin: SettingsOrigin)
+    func readSnapshot() throws -> GlobalSettingsDocument
+    var canReset: Bool { get }
     func save(_ document: GlobalSettingsDocument) throws
     func saveStartupMigrationPreservingUnknownFields(
         _ document: GlobalSettingsDocument,
@@ -21,15 +23,18 @@ protocol GlobalSettingsFileStoring {
     func performUserInitiatedCompatibleImport() -> Bool
 }
 
-/// Why global-settings persistence is currently blocked: the store loads in-memory defaults
-/// and refuses to overwrite the on-disk file. Surfaced to the user so they can take a recovery
-/// action; RepoPrompt never auto-recovers from a schema it did not write.
+enum SettingsOrigin {
+    case existing, missing, fallback
+}
+
 enum GlobalSettingsPersistenceBlockReason: Equatable {
+    case writerBusy, changedOnDisk, missingOnDisk, loadFailed
+
     /// On-disk schema is newer than this build supports (`onDiskVersion` > `supportedVersion`).
     case unsupportedFutureSchema(onDiskVersion: Int, supportedVersion: Int)
     /// On-disk settings are JSON, but belong to a different or unrecognized settings schema lineage.
     case incompatibleSchema
-    /// The on-disk file is unreadable and could not be moved to the Backups folder.
+    /// The on-disk file is unreadable and could not be copied to the Backups folder.
     case corruptUnrecoverable
     /// The settings file could not be written, for example due to permissions or disk space.
     case saveFailed
@@ -51,33 +56,32 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
     let fileURL: URL
     private let fileManager: FileManager
     private let now: () -> Date
-    private let normalizationBackupWriter: (Data, URL) throws -> Void
-    private let normalizationAtomicWriter: (Data, URL) throws -> Void
-    private var preservingUnsupportedFutureDocument = false
-    private var preservingUnbackedCorruptDocument = false
-    private var preservingFailedAutomaticNormalization = false
+    private let backupWriter: (Data, URL) throws -> Void
+    private let atomicWriter: (Data, URL) throws -> Void
 
-    /// Non-nil when the on-disk file cannot be safely read or overwritten, so the store falls
-    /// back to in-memory defaults and refuses saves. Surfaced to the user (never auto-recovered).
-    /// Cleared by `performUserInitiatedRecovery()`.
+    private enum Observation: Equatable {
+        case unobserved, absent, file(Data)
+    }
+
+    private var observation = Observation.unobserved
     private(set) var blockReason: GlobalSettingsPersistenceBlockReason?
 
     init(
         fileURL: URL = GlobalSettingsFileStore.defaultFileURL(),
         fileManager: FileManager = .default,
         now: @escaping () -> Date = Date.init,
-        normalizationBackupWriter: @escaping (Data, URL) throws -> Void = { data, url in
+        backupWriter: @escaping (Data, URL) throws -> Void = { data, url in
             try data.write(to: url, options: .atomic)
         },
-        normalizationAtomicWriter: @escaping (Data, URL) throws -> Void = { data, url in
+        atomicWriter: @escaping (Data, URL) throws -> Void = { data, url in
             try data.write(to: url, options: .atomic)
         }
     ) {
         self.fileURL = fileURL
         self.fileManager = fileManager
         self.now = now
-        self.normalizationBackupWriter = normalizationBackupWriter
-        self.normalizationAtomicWriter = normalizationAtomicWriter
+        self.backupWriter = backupWriter
+        self.atomicWriter = atomicWriter
     }
 
     static func defaultFileURL(fileManager: FileManager = .default) -> URL {
@@ -91,36 +95,38 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
     }
 
     func load() throws -> GlobalSettingsDocument {
-        let data = try Data(contentsOf: fileURL)
+        blockReason = .loadFailed
+        return try withLock { try decode(Data(contentsOf: fileURL)) }
+    }
+
+    func readSnapshot() throws -> GlobalSettingsDocument {
+        let snapshot = GlobalSettingsFileStore(fileURL: fileURL)
+        return try snapshot.decode(Data(contentsOf: fileURL), normalize: false)
+    }
+
+    private func decode(_ data: Data, normalize: Bool = true) throws -> GlobalSettingsDocument {
+        observation = .file(data)
         let header: GlobalSettingsDocumentHeader
         do {
             header = try Self.decoder.decode(GlobalSettingsDocumentHeader.self, from: data)
         } catch {
             if Self.isJSONDocument(data) {
-                preservingUnsupportedFutureDocument = true
                 blockReason = .incompatibleSchema
                 throw GlobalSettingsFileStoreError.incompatibleSchema
             }
             throw error
         }
         if let reason = Self.preservationBlockReason(for: header) {
-            preservingUnsupportedFutureDocument = true
             blockReason = reason
-            switch reason {
-            case let .unsupportedFutureSchema(onDiskVersion, _):
-                throw GlobalSettingsFileStoreError.unsupportedFutureSchema(onDiskVersion)
-            case .incompatibleSchema:
-                throw GlobalSettingsFileStoreError.incompatibleSchema
-            case .corruptUnrecoverable, .saveFailed, .automaticSchemaNormalizationFailed:
-                assertionFailure("Unexpected settings preservation reason during header load: \(reason)")
-                throw GlobalSettingsFileStoreError.incompatibleSchema
+            if case let .unsupportedFutureSchema(version, _) = reason {
+                throw GlobalSettingsFileStoreError.unsupportedFutureSchema(version)
             }
+            throw GlobalSettingsFileStoreError.incompatibleSchema
         }
         if let detail = Self.unportedContentPreservationDetail(data: data) {
             // Same-lineage documents whose content this build cannot fully represent (malformed
             // Oracle rosters, parameter pins for providers/kinds absent here) are preserved with
             // the incompatible-schema banner: a typed re-encode would silently discard them.
-            preservingUnsupportedFutureDocument = true
             blockReason = .incompatibleSchema
             print("⚠️ Global settings JSON contains content this build cannot represent (\(detail)); preserving file and using in-memory defaults for this launch.")
             throw GlobalSettingsFileStoreError.incompatibleSchema
@@ -130,7 +136,6 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             document = try Self.decoder.decode(GlobalSettingsDocument.self, from: data)
         } catch {
             if Self.shouldPreserveFailedFalseV4Decode(data: data, header: header) {
-                preservingFailedAutomaticNormalization = true
                 blockReason = .automaticSchemaNormalizationFailed
                 throw GlobalSettingsFileStoreError.automaticSchemaNormalizationFailed
             }
@@ -138,112 +143,85 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         }
 
         if Self.hasInvalidPresentAgentModelsField(data: data, header: header) {
-            preservingFailedAutomaticNormalization = true
             blockReason = .automaticSchemaNormalizationFailed
             throw GlobalSettingsFileStoreError.automaticSchemaNormalizationFailed
         }
 
-        if Self.shouldNormalizeFalseV4Document(data: data, header: header, document: document) {
+        if normalize, Self.shouldNormalizeFalseV4Document(data: data, header: header, document: document) {
+            blockReason = .automaticSchemaNormalizationFailed
             do {
-                let normalizedData = try normalizeFalseV4Document(data)
-                var normalizedDocument = try Self.decoder.decode(GlobalSettingsDocument.self, from: normalizedData)
+                try normalizeFalseV4Document(data)
+                var normalizedDocument = document
                 normalizedDocument.schemaVersion = GlobalSettingsDocument.baselineSchemaVersion
-                preservingFailedAutomaticNormalization = false
-                preservingUnsupportedFutureDocument = false
-                preservingUnbackedCorruptDocument = false
-                blockReason = nil
                 return normalizedDocument
             } catch {
-                preservingFailedAutomaticNormalization = true
-                blockReason = .automaticSchemaNormalizationFailed
                 throw GlobalSettingsFileStoreError.automaticSchemaNormalizationFailed
             }
         }
 
-        preservingFailedAutomaticNormalization = false
-        preservingUnsupportedFutureDocument = false
-        preservingUnbackedCorruptDocument = false
         blockReason = nil
         return document
     }
 
-    func loadOrCreateDefault() -> GlobalSettingsDocument {
-        preservingUnsupportedFutureDocument = false
-        preservingUnbackedCorruptDocument = false
-        if preservingFailedAutomaticNormalization {
-            blockReason = .automaticSchemaNormalizationFailed
-            return defaultDocument()
-        }
-        blockReason = nil
-        if fileManager.fileExists(atPath: fileURL.path) {
-            do {
-                return try load()
-            } catch GlobalSettingsFileStoreError.automaticSchemaNormalizationFailed {
-                preservingFailedAutomaticNormalization = true
-                blockReason = .automaticSchemaNormalizationFailed
-                print("⚠️ Global settings schema normalization could not complete safely; preserving the original file and using in-memory defaults for this launch.")
-                return defaultDocument()
-            } catch let GlobalSettingsFileStoreError.unsupportedFutureSchema(version) {
-                preservingUnsupportedFutureDocument = true
-                print("⚠️ Global settings JSON schema v\(version) is newer than supported v\(GlobalSettingsDocument.currentSchemaVersion); preserving file and using in-memory defaults for this launch.")
-                return defaultDocument()
-            } catch GlobalSettingsFileStoreError.incompatibleSchema {
-                preservingUnsupportedFutureDocument = true
-                blockReason = .incompatibleSchema
-                print("⚠️ Global settings JSON was written by a different or unrecognized RepoPrompt settings schema; preserving file and using in-memory defaults for this launch.")
-                return defaultDocument()
-            } catch {
-                let fallback = defaultDocument()
-                if backupCorruptFile(error: error) {
-                    writeFallbackDocument(fallback)
-                } else {
-                    preservingUnbackedCorruptDocument = true
-                    blockReason = .corruptUnrecoverable
-                }
-                return fallback
+    func loadOrCreateDefault() -> (document: GlobalSettingsDocument, origin: SettingsOrigin) {
+        let fallback = defaultDocument()
+        guard blockReason == nil else {
+            // Returning defaults must not carry over permission to retry the previous save.
+            if canSave {
+                blockReason = .loadFailed
             }
+            return (fallback, .fallback)
         }
-
-        let document = defaultDocument()
-        writeFallbackDocument(document)
-        return document
+        blockReason = .loadFailed
+        do {
+            return try withLock {
+                guard let data = try readData() else {
+                    guard observation == .unobserved else { return (fallback, .fallback) }
+                    observation = .absent
+                    blockReason = .saveFailed
+                    try replace(encode(fallback))
+                    return (fallback, .missing)
+                }
+                do {
+                    return try (decode(data), .existing)
+                } catch is DecodingError {
+                    blockReason = .corruptUnrecoverable
+                    try backup(data, label: "corrupt")
+                    blockReason = .loadFailed
+                    try replace(encode(fallback))
+                    return (fallback, .fallback)
+                }
+            }
+        } catch {
+            return (fallback, observation == .absent && blockReason == .saveFailed ? .missing : .fallback)
+        }
     }
 
-    /// User-initiated compatible import from a blocked foreign/incompatible settings file:
-    /// decode the CE-known fields, back up the original byte-for-byte, then write a fresh
-    /// current-schema document. Unknown newer fields remain in the backup and are not
-    /// silently discarded without an explicit user action.
-    @discardableResult
+    var canReset: Bool {
+        switch blockReason {
+        case .unsupportedFutureSchema, .incompatibleSchema, .corruptUnrecoverable, .automaticSchemaNormalizationFailed: true
+        case .saveFailed: observation != .absent
+        default: false
+        }
+    }
+
     func performUserInitiatedCompatibleImport() -> Bool {
-        guard blockReason != .automaticSchemaNormalizationFailed, fileManager.fileExists(atPath: fileURL.path) else { return false }
-        let importedDocument: GlobalSettingsDocument
-        do {
-            let data = try Data(contentsOf: fileURL)
+        recover(label: "imported") { data in
+            guard blockReason == .incompatibleSchema else { return nil }
             let header = try Self.decoder.decode(GlobalSettingsDocumentHeader.self, from: data)
-            let headerBlockedIncompatible = Self.preservationBlockReason(for: header) == .incompatibleSchema
-            // Same-lineage rejected experimental schemas stay refused even as an explicit import,
-            // mirroring the load-time rejection: recovery (fresh defaults) is the only path.
             let sameLineageRejectedExperimental = (
                 header.schemaLineage?.trimmingCharacters(in: .whitespacesAndNewlines)
                     == GlobalSettingsDocument.schemaLineage
             )
                 && GlobalSettingsDocument.rejectedExperimentalSchemaVersions.contains(header.schemaVersion)
-            let contentBlocked = Self.unportedContentPreservationDetail(data: data) != nil
-            guard !sameLineageRejectedExperimental, headerBlockedIncompatible || contentBlocked else { return false }
-            importedDocument = try Self.decoder.decode(GlobalSettingsDocument.self, from: data)
-        } catch {
-            print("⚠️ Failed to decode compatible global settings import at \(fileURL.path): \(error)")
-            return false
+            guard !sameLineageRejectedExperimental else { return nil }
+            return try importedSettings(from: data)
         }
+    }
 
-        guard supersedeExistingFileToBackup(label: "imported") != nil else {
-            return false
-        }
-
-        preservingFailedAutomaticNormalization = false
-        preservingUnsupportedFutureDocument = false
-        preservingUnbackedCorruptDocument = false
-        let documentToWrite = GlobalSettingsDocument(
+    private func importedSettings(from data: Data) throws -> GlobalSettingsDocument {
+        let importedDocument = try Self.decoder.decode(GlobalSettingsDocument.self, from: data)
+        return GlobalSettingsDocument(
             updatedAt: importedDocument.updatedAt,
             copySettings: importedDocument.copySettings,
             chatSettings: importedDocument.chatSettings,
@@ -251,83 +229,70 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             globalDefaults: importedDocument.globalDefaults,
             scalarPreferences: importedDocument.scalarPreferences
         )
-        do {
-            try save(documentToWrite)
-            blockReason = nil
-            return true
-        } catch {
-            blockReason = .saveFailed
-            print("⚠️ Failed to import compatible global settings JSON at \(fileURL.path): \(error)")
-            return false
-        }
     }
 
-    /// User-initiated recovery from a blocked state (`blockReason != nil`): backs up the
-    /// offending on-disk file into `Backups/`, writes fresh current-schema defaults, and
-    /// clears the block so saves resume. Never runs automatically — the app surfaces the
-    /// block and the user chooses to recover. Returns true only after both the backup (when
-    /// a file exists) and replacement write succeed.
-    @discardableResult
     func performUserInitiatedRecovery(replacementDocument: GlobalSettingsDocument) -> Bool {
-        if fileManager.fileExists(atPath: fileURL.path),
-           supersedeExistingFileToBackup(label: "superseded") == nil
-        {
-            return false
-        }
+        recover(label: "superseded") { _ in replacementDocument }
+    }
 
-        // Clear preservation flags only after the offending file has been moved aside so
-        // `save()` can write the replacement defaults. If the replacement write fails, keep
-        // persistence blocked and continue surfacing the banner.
-        preservingUnsupportedFutureDocument = false
-        preservingUnbackedCorruptDocument = false
-        preservingFailedAutomaticNormalization = false
+    private func recover(label: String, replacement: (Data) throws -> GlobalSettingsDocument?) -> Bool {
+        guard observation != .unobserved else { return false }
         do {
-            var documentToWrite = replacementDocument
-            documentToWrite.schemaLineage = GlobalSettingsDocument.schemaLineage
-            try save(documentToWrite)
-            blockReason = nil
-            return true
+            return try withLock {
+                guard let data = try checkedInput(), canReset, let document = try replacement(data) else { return false }
+                try backup(data, label: label)
+                try replace(encode(document))
+                return true
+            }
         } catch {
-            blockReason = .saveFailed
-            print("⚠️ Failed to reset global settings JSON at \(fileURL.path): \(error)")
+            print("⚠️ Failed to recover global settings: \(error)")
             return false
         }
     }
 
     func save(_ document: GlobalSettingsDocument) throws {
-        try validateSavePermission()
-        try ensureSettingsDirectoryExists()
+        try write(document, migrationRepair: nil)
+    }
+
+    private func encode(_ document: GlobalSettingsDocument) throws -> Data {
         var documentToWrite = document
         documentToWrite.schemaVersion = documentToWrite.requiredSchemaVersion
         documentToWrite.schemaLineage = GlobalSettingsDocument.schemaLineage
         documentToWrite.updatedAt = now()
-        let data = try Self.encoder.encode(documentToWrite)
-        do {
-            try data.write(to: fileURL, options: .atomic)
-            blockReason = nil
-        } catch {
-            blockReason = .saveFailed
-            throw error
-        }
+        return try Self.encoder.encode(documentToWrite)
     }
 
     func saveStartupMigrationPreservingUnknownFields(
         _ document: GlobalSettingsDocument,
         includeModelSelectionRepair: Bool
     ) throws {
-        try validateSavePermission()
-        guard fileManager.fileExists(atPath: fileURL.path) else {
-            try save(document)
-            return
-        }
+        try write(document, migrationRepair: includeModelSelectionRepair)
+    }
 
-        var documentToWrite = document
-        documentToWrite.schemaVersion = documentToWrite.requiredSchemaVersion
-        documentToWrite.schemaLineage = GlobalSettingsDocument.schemaLineage
-        documentToWrite.updatedAt = now()
-        let knownData = try Self.encoder.encode(documentToWrite)
+    private func write(_ document: GlobalSettingsDocument, migrationRepair: Bool?) throws {
+        do {
+            try withLock {
+                let input = try checkedInput()
+                guard canSave else { throw GlobalSettingsFileStoreError.reloadRequired }
+                let data = try encode(document)
+                if let migrationRepair, let input {
+                    try replace(migratedData(input, knownData: data, includeModelSelectionRepair: migrationRepair))
+                } else {
+                    try replace(data)
+                }
+            }
+        } catch {
+            if canSave {
+                let busy = error as? GlobalSettingsFileStoreError == .writerBusy
+                blockReason = migrationRepair != nil || observation == .unobserved ? .loadFailed : (busy ? .writerBusy : .saveFailed)
+            }
+            throw error
+        }
+    }
+
+    private func migratedData(_ input: Data, knownData: Data, includeModelSelectionRepair: Bool) throws -> Data {
         guard let knownRoot = try JSONSerialization.jsonObject(with: knownData) as? [String: Any],
-              var rawRoot = try JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any],
+              var rawRoot = try JSONSerialization.jsonObject(with: input) as? [String: Any],
               let knownScalarPreferences = knownRoot["scalarPreferences"] as? [String: Any],
               let knownContextBuilder = knownScalarPreferences["contextBuilder"],
               let knownFileSystem = knownScalarPreferences["fileSystem"] as? [String: Any],
@@ -444,55 +409,42 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         rawRoot["schemaVersion"] = knownRoot["schemaVersion"]
         rawRoot["schemaLineage"] = knownRoot["schemaLineage"]
         rawRoot["updatedAt"] = knownRoot["updatedAt"]
-        let migratedData = try JSONSerialization.data(
-            withJSONObject: rawRoot,
-            options: [.prettyPrinted, .sortedKeys]
-        )
-        try ensureSettingsDirectoryExists()
+        return try JSONSerialization.data(withJSONObject: rawRoot, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    private var canSave: Bool {
+        blockReason == nil || (observation != .unobserved && (blockReason == .writerBusy || blockReason == .saveFailed))
+    }
+
+    private func readData() throws -> Data? {
         do {
-            try migratedData.write(to: fileURL, options: .atomic)
-            blockReason = nil
+            return try Data(contentsOf: fileURL)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
         } catch {
-            blockReason = .saveFailed
+            blockReason = .loadFailed
             throw error
         }
     }
 
-    private func validateSavePermission() throws {
-        guard !preservingFailedAutomaticNormalization else {
-            blockReason = .automaticSchemaNormalizationFailed
-            throw GlobalSettingsFileStoreError.automaticSchemaNormalizationPreserved
+    private func checkedInput() throws -> Data? {
+        if observation == .unobserved {
+            guard canSave else { throw GlobalSettingsFileStoreError.reloadRequired }
+            observation = .absent
         }
-        guard !preservingUnsupportedFutureDocument else {
-            if blockReason == nil, let reason = preservationBlockReasonOnDisk() {
-                blockReason = reason
-            }
-            if blockReason == .incompatibleSchema {
-                throw GlobalSettingsFileStoreError.incompatibleSchemaPreserved
-            }
-            throw GlobalSettingsFileStoreError.unsupportedFutureSchemaPreserved
+        let data = try readData()
+        guard observation == (data.map(Observation.file) ?? .absent) else {
+            blockReason = data == nil ? .missingOnDisk : .changedOnDisk
+            throw GlobalSettingsFileStoreError.reloadRequired
         }
-        guard !preservingUnbackedCorruptDocument else {
-            if blockReason != .saveFailed {
-                blockReason = .corruptUnrecoverable
-            }
-            throw GlobalSettingsFileStoreError.corruptDocumentPreserved
-        }
-        if let reason = preservationBlockReasonOnDisk() {
-            preservingUnsupportedFutureDocument = true
-            blockReason = reason
-            switch reason {
-            case let .unsupportedFutureSchema(onDiskVersion, supportedVersion):
-                print("⚠️ Global settings JSON schema v\(onDiskVersion) is newer than supported v\(supportedVersion); preserving file and skipping save.")
-                throw GlobalSettingsFileStoreError.unsupportedFutureSchemaPreserved
-            case .incompatibleSchema:
-                print("⚠️ Global settings JSON was written by a different or unrecognized RepoPrompt settings schema; preserving file and skipping save.")
-                throw GlobalSettingsFileStoreError.incompatibleSchemaPreserved
-            case .corruptUnrecoverable, .saveFailed, .automaticSchemaNormalizationFailed:
-                assertionFailure("Unexpected settings preservation reason during save: \(reason)")
-                throw GlobalSettingsFileStoreError.incompatibleSchemaPreserved
-            }
-        }
+        return data
+    }
+
+    private func replace(_ data: Data) throws {
+        _ = try checkedInput()
+        try atomicWriter(data, fileURL)
+        observation = .file(data)
+        blockReason = nil
     }
 
     private func defaultDocument() -> GlobalSettingsDocument {
@@ -504,12 +456,20 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         )
     }
 
-    private func writeFallbackDocument(_ document: GlobalSettingsDocument) {
-        do {
-            try save(document)
-        } catch {
-            print("⚠️ Failed to write global settings JSON at \(fileURL.path): \(error)")
+    /// Lock a stable sibling because atomic replacement changes the identity of the JSON file.
+    private func withLock<T>(_ operation: () throws -> T) throws -> T {
+        try ensureSettingsDirectoryExists()
+        let descriptor = Darwin.open(fileURL.appendingPathExtension("lock").path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { Darwin.close(descriptor) }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            if errno == EWOULDBLOCK || errno == EAGAIN {
+                throw GlobalSettingsFileStoreError.writerBusy
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        defer { flock(descriptor, LOCK_UN) }
+        return try operation()
     }
 
     private func ensureSettingsDirectoryExists() throws {
@@ -517,46 +477,6 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-    }
-
-    /// Moves (or copies + removes) the current on-disk file into `Backups/` with the given
-    /// label. Returns the backup URL on success, or nil if there was no file to back up or the
-    /// move failed. The original path is left empty so a following `save()` cannot re-trip the
-    /// newer-schema guard.
-    @discardableResult
-    private func supersedeExistingFileToBackup(label: String) -> URL? {
-        guard fileManager.fileExists(atPath: fileURL.path) else { return nil }
-        do {
-            let backupDirectory = fileURL
-                .deletingLastPathComponent()
-                .appendingPathComponent("Backups", isDirectory: true)
-            try fileManager.createDirectory(at: backupDirectory, withIntermediateDirectories: true)
-
-            let stamp = Self.backupTimestamp(for: now())
-            var backupURL = backupDirectory
-                .appendingPathComponent("globalSettings.\(label)-\(stamp).json")
-            if fileManager.fileExists(atPath: backupURL.path) {
-                backupURL = backupDirectory
-                    .appendingPathComponent("globalSettings.\(label)-\(stamp)-\(UUID().uuidString).json")
-            }
-
-            do {
-                try fileManager.moveItem(at: fileURL, to: backupURL)
-            } catch {
-                try fileManager.copyItem(at: fileURL, to: backupURL)
-                try? fileManager.removeItem(at: fileURL)
-            }
-            return backupURL
-        } catch {
-            print("⚠️ Failed to back up global settings JSON at \(fileURL.path): \(error)")
-            return nil
-        }
-    }
-
-    private func backupCorruptFile(error: Error) -> Bool {
-        guard let backupURL = supersedeExistingFileToBackup(label: "corrupt") else { return false }
-        print("⚠️ Backed up corrupt global settings JSON to \(backupURL.path): \(error)")
-        return true
     }
 
     private enum RawAgentModelsFieldState: Equatable {
@@ -618,7 +538,7 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
         }
     }
 
-    private func normalizeFalseV4Document(_ originalData: Data) throws -> Data {
+    private func normalizeFalseV4Document(_ originalData: Data) throws {
         guard var root = try JSONSerialization.jsonObject(with: originalData) as? [String: Any],
               root["schemaVersion"] as? Int == GlobalSettingsDocument.workspaceAgentModelsSchemaVersion,
               (root["schemaLineage"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -632,19 +552,17 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             throw GlobalSettingsFileStoreError.automaticSchemaNormalizationFailed
         }
 
-        let backupURL = try falseV4BackupURL()
-        try normalizationBackupWriter(originalData, backupURL)
+        try backup(originalData, label: "false-v4")
 
         root["schemaVersion"] = GlobalSettingsDocument.baselineSchemaVersion
         let normalizedData = try JSONSerialization.data(
             withJSONObject: root,
             options: [.prettyPrinted, .sortedKeys]
         )
-        try normalizationAtomicWriter(normalizedData, fileURL)
-        return normalizedData
+        try replace(normalizedData)
     }
 
-    private func falseV4BackupURL() throws -> URL {
+    private func backup(_ data: Data, label: String) throws {
         let backupDirectory = fileURL
             .deletingLastPathComponent()
             .appendingPathComponent("Backups", isDirectory: true)
@@ -652,29 +570,12 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
 
         let stamp = Self.backupTimestamp(for: now())
         var backupURL = backupDirectory
-            .appendingPathComponent("globalSettings.false-v4-\(stamp).json")
+            .appendingPathComponent("globalSettings.\(label)-\(stamp).json")
         if fileManager.fileExists(atPath: backupURL.path) {
             backupURL = backupDirectory
-                .appendingPathComponent("globalSettings.false-v4-\(stamp)-\(UUID().uuidString).json")
+                .appendingPathComponent("globalSettings.\(label)-\(stamp)-\(UUID().uuidString).json")
         }
-        return backupURL
-    }
-
-    private func preservationBlockReasonOnDisk() -> GlobalSettingsPersistenceBlockReason? {
-        guard fileManager.fileExists(atPath: fileURL.path),
-              let data = try? Data(contentsOf: fileURL)
-        else {
-            return nil
-        }
-        guard let header = try? Self.decoder.decode(GlobalSettingsDocumentHeader.self, from: data) else {
-            return Self.isJSONDocument(data) ? .incompatibleSchema : nil
-        }
-        if let reason = Self.preservationBlockReason(for: header) {
-            return reason
-        }
-        // The content decision must also gate saves: an ordinary typed save would silently
-        // discard a malformed roster, or pin content this build cannot represent.
-        return Self.unportedContentPreservationDetail(data: data) != nil ? .incompatibleSchema : nil
+        try backupWriter(data, backupURL)
     }
 
     static func shouldPreserveWithoutLoading(
@@ -725,8 +626,8 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
 
     // MARK: - Unrepresentable-content admission
 
-    /// Centralized pre-decode/pre-save scan for same-lineage documents whose content this build
-    /// cannot fully represent. The normal typed save must not silently discard an Oracle roster
+    /// Scan before decoding. Saves compare the file with the bytes the store last loaded or wrote.
+    /// A typed save must not silently discard an Oracle roster
     /// that isn't a list of strings, or parameter pins keyed by providers/kinds that do not exist
     /// here. Effort `valueRaw` strings are deliberately NOT checked — an unadvertised saved value
     /// is valid stored intent that the UI displays and a real run rejects honestly.
@@ -894,11 +795,9 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
     enum GlobalSettingsFileStoreError: Error, Equatable {
         case unsupportedFutureSchema(Int)
         case incompatibleSchema
-        case unsupportedFutureSchemaPreserved
-        case incompatibleSchemaPreserved
-        case corruptDocumentPreserved
+        case writerBusy
+        case reloadRequired
         case automaticSchemaNormalizationFailed
-        case automaticSchemaNormalizationPreserved
         case contextBuilderMigrationEncodingFailed
     }
 

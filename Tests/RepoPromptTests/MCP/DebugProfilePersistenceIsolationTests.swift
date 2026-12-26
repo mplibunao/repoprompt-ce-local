@@ -630,6 +630,7 @@ import XCTest
             // Each declared destination is linked into production on its own, so the failure names it.
             let rows: [(debug: String, production: String, isDirectory: Bool)] = [
                 ("Settings/globalSettings.json", "Settings/globalSettings.json", false),
+                ("Settings/globalSettings.json.lock", "Settings/globalSettings.json.lock", false),
                 ("Settings/Backups", "Settings/Backups", true),
                 ("Presets/workflowPresets.json", "Presets/workflowPresets.json", false),
                 ("Presets/modelPresets.json", "Presets/modelPresets.json", false),
@@ -856,7 +857,7 @@ import XCTest
 
             let settings = GlobalSettingsFileStore(now: { profile.date })
             XCTAssertEqual(settings.fileURL, profile.root.appendingPathComponent("Settings/globalSettings.json"))
-            try settings.save(settings.loadOrCreateDefault())
+            try settings.save(settings.loadOrCreateDefault().document)
 
             let presets = PresetFileStore(now: { profile.date })
             XCTAssertEqual(presets.workflowFileURL, profile.root.appendingPathComponent("Presets/workflowPresets.json"))

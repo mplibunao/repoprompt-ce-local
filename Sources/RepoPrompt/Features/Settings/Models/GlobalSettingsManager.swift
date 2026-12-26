@@ -910,8 +910,9 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
 
     func reloadFontScaleBodySizeFromDisk() -> Double? {
         do {
-            let document = try fileStore.load()
-            guard let diskRawValue = document.scalarPreferences?.ui?.fontScaleBodySize else {
+            guard persistenceBlockReason == nil,
+                  let diskRawValue = try fileStore.readSnapshot().scalarPreferences?.ui?.fontScaleBodySize
+            else {
                 return nil
             }
             let normalized = FontScalePreset(rawValue: diskRawValue)?.rawValue ?? FontScalePreset.normal.rawValue
@@ -2265,29 +2266,24 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
 
     // MARK: - Persistence
 
-    private func load(notifyAgentModelsChanges: Bool = false) {
-        let oldGlobalProfile = globalAgentModelsProfile()
-        let oldWorkspaceSettings = agentModelsSettingsByWorkspaceID
-        let fileExists = FileManager.default.fileExists(atPath: fileStore.fileURL.path)
-        var loadedExistingDocument: GlobalSettingsDocument?
-        var shouldSyncTelemetryMirror = false
-        if !fileExists {
+    private func load() {
+        let (document, origin) = fileStore.loadOrCreateDefault()
+        switch (origin, fileStore.blockReason) {
+        case (.missing, _):
             defaults.removeObject(forKey: Self.telemetryEnabledDefaultsKey)
-        } else {
-            do {
-                loadedExistingDocument = try fileStore.load()
-                shouldSyncTelemetryMirror = true
-            } catch GlobalSettingsFileStore.GlobalSettingsFileStoreError.unsupportedFutureSchema,
-                GlobalSettingsFileStore.GlobalSettingsFileStoreError.incompatibleSchema
-            {
-                if defaults.object(forKey: Self.telemetryEnabledDefaultsKey) == nil {
-                    defaults.set(false, forKey: Self.telemetryEnabledDefaultsKey)
-                }
-            } catch {
+        case (.existing, _):
+            syncTelemetryMirrorFromLoadedSettings(document.scalarPreferences ?? GlobalScalarPreferences())
+        case (.fallback, .unsupportedFutureSchema), (.fallback, .incompatibleSchema):
+            if defaults.object(forKey: Self.telemetryEnabledDefaultsKey) == nil {
                 defaults.set(false, forKey: Self.telemetryEnabledDefaultsKey)
             }
+        default:
+            defaults.set(false, forKey: Self.telemetryEnabledDefaultsKey)
         }
-        let document = loadedExistingDocument ?? fileStore.loadOrCreateDefault()
+        install(document)
+    }
+
+    private func install(_ document: GlobalSettingsDocument) {
         copySettings = document.copySettings
         let migratedContextBuilderState = Self.migratingLegacyContextBuilderState(
             chatSettings: document.chatSettings,
@@ -2300,9 +2296,6 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         scalarPreferences = migratedContextBuilderState.scalarPreferences
         let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
         let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
-        if shouldSyncTelemetryMirror {
-            syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
-        }
         codeMapsGloballyDisabled = globalDefaults.codeMapsGloballyDisabled ?? false
         persistenceBlockReason = fileStore.blockReason
         if persistenceBlockReason == nil,
@@ -2310,17 +2303,10 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         {
             saveStartupMigration(includeModelSelectionRepair: disabledInvalidSync)
         }
-        if notifyAgentModelsChanges {
-            postInstalledAgentModelsChanges(
-                oldGlobalProfile: oldGlobalProfile,
-                oldWorkspaceSettings: oldWorkspaceSettings
-            )
-            NotificationCenter.default.post(
-                name: .recommendationsShouldRefresh,
-                object: self,
-                userInfo: ["reason": "globalSettingsInstalled"]
-            )
-        }
+    }
+
+    var canReset: Bool {
+        fileStore.canReset
     }
 
     /// User-initiated recovery when `persistenceBlockReason` is non-nil. The file store backs
@@ -2330,61 +2316,37 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
     /// Returns true only when recovery completed successfully.
     @discardableResult
     func recoverBlockedPersistenceAfterBackup() -> Bool {
-        let backedUp = fileStore.performUserInitiatedRecovery(replacementDocument: makeDocument())
-        objectWillChange.send()
-        load(notifyAgentModelsChanges: true)
-        return backedUp
+        finishRecovery(fileStore.performUserInitiatedRecovery(replacementDocument: makeDocument()))
     }
 
-    /// User-initiated compatible import from a blocked newer/different-schema settings file.
+    /// Import fields this build understands from a blocked, incompatible settings file.
     /// The file store backs up the original, writes a current-schema document containing only
     /// CE-known fields, then this store reloads those imported settings.
     @discardableResult
     func importBlockedPersistenceAfterBackup() -> Bool {
-        let imported = fileStore.performUserInitiatedCompatibleImport()
-        objectWillChange.send()
-        if imported {
-            load(notifyAgentModelsChanges: true)
-        } else {
-            persistenceBlockReason = fileStore.blockReason
-        }
-        return imported
+        finishRecovery(fileStore.performUserInitiatedCompatibleImport())
     }
 
     /// Retries writing the current in-memory settings after a transient save failure, without
     /// backing up or resetting the user's settings. Returns true when persistence is unblocked.
     @discardableResult
     func retryBlockedPersistenceSave() -> Bool {
-        save()
+        guard persistenceBlockReason == .writerBusy || persistenceBlockReason == .saveFailed else { return false }
+        return save()
     }
 
-    @discardableResult
-    func reloadFromDisk() -> Bool {
+    private func finishRecovery(_ replaced: Bool) -> Bool {
+        guard replaced else {
+            persistenceBlockReason = fileStore.blockReason
+            return false
+        }
         do {
             let oldGlobalProfile = globalAgentModelsProfile()
             let oldWorkspaceSettings = agentModelsSettingsByWorkspaceID
             let document = try fileStore.load()
             objectWillChange.send()
-            copySettings = document.copySettings
-            let migratedContextBuilderState = Self.migratingLegacyContextBuilderState(
-                chatSettings: document.chatSettings,
-                globalDefaults: document.globalDefaults,
-                scalarPreferences: document.scalarPreferences ?? GlobalScalarPreferences()
-            )
-            chatSettings = migratedContextBuilderState.chatSettings
-            agentModelsSettingsByWorkspaceID = document.agentModelsSettings
-            globalDefaults = migratedContextBuilderState.globalDefaults
-            scalarPreferences = migratedContextBuilderState.scalarPreferences
-            let seededFileSystemDefaults = Self.seedFileSystemGlobalIgnoreDefaults(in: &scalarPreferences)
-            let disabledInvalidSync = disableInvalidLoadedAgentModelsSyncState()
+            install(document)
             syncTelemetryMirrorFromLoadedSettings(scalarPreferences)
-            codeMapsGloballyDisabled = globalDefaults.codeMapsGloballyDisabled ?? false
-            persistenceBlockReason = fileStore.blockReason
-            if persistenceBlockReason == nil,
-               migratedContextBuilderState.didChange || seededFileSystemDefaults || disabledInvalidSync
-            {
-                saveStartupMigration(includeModelSelectionRepair: disabledInvalidSync)
-            }
             postInstalledAgentModelsChanges(
                 oldGlobalProfile: oldGlobalProfile,
                 oldWorkspaceSettings: oldWorkspaceSettings

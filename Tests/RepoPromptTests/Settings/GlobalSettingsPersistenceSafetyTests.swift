@@ -17,6 +17,321 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         try? FileManager.default.removeItem(at: temporaryRoot)
     }
 
+    // MARK: - Conflicting writes
+
+    func testStaleStorePreservesNewerRostersUntilRelaunch() throws {
+        let stale = try makeStore()
+        let writer = try makeStore()
+        let workspaceID = UUID()
+        var profile = writer.globalAgentModelsProfile()
+        profile.additionalOracleModelRaws = ["future/model", "x-ai/grok-code"]
+        writer.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        writer.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: .useWorkspaceOverrides)
+        writer.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: .useGlobalSettings)
+        let winner = try Data(contentsOf: fileURL)
+
+        stale.setShowTooltips(false)
+        XCTAssertFalse(stale.showTooltips())
+        XCTAssertEqual(stale.persistenceBlockReason, .changedOnDisk)
+        XCTAssertFalse(stale.retryBlockedPersistenceSave())
+        stale.setFontScaleBodySize(18)
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.deletingLastPathComponent().appendingPathComponent("Backups").path))
+
+        let relaunched = try makeStore()
+        relaunched.setShowTooltips(false)
+        let saved = try makeStore()
+        XCTAssertFalse(saved.showTooltips())
+        XCTAssertEqual(saved.globalAgentModelsProfile().additionalOracleModelRaws, profile.additionalOracleModelRaws)
+        XCTAssertEqual(saved.workspaceAgentModelsProfile(for: workspaceID)?.additionalOracleModelRaws, profile.additionalOracleModelRaws)
+    }
+
+    func testSecondStartupAfterBusySaveCannotOverwriteRosterWithDefaults() throws {
+        let seed = try makeStore()
+        var profile = seed.globalAgentModelsProfile()
+        profile.additionalOracleModelRaws = ["x-ai/grok-code"]
+        seed.setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+        let original = try Data(contentsOf: fileURL)
+
+        let store = GlobalSettingsFileStore(fileURL: fileURL)
+        let populated = store.loadOrCreateDefault().document
+        XCTAssertEqual(populated.scalarPreferences?.modelSelection?.additionalOracleModels, profile.additionalOracleModelRaws)
+        var fallback: GlobalSettingsDocument?
+        let holder = GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { _, _ in
+            XCTAssertThrowsError(try store.save(populated))
+            XCTAssertEqual(store.blockReason, .writerBusy)
+            fallback = store.loadOrCreateDefault().document
+            throw CocoaError(.fileWriteNoPermission)
+        })
+        let document = try holder.load()
+        XCTAssertThrowsError(try holder.save(document))
+
+        let defaults = try XCTUnwrap(fallback)
+        XCTAssertThrowsError(try store.save(defaults))
+        XCTAssertEqual(store.blockReason, .loadFailed)
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
+    }
+
+    func testOnlyBusyAndOrdinaryWriteFailuresAllowRetry() throws {
+        for reason: GlobalSettingsPersistenceBlockReason in [.writerBusy, .saveFailed, .changedOnDisk, .missingOnDisk, .loadFailed] {
+            try? FileManager.default.removeItem(at: fileURL)
+            _ = try makeStore()
+            let original = try Data(contentsOf: fileURL)
+            var failWrite = reason == .saveFailed
+            let store = try makeStore(fileStore: GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { data, url in
+                if failWrite {
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+                try data.write(to: url, options: .atomic)
+            }))
+
+            switch reason {
+            case .writerBusy:
+                let holder = GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { _, _ in
+                    store.setShowTooltips(false)
+                    throw CocoaError(.fileWriteNoPermission)
+                })
+                let document = try holder.load()
+                XCTAssertThrowsError(try holder.save(document))
+            case .changedOnDisk:
+                try (original + Data("\n".utf8)).write(to: fileURL)
+                store.setShowTooltips(false)
+            case .missingOnDisk:
+                try FileManager.default.removeItem(at: fileURL)
+                store.setShowTooltips(false)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+            case .loadFailed:
+                try FileManager.default.removeItem(at: fileURL)
+                try FileManager.default.createDirectory(at: fileURL, withIntermediateDirectories: false)
+                store.setShowTooltips(false)
+                try FileManager.default.removeItem(at: fileURL)
+            default:
+                store.setShowTooltips(false)
+            }
+            XCTAssertEqual(store.persistenceBlockReason, reason)
+            failWrite = false
+            try original.write(to: fileURL, options: .atomic)
+            let retryable = reason == .writerBusy || reason == .saveFailed
+            XCTAssertEqual(store.retryBlockedPersistenceSave(), retryable)
+            store.setFontScaleBodySize(16)
+            if retryable {
+                XCTAssertFalse(try makeStore().showTooltips())
+            } else {
+                XCTAssertEqual(try Data(contentsOf: fileURL), original, "\(reason)")
+                XCTAssertFalse(store.recoverBlockedPersistenceAfterBackup())
+            }
+        }
+    }
+
+    func testFailedFirstCreationCannotReplaceAnotherStoresFile() throws {
+        let first = try makeStore(fileStore: GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { _, _ in
+            throw CocoaError(.fileWriteNoPermission)
+        }))
+        XCTAssertEqual(first.persistenceBlockReason, .saveFailed)
+        XCTAssertFalse(first.canReset)
+        try makeStore().setFontScaleBodySize(18)
+        let winner = try Data(contentsOf: fileURL)
+        XCTAssertFalse(first.retryBlockedPersistenceSave())
+        XCTAssertEqual(first.persistenceBlockReason, .changedOnDisk)
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+    }
+
+    func testFontRefreshCannotAuthorizeAStaleSaveOrDiscardBlockedEdits() throws {
+        let first = try makeStore()
+        try makeStore().setFontScaleBodySize(16)
+        let winner = try Data(contentsOf: fileURL)
+        XCTAssertEqual(first.reloadFontScaleBodySizeFromDisk(), 16)
+        first.setFontScaleBodySize(18)
+        XCTAssertEqual(first.persistenceBlockReason, .changedOnDisk)
+        XCTAssertNil(first.reloadFontScaleBodySizeFromDisk())
+        XCTAssertEqual(first.fontScaleBodySize(), 18)
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+    }
+
+    func testStartupMigrationPreservesACompletedChangeToIgnoreDefaults() throws {
+        let writer = try makeStore()
+        writer.setGlobalIgnoreDefaults("before/")
+        let migration = GlobalSettingsFileStore(fileURL: fileURL)
+        let document = try migration.load()
+
+        writer.setGlobalIgnoreDefaults("after/")
+        let winner = try Data(contentsOf: fileURL)
+        XCTAssertEqual(try makeStore().globalIgnoreDefaults(), "after/")
+
+        XCTAssertThrowsError(try migration.saveStartupMigrationPreservingUnknownFields(document, includeModelSelectionRepair: false))
+        XCTAssertEqual(migration.blockReason, .changedOnDisk)
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+    }
+
+    func testStartupMigrationHoldsTheLockAndAdvancesItsObservation() throws {
+        _ = try makeStore()
+        var root = try readJSONObject()
+        root["unknown"] = "keep"
+        try writeJSONObject(root)
+        let competing = try makeStore()
+        let migration = GlobalSettingsFileStore(fileURL: fileURL, now: { Date(timeIntervalSince1970: 0) }, atomicWriter: { data, url in
+            if competing.persistenceBlockReason == nil {
+                competing.setShowTooltips(false)
+                XCTAssertEqual(competing.persistenceBlockReason, .writerBusy)
+            }
+            try data.write(to: url, options: .atomic)
+        })
+        let document = try migration.load()
+        try migration.saveStartupMigrationPreservingUnknownFields(document, includeModelSelectionRepair: true)
+        XCTAssertEqual(try readJSONObject()["unknown"] as? String, "keep")
+        XCTAssertFalse(competing.retryBlockedPersistenceSave())
+        XCTAssertEqual(competing.persistenceBlockReason, .changedOnDisk)
+        try migration.save(document)
+        XCTAssertTrue(try makeStore().showTooltips())
+    }
+
+    func testMigrationFailureBlocksTypedSavesUntilRelaunch() throws {
+        _ = try makeStore()
+        var root = try readJSONObject()
+        root["unknown"] = "keep"
+        root["scalarPreferences"] = [:]
+        try writeJSONObject(root)
+        let original = try Data(contentsOf: fileURL)
+        var fail = true
+        let store = try makeStore(fileStore: GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { data, url in
+            if fail {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try data.write(to: url, options: .atomic)
+        }))
+        fail = false
+        store.setShowTooltips(false)
+        XCTAssertEqual(store.persistenceBlockReason, .loadFailed)
+        XCTAssertFalse(store.retryBlockedPersistenceSave())
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
+        XCTAssertNil(try makeStore().persistenceBlockReason)
+        XCTAssertEqual(try readJSONObject()["unknown"] as? String, "keep")
+    }
+
+    func testStartupMirrorsOnlyLoadedPreferencesAndBacksUpCorruptInput() throws {
+        let suite = "GlobalSettingsPersistenceSafetyTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        func launch() {
+            _ = GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: fileURL))
+        }
+        let key = "telemetry.enabled"
+        let winner = Data("{}".utf8)
+        let competing = GlobalSettingsFileStore(fileURL: fileURL, now: {
+            // The settings directory exists by the time the first write stamps its document.
+            if FileManager.default.fileExists(atPath: self.fileURL.deletingLastPathComponent().path) {
+                try? winner.write(to: self.fileURL)
+            }
+            return Date()
+        })
+        defaults.set(false, forKey: key)
+        let provisional = GlobalSettingsStore(defaults: defaults, fileStore: competing)
+        XCTAssertEqual(provisional.persistenceBlockReason, .changedOnDisk)
+        XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+
+        try FileManager.default.removeItem(at: fileURL)
+        defaults.set(true, forKey: key)
+        launch()
+        XCTAssertNil(defaults.object(forKey: key))
+
+        var root = try readJSONObject()
+        var preferences = try XCTUnwrap(root["scalarPreferences"] as? [String: Any])
+        preferences["telemetry"] = ["enabled": true]
+        root["scalarPreferences"] = preferences
+        root["schemaVersion"] = 4
+        root["unknown"] = "keep"
+        try writeJSONObject(root)
+        let baseline = try Data(contentsOf: fileURL)
+        launch()
+        XCTAssertTrue(defaults.bool(forKey: key))
+        XCTAssertEqual(try readJSONObject()["schemaVersion"] as? Int, 2)
+        XCTAssertEqual(try readJSONObject()["unknown"] as? String, "keep")
+
+        root["schemaVersion"] = 99
+        try writeJSONObject(root)
+        launch()
+        XCTAssertTrue(defaults.bool(forKey: key))
+        let corrupt = Data("{".utf8)
+        try corrupt.write(to: fileURL)
+        launch()
+        XCTAssertEqual(defaults.object(forKey: key) as? Bool, false)
+        let directory = fileURL.deletingLastPathComponent().appendingPathComponent("Backups")
+        let backups = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        XCTAssertEqual(try Set(backups.map { try Data(contentsOf: $0) }), [baseline, corrupt])
+    }
+
+    func testStartupUnderLockCannotSaveProvisionalDefaults() throws {
+        var provisional: GlobalSettingsStore?
+        let holder = GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { data, url in
+            provisional = try self.makeStore()
+            try data.write(to: url, options: .atomic)
+        })
+        try holder.save(GlobalSettingsDocument())
+        let store = try XCTUnwrap(provisional)
+        let winner = try Data(contentsOf: fileURL)
+        store.setShowTooltips(false)
+        XCTAssertEqual(store.persistenceBlockReason, .loadFailed)
+        XCTAssertFalse(store.retryBlockedPersistenceSave())
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+    }
+
+    func testRecoveryChecksForEditsBeforeBackupAndAgainBeforeReplacement() throws {
+        _ = try makeStore()
+        var root = try readJSONObject()
+        root["schemaLineage"] = "other"
+        try writeJSONObject(root)
+        let blocked = try Data(contentsOf: fileURL)
+        let winner = blocked + Data("\n".utf8)
+        XCTAssertFalse(GlobalSettingsFileStore(fileURL: fileURL).performUserInitiatedCompatibleImport())
+        XCTAssertEqual(try Data(contentsOf: fileURL), blocked)
+        var backups: [Data] = []
+        let files = GlobalSettingsFileStore(fileURL: fileURL, backupWriter: { data, _ in
+            backups.append(data)
+            try winner.write(to: self.fileURL, options: .atomic)
+        })
+        let store = try makeStore(fileStore: files)
+        store.setShowTooltips(false)
+        XCTAssertFalse(store.importBlockedPersistenceAfterBackup())
+        XCTAssertEqual(backups, [blocked])
+        XCTAssertEqual(store.persistenceBlockReason, .changedOnDisk)
+        XCTAssertFalse(store.showTooltips())
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+
+        let reset = try makeStore()
+        try blocked.write(to: fileURL)
+        XCTAssertFalse(reset.recoverBlockedPersistenceAfterBackup())
+        XCTAssertEqual(reset.persistenceBlockReason, .changedOnDisk)
+        let directory = fileURL.deletingLastPathComponent().appendingPathComponent("Backups")
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: directory.path).isEmpty)
+        XCTAssertEqual(try Data(contentsOf: fileURL), blocked)
+    }
+
+    func testFailedResetKeepsThePrimaryAndLiveEditsUntilSuccessfulRecovery() throws {
+        _ = try makeStore()
+        let original = Data(#"{"schemaVersion":99,"schemaLineage":"repoprompt-ce.global-settings"}"#.utf8)
+        try original.write(to: fileURL)
+        var fail = true
+        let store = try makeStore(fileStore: GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { data, url in
+            if fail {
+                throw CocoaError(.fileWriteNoPermission)
+            }
+            try data.write(to: url, options: .atomic)
+        }))
+        store.setShowTooltips(false)
+        XCTAssertFalse(store.recoverBlockedPersistenceAfterBackup())
+        XCTAssertFalse(store.showTooltips())
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
+        let backup = try XCTUnwrap(FileManager.default.contentsOfDirectory(
+            at: fileURL.deletingLastPathComponent().appendingPathComponent("Backups"),
+            includingPropertiesForKeys: nil
+        ).first)
+        XCTAssertEqual(try Data(contentsOf: backup), original)
+        fail = false
+        XCTAssertTrue(store.recoverBlockedPersistenceAfterBackup())
+        XCTAssertFalse(try makeStore().showTooltips())
+    }
+
     // MARK: - Round trips and global decomposition
 
     /// Round-trip + global decomposition for the OpenCode parameter-pin buckets. A profile
@@ -315,8 +630,14 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         setGlobalOracleRoster("x-ai/grok-code", in: &v6Root)
         try writeJSONObject(v6Root)
         let malformedV6Bytes = try Data(contentsOf: fileURL)
-        XCTAssertFalse(GlobalSettingsFileStore(fileURL: fileURL).performUserInitiatedCompatibleImport())
+        XCTAssertFalse(try makeStore().importBlockedPersistenceAfterBackup())
         XCTAssertEqual(try Data(contentsOf: fileURL), malformedV6Bytes)
+
+        v6Root["schemaVersion"] = GlobalSettingsDocument.currentSchemaVersion + 1
+        try writeJSONObject(v6Root)
+        let future = try Data(contentsOf: fileURL)
+        XCTAssertFalse(try makeStore().importBlockedPersistenceAfterBackup())
+        XCTAssertEqual(try Data(contentsOf: fileURL), future)
     }
 
     /// An old-writer regression to v2 that preserved the global pin content loads fine, and the
@@ -476,7 +797,7 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
                 try setWorkspaceOracleRoster(lists.workspace, in: &root)
             }
 
-            XCTAssertTrue(GlobalSettingsFileStore(fileURL: fileURL).performUserInitiatedCompatibleImport())
+            XCTAssertTrue(try makeStore().importBlockedPersistenceAfterBackup())
 
             let backups = try FileManager.default.contentsOfDirectory(
                 at: fileURL.deletingLastPathComponent().appendingPathComponent("Backups"),
@@ -571,19 +892,18 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         return root
     }
 
-    private func makeStore() throws -> GlobalSettingsStore {
+    private func makeStore(fileStore: GlobalSettingsFileStore? = nil) throws -> GlobalSettingsStore {
         let suiteName = "GlobalSettingsPersistenceSafetyTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         addTeardownBlock { defaults.removePersistentDomain(forName: suiteName) }
         return GlobalSettingsStore(
             defaults: defaults,
-            fileStore: GlobalSettingsFileStore(fileURL: fileURL)
+            fileStore: fileStore ?? GlobalSettingsFileStore(fileURL: fileURL)
         )
     }
 
-    /// Writes a valid pinned document, applies a raw JSON mutation, and asserts the mutated
-    /// content blocks the load and every save with the bytes preserved. The shared per-test file is reset
-    /// first so each call blocks on its own mutation, independent of earlier blocked state.
+    /// A fresh store rejects the incompatible content. The stale store detects the
+    /// edit first. Neither may replace the edited file.
     @discardableResult
     private func assertContentBlockedAfterMutation(
         _ mutate: (inout [String: Any]) throws -> Void
@@ -610,7 +930,7 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         // `store` loaded the file before the mutation, so only the check before a save blocks it.
         for blockedStore in [blockedAtLoad, store] {
             blockedStore.setAppearanceModeRaw("Dark")
-            XCTAssertEqual(blockedStore.persistenceBlockReason, .incompatibleSchema)
+            XCTAssertEqual(blockedStore.persistenceBlockReason, blockedStore === store ? .changedOnDisk : .incompatibleSchema)
             XCTAssertEqual(try Data(contentsOf: fileURL), blockedBytes)
         }
         return (workspaceID, blockedBytes)
