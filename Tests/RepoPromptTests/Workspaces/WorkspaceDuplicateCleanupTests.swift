@@ -779,6 +779,62 @@ import XCTest
             XCTAssertNil(legacyCompatible.consolidatedIntoWorkspaceID)
         }
 
+        func testAuthorityRenameKeepsAgentHistoryBesideTheDocumentAfterSwitching() async throws {
+            let first = WorkspaceModel(name: "First", repoPaths: [])
+            let second = WorkspaceModel(name: "Second", repoPaths: [])
+            try writeWorkspace(first)
+            try writeWorkspace(second)
+            try writeLegacyIndex([first, second])
+            let runtime = MCPDomainRuntime(configuration: .init(
+                mode: .app,
+                profileIdentifier: "workspace-rename-\(UUID())",
+                storageDirectory: storageRoot.appendingPathComponent("runtime-state"),
+                workspaceStorageDirectory: storageRoot,
+                eventDirectory: storageRoot.appendingPathComponent("events"),
+                temporaryDirectory: storageRoot.appendingPathComponent("tmp"),
+                externalReloadInterval: nil
+            ))
+            try await runtime.start()
+            let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -791)
+            let manager = makeManager(windowID: -791, domainWorkspaceAuthorityClient: client)
+            await manager.awaitInitialized()
+            let bridge = DomainWorkspacePresentationBridge(workspaceManager: manager, client: client)
+            bridge.start()
+            let sequence = await runtime.workspaceStore.snapshot().publicationSequence
+            _ = await bridge.waitUntilProjected(through: sequence)
+            await AgentSessionDataService.shared.test_setWorkspaceRootOverride(storageRoot)
+            await ChatDataService.test_setWorkspaceRootOverride(storageRoot)
+            do {
+                await manager.switchWorkspace(to: first, saveState: false, reason: "rename test")
+                let chat = AgentSession(workspaceID: first.id, name: "Before")
+                let store = AgentSessionDataService.shared
+                let file = try await store.saveAgentSession(chat, for: first)
+                let oracle = try await ChatDataService().saveChatSession(ChatSession(workspaceID: first.id, name: "Oracle"), for: first)
+                let before = try [file, oracle].map { try Data(contentsOf: $0) }
+                let saved = expectation(forNotification: .workspaceListDidChange, object: nil)
+                manager.renameWorkspace(first, newName: "Renamed")
+                await fulfillment(of: [saved], timeout: 10)
+                let result = await manager.switchWorkspace(to: second, saveState: false, reason: "rename test")
+                XCTAssertTrue(result.didSwitch)
+                let inventory = await manager.loadWorkspaceSnapshotFromDisk()
+                let renamed = try XCTUnwrap(inventory.first { $0.id == first.id })
+                XCTAssertEqual(renamed.name, "Renamed")
+                let loaded = try await store.loadAgentSession(id: chat.id, for: renamed)
+                XCTAssertEqual(loaded?.name, "Before")
+                let fresh = try await store.saveAgentSession(AgentSession(name: "After"), for: renamed)
+                XCTAssertEqual(fresh.deletingLastPathComponent(), file.deletingLastPathComponent())
+                XCTAssertEqual(try [file, oracle].map { try Data(contentsOf: $0) }, before)
+                let current = sidecarWorkspaceDirectory(for: renamed, root: storageRoot)
+                for family in ["AgentSessions", "Chats"] {
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: current.appendingPathComponent(family).path))
+                }
+            } catch {
+                XCTFail("Authority rename failed: \(error)")
+            }
+            bridge.stop()
+            _ = await runtime.shutdown()
+        }
+
         func testCleanupPreservesBothWorkspacesWhenEitherHasSiblingHistory() async throws {
             let canonical = WorkspaceModel(dateModified: Date(timeIntervalSince1970: 200), name: "Keep", repoPaths: ["/tmp/split"], lastUsed: Date(timeIntervalSince1970: 200))
             let duplicate = WorkspaceModel(dateModified: Date(timeIntervalSince1970: 100), name: "Retire", repoPaths: canonical.repoPaths, lastUsed: Date(timeIntervalSince1970: 100))

@@ -109,7 +109,10 @@
                 ("saved file in a folder that can't be searched", .unsearchable, .unavailable)
             ]
             for testCase in cases {
-                try await withSavedTabFixture(savedFile: testCase.savedFile) { fixture in
+                try await withSavedTabFixture(savedFile: testCase.savedFile, savedUnderPreviousName: testCase.savedFile == .unsearchable) { fixture in
+                    if testCase.savedFile == .unsearchable {
+                        _ = try registerOriginalFolder(fixture)
+                    }
                     let viewModel = fixture.viewModel
                     let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
                     await fixture.prompt.switchComposeTab(fixture.tabID)
@@ -662,11 +665,140 @@
             }
         }
 
-        /// After a failed load the session in memory holds less than the saved file, so no save may
-        /// write it until a load succeeds: not after a refused message, a rename, or Clear Chat. The
-        /// refused send has no side effects, even with a new worktree chosen for the first turn.
+        // After a failed load the session in memory holds less than the saved file, so no save may
+        // write it until a load succeeds: not after a refused message, a rename, or Clear Chat. The
+        // refused send has no side effects, even with a new worktree chosen for the first turn.
+
+        private func registerOriginalFolder(_ fixture: SavedTabFixture) throws -> URL {
+            let root = fixture.savedFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            let directory = root.appendingPathComponent(WorkspaceDirectoryName.directoryName(name: fixture.workspace.name, id: fixture.workspace.id))
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try JSONEncoder().encode(fixture.workspace).write(to: directory.appendingPathComponent("workspace.json"))
+            return directory.appendingPathComponent("AgentSessions", isDirectory: true).appendingPathComponent(fixture.savedFileURL.lastPathComponent)
+        }
+
+        func testTwoWindowsKeepSeparateSourcesAfterDeletingTheShownCopy() async throws {
+            try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
+                let primary = try registerOriginalFolder(fixture)
+                try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fixture.savedFileBytes.write(to: primary)
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "first window loads the sibling")
+                XCTAssertEqual(held.session.persistedSourceFileURL, fixture.savedFileURL)
+
+                let previous = GlobalSettingsStore.shared.mcpAutoStart()
+                GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+                let second = WindowState()
+                WindowStatesManager.shared.registerWindowState(second)
+                GlobalSettingsStore.shared.setMCPAutoStart(previous, commit: false)
+                do {
+                    await second.workspaceManager.awaitInitialized()
+                    second.workspaceManager.workspaces = [fixture.workspace]
+                    second.workspaceManager.activeWorkspace = fixture.workspace
+                    let tab = fixture.tabID
+                    second.promptManager.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(fixture.workspace.composeTabs, activeComposeTabID: tab)
+                    let model = second.agentModeViewModel
+                    let session = await model.ensureSessionReady(tabID: tab)
+                    XCTAssertEqual(session.persistedSourceFileURL, fixture.savedFileURL)
+                    try await AgentSessionDataService.shared.deleteAgentSession(id: fixture.sessionID, for: fixture.workspace)
+                    _ = model.test_installPersistentSessionBinding(sessionID: nil, on: session)
+                    _ = model.test_installPersistentSessionBinding(sessionID: fixture.sessionID, on: session, isNewSession: false)
+                    let reopened = await model.ensureSessionReady(tabID: tab)
+                    XCTAssertEqual(reopened.persistedSourceFileURL, primary)
+                    fixture.viewModel.renameSession(tabID: tab, to: "Stale edit")
+                    await fixture.viewModel.flushSave(for: tab)
+                    XCTAssertTrue(held.session.isDirty)
+                    do {
+                        _ = try await fixture.viewModel.deleteSession(tabID: tab, workspace: fixture.workspace)
+                        XCTFail("The stale window deleted the reopened copy.")
+                    } catch AgentSessionDataError.sessionDeleted {}
+                    XCTAssertEqual(try Data(contentsOf: primary), fixture.savedFileBytes)
+                    model.renameSession(tabID: tab, to: "Reopened edit")
+                    await model.flushSave(for: tab)
+                    XCTAssertEqual(try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: primary)).name, "Reopened edit")
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
+                } catch {
+                    XCTFail("Opening the second window failed: \(error)")
+                }
+                second.beginClose()
+                await second.tearDown()
+                WindowStatesManager.shared.unregisterWindowState(second)
+            }
+        }
+
+        func testFirstSaveKeepsItsSourceAcrossAnEditButNotAcrossARebind() async throws {
+            try await withSavedTabFixture(savedFile: .missing, selectsTab: true) { fixture in
+                let model = fixture.viewModel
+                let tab = fixture.tabID
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "new chat opens")
+                let source = fixture.savedFileURL
+                var sources: [URL?] = []
+                model.test_setAgentSessionSaver { [weak model] chat, _, _ in
+                    sources.append(chat.fileURL)
+                    if sources.count == 1 {
+                        model?.renameSession(tabID: tab, to: "Second")
+                    }
+                    return source
+                }
+                model.renameSession(tabID: tab, to: "First")
+                await model.flushSave(for: tab)
+                XCTAssertTrue(held.session.isDirty)
+                await model.flushSave(for: tab)
+                XCTAssertEqual(sources, [nil, source])
+
+                let replacementID = UUID()
+                model.test_setAgentSessionSaver { [weak model] _, _, _ in
+                    _ = model?.test_installPersistentSessionBinding(sessionID: replacementID, on: held.session)
+                    return source
+                }
+                model.renameSession(tabID: tab, to: "Third")
+                await model.flushSave(for: tab)
+                XCTAssertEqual(held.session.activeAgentSessionID, replacementID)
+                XCTAssertNil(held.session.persistedSourceFileURL)
+            }
+        }
+
+        func testLateLoadKeepsTheSourceOfTheNewBinding() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                let newID = UUID()
+                _ = fixture.viewModel.test_installPersistentSessionBinding(sessionID: newID, on: held.session)
+                let replacement = fixture.rootURL.appendingPathComponent("AgentSession-\(newID).json")
+                held.session.persistedSourceFileURL = replacement
+                fixture.gate.open()
+                await held.producer.value
+                XCTAssertEqual(held.session.persistedSourceFileURL, replacement)
+                XCTAssertTrue(held.session.items.isEmpty)
+            }
+        }
+
+        func testOpeningAnOlderTranscriptNormalizesTheViewWithoutSaving() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                var legacy = try JSONDecoder().decode(AgentSession.self, from: fixture.savedFileBytes)
+                legacy.serializationVersion = 1
+                var transcript = try XCTUnwrap(legacy.transcript)
+                let turn = try XCTUnwrap(transcript.turns.indices.first)
+                transcript.turns[turn].frozenDetailedToolTailLimit = 99
+                legacy.transcript = transcript
+                let bytes = try JSONEncoder().encode(legacy)
+                try bytes.write(to: fixture.savedFileURL)
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.gate.open()
+                await waitForActivations(1, in: fixture, description: "older transcript opens")
+                XCTAssertEqual(held.session.items.map(\.id), [fixture.savedRowID])
+                XCTAssertNil(held.session.transcript.turns.first?.frozenDetailedToolTailLimit)
+                await fixture.viewModel.flushSave(for: fixture.tabID)
+                XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), bytes)
+            }
+        }
+
         func testFailedLoadKeepsItsFileUntilRetrySucceeds() async throws {
-            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true, savedUnderPreviousName: true) { fixture in
+                let original = try registerOriginalFolder(fixture)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
                 let viewModel = fixture.viewModel
                 let tabID = fixture.tabID
                 viewModel.test_agentAvailabilityForRunOverride = { _ in true }
@@ -1444,6 +1576,7 @@
         private func withSavedTabFixture(
             savedFile: SavedFile = .oneRow,
             selectsTab: Bool = false,
+            savedUnderPreviousName: Bool = false,
             linksTab: Bool = true,
             savedAutoEditEnabled: Bool = false,
             savedCursorEffort: ACPModelParameterSelection? = nil,
@@ -1452,6 +1585,7 @@
             let fixture = try await makeSavedTabFixture(
                 savedFile: savedFile,
                 selectsTab: selectsTab,
+                savedUnderPreviousName: savedUnderPreviousName,
                 linksTab: linksTab,
                 savedAutoEditEnabled: savedAutoEditEnabled,
                 savedCursorEffort: savedCursorEffort
@@ -1475,6 +1609,7 @@
         private func makeSavedTabFixture(
             savedFile: SavedFile,
             selectsTab: Bool,
+            savedUnderPreviousName: Bool,
             linksTab: Bool,
             savedAutoEditEnabled: Bool,
             savedCursorEffort: ACPModelParameterSelection?
@@ -1557,7 +1692,11 @@
                     lastRunState: AgentSessionRunState.completed.rawValue,
                     autoEditEnabled: savedAutoEditEnabled
                 ).withItems(savedFile == .empty ? [] : [savedRow])
-                let savedFileURL = try await dataService.saveAgentSession(savedSession, for: workspace)
+                var storage = workspace
+                if savedUnderPreviousName {
+                    storage.name = "Previous"
+                }
+                let savedFileURL = try await dataService.saveAgentSession(savedSession, for: storage)
                 let savedFileBytes = try Data(contentsOf: savedFileURL)
                 switch savedFile {
                 case .oneRow, .empty, .unsearchable:

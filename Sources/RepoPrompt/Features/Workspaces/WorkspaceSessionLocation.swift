@@ -24,6 +24,7 @@ struct WorkspaceSessionLocation {
         for directory in readable {
             let folder = directory.appendingPathComponent(family, isDirectory: true)
             do {
+                try WorkspaceStoragePaths.requireProfileLocation(folder, within: root)
                 guard try Self.entry(folder, mode_t(S_IFDIR)) != nil else { continue }
                 available.append(folder)
             } catch { lookupError = error }
@@ -114,12 +115,24 @@ struct WorkspaceSessionLocation {
             .filter { $0.hasPrefix(prefix) && $0.lowercased().hasSuffix(".json") }.map { folder.appendingPathComponent($0) }
     }
 
-    func selectedFiles(id: UUID? = nil, report: (String) -> Void = { print($0) }) throws -> [UUID: URL] {
+    func selectedFiles(id: UUID? = nil, requireComplete: Bool = false, report: (String) -> Void = { print($0) }) throws -> [UUID: URL] {
         var chosen: [UUID: URL] = [:]
+        var failure = lookupError
         for folder in folders {
-            let candidates = try id.map { [folder.appendingPathComponent(prefix + $0.uuidString + ".json")] } ?? files(in: folder)
+            let candidates: [URL]
+            do {
+                candidates = try id.map { [folder.appendingPathComponent(prefix + $0.uuidString + ".json")] } ?? files(in: folder)
+            } catch {
+                failure = error
+                continue
+            }
             for file in candidates {
-                guard try Self.entry(file, mode_t(S_IFREG)) != nil else { continue }
+                do {
+                    guard try Self.entry(file, mode_t(S_IFREG)) != nil else { continue }
+                } catch {
+                    failure = error
+                    continue
+                }
                 let name = file.lastPathComponent
                 guard let id = UUID(uuidString: String(file.deletingPathExtension().lastPathComponent.dropFirst(prefix.count))) else { continue }
                 if let shown = chosen[id] {
@@ -136,8 +149,11 @@ struct WorkspaceSessionLocation {
                 }
             }
         }
-        if let lookupError, id != nil || chosen.isEmpty {
-            throw lookupError
+        if let failure {
+            if id != nil || requireComplete || chosen.isEmpty {
+                throw failure
+            }
+            report("[Workspace] Some chats could not be listed for \(workspaceID).")
         }
         return chosen
     }

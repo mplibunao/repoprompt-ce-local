@@ -250,7 +250,9 @@ extension AgentSessionDataService {
 
         let tabName = request.tabNameByID[tabID]
         let explicitSessionID = request.boundSessionIDByTabID[tabID]
-        if let fastRecords = try await fastMetadataRecordsIfAvailable(for: request.workspace) {
+        if let fastRecords = try await fastMetadataRecordsIfAvailable(for: request.workspace),
+           explicitSessionID == nil || fastRecords.records.contains(where: { $0.id == explicitSessionID })
+        {
             let projection = Self.projectPrioritizedSidebarIndex(
                 records: fastRecords.records,
                 tabID: tabID,
@@ -564,7 +566,6 @@ extension AgentSessionDataService {
                 outcome: String,
                 canonicalLiveItems: Int? = nil,
                 turns: Int? = nil,
-                needsReloadMigrationSave: Bool? = nil,
                 frozenTailLimitNormalizationNeeded: Bool? = nil,
                 error: Error? = nil
             ) {
@@ -578,7 +579,6 @@ extension AgentSessionDataService {
                     "presentationDuration": presentationDurationMS.map(WorkspaceRestorePerfLog.formatMS) ?? "notRun",
                     "canonicalLiveItems": canonicalLiveItems.map { "\($0)" } ?? "notRun",
                     "turns": turns.map { "\($0)" } ?? "notRun",
-                    "needsReloadMigrationSave": needsReloadMigrationSave.map { "\($0)" } ?? "notRun",
                     "frozenTailLimitNormalizationNeeded": frozenTailLimitNormalizationNeeded.map { "\($0)" } ?? "notRun",
                     "total": prepareStartMS.map { WorkspaceRestorePerfLog.formatElapsedMS(since: $0) } ?? "notMeasured"
                 ]
@@ -644,7 +644,6 @@ extension AgentSessionDataService {
             }()
             let compactedTranscript = AgentTranscriptProjectionBuilder
                 .normalizedFrozenDetailedToolTailLimits(in: loadedTranscript)
-            let frozenTailLimitNormalizationNeeded = compactedTranscript != loadedTranscript
             let canonicalLiveItems = AgentTranscriptIO.workingSourceItems(from: compactedTranscript)
             let projectionProtection = AgentSessionRestoreSupport.transcriptProjectionProtection(
                 for: compactedTranscript,
@@ -688,18 +687,12 @@ extension AgentSessionDataService {
                     ? canonicalLiveItems.count
                     : builtPresentation.projectionCounts.canonicalVisibleRowCount
             )
-            let needsReloadMigrationSave = agentSession.transcript != compactedTranscript
-                || agentSession.itemCount == nil
-                || agentSession.lastUserMessageAt == nil
-                || frozenTailLimitNormalizationNeeded
-
             #if DEBUG
                 logPrepare(
                     outcome: "payload",
                     canonicalLiveItems: canonicalLiveItems.count,
                     turns: compactedTranscript.turns.count,
-                    needsReloadMigrationSave: needsReloadMigrationSave,
-                    frozenTailLimitNormalizationNeeded: frozenTailLimitNormalizationNeeded
+                    frozenTailLimitNormalizationNeeded: compactedTranscript != loadedTranscript
                 )
             #endif
             return AgentSessionHydrationPayload(
@@ -711,8 +704,7 @@ extension AgentSessionDataService {
                 normalizedRunState: normalizedRunState,
                 normalizedSelection: normalizedSelection,
                 lastUserMessageAt: lastUserMessageAt,
-                restoredIndexEntry: restoredIndexEntry,
-                needsReloadMigrationSave: needsReloadMigrationSave
+                restoredIndexEntry: restoredIndexEntry
             )
         } catch {
             #if DEBUG
