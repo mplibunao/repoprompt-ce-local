@@ -900,6 +900,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var editorTab: WorkspaceSelectionIdentity?
     /// Text typed into the editor that its tab doesn't have yet.
     private var pendingPromptEdit: String?
+    /// Passes text to the runs bound to a tab at the moment it is stored there.
+    var storedPromptEditHandler: ((_ text: String, _ tab: WorkspaceSelectionIdentity) -> Void)?
     private var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingDefaultWorkspaceCreationTask: Task<Void, Never>?
     private var awaitInitialDomainWorkspaceProjection: (@MainActor () async -> Void)?
@@ -6041,8 +6043,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         else { return }
         if workspaces[index].composeTabs[tabIndex].promptText != text {
             workspaces[index].composeTabs[tabIndex].promptText = text
-            // A run on this tab writes its copy of the prompt back when it ends, so it needs the text too.
-            composeTabSnapshotSubject.send(workspaces[index].composeTabs[tabIndex])
+            storedPromptEditHandler?(text, editorTab)
         }
         bumpStateVersion(for: editorTab.workspaceID)
     }

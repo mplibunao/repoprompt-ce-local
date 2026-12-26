@@ -13,6 +13,8 @@ import XCTest
             try await typeAndSettle("one", in: row)
             let workspace = try XCTUnwrap(row.manager.activeWorkspace)
             let hold = WindowRestoreHold()
+            // Cancelling can't resume the held write, so a failed wait below has to release it.
+            addTeardownBlock { await hold.open() }
             await row.stage.runtime.workspaceStore.testSetBeforeWorkingPersistence { workspaceID in
                 guard workspaceID == workspace.id else { return }
                 await hold.enterAndWait(workspaceID: workspaceID)
@@ -44,13 +46,16 @@ import XCTest
             let stage = try await makeStage()
             let cases: [(label: String, run: (Row) async throws -> Void)] = [
                 ("a selection is mirrored", typedWhileASelectionIsMirrored),
+                ("a run is bound to another workspace", typedWithARunInAnotherWorkspace),
                 ("files are being selected", typedWhileFilesAreBeingSelected),
                 ("saved at once", typedAndSavedAtOnce),
                 ("a setting changes at once", typedBeforeASettingChanges),
                 ("a save retries at once", typedBeforeASaveRetries),
+                ("a Context Builder run ends", typedBeforeAContextBuilderRunEnds),
                 ("the new tab loads its files", typedWhileTheNewTabLoads),
                 ("the new tab isn't shown yet", typedBeforeTheNewTabIsShown),
                 ("a refresh follows at once", typedBeforeARefresh),
+                ("another workspace is opened", typedBeforeAWorkspaceSwitch),
                 ("a run ends in a hidden workspace", typedAfterARunEndsInAHiddenWorkspace),
                 ("a run ends in the same tab", typedBeforeARunEndsInTheSameTab),
                 ("the tab is closed at once", typedBeforeTheTabIsClosed),
@@ -78,20 +83,40 @@ import XCTest
                 source: .runtimeMutation,
                 mirrorToUIIfActive: false
             )
-            // A run on the tab copies its prompt from here.
-            var announcedPrompt: String?
-            let subscription = row.manager.composeTabSnapshotPublisher(for: row.first).sink {
-                announcedPrompt = $0.promptText
-            }
-            defer { subscription.cancel() }
+            let run = try bindRun(to: row.identity(row.first), in: row)
             try await coordinator.withApplyingSelectionMirror {
                 row.editor.promptText = "typed"
                 try await waitUntil("the tab to get the text") { row.storedTab(row.first)?.promptText == "typed" }
-                XCTAssertEqual(announcedPrompt, "typed", "\(row.label): the announced text")
+                XCTAssertEqual(context(of: run, in: row)?.promptText, "typed", "\(row.label): the run's prompt")
+                await endRun(run, in: row)
                 try await assertSaved(row, first: "typed", editor: "typed")
             }
             let savedSelection = try savedWorkspace(at: row.fileURL).composeTabs.first?.selection
             XCTAssertEqual(savedSelection?.selectedPaths, selection.selectedPaths, row.label)
+        }
+
+        /// Stored text is passed only to the runs bound to this window's tab.
+        private func typedWithARunInAnotherWorkspace(_ row: Row) async throws {
+            let tab = row.identity(row.first)
+            let other = try await addUnshownWorkspace(on: row.stage, firstTab: XCTUnwrap(row.storedTab(row.first)))
+            let otherTab = WorkspaceSelectionIdentity(workspaceID: other.id, tabID: tab.tabID)
+            let run = try bindRun(to: tab, in: row)
+            let otherRun = try bindRun(to: otherTab, in: row)
+            let otherSelection = StoredSelection(selectedPaths: [row.stage.files[1]])
+            row.stage.window.mcpServer.tabContextByConnectionID[otherRun.connectionID]?.promptText = "other run"
+            row.stage.window.mcpServer.tabContextByConnectionID[otherRun.connectionID]?.selection = otherSelection
+            try await row.stage.window.selectionCoordinator.withApplyingSelectionMirror {
+                row.editor.promptText = "typed"
+                try await waitUntil("the tab to get the text") { row.storedTab(row.first)?.promptText == "typed" }
+                await finishQueuedMainWork()
+                XCTAssertEqual(context(of: run, in: row)?.promptText, "typed", "\(row.label): the tab's run")
+                XCTAssertEqual(context(of: otherRun, in: row)?.promptText, "other run", "\(row.label): the other run")
+                XCTAssertEqual(context(of: otherRun, in: row)?.selection, otherSelection, "\(row.label): the other run")
+                await endRun(otherRun, in: row)
+                XCTAssertEqual(row.manager.composeTab(for: otherTab)?.promptText, "other run", row.label)
+                await endRun(run, in: row)
+                XCTAssertEqual(row.storedTab(row.first)?.promptText, "typed", row.label)
+            }
         }
 
         private func typedWhileFilesAreBeingSelected(_ row: Row) async throws {
@@ -142,9 +167,15 @@ import XCTest
         private func typedBeforeASaveRetries(_ row: Row) async throws {
             // Afterwards nothing but the text typed below moves the version.
             try await typeAndSettle("settled", in: row)
+            let retried = expectation(description: "\(row.label): the retry")
             row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { workspaceID, _, remainingRetryCount in
-                guard workspaceID == row.workspace.id, remainingRetryCount > 0 else { return }
+                guard workspaceID == row.workspace.id else { return }
                 await MainActor.run {
+                    guard remainingRetryCount > 0 else {
+                        XCTAssertEqual(row.storedTab(row.first)?.promptText, "typed", "\(row.label): the tab at the retry")
+                        retried.fulfill()
+                        return
+                    }
                     row.editor.promptText = "typed"
                     row.manager.markWorkspaceDirty()
                 }
@@ -152,9 +183,43 @@ import XCTest
             row.manager.markWorkspaceDirty()
             let outcome = await row.manager.pollAndSaveStateWithOutcomeAsync()
             row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
-            // On a slow machine the version can move again during the retry, and then the save gives up.
-            guard case .persisted = outcome else { return }
-            XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs.first?.promptText, "typed", row.label)
+            await fulfillment(of: [retried], timeout: 0)
+            switch outcome {
+            case .persisted:
+                XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs.first?.promptText, "typed", row.label)
+            case let .rejected(rejection) where rejection.category == .localSavePreparationRetryExhausted:
+                // On a slow machine the version can move again during the retry, and then the save gives up.
+                break
+            default:
+                XCTFail("\(row.label): \(outcome)")
+            }
+        }
+
+        private func typedBeforeAContextBuilderRunEnds(_ row: Row) async throws {
+            row.editor.promptText = ""
+            try await waitForACleanVersion(row.manager)
+            XCTAssertEqual(row.storedTab(row.first)?.promptText, "", row.label)
+            let session = ContextBuilderAgentViewModel.TabSession(tabID: row.first)
+            let record = ContextBuilderRunRecord(
+                runID: UUID(),
+                tabID: row.first,
+                session: session,
+                ownership: session.beginRunAttempt(source: "prompt-edit-test"),
+                origin: .ui,
+                agentKind: .claudeCode,
+                modelRaw: AgentModel.defaultModel.rawValue,
+                continuation: nil
+            )
+            let contextBuilder = row.stage.window.contextBuilderAgentViewModel
+            XCTAssertTrue(contextBuilder.registerRunRecordForTesting(record, makeCurrent: true), row.label)
+            _ = record.output.append("output", messageID: nil)
+
+            row.editor.promptText = "typed"
+            XCTAssertTrue(contextBuilder.finalizeRunForTesting(record, outcome: .completed), row.label)
+            XCTAssertEqual(session.lastAgentOutput, "output", row.label)
+            XCTAssertFalse(session.usedAgentOutputAsPrompt, row.label)
+            await record.awaitTeardownSettlement()
+            try await assertSaved(row, first: "typed", editor: "typed")
         }
 
         private func typedWhileTheNewTabLoads(_ row: Row) async throws {
@@ -209,10 +274,22 @@ import XCTest
             try await assertSaved(row, first: "typed", editor: "typed")
         }
 
+        private func typedBeforeAWorkspaceSwitch(_ row: Row) async throws {
+            let destination = try await addUnshownWorkspace(on: row.stage)
+            try await typeAndSettle("settled", in: row)
+            try await waitForACleanVersion(row.manager)
+            row.editor.promptText = "typed"
+            try await switchWindow(row.stage.window, to: destination.id)
+            // Only the switch has saved the old workspace since.
+            let saved = try savedWorkspace(at: row.fileURL).composeTabs
+            XCTAssertEqual(saved.first { $0.id == row.first }?.promptText, "typed", "\(row.label): the old workspace's file")
+            XCTAssertEqual(row.editor.promptText, "First", "\(row.label): the editor on the new workspace")
+        }
+
         private func typedAfterARunEndsInAHiddenWorkspace(_ row: Row) async throws {
             let hidden = try await addUnshownWorkspace(on: row.stage)
             let hiddenTab = WorkspaceSelectionIdentity(workspaceID: hidden.id, tabID: hidden.composeTabs[0].id)
-            try await commitRun(prompt: "run result", to: hiddenTab, in: row)
+            try await endRun(bindRun(to: hiddenTab, in: row), prompt: "run result", in: row)
             row.editor.promptText = "typed after the run"
             try await assertSaved(row, first: "typed after the run", editor: "typed after the run")
             XCTAssertEqual(row.manager.composeTab(for: hiddenTab)?.promptText, "run result", row.label)
@@ -222,7 +299,7 @@ import XCTest
 
         private func typedBeforeARunEndsInTheSameTab(_ row: Row) async throws {
             row.editor.promptText = "typed"
-            try await commitRun(prompt: "run result", to: row.identity(row.first), in: row)
+            try await endRun(bindRun(to: row.identity(row.first), in: row), prompt: "run result", in: row)
             try await assertSaved(row, first: "run result", editor: "run result")
         }
 
@@ -352,8 +429,8 @@ import XCTest
             return Row(label: label, stage: stage, workspace: workspace, fileURL: fileURL)
         }
 
-        private func addUnshownWorkspace(on stage: Stage) async throws -> WorkspaceModel {
-            let workspace = makeWorkspace("Unshown", on: stage)
+        private func addUnshownWorkspace(on stage: Stage, firstTab: ComposeTabState? = nil) async throws -> WorkspaceModel {
+            let workspace = makeWorkspace("Unshown", on: stage, firstTab: firstTab)
             _ = try await createSavedWorkspace(workspace, in: stage.runtime, storage: stage.storage)
             try await waitUntil("the window to list the workspace") {
                 stage.window.workspaceManager.workspace(withID: workspace.id) != nil
@@ -361,8 +438,8 @@ import XCTest
             return workspace
         }
 
-        private func makeWorkspace(_ label: String, on stage: Stage) -> WorkspaceModel {
-            let first = ComposeTabState(
+        private func makeWorkspace(_ label: String, on stage: Stage, firstTab: ComposeTabState? = nil) -> WorkspaceModel {
+            let first = firstTab ?? ComposeTabState(
                 name: "One",
                 selection: StoredSelection(selectedPaths: [stage.files[0]]),
                 promptText: "First"
@@ -398,28 +475,48 @@ import XCTest
             }
         }
 
-        /// Ends a Context Builder run whose result is `prompt`.
-        private func commitRun(prompt: String, to tab: WorkspaceSelectionIdentity, in row: Row) async throws {
-            let server = row.stage.window.mcpServer
-            let connectionID = UUID()
-            let runID = UUID()
-            var context = try server.makeTabContextSnapshot(
+        private typealias Run = (connectionID: UUID, runID: UUID)
+
+        /// Binds a connection to `tab` for a Context Builder run.
+        private func bindRun(to tab: WorkspaceSelectionIdentity, in row: Row) throws -> Run {
+            let run = Run(connectionID: UUID(), runID: UUID())
+            try row.stage.window.mcpServer.bindTabForConnection(
+                connectionID: run.connectionID,
+                clientName: nil,
                 tabID: tab.tabID,
                 workspaceID: tab.workspaceID,
                 windowID: row.stage.window.windowID,
-                runID: runID,
-                explicitlyBound: false,
-                captureActiveUIState: false,
-                flushActiveSelection: false
+                runID: run.runID,
+                explicitlyBound: false
             )
-            context.promptText = prompt
-            server.tabContextByConnectionID[connectionID] = context
+            return run
+        }
+
+        private func context(of run: Run, in row: Row) -> MCPServerViewModel.TabContextSnapshot? {
+            row.stage.window.mcpServer.tabContextByConnectionID[run.connectionID]
+        }
+
+        /// Ends a run, which writes its prompt to its tab. `prompt` is a result it wrote before.
+        private func endRun(_ run: Run, prompt: String? = nil, in row: Row) async {
+            let server = row.stage.window.mcpServer
+            if let prompt {
+                server.tabContextByConnectionID[run.connectionID]?.promptText = prompt
+            }
             let result = await server.commitContextBuilderTabContext(
-                connectionID: connectionID,
-                expectedRunID: runID,
+                connectionID: run.connectionID,
+                expectedRunID: run.runID,
                 authority: .init(ownsCommit: { true }, didWriteTab: { _ in })
             )
             XCTAssertEqual(result.outcome, .committed, row.label)
+        }
+
+        /// Returns after everything that was queued on the main run loop before this call.
+        private func finishQueuedMainWork() async {
+            await withCheckedContinuation { continuation in
+                RunLoop.main.perform {
+                    Task { @MainActor in continuation.resume() }
+                }
+            }
         }
 
         /// Saves, then compares the file's prompts by tab ID, and the editor.

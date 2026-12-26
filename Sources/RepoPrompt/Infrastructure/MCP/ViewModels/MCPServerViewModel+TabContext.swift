@@ -837,6 +837,17 @@ extension MCPServerViewModel {
         tabContextCancellablesByConnectionID[connectionID] = bag
     }
 
+    /// Passes stored text to the contexts bound to this window's tab. A run writes its copy of the
+    /// prompt back when it ends, so it has to have the text by then.
+    @MainActor
+    func updateBoundPrompts(to text: String, of tab: WorkspaceSelectionIdentity) {
+        for (connectionID, context) in tabContextByConnectionID
+            where context.windowID == windowID && context.workspaceID == tab.workspaceID && context.tabID == tab.tabID
+        {
+            tabContextByConnectionID[connectionID]?.promptText = text
+        }
+    }
+
     @MainActor
     private func endMirroringForConnection(_ connectionID: UUID) {
         tabContextLog("endMirroring connectionID=\(connectionID)")
