@@ -1,0 +1,266 @@
+import Foundation
+import MCP
+import RepoPromptDomainRuntime
+
+extension OracleViewModel {
+    struct OracleLaneSend {
+        let chatID: UUID
+        let model: AIModel
+        let chatPresetID: UUID?
+        let onQueryStarted: OracleQueryStarted
+        let onProgress: (String, String?) -> Void
+    }
+
+    func createOracleGroupChats(
+        modelRaws: [String],
+        name: String?,
+        tabContext: OracleSendTabContext?,
+        activateInUI: Bool
+    ) async -> OracleGroupMembership {
+        let membership = OracleGroupMembership(
+            groupID: UUID(),
+            members: modelRaws.map { .init(chatID: UUID(), modelRaw: $0) }
+        )
+        let base = ChatSession.validatedName(name ?? "")
+        pinOracleGroup(membership)
+        for (index, member) in membership.members.enumerated() {
+            await startNewChatSession(
+                id: member.chatID,
+                name: index == 0 ? base : "\(base) · \(OracleRosterContract.displayLabel(laneIndex: index))",
+                tabID: tabContext?.tabID,
+                agentModeSessionID: tabContext?.agentModeSessionID,
+                agentModeRunID: tabContext?.agentModeRunID,
+                activateInUI: index == 0 && activateInUI,
+                setActiveForTab: index == 0,
+                oracleGroup: membership,
+                reuseBlankSession: false
+            )
+        }
+        return membership
+    }
+
+    func pinOracleGroup(_ membership: OracleGroupMembership) {
+        Self.runningOracleGroupIDs.insert(membership.groupID)
+        for member in membership.members {
+            pinSession(member.chatID)
+        }
+    }
+
+    private func releaseOracleGroup(_ membership: OracleGroupMembership) {
+        for member in membership.members {
+            unpinSession(member.chatID)
+        }
+        Self.runningOracleGroupIDs.remove(membership.groupID)
+    }
+
+    /// Only this request's queries can be stopped. A lane may already be answering a later message.
+    @MainActor
+    private final class OracleGroupQueries {
+        private(set) var ids: [UUID: UUID] = [:]
+        private var stopping: Task<Void, Never>?
+
+        func register(_ queryID: UUID, in chatID: UUID, oracle: OracleViewModel) async {
+            ids[chatID] = queryID
+            if stopping != nil {
+                await oracle.cancelStreaming(in: chatID, ifActiveQueryIs: queryID)
+            }
+        }
+
+        func stop(in oracle: OracleViewModel) async {
+            if stopping == nil {
+                stopping = Task { [ids] in
+                    for (chatID, queryID) in ids {
+                        await oracle.cancelStreaming(in: chatID, ifActiveQueryIs: queryID)
+                    }
+                }
+            }
+            await stopping?.value
+        }
+    }
+
+    struct OracleGroupTurn {
+        let membership: OracleGroupMembership
+        let turnID: UUID
+        let queryIDs: [UUID: UUID]
+        let result: OracleGroupResult
+    }
+
+    typealias OracleQueryStarted = @MainActor (UUID) async -> Void
+
+    func runOracleGroup(
+        membership: OracleGroupMembership,
+        turnID: UUID,
+        operation: @escaping @MainActor (OracleGroupMembership.Member, @escaping OracleQueryStarted) async throws -> String?
+    ) async throws -> OracleGroupTurn {
+        let queries = OracleGroupQueries()
+        latestOracleTurnIDs[membership.groupID] = turnID
+        let lanes = membership.members.enumerated().map { index, member in
+            let chat = sessions.first { $0.id == member.chatID }
+            let providerID = AIModel.fromModelName(member.modelRaw).map { model in
+                if case let .customProvider(_, provider, _) = model {
+                    return provider
+                }
+                return String(describing: model.providerType)
+            }
+            return OracleLane(
+                laneIndex: index, chatID: chat?.shortID ?? member.chatID.uuidString,
+                providerID: providerID, modelID: member.modelRaw
+            )
+        }
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await OracleGroupCoordinator.run(groupID: membership.groupID, lanes: lanes) { lane in
+                    let member = membership.members[lane.laneIndex]
+                    return try await operation(member) { queryID in
+                        await queries.register(queryID, in: member.chatID, oracle: self)
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in await queries.stop(in: self) }
+            }
+            if Task.isCancelled {
+                await queries.stop(in: self)
+            }
+            return OracleGroupTurn(membership: membership, turnID: turnID, queryIDs: queries.ids, result: result)
+        } catch {
+            releaseOracleGroup(membership)
+            throw error
+        }
+    }
+
+    func executeOracleLane(
+        _ member: OracleGroupMembership.Member,
+        args: [String: Value],
+        completionPolicy: OracleResponseCompletionPolicy,
+        tabContext: OracleSendTabContext?,
+        onQueryStarted: @escaping OracleQueryStarted
+    ) async throws -> String? {
+        try Task.checkCancellation()
+        guard sessions.contains(where: { $0.id == member.chatID }) else { throw CancellationError() }
+        let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
+            rawValue: member.modelRaw,
+            isModelAvailable: promptViewModel.mcpOracleIsProviderConfigured
+        )
+        guard case let .configured(model) = resolution else {
+            let question = try oracleQuestion(args: args, promptVM: promptViewModel, tabContext: tabContext)
+            let message = PromptViewModel.mcpOraclePlanningModelErrorMessage(for: resolution) ?? "Oracle lane model is not configured."
+            let id = await recordFailedTurn(in: member.chatID, question: question, error: message, isOracleLane: true)
+            await onQueryStarted(id)
+            throw OracleLaneFailure(code: .modelUnavailable, message: message)
+        }
+
+        let mode = Self.oracleMode(args)
+        var partial: String?
+        let lane = OracleLaneSend(
+            chatID: member.chatID,
+            model: model,
+            chatPresetID: resolveChatPreset(for: mode, from: nil).id,
+            onQueryStarted: onQueryStarted,
+            onProgress: { text, _ in partial = text.isEmpty ? nil : text }
+        )
+        do {
+            let reply = try await tool_chatSend(
+                args: args, promptVM: promptViewModel, completionPolicy: completionPolicy, tabContext: tabContext, lane: lane
+            )
+            return reply["response"]?.stringValue
+        } catch OracleContextBuilderCompletionError.emptyProcessedContent {
+            return nil
+        } catch {
+            let code: OracleLaneErrorCode = error is CancellationError ? .cancelled : .providerFailed
+            throw OracleLaneFailure(code: code, message: error.localizedDescription, partialResponse: partial)
+        }
+    }
+
+    /// A chat can be edited independently. Its modification date can't identify the last group request.
+    func latestOracleLaneOutcome(for session: ChatSession) -> OracleLaneOutcome? {
+        guard let group = session.oracleGroup, let outcome = session.oracleLaneOutcome else { return nil }
+        if let latest = latestOracleTurnIDs[group.groupID] {
+            return latest == outcome.turnID ? outcome : nil
+        }
+        let agreed = group.members.allSatisfy { member in
+            sessions.contains { $0.id == member.chatID && $0.oracleGroup == group && $0.oracleLaneOutcome?.turnID == outcome.turnID }
+        }
+        return agreed ? outcome : nil
+    }
+
+    func settleOracleGroup(
+        _ turn: OracleGroupTurn,
+        saveSession: (@MainActor (ChatSession) async throws -> URL)? = nil
+    ) async -> OracleGroupResult {
+        defer { releaseOracleGroup(turn.membership) }
+        var result = turn.result
+        for lane in result.oracleResults {
+            let id = turn.membership.members[lane.laneIndex].chatID
+            guard let queryID = turn.queryIDs[id],
+                  await saveOracleLane(lane, in: id, queryID: queryID, turn: turn, saveSession: saveSession)
+            else {
+                result.warnings.append(.init(
+                    code: "result_not_saved",
+                    message: "No result saved for \(OracleRosterContract.displayLabel(laneIndex: lane.laneIndex))."
+                ))
+                continue
+            }
+        }
+        let name = sessions.first { $0.id == turn.membership.members.first?.chatID }?.name
+        NotificationService.shared.notifyChatComplete(chatName: name, fallbackToDockBounce: true)
+        return result
+    }
+
+    private func saveOracleLane(
+        _ lane: OracleLaneResult,
+        in chatID: UUID,
+        queryID: UUID,
+        turn: OracleGroupTurn,
+        saveSession: (@MainActor (ChatSession) async throws -> URL)?
+    ) async -> Bool {
+        guard let workspaceID = sessions.first(where: { $0.id == chatID })?.workspaceID else { return false }
+        func currentIndex() -> Int? {
+            guard workspaceManager.activeWorkspaceID == workspaceID else { return nil }
+            return sessions.firstIndex { $0.id == chatID && $0.oracleGroup == turn.membership }
+        }
+
+        await drainTrackedAutosaves(for: workspaceID)
+        guard let index = currentIndex() else { return false }
+        let messages = messagesSnapshot(for: chatID)
+        let answer = messages.first { $0.id == queryID && !$0.isUser && $0.isFinalized }
+        // A silent stop removes the empty placeholder and saves only the question.
+        guard answer != nil || (lane.status == .cancelled && lane.error?.hasReadablePartialResponse != true) else { return false }
+        let outcome = OracleLaneOutcome(
+            turnID: turn.turnID,
+            status: .init(rawValue: lane.status.rawValue) ?? .failed,
+            message: lane.error?.message,
+            answerMessageID: answer?.id
+        )
+        sessions[index].oracleLaneOutcome = outcome
+        var snapshot = sessions[index]
+        // A later question can already be streaming. Keep its placeholder out of the saved transcript.
+        let hasPendingTurn = isSessionStreaming(chatID) && messages.last?.id == activeQueryId(for: chatID)
+        snapshot.messages = Self.storedMessages(from: hasPendingTurn ? Array(messages.dropLast(2)) : messages)
+        snapshot.savedAt = Date()
+        do {
+            let url = if let saveSession {
+                try await saveSession(snapshot)
+            } else {
+                try await autosaveSession(snapshot)
+            }
+            await drainTrackedAutosaves(for: workspaceID)
+            guard let settled = currentIndex(), sessions[settled].oracleLaneOutcome == outcome else { return false }
+            if let answer, finalizedAssistantContent(for: queryID, in: chatID) != answer.content {
+                sessions[settled].oracleLaneOutcome = nil
+                try await rewriteTranscriptAfterOwnershipMiss(sessionID: chatID, saveSession: saveSession)
+                return false
+            }
+            sessions[settled].fileURL = url
+            if sessions[settled].savedAt <= snapshot.savedAt {
+                sessions[settled].messages = snapshot.messages
+                sessions[settled].savedAt = snapshot.savedAt
+            }
+            return true
+        } catch {
+            if let index = currentIndex() {
+                sessions[index].oracleLaneOutcome = nil
+            }
+            return false
+        }
+    }
+}

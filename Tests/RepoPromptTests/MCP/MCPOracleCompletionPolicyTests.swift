@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import MCP
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 #if DEBUG
@@ -378,6 +379,292 @@ import XCTest
             fixture.window.apiSettingsViewModel.isOpenAIKeyValid = true
             let next = try await turns.start("Third", in: fixture.sessionID)
             try await finish(next, in: fixture, turns: turns)
+        }
+
+        func testGroupStopWaitsForLateQueriesAndSavesPartialText() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-stop")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let turns = makeTurnDriver(for: fixture)
+            let group = await turns.newGroup(3)
+            let ids = group.members.map(\.chatID)
+            let registration = OracleTurnGate()
+            defer { registration.open() }
+            let call = turns.run(group, lateRegistration: registration)
+            try await turns.answer(ids[0], "Done")
+            let writing = try await turns.answer(ids[1], "Partial", terminal: nil)
+            let late = try await turns.answer(ids[2], "Late", terminal: nil)
+            XCTAssertTrue(registration.isHolding)
+
+            call.cancel()
+            try await turns.wait(until: "Stop reaches a registered lane") { !oracle.isSessionStreaming(ids[1]) }
+            XCTAssertTrue(oracle.isSessionStreaming(ids[2]))
+            registration.open()
+            let turn = try await call.value
+            XCTAssertFalse(oracle.isSessionStreaming(ids[2]))
+            for stream in [writing, late] {
+                let id = await stream.streamID
+                let cancelled = try await oracle.aiQueriesService.isStreamCancelledForTesting(XCTUnwrap(id))
+                XCTAssertTrue(cancelled)
+            }
+
+            let result = await oracle.settleOracleGroup(turn)
+            XCTAssertEqual(result.primary.response, "Done")
+            XCTAssertEqual(result.oracleResults.map(\.status), [.completed, .cancelled, .cancelled])
+            XCTAssertEqual(result.oracleResults.map { $0.error?.partialResponse }, [nil, "Partial", "Late"])
+            XCTAssertTrue(result.warnings.isEmpty)
+            for (id, answer) in zip(ids, ["Done", "Partial", "Late"]) {
+                let saved = try await turns.readChat(id)
+                XCTAssertEqual(saved.messages.map(\.rawText), ["Question", answer])
+                XCTAssertEqual(saved.oracleLaneOutcome?.answerMessageID, saved.messages.last?.id)
+                XCTAssertEqual(saved.oracleLaneOutcome?.turnID, turn.turnID)
+                XCTAssertFalse(oracle.isSessionPinnedForTesting(id))
+            }
+            XCTAssertFalse(OracleViewModel.runningOracleGroupIDs.contains(group.groupID))
+        }
+
+        func testGroupStopLeavesANewerQuestionRunningInAFinishedLane() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-newer-turn")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            let call = turns.run(group)
+            try await turns.answer(ids[0], "Done")
+            try await turns.answer(ids[1], "Draft", terminal: nil)
+            let replacement = await oracle.sendMessage("New question", sessionID: ids[0], overrideModel: fixture.model)
+
+            call.cancel()
+            let result = try await oracle.settleOracleGroup(call.value)
+            XCTAssertEqual(result.oracleResults.map(\.status), [.completed, .cancelled])
+            guard oracle.activeQueryId(for: ids[0]) == replacement else {
+                return XCTFail("Stopping the group cancelled the newer question")
+            }
+            XCTAssertFalse(oracle.isSessionStreaming(ids[1]))
+            try await turns.answer(ids[0], "New answer")
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let saved = try await turns.readChat(ids[0])
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Question", "Done", "New question", "New answer"])
+            XCTAssertEqual(saved.oracleLaneOutcome?.answerMessageID, saved.messages.dropFirst().first?.id)
+        }
+
+        func testGroupRestartRejectsALateStreamAndAnOldPackagedPrompt() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-restart")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            let first = turns.run(group)
+            let opening = OracleTurnGate()
+            defer { opening.open() }
+            let old = try await turns.packaged(ids[0])
+            let packaged = try await turns.packaged(ids[1])
+            let opened = await fixture.stream.makeStream()
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                await opening.hold()
+                return opened
+            }
+            turns.release(old)
+            try await turns.wait(until: "The provider has opened a stream") { opening.isHolding }
+            first.cancel()
+            let stopped = try await oracle.settleOracleGroup(first.value)
+            XCTAssertEqual(stopped.oracleResults.map(\.status), [.cancelled, .cancelled])
+            XCTAssertTrue(stopped.warnings.isEmpty)
+
+            oracle.pinOracleGroup(group)
+            for id in ids {
+                await oracle.ensureSessionMessagesLoaded(id)
+            }
+            let second = turns.run(group, question: "Again")
+            for id in ids {
+                _ = try await turns.packaged(id)
+            }
+            turns.release(packaged)
+            opening.open()
+            try await turns.waitForCompletionHandler(old)
+            try await turns.waitForCompletionHandler(packaged)
+            let cancelled = await oracle.aiQueriesService.isStreamCancelledForTesting(opened.id)
+            XCTAssertTrue(cancelled)
+            await fixture.stream.finish()
+            try await turns.answer(ids[0], "One")
+            try await turns.answer(ids[1], "Two")
+            let result = try await oracle.settleOracleGroup(second.value)
+            XCTAssertEqual(result.oracleResults.map(\.response), ["One", "Two"])
+            XCTAssertEqual(turns.submissions.messages.count, 2)
+            XCTAssertTrue(turns.submissions.messages.allSatisfy { $0.conversationMessages.map(\.role) == [.user, .assistant, .user] })
+        }
+
+        func testGroupKeepsThePrimaryActiveAndLetsOnlyItNameTheTab() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-tab")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let first = await turns.newGroup()
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            XCTAssertTrue(Set(first.members.map(\.chatID)).isDisjoint(with: ids))
+            let blank = await oracle.startNewChatSession(name: "Plan", activateInUI: false, setActiveForTab: false)
+            let ordinary = try XCTUnwrap(oracle.sessions.first { $0.id == blank })
+            XCTAssertNil(ordinary.oracleGroup)
+            let unused = try await oracle.runOracleGroup(membership: first, turnID: UUID()) { _, _ in throw CancellationError() }
+            let skipped = await oracle.settleOracleGroup(unused)
+            XCTAssertEqual(skipped.warnings.map(\.code), ["result_not_saved", "result_not_saved"])
+
+            let manager = fixture.window.workspaceManager
+            XCTAssertTrue(fixture.window.promptManager.renameComposeTab(fixture.tabID, to: "T2"))
+            let call = turns.run(group)
+            try await turns.answer(ids[1], "Fast")
+            XCTAssertEqual(manager.composeTabName(with: fixture.tabID), "T2")
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), ids[0])
+            XCTAssertEqual(oracle.currentSessionID, ids[0])
+            try await turns.answer(ids[0], "Slow")
+            let result = try await oracle.settleOracleGroup(call.value)
+            XCTAssertEqual(manager.composeTabName(with: fixture.tabID), "Plan")
+            XCTAssertEqual(result.oracleResults.map(\.response), ["Slow", "Fast"])
+        }
+
+        func testGroupLaneStopAndProviderFailurePreserveTheOtherAnswer() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-one-stop")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup(4)
+            let ids = group.members.map(\.chatID)
+            let call = turns.run(group)
+            try await turns.answer(ids[1], "Stopped", terminal: nil)
+            await oracle.cancelStreaming(in: ids[1])
+            try await turns.answer(ids[2], "Unfinished", terminal: .incomplete(reason: "limit"))
+            try await turns.answer(ids[3], "")
+            try await turns.answer(ids[0], "Complete")
+            let result = try await oracle.settleOracleGroup(call.value)
+            XCTAssertEqual(result.oracleResults.map(\.status), [.completed, .cancelled, .failed, .failed])
+            XCTAssertEqual(result.primary.response, "Complete")
+            XCTAssertEqual(result.oracleResults[2].error?.partialResponse, "Unfinished")
+            XCTAssertEqual(result.oracleResults[3].error?.code, .emptyResponse)
+            let failed = try await turns.readChat(ids[2])
+            XCTAssertTrue(failed.messages.last?.rawText.contains("limit") == true)
+            XCTAssertEqual(failed.oracleLaneOutcome?.status, .failed)
+        }
+
+        func testGroupInterruptionHidesOldResultsEvenAfterAnOrdinaryEdit() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-interrupted")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            let first = turns.run(group)
+            for id in ids {
+                try await turns.answer(id, "First")
+            }
+            let previous = try await first.value
+            _ = await oracle.settleOracleGroup(previous)
+            oracle.pinOracleGroup(group)
+            for id in ids {
+                await oracle.ensureSessionMessagesLoaded(id)
+            }
+
+            let beforeLast = OracleTurnGate()
+            defer { beforeLast.open() }
+            let next = turns.run(group, question: "Second", beforeLast: beforeLast)
+            try await turns.answer(ids[0], "New")
+            try await turns.wait(until: "Last lane has not sent a question") { beforeLast.isHolding }
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let changed = try await turns.readChat(ids[0])
+            XCTAssertEqual(changed.messages.suffix(2).map(\.rawText), ["Second", "New"])
+            XCTAssertNil(changed.oracleLaneOutcome)
+            next.cancel()
+            beforeLast.open()
+            let interrupted = try await next.value
+            XCTAssertNil(interrupted.queryIDs[ids[1]])
+
+            // Read the files as a new process would, with no in-memory record of the latest turn.
+            oracle.latestOracleTurnIDs.removeAll()
+            func checkFiles() async throws {
+                for id in ids {
+                    let chat = try await turns.readChat(id)
+                    if id == ids[1] {
+                        XCTAssertEqual(chat.oracleLaneOutcome?.turnID, previous.turnID)
+                        XCTAssertFalse(chat.messages.contains { $0.rawText == "Second" })
+                    }
+                    try await oracle.loadChatSession(from: XCTUnwrap(chat.fileURL))
+                    XCTAssertNil(oracle.latestOracleLaneOutcome(for: chat))
+                }
+            }
+            try await checkFiles()
+            _ = await oracle.sendMessage("By hand", sessionID: ids[1], overrideModel: fixture.model)
+            try await turns.answer(ids[1], "Edited")
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            try await checkFiles()
+            let result = await oracle.settleOracleGroup(interrupted)
+            XCTAssertEqual(result.warnings.map(\.message), ["No result saved for Oracle 2."])
+        }
+
+        func testGroupSaveDropsTheOutcomeOfAnAnswerRemovedDuringTheWrite() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-remove-answer")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let call = turns.run(group)
+            for member in group.members {
+                try await turns.answer(member.chatID, "Answered")
+            }
+
+            let turn = try await call.value
+            let id = group.members[0].chatID
+            let result = await oracle.settleOracleGroup(turn) { chat in
+                let url = try await oracle.autosaveSession(chat)
+                if chat.id == id, let answerID = chat.oracleLaneOutcome?.answerMessageID {
+                    await oracle.removeMessage(answerID)
+                }
+                return url
+            }
+            XCTAssertEqual(result.warnings.map(\.message), ["No result saved for Oracle 1."])
+            let saved = try await turns.readChat(id)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Question"])
+            XCTAssertNil(saved.oracleLaneOutcome)
+        }
+
+        func testGroupReportsARefusedSaveWithoutLosingTheAnswer() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-save")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup(models: ["codex_cli_unknown", fixture.model.rawValue])
+            let ids = group.members.map(\.chatID)
+            let call = turns.run(group)
+            try await turns.answer(ids[1], "Answer")
+            let turn = try await call.value
+            let saving = OracleTurnGate()
+            defer { saving.open() }
+            let settlement = Task {
+                await oracle.settleOracleGroup(turn) { chat in
+                    if chat.id == ids[1] {
+                        await saving.hold()
+                        throw CocoaError(.fileWriteNoPermission)
+                    }
+                    return try await oracle.autosaveSession(chat)
+                }
+            }
+            try await turns.wait(until: "The last save is in progress") { saving.isHolding }
+            XCTAssertTrue(OracleViewModel.runningOracleGroupIDs.contains(group.groupID))
+            XCTAssertTrue(oracle.isSessionPinnedForTesting(ids[0]))
+            saving.open()
+            let result = await settlement.value
+            XCTAssertEqual(result.primary.error?.code, .modelUnavailable)
+            let primary = try await turns.readChat(ids[0])
+            XCTAssertEqual(primary.messages.map(\.rawText), try ["Question", "Error: " + XCTUnwrap(result.primary.error?.message)])
+            XCTAssertEqual(primary.oracleLaneOutcome?.answerMessageID, primary.messages.last?.id)
+            XCTAssertEqual(oracle.latestOracleLaneOutcome(for: primary)?.status, .failed)
+            XCTAssertEqual(result.oracleResults[1].response, "Answer")
+            XCTAssertEqual(result.oracleResults[1].providerID, "openAI")
+            XCTAssertEqual(result.warnings, [.init(code: "result_not_saved", message: "No result saved for Oracle 2.")])
+            let second = try await turns.readChat(ids[1])
+            XCTAssertNil(second.oracleLaneOutcome)
+            XCTAssertNil(oracle.sessions.first { $0.id == ids[1] }?.oracleLaneOutcome)
         }
 
         func testOracleReplyNamesOnlyADefaultTab() async throws {
@@ -1472,6 +1759,7 @@ import XCTest
         private var transportGates: [OracleTurnGate] = []
         private var streams: [OracleControlledStream] = []
         private var calls: [Task<Value, Error>] = []
+        private var groupCalls: [Task<OracleViewModel.OracleGroupTurn, Error>] = []
         private var handledQueryIDs: Set<UUID> = []
 
         private var oracle: OracleViewModel {
@@ -1500,6 +1788,73 @@ import XCTest
                     self?.handledQueryIDs.insert(id)
                 }
             }
+        }
+
+        func newGroup(_ count: Int = 2, name: String = "Plan", models: [String]? = nil) async -> OracleGroupMembership {
+            await oracle.createOracleGroupChats(
+                modelRaws: models ?? Array(repeating: fixture.model.rawValue, count: count),
+                name: name, tabContext: nil, activateInUI: true
+            )
+        }
+
+        func run(
+            _ group: OracleGroupMembership,
+            question: String = "Question",
+            lateRegistration: OracleTurnGate? = nil,
+            beforeLast: OracleTurnGate? = nil
+        ) -> Task<OracleViewModel.OracleGroupTurn, Error> {
+            let task = Task { @MainActor [oracle] in
+                try await oracle.runOracleGroup(membership: group, turnID: UUID()) { member, started in
+                    let last = member == group.members.last
+                    if last {
+                        await beforeLast?.hold()
+                    }
+                    return try await oracle.executeOracleLane(
+                        member, args: ["message": .string(question)], completionPolicy: .contextBuilderStrict, tabContext: nil
+                    ) { id in
+                        if last {
+                            await lateRegistration?.hold()
+                        }
+                        await started(id)
+                    }
+                }
+            }
+            groupCalls.append(task)
+            return task
+        }
+
+        func packaged(_ chatID: UUID) async throws -> UUID {
+            try await wait(until: "The lane packaged its prompt") { [self] in
+                guard let id = oracle.activeQueryId(for: chatID) else { return false }
+                return isHeld(id)
+            }
+            return try XCTUnwrap(oracle.activeQueryId(for: chatID))
+        }
+
+        @discardableResult
+        func answer(
+            _ chatID: UUID,
+            _ text: String,
+            terminal: ChatStreamTerminalOutcome? = .completed
+        ) async throws -> OracleControlledStream {
+            let id = try await packaged(chatID)
+            let stream = OracleControlledStream()
+            try await submit(id, to: stream)
+            await stream.yield(ChatStreamOutput(text: text, reasoning: nil, tokens: ChatTokenInfo()))
+            try await wait(until: "The lane shows its answer") { [self] in
+                oracle.messagesSnapshot(for: chatID).last?.content == text
+            }
+            if let terminal {
+                await stream.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: terminal))
+                await stream.finish()
+                try await wait(until: "The lane finalized its answer") { [self] in oracle.finalizedAssistantContent(for: id, in: chatID) != nil }
+            }
+            return stream
+        }
+
+        func readChat(_ id: UUID) async throws -> ChatSession {
+            let url = try XCTUnwrap(oracle.sessions.first { $0.id == id }?.fileURL)
+            return try await oracle.chatData.loadChatSession(from: url)
         }
 
         /// Asks a question. `tool` names a window tool to call as a client does, so that the server lists
@@ -1576,6 +1931,10 @@ import XCTest
 
         /// Releases the turn and returns once the provider has opened `stream` for it.
         func submit(_ turn: OracleTurn, to stream: OracleControlledStream) async throws {
+            try await submit(turn.queryID, to: stream)
+        }
+
+        private func submit(_ queryID: UUID, to stream: OracleControlledStream) async throws {
             streams.append(stream)
             let earlierSubmissions = submissions.messages.count
             oracle.setOraclePostPackagingTransportOverrideForTesting { [submissions] message, _ in
@@ -1583,7 +1942,7 @@ import XCTest
                 submissions.messages.append(message)
                 return opened
             }
-            release(turn.queryID)
+            release(queryID)
             try await wait(until: "The provider opened the stream") { [submissions] in
                 submissions.messages.count > earlierSubmissions
             }
@@ -1603,8 +1962,12 @@ import XCTest
         }
 
         func waitUntilHandled(_ turn: OracleTurn) async throws {
+            try await waitForCompletionHandler(turn.queryID)
+        }
+
+        func waitForCompletionHandler(_ queryID: UUID) async throws {
             try await wait(until: "The turn's completion handler returned") { [self] in
-                handledQueryIDs.contains(turn.queryID)
+                handledQueryIDs.contains(queryID)
             }
         }
 
@@ -1639,6 +2002,10 @@ import XCTest
             }
             for stream in streams {
                 await stream.finish()
+            }
+            for call in groupCalls {
+                call.cancel()
+                _ = await call.result
             }
             for call in calls {
                 call.cancel()
