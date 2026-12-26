@@ -364,12 +364,16 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
         }
         await fulfillment(of: [streamACancelled], timeout: 5)
 
-        continuationA.yield(ChatStreamOutput(text: "late chunk", reasoning: nil, tokens: ChatTokenInfo()))
+        let lateYield = continuationA.yield(ChatStreamOutput(text: "late chunk", reasoning: nil, tokens: ChatTokenInfo()))
+        guard case .terminated = lateYield else {
+            return XCTFail("Expected the cancelled call's stream to have ended, got \(lateYield)")
+        }
         continuationA.finish()
         let cancelledAfterA = await cancellationRecorder.streamIDs()
         XCTAssertEqual(progressA, ["A first "])
         XCTAssertFalse(runtime.hasActiveStream(for: tabA))
         XCTAssertEqual(cancelledAfterA, [streamIDA])
+        XCTAssertTrue(runtime.hasActiveStream(for: tabB))
 
         continuationB.yield(ChatStreamOutput(
             text: "answer",
