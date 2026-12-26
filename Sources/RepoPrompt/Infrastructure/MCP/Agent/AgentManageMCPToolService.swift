@@ -924,7 +924,11 @@ struct AgentManageMCPToolService {
         // A running session's stop cancels the run and nothing more: retiring afterwards could
         // reach a run admitted while the cancellation settled.
         if session.runState.isActive {
-            await agentModeVM.cancelAgentRun(tabID: session.tabID, completion: .terminalPublished)
+            if session.runID != nil {
+                await agentModeVM.cancelAgentRun(target: agentModeVM.makeRunCancelTarget(tabID: session.tabID, session: session))
+            } else {
+                await agentModeVM.cancelAgentRun(tabID: session.tabID, completion: .terminalPublished)
+            }
             await Task.yield()
             var reply = summary(isLive: true)
             reply["stop_requested"] = .bool(true)

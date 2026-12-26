@@ -1037,6 +1037,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             runService.test_setACPIdleTimerOutcomeObserver(observer)
         }
 
+        var test_beforeWorktreeBindingCommit: (@MainActor () async -> Void)?
+
         /// Stops the run the way a confirmed execution-location change stops it.
         func test_cancelAgentRunForExecutionLocationChange(tabID: UUID) async {
             guard let session = sessions[tabID] else { return }
@@ -3124,7 +3126,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 self?.mcpBindPendingAgentRunOracleReviewContext(tabID: tabID, runID: runID)
             },
             cancelMCPToolsForRun: { [weak self] runID, reason in
-                self?.cancelActiveToolsForRun(runID: runID, reason: reason)
+                _ = self?.mcpRunToolCanceller(runID, reason)
             },
             awaitNoActiveMCPTools: { [weak self] runID in
                 guard let self, let mcp = mcpServer else { return }
@@ -8474,6 +8476,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard !session.isChangingExecutionLocation else {
             return .blocked("An execution-location change is already in progress.")
         }
+        let confirmedAttemptID = session.activeRunAttemptID
         session.isChangingExecutionLocation = true
         syncComposerUIState(tabID: tabID)
         syncStatusPillsUIState()
@@ -8498,7 +8501,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             _ = try await transitionWorktreeBindings(
                 desiredBindings,
                 forSessionID: sessionID,
-                intent: .userExecutionLocationChange(confirmation: confirmedChange)
+                intent: .userExecutionLocationChange(requiredConfirmation, session: session, attemptID: confirmedAttemptID)
             )
             return .applied
         } catch let ExecutionLocationTransitionError.confirmationRequired(confirmation) {
@@ -8541,7 +8544,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         if changedDuringActiveRun, previousDestination != nextDestination {
             switch intent {
-            case .userExecutionLocationChange(confirmation: .activeRunStop):
+            case .userExecutionLocationChange(.activeRunStop, _, _):
                 break
             case .userExecutionLocationChange:
                 throw ExecutionLocationTransitionError.confirmationRequired(.activeRunStop)
@@ -8575,6 +8578,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             throw ExecutionLocationTransitionError.unavailable("The selected worktree roots could not be prepared for this thread.")
         }
 
+        #if DEBUG
+            await test_beforeWorktreeBindingCommit?()
+        #endif
         var ownershipCommitted = preparation == nil
         do {
             guard sessions[session.tabID] === session,
@@ -8584,12 +8590,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             else {
                 throw ExecutionLocationTransitionError.stale
             }
+            if case let .userExecutionLocationChange(_, confirmedSession, attemptID) = intent,
+               session !== confirmedSession || session.activeRunAttemptID != attemptID
+            {
+                throw ExecutionLocationTransitionError.stale
+            }
 
             if previousDestination != nextDestination {
                 if changedDuringActiveRun {
                     switch intent {
-                    case .userExecutionLocationChange(confirmation: .activeRunStop):
+                    case .userExecutionLocationChange(.activeRunStop, _, _):
                         cancelPendingInstruction(for: session)
+                        mcpServer?.markActiveToolsStopped(runID: session.runID)
                         // Terminal publication synchronously detaches the old provider/controller,
                         // so rebinding does not wait on potentially non-cooperative teardown.
                         await runService.cancelRun(
@@ -20601,6 +20613,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return false
         }
         cancelPendingInstruction(for: session)
+        mcpServer?.markActiveToolsStopped(runID: session.runID)
         await runService.cancelRun(tabID: target.tabID, session: session, completion: completion)
         return true
     }
@@ -20941,10 +20954,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    /// Cancel all active MCP tool executions for a given runID.
+    /// Stops all active MCP tool executions for a given runID, for Cancel on a tool card.
     @discardableResult
     func cancelActiveToolsForRun(runID: UUID, reason: String? = nil) -> Int {
-        mcpRunToolCanceller(runID, reason)
+        mcpServer?.markActiveToolsStopped(runID: runID)
+        return mcpRunToolCanceller(runID, reason)
     }
 
     // MARK: - Share Thoughts (MCP Tool Support)

@@ -76,7 +76,6 @@ struct MCPSettingsView: View {
     }
 
     @State private var activeToolCount: Int = 0
-    @State private var didCancelTool = false
 
     private var serverCommand: String {
         CLISymlinkManagerUserSpace.stableCLIPath
@@ -112,11 +111,6 @@ struct MCPSettingsView: View {
         .onAppear {
             refreshInstallStatuses()
             updateActiveToolCount()
-        }
-        .onChange(of: vm.activeToolName) { _, newValue in
-            if newValue != nil {
-                didCancelTool = false
-            }
         }
         .onChange(of: toolStore.disabledTools) { updateActiveToolCount() }
         .onChange(of: toolStore.toolSummaries.count) { updateActiveToolCount() }
@@ -199,13 +193,7 @@ struct MCPSettingsView: View {
                 Spacer()
 
                 if vm.activeToolName != nil {
-                    Button(didCancelTool ? "Cancelled" : "Cancel") {
-                        didCancelTool = true
-                        Task { [weak vm] in vm?.cancelActiveTool() }
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(didCancelTool)
-                    .hoverTooltip("Abort the current tool call")
+                    MCPCancelToolButton(server: vm)
                 }
 
                 Toggle("", isOn: windowToolsEnabledBinding)
