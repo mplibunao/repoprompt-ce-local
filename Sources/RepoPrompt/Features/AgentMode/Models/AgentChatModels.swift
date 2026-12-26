@@ -266,6 +266,24 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
         AgentChatItem(kind: .system, text: text, sequenceIndex: sequenceIndex)
     }
 
+    /// The chat's copy of a typed message that came back unsent. The echo marker keeps it out of the
+    /// conversation text a provider is given and out of a run's result; see `isUnsentMessageNote`.
+    static func unsentMessageNote(text: String, fileNames: [String], sequenceIndex: Int) -> AgentChatItem {
+        var lines = ["This message wasn't sent:"]
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            lines.append(text)
+        }
+        if !fileNames.isEmpty {
+            lines.append("Files: " + fileNames.joined(separator: ", "))
+        }
+        return AgentChatItem(
+            kind: .system,
+            text: lines.joined(separator: "\n"),
+            sequenceIndex: sequenceIndex,
+            isLocalControlPlaneEcho: true
+        )
+    }
+
     public static func error(_ text: String, sequenceIndex: Int = 0) -> AgentChatItem {
         AgentChatItem(kind: .error, text: text, sequenceIndex: sequenceIndex)
     }
@@ -276,6 +294,10 @@ public struct AgentChatItem: Codable, Identifiable, Sendable, Equatable {
 }
 
 extension AgentChatItem {
+    var isUnsentMessageNote: Bool {
+        kind == .system && isLocalControlPlaneEcho
+    }
+
     func replacingID(_ newID: UUID) -> AgentChatItem {
         AgentChatItem(
             id: newID,

@@ -455,6 +455,17 @@
             XCTAssertFalse(AgentMessageBubble.offersCodexManagedLogin(for: fixture.item(Row.ordinaryError)))
         }
 
+        /// A tool summary that an older version saved as a system row is drawn as two lines that can't
+        /// be selected. A returned message can hold the same words, and it stays text to copy.
+        func testReturnedMessageIsNotDrawnAsAToolSummary() {
+            let text = "Explain 2 tools called • 3 files\nand the second line"
+
+            XCTAssertEqual(AgentMessageBubble.legacyTranscriptSummaryLines(for: .system(text))?.primary, "Explain 2 tools called")
+            XCTAssertNil(AgentMessageBubble.legacyTranscriptSummaryLines(
+                for: .unsentMessageNote(text: text, fileNames: ["notes.txt"], sequenceIndex: 0)
+            ))
+        }
+
         // MARK: - Helpers
 
         private func makeFixture(hosted: Bool, detachable: Bool = false) async throws -> TranscriptFixture {

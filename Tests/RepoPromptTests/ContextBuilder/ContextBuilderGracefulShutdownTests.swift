@@ -536,6 +536,10 @@ private actor ShutdownRecordingNativeController: NativeAgentRuntimeControlling {
         false
     }
 
+    var steeringSupport: NativeAgentRuntimeSteeringSupport {
+        .interruptOnly
+    }
+
     var events: AsyncStream<NativeAgentRuntimeEvent> {
         AsyncStream { $0.finish() }
     }
@@ -561,8 +565,11 @@ private actor ShutdownRecordingNativeController: NativeAgentRuntimeControlling {
         effortLevel: NativeAgentRuntimeEffortLevel?
     ) async throws {}
 
-    func sendUserMessage(_ text: String) async throws -> UUID {
-        UUID()
+    func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
+        if delivery == .duringReply {
+            throw NativeAgentRuntimeControllerError.steeringDuringReplyUnsupported
+        }
+        return UUID()
     }
 
     func interruptTurn(reason: String) -> NativeAgentRuntimeInterruptOutcome {

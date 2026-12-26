@@ -73,16 +73,26 @@ extension AgentModeRunService {
     struct QueuedWorkRecoveryHooks {
         let restoreDraftText: (_ tabID: UUID, _ text: String, _ message: String, _ strategy: DraftRestorationStrategy) -> Void
         /// Returns unsent submissions to the composer: their text above the current draft and their
-        /// attachments ahead of any staged since, skipping attachments already staged.
+        /// attachments ahead of any staged since, skipping attachments already staged. The workflow,
+        /// when one is given, comes back unless the user has chosen again since the send.
         let restoreUnsentSubmissions: (
             _ session: AgentTabSession,
             _ draftText: String,
             _ images: [AgentImageAttachment],
             _ taggedFiles: [AgentTaggedFileAttachment],
+            _ workflowSelection: AgentTabSession.SentWorkflowSelection?,
             _ message: String
         ) -> Void
+        /// Takes the request of a submission that no provider ever got out of the transcript.
+        let removeUnsentRequest: (_ session: AgentTabSession, _ itemID: UUID) -> Void
         /// Removes the transcript item of a submission that was queued but never sent.
         let removeUnsentUserItem: (_ session: AgentTabSession, _ itemID: UUID) -> Void
+        /// Whether `session` is still its tab's live session and still shows the conversation
+        /// `binding` names, so work returned to it lands where it was sent from.
+        let isCurrentSessionBinding: (
+            _ session: AgentTabSession,
+            _ binding: AgentPersistentSessionBindingIdentity?
+        ) -> Bool
     }
 
     /// Host persistence scheduling for session/tab state.
@@ -313,13 +323,7 @@ extension AgentModeRunService.Hooks {
                 session.assistantDeltaFlushGeneration
             },
             latestFailureText: {
-                AgentTranscriptIO.latestErrorText(
-                    from: session.transcript,
-                    latestTurnOnly: true
-                ) ?? AgentTranscriptIO.latestErrorText(
-                    from: session.transcript,
-                    latestTurnOnly: false
-                )
+                session.latestRunFailureText()
             }
         )
     }
@@ -362,6 +366,7 @@ extension AgentModeRunService.Hooks {
                 draftText,
                 images,
                 taggedFiles,
+                nil,
                 "Restored queued messages that could not start after the run ended"
             )
         }

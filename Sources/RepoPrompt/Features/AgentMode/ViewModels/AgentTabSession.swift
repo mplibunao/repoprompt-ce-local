@@ -249,15 +249,101 @@ final class AgentTabSession: ObservableObject {
         /// The optimistic user bubble we appended (for potential removal on failure).
         let optimisticUserItemID: UUID?
         let createdAt: Date
+        /// Sent through `agent_run` rather than typed in the app. Its text never goes to the message
+        /// box; its caller is told when it isn't delivered.
+        let isFromAgentRun: Bool
+        /// The conversation the steer was sent in. An unsent steer goes back only while the tab still
+        /// shows it.
+        let binding: AgentPersistentSessionBindingIdentity?
+        /// The workflow the steer was sent with, for a steer typed in the app.
+        var workflowSelection: SentWorkflowSelection?
         /// Claude turn completions protected by this accepted steering instruction.
         var supersedingProtectedTurnIDs: Set<UUID> = []
+    }
+
+    /// The workflow a typed message was sent with, and `userWorkflowSelectionMutationGeneration` at
+    /// that moment. A message that comes back restores the workflow only if the user hasn't chosen
+    /// again since.
+    struct SentWorkflowSelection: Equatable {
+        let workflow: AgentWorkflowDefinition
+        let mutationGeneration: UInt64
     }
 
     var pendingClaudeSteeringInstructions: [ClaudeSteeringInstruction] = []
     /// Claude turn IDs whose terminal events should be treated as superseded by accepted steering.
     var claudeSupersedingProtectedTurnIDs: Set<UUID> = []
-    /// Task that drains `pendingClaudeSteeringInstructions` one-by-one, waiting for MCP tool idle between each.
-    var claudeSteeringFlushTask: Task<Void, Never>?
+
+    /// The task that drains `pendingClaudeSteeringInstructions` one steer at a time, and the attempt
+    /// it sends for. The record is written and cleared as one value, so a flush that ends late can
+    /// neither clear its successor's record nor keep a later attempt open.
+    struct ClaudeSteeringFlush {
+        let id: UUID
+        let attemptID: UUID
+        let task: Task<Void, Never>
+    }
+
+    var claudeSteeringFlush: ClaudeSteeringFlush?
+
+    /// A Claude steer that left the queue and whose send hasn't returned yet.
+    struct ClaudeSteerBeingSent {
+        let steering: ClaudeSteeringInstruction
+        /// Set right before the write, and cleared again when the send reports that it wrote
+        /// nothing. While it's set, Claude Code may have the steer.
+        var inputWasAttempted = false
+        /// The typed steers behind this one that the end of the run already returned. Nil until the
+        /// end of the run has settled this steer.
+        var typedSteersReturnedFirst: [ClaudeSteeringInstruction]?
+    }
+
+    /// The Claude steers being sent, by steer ID. The end of a run takes a steer whose write hasn't
+    /// begun out of here and returns it. One whose write has begun stays until its send returns,
+    /// after `claudeSteeringFlush` is cleared.
+    var claudeSteersBeingSent: [UUID: ClaudeSteerBeingSent] = [:]
+
+    /// The transcript rows of Claude steers that are queued or being sent. Text that recounts the
+    /// conversation to a new process leaves them out, because each is still sent by itself or comes
+    /// back unsent.
+    var unsentClaudeSteerItemIDs: Set<UUID> {
+        Set((claudeSteersBeingSent.values.map(\.steering) + pendingClaudeSteeringInstructions)
+            .compactMap(\.optimisticUserItemID))
+    }
+
+    /// What `agent_run` reports about messages it sent to the current or last Claude attempt that
+    /// were accepted and then not delivered, or possibly not. A new run clears them, unless it
+    /// continues the previous one for `agent_run`'s callers.
+    private(set) var claudeUndeliveredAgentRunSteerNotes: [String] = []
+
+    /// Adds `note` once. Steers sent to one attempt can fail for different reasons, and the caller
+    /// needs each of them.
+    func addUndeliveredAgentRunSteerNote(_ note: String) {
+        guard !claudeUndeliveredAgentRunSteerNotes.contains(note) else { return }
+        claudeUndeliveredAgentRunSteerNotes.append(note)
+    }
+
+    /// Error rows that say a Claude steer couldn't be sent while its attempt went on. They don't
+    /// explain why a run failed, and a later run's lookup can still reach them.
+    var claudeUnsentSteerErrorItemIDs: Set<UUID> = []
+
+    /// The text of the latest error row that can explain why the run failed, from the latest turn
+    /// first. Rows that only say a steer couldn't be sent are passed over.
+    func latestRunFailureText() -> String? {
+        AgentTranscriptIO.latestErrorText(
+            from: transcript,
+            latestTurnOnly: true,
+            excluding: claudeUnsentSteerErrorItemIDs
+        ) ?? AgentTranscriptIO.latestErrorText(
+            from: transcript,
+            latestTurnOnly: false,
+            excluding: claudeUnsentSteerErrorItemIDs
+        )
+    }
+
+    /// Whether a steer queued for `attemptID` waits to be sent, or a flush for that attempt is
+    /// running. Either keeps the attempt from ending on an answer.
+    func hasPendingClaudeSteering(for attemptID: UUID) -> Bool {
+        claudeSteeringFlush?.attemptID == attemptID
+            || pendingClaudeSteeringInstructions.contains { $0.targetRunAttemptID == attemptID }
+    }
 
     /// ACP steering queue — carries text accepted for serialized live steering.
     struct ACPSteeringInstruction: Identifiable {
@@ -758,6 +844,12 @@ final class AgentTabSession: ObservableObject {
 
     private(set) var draftMutationGeneration: UInt64 = 0
 
+    /// Returned text in `draftText` that the tab's editor hasn't shown yet. The editor can receive
+    /// one restoration event for several returns, and it can leave the tab before one arrives. Until
+    /// it shows this text, what it stores goes below it, so the older draft it holds can't overwrite
+    /// what came back.
+    var returnedDraftTextNotShown = ""
+
     /// Selected workflow template for next message
     var selectedWorkflow: AgentWorkflowDefinition?
     var userWorkflowSelectionMutationGeneration: UInt64 = 0
@@ -929,8 +1021,10 @@ final class AgentTabSession: ObservableObject {
     var codexNativeToolLiveness: AgentModeViewModel.CodexNativeToolLivenessState = .init()
     /// Turn IDs started during the current run attempt, used to filter stale turnCompleted events.
     var claudeExpectedTurnIDs: Set<UUID> = []
-    /// Host inputs Claude accepted during the current attempt, whatever steering protected later.
-    var claudeAcceptedHostTurnIDs: Set<UUID> = []
+    /// Host inputs Claude accepted during the current attempt that supersede the work read before
+    /// them, whatever steering protected later. A steer delivered during a reply joins that reply
+    /// instead, so it isn't one.
+    var claudeSupersedingHostTurnIDs: Set<UUID> = []
     /// Turns Claude Code started by itself that the current attempt read after its own work began.
     /// Each still needs an owner, so a host answer can't end the attempt while one is open.
     var claudeLiveSuccessorTurnIDs: Set<UUID> = []
@@ -939,18 +1033,20 @@ final class AgentTabSession: ObservableObject {
     var claudeProviderOutputBoundary: (attemptID: UUID, startSequenceIndex: Int)?
     /// The transcript row a Claude attempt's terminal belongs to, when it isn't the latest user row.
     var claudeTerminalAnchor: (ownership: AgentRunOwnership, anchor: AgentRunTerminalCommitBarrier.TerminalAnchor)?
+    /// The current Claude attempt has a turn Claude Code registered: its first host input, or the
+    /// turn it adopted. A steer waits for it, because an interrupt sent before Claude Code checks
+    /// the first message's prompt fails that message. The expected and accepted sets don't show it,
+    /// because both are empty again once an adopted turn has been answered.
+    var claudeAttemptHasRegisteredTurn = false
 
-    /// Records a host input Claude accepted. A later host input supersedes provider turns the
-    /// attempt read before it, so those stop holding the attempt and its queued steering open.
-    func acceptClaudeHostTurn(_ turnID: UUID) {
+    /// Records a host input Claude accepted. A host input that `supersedes` replaces the provider
+    /// turns the attempt read before it, so those stop holding the attempt open. A steer delivered
+    /// during a reply doesn't: it joins the running work, whose outcome still counts.
+    func acceptClaudeHostTurn(_ turnID: UUID, supersedes: Bool = true) {
         claudeExpectedTurnIDs.insert(turnID)
-        claudeAcceptedHostTurnIDs.insert(turnID)
-        let supersededProviderTurnIDs = claudeLiveSuccessorTurnIDs
-        for index in pendingClaudeSteeringInstructions.indices
-            where pendingClaudeSteeringInstructions[index].targetRunAttemptID == activeRunAttemptID
-        {
-            pendingClaudeSteeringInstructions[index].supersedingProtectedTurnIDs.subtract(supersededProviderTurnIDs)
-        }
+        claudeAttemptHasRegisteredTurn = true
+        guard supersedes else { return }
+        claudeSupersedingHostTurnIDs.insert(turnID)
         claudeLiveSuccessorTurnIDs.removeAll()
     }
 
@@ -959,8 +1055,9 @@ final class AgentTabSession: ObservableObject {
         pendingSupersedingTurnCompletions = 0
         claudeSupersedingProtectedTurnIDs.removeAll()
         claudeExpectedTurnIDs.removeAll()
-        claudeAcceptedHostTurnIDs.removeAll()
+        claudeSupersedingHostTurnIDs.removeAll()
         claudeLiveSuccessorTurnIDs.removeAll()
+        claudeAttemptHasRegisteredTurn = false
     }
 
     func terminalAnchor(for ownership: AgentRunOwnership) -> AgentRunTerminalCommitBarrier.TerminalAnchor {
@@ -1092,8 +1189,8 @@ final class AgentTabSession: ObservableObject {
         pendingCommandRunningFlushTask?.cancel()
         pendingCommandRunningFlushTask = nil
         pendingCommandRunningByKey.removeAll()
-        claudeSteeringFlushTask?.cancel()
-        claudeSteeringFlushTask = nil
+        claudeSteeringFlush?.task.cancel()
+        claudeSteeringFlush = nil
         acpSteeringFlushTask?.cancel()
         acpSteeringFlushTask = nil
         clearClaudeReasoningStatus(clearDisplayedStatus: true)
@@ -1271,6 +1368,16 @@ final class AgentTabSession: ObservableObject {
         return ticket.reservedRunID
     }
 
+    /// Drops the notes about undelivered `agent_run` steers for a run that doesn't continue the
+    /// one they are about. A queued follow-up, or a turn Claude Code starts by itself, does continue
+    /// it: a caller waiting when a queued follow-up begins, or one that first asks after that, gets
+    /// the new attempt's result, so the notes have to be in it.
+    func clearUndeliveredAgentRunSteerNotes(unlessContinuedBy epoch: AgentRunTurnEpoch?) {
+        if epoch?.transitionKind != .relatedFollowUp {
+            claudeUndeliveredAgentRunSteerNotes.removeAll()
+        }
+    }
+
     /// Claims ownership for a start that is being settled before any runner claimed it, whether
     /// cancelled or rejected, under the start's own run identity rather than the previous run's.
     func beginRunAttemptForUnclaimedStartup(_ ticket: AgentRunStartupTicket, source: String) -> AgentRunOwnership {
@@ -1444,7 +1551,7 @@ final class AgentTabSession: ObservableObject {
     func beginRunAttempt(source: String, attemptID: UUID = UUID()) -> AgentRunOwnership {
         claudeProviderOutputBoundary = nil
         claudeLiveSuccessorTurnIDs.removeAll()
-        claudeAcceptedHostTurnIDs.removeAll()
+        claudeSupersedingHostTurnIDs.removeAll()
         // Host-specific responsibilities stay here: Codex routing resets and
         // exactly-once MCP prepared-epoch consumption. The neutral attempt
         // initialization (terminal-state reset + tracker begin) is delegated
@@ -1461,6 +1568,7 @@ final class AgentTabSession: ObservableObject {
                 mcpControlContext = context
             }
         }
+        clearUndeliveredAgentRunSteerNotes(unlessContinuedBy: turnEpoch)
         let ownership = runLifecycle.beginAttempt(
             context: .init(
                 tabID: tabID,

@@ -18,6 +18,10 @@ final class ClaudeIntegratedAgentModeRunner {
     private let claudeCoordinator: ClaudeAgentModeCoordinator
     private let hooks: AgentModeRunService.Hooks
     private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
+    /// Runs right before each terminal commit of an attempt, with the attempt's ID, so the steers
+    /// still queued for it and a handoff staged for one of them are settled before its result is
+    /// published. The run service sets it.
+    var settleSteeringBeforeTerminalCommit: @MainActor (_ session: AgentTabSession, _ attemptID: UUID) -> Void = { _, _ in }
 
     #if DEBUG
         private func reasoningDebug(_ message: @autoclosure () -> String) {
@@ -72,6 +76,7 @@ final class ClaudeIntegratedAgentModeRunner {
         session.codexReasoningSegmentsByKey.removeAll()
         session.clearClaudeTurnBookkeeping()
         session.claudeExpectedTurnIDs = [turnID]
+        session.claudeAttemptHasRegisteredTurn = true
         session.claudeProviderOutputBoundary = (ownership.attemptID, session.nextSequenceIndex)
         session.clearClaudeReasoningStatus(clearDisplayedStatus: true)
         session.setRunningStatus("Thinking…", source: .transport)
@@ -233,7 +238,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     let providerInitializationOutcome = switch sendOutcome {
                     case .sent:
                         "ready"
-                    case .failed:
+                    case .failed, .targetLost:
                         Task.isCancelled ? "cancelled" : "failed"
                     case .superseded:
                         "superseded"
@@ -247,7 +252,7 @@ final class ClaudeIntegratedAgentModeRunner {
                     case .sent:
                         didSendToProvider = true
                         self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
-                    case .failed:
+                    case .failed, .targetLost:
                         nativeFailureMetadata = (errorText: nil, shouldShutdownSession: false)
                         throw NativeTerminalFailure()
                     case .superseded:
@@ -355,8 +360,9 @@ final class ClaudeIntegratedAgentModeRunner {
         var unprotectedTurnStatus: TurnStatus = .completed
         // A completion answered one of this attempt's own inputs or adopted turns.
         var answeredUnprotected = false
-        // The host inputs accepted when this attempt first read a turn Claude Code started after
-        // the attempt's own work began. A host input accepted later supersedes that provider work.
+        // The superseding host inputs accepted when this attempt first read a turn Claude Code
+        // started after the attempt's own work began. One accepted later supersedes that provider
+        // work. A steer delivered during a reply joins the work instead.
         var hostTurnIDsAtFirstSuccessor: Set<UUID>?
         // Outcomes of turns answered while steering protected them, in case the steering is
         // released and the attempt ends on them.
@@ -367,13 +373,33 @@ final class ClaudeIntegratedAgentModeRunner {
         var markedHostTurnIDs: Set<UUID> = []
         // A provider turn's output began a segment that a later host input's output must not share.
         var providerOutputSinceBoundary = false
-        // A released steer leaves the attempt nothing more to wait for once a turn it protected
-        // has already been answered and no other input or steering is outstanding.
-        func settlesAfterReleasedSteering() -> Bool {
-            releasedProtectedTurnIDs.contains { completedProtectedStatuses[$0] != nil }
-                && session.claudeExpectedTurnIDs.isEmpty
-                && session.pendingClaudeSteeringInstructions.isEmpty
-                && session.claudeSteeringFlushTask == nil
+        // The attempt has an outcome to end on: an unprotected answer, or the answer of a turn a
+        // steer protected and then released.
+        func answerKept() -> Bool {
+            answeredUnprotected || releasedProtectedTurnIDs.contains { completedProtectedStatuses[$0] != nil }
+        }
+        // A steer that protected these turns is given up, so the attempt can end on their answers.
+        func releaseProtection(of turnIDs: Set<UUID>) {
+            releasedProtectedTurnIDs.formUnion(turnIDs)
+            for id in turnIDs {
+                if let status = completedProtectedStatuses[id] {
+                    unprotectedTurnStatus = strongest(unprotectedTurnStatus, status)
+                }
+            }
+        }
+        func settlesWithoutACompletion() -> Bool {
+            Self.attemptSettles(
+                session: session,
+                attemptID: runAttemptID,
+                answerKept: answerKept(),
+                attemptEndBuffered: subscription.hasBufferedAttemptEnd
+            )
+        }
+        // Output after this point starts its own rows, so a later final-only reply can't replace
+        // the rows before it.
+        func beginOutputSegment() {
+            hooks.transcript.beginClaudeProviderOutputSegment(session)
+            session.claudeProviderOutputBoundary = (runAttemptID, session.nextSequenceIndex)
         }
 
         eventLoop: while let item = await subscription.next() {
@@ -397,29 +423,21 @@ final class ClaudeIntegratedAgentModeRunner {
                 if endsAttempt {
                     return .failed(errorText: nil, shouldShutdownSession: true)
                 }
-                releasedProtectedTurnIDs.formUnion(protectedIDs)
-                for id in protectedIDs {
-                    if let status = completedProtectedStatuses[id] {
-                        unprotectedTurnStatus = strongest(unprotectedTurnStatus, status)
-                    }
-                }
-                if settlesAfterReleasedSteering() {
-                    return outcome(unprotectedTurnStatus)
-                }
-                continue eventLoop
+                releaseProtection(of: protectedIDs)
+                fallthrough
             case .settlementRecheck:
-                if settlesAfterReleasedSteering() {
+                if settlesWithoutACompletion() {
                     return outcome(unprotectedTurnStatus)
                 }
                 continue eventLoop
             }
 
             if let knownHostTurnIDs = hostTurnIDsAtFirstSuccessor,
-               !session.claudeAcceptedHostTurnIDs.subtracting(knownHostTurnIDs).isEmpty
+               !session.claudeSupersedingHostTurnIDs.subtracting(knownHostTurnIDs).isEmpty
             {
                 // A newly accepted host input supersedes the provider work read before it.
                 session.claudeLiveSuccessorTurnIDs.removeAll()
-                hostTurnIDsAtFirstSuccessor = session.claudeAcceptedHostTurnIDs
+                hostTurnIDsAtFirstSuccessor = session.claudeSupersedingHostTurnIDs
                 answeredUnprotected = false
                 unprotectedTurnStatus = .completed
                 completedProtectedStatuses.removeAll()
@@ -430,14 +448,12 @@ final class ClaudeIntegratedAgentModeRunner {
             case let .providerTurnStarted(turnID):
                 // Each provider turn's output starts its own segment, including a turn registered as
                 // a predecessor before this attempt read its start.
-                hooks.transcript.beginClaudeProviderOutputSegment(session)
-                session.claudeProviderOutputBoundary = (runAttemptID, session.nextSequenceIndex)
+                beginOutputSegment()
                 providerOutputSinceBoundary = true
                 let hasLivePredecessor = !session.claudeExpectedTurnIDs.isEmpty
                     || answeredUnprotected
-                    || !session.pendingClaudeSteeringInstructions.isEmpty
-                    || session.claudeSteeringFlushTask != nil
-                let precedesUnmarkedInput = !session.claudeAcceptedHostTurnIDs.isSubset(of: markedHostTurnIDs)
+                    || session.hasPendingClaudeSteering(for: runAttemptID)
+                let precedesUnmarkedInput = !session.claudeSupersedingHostTurnIDs.isSubset(of: markedHostTurnIDs)
                 // The adopted turn and turns registered before a host send are expected already.
                 guard session.claudeExpectedTurnIDs.insert(turnID).inserted else { continue eventLoop }
                 session.claudeSupersedingProtectedTurnIDs.insert(turnID)
@@ -445,18 +461,18 @@ final class ClaudeIntegratedAgentModeRunner {
                 // A predecessor's outcome never becomes the attempt's, and it doesn't hold the attempt open.
                 if hasLivePredecessor, !precedesUnmarkedInput {
                     if hostTurnIDsAtFirstSuccessor == nil {
-                        hostTurnIDsAtFirstSuccessor = session.claudeAcceptedHostTurnIDs
+                        hostTurnIDsAtFirstSuccessor = session.claudeSupersedingHostTurnIDs
                     }
                     session.claudeLiveSuccessorTurnIDs.insert(turnID)
                 }
             case let .inputRegistered(turnID):
                 markedHostTurnIDs.insert(turnID)
                 // The host input's output starts its own segment, so its final-only reply can't
-                // replace the output of a provider turn that started before it.
-                if providerOutputSinceBoundary, session.claudeAcceptedHostTurnIDs.contains(turnID) {
+                // replace the output of a provider turn that started before it. A steer delivered
+                // during a reply joins the running turn's output instead.
+                if providerOutputSinceBoundary, session.claudeSupersedingHostTurnIDs.contains(turnID) {
                     providerOutputSinceBoundary = false
-                    hooks.transcript.beginClaudeProviderOutputSegment(session)
-                    session.claudeProviderOutputBoundary = (runAttemptID, session.nextSequenceIndex)
+                    beginOutputSegment()
                 }
             case let .stream(result):
                 #if DEBUG
@@ -466,6 +482,10 @@ final class ClaudeIntegratedAgentModeRunner {
                     }
                 #endif
                 await hooks.transcript.handleHeadlessStreamResult(result, session, runID, runAttemptID)
+            case .answerEnded:
+                // One answer's output ends here. Its completion can come later, once Claude Code
+                // reports idle, and the next answer's reply mustn't replace this one meanwhile.
+                beginOutputSegment()
             case let .runtimeInit(status):
                 // Only the window is recomputed, so usage provenance is left as it is.
                 if claudeCoordinator.observeRuntimeInit(status, session: session) {
@@ -510,9 +530,10 @@ final class ClaudeIntegratedAgentModeRunner {
                 guard let settlement = Self.settleCompletedTurnIDs(
                     turnIDs,
                     session: session,
+                    attemptID: runAttemptID,
                     waitForAllUnprotected: keyed,
-                    previouslyAnsweredUnprotected: answeredUnprotected,
-                    liveSuccessorTurnIDs: session.claudeLiveSuccessorTurnIDs
+                    previouslyKeptAnswer: answerKept(),
+                    attemptEndBuffered: subscription.hasBufferedAttemptEnd
                 ) else {
                     // Stale completion from a previous cancelled run attempt; ignore.
                     continue eventLoop
@@ -526,7 +547,7 @@ final class ClaudeIntegratedAgentModeRunner {
                 }
                 if settlement.answeredUnprotected || answersSuccessor {
                     if hostTurnIDsAtFirstSuccessor == nil, !protectedTurnIDs.isEmpty {
-                        hostTurnIDsAtFirstSuccessor = session.claudeAcceptedHostTurnIDs
+                        hostTurnIDsAtFirstSuccessor = session.claudeSupersedingHostTurnIDs
                     }
                     unprotectedTurnStatus = strongest(unprotectedTurnStatus, turnStatus)
                 }
@@ -569,9 +590,27 @@ final class ClaudeIntegratedAgentModeRunner {
             return .cancelled
         }
 
-        // The events stream ended without a terminal turnCompleted event while this
-        // attempt was still active.  This means the stream was finished or the Claude
-        // process exited unexpectedly.
+        // The stream ended while this attempt was active. An attempt that already has its
+        // outcome keeps it. The process is gone, so a steer still queued can't be sent: its
+        // flush finds the attempt ended and returns it unsent, and the turns it protected are
+        // released now.
+        releaseProtection(of: Set(
+            session.pendingClaudeSteeringInstructions
+                .filter { $0.targetRunAttemptID == runAttemptID }
+                .flatMap(\.supersedingProtectedTurnIDs)
+        ))
+        if Self.attemptSettles(
+            session: session,
+            attemptID: runAttemptID,
+            answerKept: answerKept(),
+            attemptEndBuffered: subscription.hasBufferedAttemptEnd,
+            streamEnded: true
+        ) {
+            return outcome(unprotectedTurnStatus)
+        }
+
+        // Without an outcome, or with an input still unanswered, the stream ended without a
+        // terminal turn completion: the Claude process exited unexpectedly.
         return .failed(
             errorText: ClaudeAgentModeCoordinator.unexpectedStreamEndMessage,
             shouldShutdownSession: false
@@ -579,18 +618,17 @@ final class ClaudeIntegratedAgentModeRunner {
     }
 
     /// Retires every matched input of one completion before deciding whether the run ends, so a
-    /// grouped answer is a single boundary. Returns nil when the completion matches no expected
-    /// input. The run ends once the completion answers an unprotected input and, for keyed
-    /// answers, no other unprotected input is still expected; positional answers keep their
-    /// first-unprotected boundary. A turn Claude Code started by itself that the attempt read after
-    /// its own work began holds the run open until it is answered too; when that answer comes
-    /// after the run's own (`previouslyAnsweredUnprotected`), it ends the run.
+    /// grouped answer is a single boundary and is never counted twice. Returns nil when the
+    /// completion matches no expected input. `attemptSettles` then decides, with the answer this
+    /// completion kept or one kept earlier (`previouslyKeptAnswer`). Only a positional first
+    /// answer may end the run while another unprotected input is still expected.
     static func settleCompletedTurnIDs(
         _ turnIDs: [UUID],
         session: AgentTabSession,
+        attemptID: UUID,
         waitForAllUnprotected: Bool,
-        previouslyAnsweredUnprotected: Bool = false,
-        liveSuccessorTurnIDs: Set<UUID> = []
+        previouslyKeptAnswer: Bool = false,
+        attemptEndBuffered: Bool = false
     ) -> (terminal: Bool, answeredUnprotected: Bool)? {
         let matched = Set(turnIDs).intersection(session.claudeExpectedTurnIDs)
         guard !matched.isEmpty else { return nil }
@@ -605,19 +643,48 @@ final class ClaudeIntegratedAgentModeRunner {
             session.pendingSupersedingTurnCompletions - explicitlyProtected.count - unscopedProtectedCount
         )
         let answeredUnprotected = matched.count > explicitlyProtected.count + unscopedProtectedCount
-        let otherUnprotected = session.claudeExpectedTurnIDs.subtracting(session.claudeSupersedingProtectedTurnIDs)
-        let steeringPending = !session.pendingClaudeSteeringInstructions.isEmpty || session.claudeSteeringFlushTask != nil
-        guard answeredUnprotected || previouslyAnsweredUnprotected,
-              liveSuccessorTurnIDs.isDisjoint(with: session.claudeExpectedTurnIDs),
-              answeredUnprotected || !steeringPending,
-              !previouslyAnsweredUnprotected || otherUnprotected.isEmpty,
-              !waitForAllUnprotected || otherUnprotected.isEmpty
-        else {
+        guard attemptSettles(
+            session: session,
+            attemptID: attemptID,
+            answerKept: answeredUnprotected || previouslyKeptAnswer,
+            attemptEndBuffered: attemptEndBuffered,
+            allowsOtherUnprotectedInput: answeredUnprotected && !previouslyKeptAnswer && !waitForAllUnprotected
+        ) else {
             return (terminal: false, answeredUnprotected: answeredUnprotected)
         }
         session.pendingSupersedingTurnCompletions = 0
         session.claudeSupersedingProtectedTurnIDs.removeAll()
         return (terminal: true, answeredUnprotected: answeredUnprotected)
+    }
+
+    /// The one rule for when a Claude attempt ends, used by completions and by the checks that
+    /// follow a steer leaving the queue. The attempt ends once it has an outcome to end on
+    /// (`answerKept`) and nothing outstanding can change it: every input still expected is
+    /// protected, every live turn Claude Code started by itself after the attempt's own work began
+    /// is answered, and every steer for the attempt has left the queue and its flush. A pending
+    /// steer may yet be answered, or fail in a way that has to fail the attempt. A protected turn
+    /// doesn't hold the attempt, so one whose completion is lost can't keep it open.
+    /// `attemptEndBuffered` is true while a steer's failure that ends the attempt is still unread:
+    /// Claude Code may have that steer, so the answer read before it can't end the attempt.
+    /// `streamEnded` is true once the process's event stream has ended. A steer still queued then
+    /// doesn't hold the attempt: no process is left to send it to, and its flush returns it unsent.
+    static func attemptSettles(
+        session: AgentTabSession,
+        attemptID: UUID,
+        answerKept: Bool,
+        attemptEndBuffered: Bool,
+        streamEnded: Bool = false,
+        allowsOtherUnprotectedInput: Bool = false
+    ) -> Bool {
+        guard answerKept,
+              !attemptEndBuffered,
+              session.claudeLiveSuccessorTurnIDs.isDisjoint(with: session.claudeExpectedTurnIDs),
+              streamEnded || !session.hasPendingClaudeSteering(for: attemptID)
+        else {
+            return false
+        }
+        return allowsOtherUnprotectedInput
+            || session.claudeExpectedTurnIDs.isSubset(of: session.claudeSupersedingProtectedTurnIDs)
     }
 
     private func handleAcquireFailure(
@@ -628,6 +695,7 @@ final class ClaudeIntegratedAgentModeRunner {
         attachmentReservationID: UUID?
     ) async {
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
+        settleSteeringBeforeTerminalCommit(session, ownership.attemptID)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
@@ -656,7 +724,8 @@ final class ClaudeIntegratedAgentModeRunner {
         notifyTurnComplete: Bool,
         shouldShutdownSession: Bool = false
     ) async -> AgentRunTerminalCommitRevision? {
-        await terminalCommitBarrier.commit(.init(
+        settleSteeringBeforeTerminalCommit(session, ownership.attemptID)
+        return await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
             expectedRunID: runID,

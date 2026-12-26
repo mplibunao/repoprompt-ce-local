@@ -186,7 +186,20 @@ public enum ClaudeSDKProtocolCodec {
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
-    public static func encodeUserMessage(text: String, sessionID: String?, uuid: UUID? = nil) throws -> Data {
+    /// How Claude Code takes a user message that arrives while it's answering another one.
+    public enum UserMessageDelivery: Sendable, Equatable {
+        /// The message as it has always been written.
+        case standard
+        /// Marked `"priority": "next"`, so Claude Code takes it into the reply it's running.
+        case duringReply
+    }
+
+    public static func encodeUserMessage(
+        text: String,
+        sessionID: String?,
+        uuid: UUID? = nil,
+        delivery: UserMessageDelivery = .standard
+    ) throws -> Data {
         var payload: [String: Any] = [
             "type": "user",
             "message": [
@@ -205,6 +218,9 @@ public enum ClaudeSDKProtocolCodec {
         }
         if let sessionID, !sessionID.isEmpty {
             payload["session_id"] = sessionID
+        }
+        if delivery == .duringReply {
+            payload["priority"] = "next"
         }
         return try JSONSerialization.data(withJSONObject: payload, options: [])
     }

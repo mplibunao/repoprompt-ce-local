@@ -941,6 +941,7 @@ import XCTest
             }
             let queuedImage = AgentImageAttachment(source: .url("https://example.invalid/queued.png"))
             let stagedImage = AgentImageAttachment(source: .url("https://example.invalid/staged.png"))
+            var reasonOnScreen: String?
             for testCase in Return.allCases {
                 let fixture = makeFixture()
                 let session = fixture.session
@@ -968,15 +969,58 @@ import XCTest
                 let draft = (texts.filter { !$0.isEmpty } + ["typed since"]).joined(separator: "\n")
                 XCTAssertEqual(viewModel.retrieveDraftText(for: fixture.tabID), draft, "\(testCase)")
                 XCTAssertEqual(session.pendingImageAttachments, [queuedImage, stagedImage], "\(testCase)")
-                let event = try XCTUnwrap(viewModel.draftRestorationEvent, "\(testCase)")
-                XCTAssertEqual(event.tabID, fixture.tabID, "\(testCase)")
-                XCTAssertEqual(event.text, draft, "\(testCase)")
-                XCTAssertFalse(event.message.isEmpty, "\(testCase)")
-                XCTAssertEqual(fixture.errorTexts, testCase == .tabInBackground ? [event.message] : [], "\(testCase)")
+                if testCase == .tabInBackground {
+                    XCTAssertNil(viewModel.draftRestorationEvent, "\(testCase)")
+                    XCTAssertEqual(fixture.errorTexts, try [XCTUnwrap(reasonOnScreen)], "\(testCase)")
+                } else {
+                    let event = try XCTUnwrap(viewModel.draftRestorationEvent, "\(testCase)")
+                    XCTAssertEqual(event.tabID, fixture.tabID, "\(testCase)")
+                    XCTAssertEqual(event.text, draft, "\(testCase)")
+                    XCTAssertFalse(event.message.isEmpty, "\(testCase)")
+                    XCTAssertEqual(fixture.errorTexts, [], "\(testCase)")
+                    reasonOnScreen = event.message
+                }
                 XCTAssertTrue(otherTab.items.isEmpty && otherTab.draftText.isEmpty, "\(testCase)")
                 if testCase != .tabInBackground {
                     XCTAssertEqual(viewModel.pendingImageAttachments, [queuedImage, stagedImage], "\(testCase)")
                 }
+            }
+        }
+
+        /// Two turns in a row each return a follow-up. The editor receives only the second return, or
+        /// leaves the tab before the first arrives and gets both late. Either way each text is there
+        /// once, above what was typed.
+        func testReturnedFollowUpsAreThereOnceWhenTheEditorReceivesThemLate() async throws {
+            for leavesTheTab in [false, true] {
+                let label = leavesTheTab ? "leaves the tab" : "receives only the last"
+                let fixture = makeFixture()
+                let viewModel = fixture.viewModel
+                showTab(of: fixture)
+                for (message, followUp) in [("first", "second"), ("next", "third")] {
+                    let ticket = try fixture.submit(message)
+                    try await startupTestJoin(ticket.task)
+                    try await queueTypedFollowUp(followUp, on: fixture)
+                    if followUp == "second" {
+                        viewModel.storeEditorDraftText(for: fixture.tabID, "typed since")
+                    }
+                    try await completeTurnWithoutID(on: fixture)
+                    try await eventually {
+                        !fixture.session.runState.isActive
+                            && viewModel.retrieveDraftText(for: fixture.tabID).hasPrefix(followUp)
+                    }
+                    if leavesTheTab {
+                        // The departing editor stores what it still holds.
+                        viewModel.storeEditorDraftText(for: fixture.tabID, "typed since")
+                    }
+                }
+
+                var shown = viewModel.mergeDraftForEditor(
+                    tabID: fixture.tabID,
+                    editorText: leavesTheTab ? nil : "typed since"
+                )
+                XCTAssertEqual(shown, "third\nsecond\ntyped since", label)
+                shown = viewModel.mergeDraftForEditor(tabID: fixture.tabID, editorText: shown)
+                XCTAssertEqual(shown, "third\nsecond\ntyped since", label)
             }
         }
 
@@ -2481,6 +2525,10 @@ import XCTest
             turnInFlight
         }
 
+        var steeringSupport: NativeAgentRuntimeSteeringSupport {
+            .interruptOnly
+        }
+
         var events: AsyncStream<NativeAgentRuntimeEvent> {
             eventsStream
         }
@@ -2512,7 +2560,10 @@ import XCTest
 
         func applyModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws {}
 
-        func sendUserMessage(_ text: String) async throws -> UUID {
+        func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
+            if delivery == .duringReply {
+                throw NativeAgentRuntimeControllerError.steeringDuringReplyUnsupported
+            }
             recordedSentTexts.append(text)
             turnInFlight = true
             return turnID

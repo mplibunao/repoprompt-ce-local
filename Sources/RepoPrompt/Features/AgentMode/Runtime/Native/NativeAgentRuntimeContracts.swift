@@ -10,6 +10,8 @@ import Foundation
 protocol NativeAgentRuntimeControlling: Actor {
     var hasActiveSession: Bool { get async }
     var hasTurnInFlight: Bool { get async }
+    /// How the running process takes a message while it's answering another one.
+    var steeringSupport: NativeAgentRuntimeSteeringSupport { get async }
     var events: AsyncStream<NativeAgentRuntimeEvent> { get async }
     /// The current event stream and its generation, read together. A runtime that replaces its
     /// stream gives the replacement a new generation; finishing a stream doesn't change it.
@@ -29,7 +31,11 @@ protocol NativeAgentRuntimeControlling: Actor {
     /// process was last sent. Returns whether it sent them.
     @discardableResult
     func reconcileModelAndEffort(model: String?, effortLevel: NativeAgentRuntimeEffortLevel?) async throws -> Bool
-    func sendUserMessage(_ text: String) async throws -> UUID
+    /// Writes a message and registers its input ID before the call returns. A cancelled caller
+    /// throws `.cancelledBeforeWrite`, a process that isn't running throws `.processNotRunning`, and
+    /// on a running one a `.duringReply` delivery that `steeringSupport` doesn't allow throws
+    /// `.steeringDuringReplyUnsupported`. None of them writes anything.
+    func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID
     /// Sends a reasoned interrupt request to the provider runtime.
     /// - Parameter reason: "interrupt" for steering (graceful), "cancel" for forceful stop.
     func interruptTurn(reason: String) async -> NativeAgentRuntimeInterruptOutcome
@@ -38,6 +44,26 @@ protocol NativeAgentRuntimeControlling: Actor {
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async
     /// Reports, in one call, whether the process still has work the idle timer must not cut off.
     func idleProbe() async -> NativeAgentRuntimeIdleProbe
+}
+
+/// How a runtime takes a message while it's answering another one.
+enum NativeAgentRuntimeSteeringSupport: Equatable {
+    /// The running process hasn't said yet.
+    case undetermined
+    /// A message sent with `.duringReply` joins the reply in progress.
+    case duringReply
+    /// A message sent during a reply has to interrupt it.
+    case interruptOnly
+    /// No usable process: it's missing, stopping, or failed. Nothing can be sent to it.
+    case unavailable
+}
+
+/// How a message is written to a native runtime.
+enum NativeAgentRuntimeMessageDelivery: Equatable {
+    case standard
+    /// The runtime takes the message into the reply it's running. It needs
+    /// `steeringSupport == .duringReply`.
+    case duringReply
 }
 
 /// One generation of a native runtime's event stream.
@@ -60,6 +86,10 @@ extension NativeAgentRuntimeControlling {
             let snapshot = await eventStreamSnapshot
             return NativeAgentRuntimeEventStreamHandle(generation: snapshot.generation, stream: snapshot.stream)
         }
+    }
+
+    func sendUserMessage(_ text: String) async throws -> UUID {
+        try await sendUserMessage(text, delivery: .standard)
     }
 
     func cleanupConversation(_ handle: ProviderConversationCleanupHandle, action: ProviderConversationCleanupAction) async -> ProviderConversationCleanupOutcome {

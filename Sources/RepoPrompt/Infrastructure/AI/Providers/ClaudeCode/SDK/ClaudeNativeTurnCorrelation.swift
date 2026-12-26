@@ -11,7 +11,7 @@ import Foundation
 struct ClaudeNativeTurnCorrelation {
     enum CorrelationError: Error {
         /// An identity field has the wrong type or a malformed UUID, a plural list exceeds
-        /// `maxGroupSize`, or the singular identity contradicts the plural list.
+        /// `maxGroupSize`, or the singular identity isn't a member of the plural list.
         case invalidInputIdentity
         /// A result can't be matched to the host inputs it has to answer.
         case missingAnswerIdentity
@@ -40,6 +40,9 @@ struct ClaudeNativeTurnCorrelation {
 
     /// The first Claude Code version that echoes input UUIDs, when it also reports `lifecycleCapability`.
     static let minimumMatchingVersion = [2, 1, 292]
+    /// The first Claude Code version that takes a message marked `priority: next` into the reply it's
+    /// running, when it also reports `lifecycleCapability`.
+    static let minimumDirectDeliveryVersion = [2, 1, 322]
     static let lifecycleCapability = "msg_lifecycle_v1"
     /// Checked before duplicates are removed, so the work per result stays bounded.
     static let maxGroupSize = 64
@@ -62,7 +65,17 @@ struct ClaudeNativeTurnCorrelation {
         var cancellationDisarmed = false
     }
 
+    /// How far the frames that let a prompt hook's notice retire a steer have come: `started X`,
+    /// then `completed X`, with no other inbound message between them or before the notice.
+    private enum HookBlockWitness: Equatable {
+        case started(UUID)
+        case completed(UUID)
+    }
+
     private(set) var enabled = false
+    /// How this process takes a message while it answers another, read from `system/init`. It can
+    /// rise from `.interruptOnly` to `.duringReply` and never falls.
+    private(set) var steeringSupport: NativeAgentRuntimeSteeringSupport = .undetermined
     /// Host inputs in send order, compacted from `head`; `outstanding` decides membership.
     private var order: [UUID] = []
     private var head = 0
@@ -72,9 +85,17 @@ struct ClaudeNativeTurnCorrelation {
     /// execution's owner after a foreign message.
     private var messageHasHostOwner = false
     private var interrupt: Interrupt?
+    /// Outstanding inputs sent with `.duringReply`. Only these can be retired by a hook's notice.
+    private var directInputIDs: Set<UUID> = []
+    private var hookBlockWitness: HookBlockWitness?
 
     var hasOutstanding: Bool {
         !outstanding.isEmpty
+    }
+
+    /// The input a positional result answers next.
+    var oldestOutstandingInputID: UUID? {
+        order[head...].first(where: { outstanding.contains($0) })
     }
 
     /// Whether output from the current main-thread message belongs to an outstanding host input.
@@ -105,21 +126,33 @@ struct ClaudeNativeTurnCorrelation {
         return execution.id
     }
 
-    /// Reads a `system/init` payload. Once matching is on it stays on for this transport.
+    /// Reads a `system/init` payload. A version counts only with `lifecycleCapability`. Once matching
+    /// or direct delivery is on, it stays on for this transport.
     mutating func observeInit(_ payload: [String: Any]) {
-        guard !enabled,
-              let version = payload["claude_code_version"] as? String,
-              let capabilities = payload["capabilities"] as? [String],
-              capabilities.contains(Self.lifecycleCapability),
-              let components = Self.versionComponents(version)
-        else { return }
-        enabled = !components.lexicographicallyPrecedes(Self.minimumMatchingVersion)
+        var components: [Int]?
+        if let capabilities = payload["capabilities"] as? [String],
+           capabilities.contains(Self.lifecycleCapability),
+           let version = payload["claude_code_version"] as? String
+        {
+            components = Self.versionComponents(version)
+        }
+        if let components, !enabled {
+            enabled = !components.lexicographicallyPrecedes(Self.minimumMatchingVersion)
+        }
+        if let components, !components.lexicographicallyPrecedes(Self.minimumDirectDeliveryVersion) {
+            steeringSupport = .duringReply
+        } else if steeringSupport == .undetermined {
+            steeringSupport = .interruptOnly
+        }
     }
 
     /// Inputs registered before `system/init` turns matching on are answered by identity afterward.
-    mutating func register(_ id: UUID) {
+    mutating func register(_ id: UUID, delivery: NativeAgentRuntimeMessageDelivery = .standard) {
         outstanding.insert(id)
         order.append(id)
+        if delivery == .duringReply {
+            directInputIDs.insert(id)
+        }
     }
 
     /// Records main-thread execution evidence and returns whose run the frame's output belongs to.
@@ -222,6 +255,7 @@ struct ClaudeNativeTurnCorrelation {
         }
         for id in matched {
             outstanding.remove(id)
+            directInputIDs.remove(id)
         }
         compact()
         return Resolution(
@@ -232,10 +266,66 @@ struct ClaudeNativeTurnCorrelation {
         )
     }
 
+    /// Records a main-thread `command_lifecycle` frame. `started X` and then `completed X`, for an
+    /// outstanding input sent with `.duringReply`, are the first two of the three frames that let a
+    /// hook's notice retire X. Any other lifecycle frame ends that sequence.
+    mutating func observeLifecycle(state: String?, inputID: UUID?) {
+        guard enabled, let inputID, directInputIDs.contains(inputID), outstanding.contains(inputID) else {
+            hookBlockWitness = nil
+            return
+        }
+        switch state {
+        case "started":
+            hookBlockWitness = .started(inputID)
+        case "completed" where hookBlockWitness == .started(inputID):
+            hookBlockWitness = .completed(inputID)
+        default:
+            hookBlockWitness = nil
+        }
+    }
+
+    /// Another inbound message arrived: a stream payload other than a main-thread lifecycle frame, a
+    /// control message, a keep-alive, a line that couldn't be decoded, or a framer overflow. A notice
+    /// that follows names no input.
+    mutating func breakHookBlockSequence() {
+        hookBlockWitness = nil
+    }
+
+    /// Retires the input a prompt hook's block notice names, and returns its ID: the notice directly
+    /// follows `started X` and `completed X` for an outstanding input X sent with `.duringReply`. It
+    /// returns nil and retires nothing for a notice in any other position. A notice in this position
+    /// blocked X alone: Claude Code dropped it without a result after taking it into a running turn,
+    /// and no result will name it. A host execution with no input left closes. A provider turn's
+    /// execution stays open, because its own result is still to come.
+    mutating func rejectHookBlockedInput() -> UUID? {
+        let witness = hookBlockWitness
+        hookBlockWitness = nil
+        guard case let .completed(id) = witness,
+              directInputIDs.remove(id) != nil,
+              outstanding.remove(id) != nil
+        else {
+            return nil
+        }
+        if var running = execution, running.inputIDs.remove(id) != nil {
+            if !running.providerInitiated, running.inputIDs.isEmpty {
+                if interrupt?.executionID == running.id {
+                    interrupt = nil
+                }
+                execution = nil
+                messageHasHostOwner = false
+            } else {
+                execution = running
+            }
+        }
+        compact()
+        return id
+    }
+
     /// Positional settlement: removes and returns the oldest outstanding input.
     mutating func takeFirst() -> UUID? {
-        guard let id = order[head...].first(where: { outstanding.contains($0) }) else { return nil }
+        guard let id = oldestOutstandingInputID else { return nil }
         outstanding.remove(id)
+        directInputIDs.remove(id)
         compact()
         return id
     }
@@ -279,9 +369,9 @@ struct ClaudeNativeTurnCorrelation {
                 ids.append(id)
             }
         }
-        // The singular field names the last input of the group, so it can't stand in for a
-        // different or malformed plural list.
-        if let singular, singular != ids.last {
+        // The singular field names a member of the group, not always the last: Claude Code 2.1.358
+        // names the input that opened the turn. It can't stand in for a malformed plural list.
+        if let singular, !seen.contains(singular) {
             throw CorrelationError.invalidInputIdentity
         }
         return ids

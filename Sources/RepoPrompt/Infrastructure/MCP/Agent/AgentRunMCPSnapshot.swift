@@ -187,7 +187,7 @@ extension AgentModeViewModel.MCPInstructionDispatch {
         case .submittedControlPlaneCommand:
             "Accepted the native control-plane command."
         case .queuedClaudeInterrupt:
-            "Queued for Claude and requested an interrupt at the next decision point."
+            "Queued for delivery to the active Claude run."
         case .queuedACPInterrupt:
             "Queued for ACP and will cancel the active prompt before sending steering."
         }

@@ -24,6 +24,20 @@ public struct AgentImageAttachment: Codable, Identifiable, Sendable, Equatable {
     }
 }
 
+extension AgentImageAttachment {
+    var displayName: String {
+        if let title, !title.isEmpty {
+            return title
+        }
+        switch source {
+        case let .localFile(path):
+            return URL(fileURLWithPath: path).lastPathComponent
+        case .url:
+            return "Image"
+        }
+    }
+}
+
 public struct AgentTaggedFileAttachment: Codable, Identifiable, Sendable, Equatable {
     public let id: UUID
     public let relativePath: String

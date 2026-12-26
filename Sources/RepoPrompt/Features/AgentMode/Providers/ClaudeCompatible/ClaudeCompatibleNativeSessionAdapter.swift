@@ -29,6 +29,10 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling {
         get async { await controller.hasTurnInFlight }
     }
 
+    var steeringSupport: NativeAgentRuntimeSteeringSupport {
+        get async { await controller.steeringSupport }
+    }
+
     var events: AsyncStream<NativeAgentRuntimeEvent> {
         get async { await controller.events }
     }
@@ -72,8 +76,8 @@ actor ClaudeCompatibleNativeSessionAdapter: NativeAgentRuntimeControlling {
         try await controller.reconcileModelAndEffort(model: model, effortLevel: effortLevel)
     }
 
-    func sendUserMessage(_ text: String) async throws -> UUID {
-        try await controller.sendUserMessage(text)
+    func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
+        try await controller.sendUserMessage(text, delivery: delivery)
     }
 
     func interruptTurn(reason: String) async -> NativeAgentRuntimeInterruptOutcome {

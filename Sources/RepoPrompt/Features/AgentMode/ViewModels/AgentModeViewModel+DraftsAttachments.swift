@@ -5,22 +5,24 @@ import Foundation
 extension AgentModeViewModel {
     // MARK: - Draft Text Management
 
+    /// Stores `text` as the tab's draft and tells the editor when the tab is on screen. The editor
+    /// can receive only the last of several events, so one about a background tab would replace the
+    /// visible tab's. A background tab shows its stored draft when it opens.
     func restoreComposerDraft(
         tabID: UUID,
         text: String,
         message: String,
-        strategy: AgentModeRunService.DraftRestorationStrategy,
-        operation: AgentComposerDraftRestorationOperation? = nil
+        strategy: AgentModeRunService.DraftRestorationStrategy
     ) {
         // Also update session draft so it persists across tab switches
         storeDraftText(for: tabID, text)
+        guard tabID == currentTabID else { return }
         draftRestorationEvent = DraftRestorationEvent(
             id: UUID(),
             tabID: tabID,
             text: text,
             message: message,
-            strategy: strategy,
-            operation: operation
+            strategy: strategy
         )
         syncComposerUIState()
     }
@@ -33,9 +35,9 @@ extension AgentModeViewModel {
     /// files are prepended only when not already pending, and the workflow is
     /// restored only when the user has not selected another one since the
     /// rejected submission. The rejected draft text is composed above any
-    /// newer typing here (with `.replaceAlways` delivery) so back-to-back
-    /// rejections each restore exactly once even when restoration events
-    /// coalesce in the UI.
+    /// newer typing here (with `.replaceAlways` delivery), and stays in
+    /// `returnedDraftTextNotShown` until the editor shows it, so back-to-back
+    /// rejections each restore exactly once.
     func restoreRejectedManualSubmissionComposerState(
         tabID: UUID,
         session: TabSession,
@@ -79,27 +81,36 @@ extension AgentModeViewModel {
             updateBindingsFromSession(session)
             scheduleSave(for: tabID)
         }
-        let existingDraft = retrieveDraftText(for: tabID)
-        let composedDraft = AgentComposerDraftRestorationReducer.compose(
+        session.returnedDraftTextNotShown = AgentComposerDraftRestorationReducer.compose(
             restoredText: draftText,
-            above: existingDraft
-        )
-        let previousRestorationEventID = draftRestorationEvent.flatMap { event in
-            event.tabID == tabID ? event.id : nil
-        }
-        let operation = AgentComposerDraftRestorationOperation(
-            rejectedDraftText: draftText,
-            draftTextBeforeRestoration: existingDraft,
-            composedDraftText: composedDraft,
-            previousRestorationEventID: previousRestorationEventID
+            above: session.returnedDraftTextNotShown
         )
         restoreComposerDraft(
             tabID: tabID,
-            text: composedDraft,
+            text: AgentComposerDraftRestorationReducer.compose(
+                restoredText: draftText,
+                above: retrieveDraftText(for: tabID)
+            ),
             message: message,
-            strategy: .replaceAlways,
-            operation: operation
+            strategy: .replaceAlways
         )
+    }
+
+    /// Stores what the tab's editor holds, below any returned text it hasn't shown yet.
+    func storeEditorDraftText(for tabID: UUID, _ text: String) {
+        let notShown = session(for: tabID, createIfNeeded: false)?.returnedDraftTextNotShown ?? ""
+        storeDraftText(for: tabID, AgentComposerDraftRestorationReducer.compose(restoredText: notShown, above: text))
+    }
+
+    /// Merges everything that came back into the tab's draft and returns what its editor shows from
+    /// now on. `editorText` is what the editor holds, or nil when it doesn't show this tab yet.
+    /// Merging again changes nothing.
+    func mergeDraftForEditor(tabID: UUID, editorText: String?) -> String {
+        if let editorText {
+            storeEditorDraftText(for: tabID, editorText)
+        }
+        session(for: tabID, createIfNeeded: false)?.returnedDraftTextNotShown = ""
+        return retrieveDraftText(for: tabID)
     }
 
     /// Store draft text for a tab

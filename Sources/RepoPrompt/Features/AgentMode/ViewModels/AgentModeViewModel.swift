@@ -627,6 +627,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     #if DEBUG
         private(set) var testRunServiceWasMaterialized = false
     #endif
+    private let claudeSteeringDeliveryTimeoutSeconds: TimeInterval
     private let sessionLifecycleAuthority = AgentSessionLifecycleAuthority()
     /// The clock `agent_manage stop_session` waits on for a released process.
     private(set) var providerRetirementClock: AgentProviderIdleClock = .continuous
@@ -821,6 +822,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         /// Runs inside `startAgentRun` just before the initial message is augmented, with that
         /// message, so a test can hold chosen starts at that suspension point.
         var test_beforeStartMessageAugmentation: (@MainActor (String) async -> Void)?
+        /// Runs before a queued steer's text is prepared for its provider, so a test can hold the
+        /// steer after its delivery is chosen and before it is written.
+        var test_beforeSteeringTextPreparation: (@MainActor () async -> Void)?
         /// Runs as a start rejected before provider dispatch begins its settlement, so a test can
         /// hold the rejection while later work is queued behind it.
         var test_beforeStartRejectedSettlement: (@MainActor () async -> Void)?
@@ -831,6 +835,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_afterClaudeProviderEpochPreparation: (@MainActor () async -> Void)?
         /// Runs in an MCP dispatch once its submission is made, before its delivery bookkeeping.
         var test_afterMCPDispatchSubmission: (@MainActor () async -> Void)?
+        /// Runs while an MCP dispatch wakes the waiters of an active run, so a test can hold the wake.
+        var test_duringMCPDispatchWake: (@MainActor () async -> Void)?
         var test_beforeMCPSelectionCommit: (@MainActor () async -> Void)?
         /// Holds deactivation at its restore of the approval store's auto-edit override.
         var test_beforeMCPDeactivationAutoEditRestore: (@MainActor () async -> Void)?
@@ -893,6 +899,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private nonisolated static let childAgentRunWaitDrainTimeoutSeconds: TimeInterval = 2.0
+    /// Twice the 30 seconds the app gives Claude Code's MCP servers to start.
+    private nonisolated static let claudeSteeringDeliveryTimeoutSeconds: TimeInterval = 60
 
     #if DEBUG
         var test_afterMCPControlRegistration: (@MainActor (UUID) async -> Void)?
@@ -2480,6 +2488,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let idleProviderShutdownMinutes = { GlobalSettingsStore.shared.idleProviderShutdownMinutes() }
         self.idleProviderShutdownMinutes = idleProviderShutdownMinutes
         acpIdleClock = .continuous
+        claudeSteeringDeliveryTimeoutSeconds = Self.claudeSteeringDeliveryTimeoutSeconds
         codexCoordinator = CodexAgentModeCoordinator(
             windowID: windowID,
             runtimeWorkspacePathsProvider: codexRuntimeWorkspacePathsProvider,
@@ -2646,6 +2655,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testIdleClock: AgentProviderIdleClock? = nil,
             testClaudeActiveMCPToolQuery: ClaudeAgentModeCoordinator.MCPActiveToolQuery? = nil,
             testClaudeActiveAgentRunWaitQuery: ClaudeAgentModeCoordinator.ActiveAgentRunWaitQuery? = nil,
+            testClaudeSteeringDeliveryTimeoutSeconds: TimeInterval? = nil,
             testUsesProductionAgentDefaultsAndModelPolling: Bool = false,
             testOpenCodeModelParameterStreamProvider: ((String?, String) async -> AsyncStream<OpenCodeACPModelParameterSnapshot>)? = nil,
             testProviderPreferencesDefaults: UserDefaults? = nil
@@ -2698,6 +2708,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ?? { GlobalSettingsStore.defaultIdleProviderShutdownMinutes }
             self.idleProviderShutdownMinutes = idleProviderShutdownMinutes
             acpIdleClock = testIdleClock ?? .continuous
+            claudeSteeringDeliveryTimeoutSeconds = testClaudeSteeringDeliveryTimeoutSeconds
+                ?? Self.claudeSteeringDeliveryTimeoutSeconds
             let testWatchdogRecoveryThreshold: TimeInterval = if let explicitRecoveryThreshold = testCodexStallWatchdogRecoveryThreshold {
                 explicitRecoveryThreshold
             } else if testCodexStallWatchdogProbeThreshold == nil, let legacyWatchdogThreshold {
@@ -3122,6 +3134,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 self?.mcpServer?.hasActiveChildAgentRunWaits(runID: runID) ?? false
             },
             childAgentRunWaitDrainTimeoutSeconds: Self.childAgentRunWaitDrainTimeoutSeconds,
+            claudeSteeringDeliveryTimeoutSeconds: claudeSteeringDeliveryTimeoutSeconds,
             acpIdleRetirement: .init(
                 shutdownMinutes: idleProviderShutdownMinutes,
                 clock: acpIdleClock,
@@ -3202,17 +3215,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 restoreDraftText: { [weak self] tabID, text, message, strategy in
                     self?.restoreComposerDraft(tabID: tabID, text: text, message: message, strategy: strategy)
                 },
-                restoreUnsentSubmissions: { [weak self] session, draftText, images, taggedFiles, message in
+                restoreUnsentSubmissions: { [weak self] session, draftText, images, taggedFiles, workflowSelection, message in
                     self?.restoreRejectedManualSubmissionComposerState(
                         tabID: session.tabID,
                         session: session,
                         draftText: draftText,
                         images: images,
                         taggedFiles: taggedFiles,
-                        selectedWorkflow: nil,
-                        selectedWorkflowMutationGeneration: nil,
+                        selectedWorkflow: workflowSelection?.workflow,
+                        selectedWorkflowMutationGeneration: workflowSelection?.mutationGeneration,
                         message: message
                     )
+                },
+                removeUnsentRequest: { [weak self] session, itemID in
+                    guard let transcript = AgentTranscriptIO.transcript(session.transcript, withoutRequest: itemID)
+                    else { return }
+                    self?.applyTranscriptPresentation(transcript, to: session)
+                    // The session's rows can be newer than the transcript, so it still needs a refresh.
+                    session.derivedTranscriptSyncState = nil
+                    session.isDirty = true
                 },
                 removeUnsentUserItem: { [weak self] session, itemID in
                     session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == itemID }
@@ -3222,6 +3243,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         itemID: itemID,
                         reason: "its queued follow-up was returned to the composer"
                     )
+                },
+                isCurrentSessionBinding: { [weak self] session, binding in
+                    self?.sessions[session.tabID] === session
+                        && session.persistentSessionBindingIdentity == binding
                 }
             ),
             persistence: .init(
@@ -3278,6 +3303,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 },
                 augmentUserMessageForProviderSend: { [weak self] text, attachments, taggedFileAttachments, session in
                     guard let self else { return text }
+                    #if DEBUG
+                        await test_beforeSteeringTextPreparation?()
+                    #endif
                     return await augmentUserMessageForProviderSend(
                         text,
                         attachments: attachments,
@@ -7077,6 +7105,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             context.pendingEpochTransition = nil
         }
         session.mcpControlContext = context
+        session.clearUndeliveredAgentRunSteerNotes(unlessContinuedBy: epoch)
         guard startupStillOwnsSession else {
             await settleEpochAcceptedAfterStartupEnded(epoch, registration: registration, session: session)
             return
@@ -7169,7 +7198,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             session.transcriptProjectionCounts.canonicalVisibleRowCount,
             session.items.count
         )
-        let resolvedStatusText: String? = {
+        let runStatusText: String? = {
             if let diagnostic = resolution.evidence.diagnosticStatusText {
                 return diagnostic
             }
@@ -7186,15 +7215,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             switch status {
             case .failed:
-                return AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: true)
-                    ?? AgentTranscriptIO.latestErrorText(from: session.transcript, latestTurnOnly: false)
-                    ?? "Run failed without additional error details."
+                return session.latestRunFailureText() ?? "Run failed without additional error details."
             case .cancelled:
                 return "Run cancelled."
             default:
                 return nil
             }
         }()
+        // Messages `agent_run` sent to this run that were accepted and then not delivered. While a
+        // start waits, its text stays as it is, because `agent_run` recognizes the wait by it.
+        let undeliveredNotes = runStatusText == AgentRunMCPSnapshot.startupPendingStatusText
+            ? []
+            : session.claudeUndeliveredAgentRunSteerNotes
+        let statusParts = [runStatusText].compactMap(\.self) + undeliveredNotes
+        let resolvedStatusText = statusParts.isEmpty ? nil : statusParts.joined(separator: " ")
         let resolvedSessionID = context.sessionID
         let resolvedSessionName: String? = {
             if let name = workspaceManager?.composeTabName(with: session.tabID) {
@@ -7232,7 +7266,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             {
                 return stampedReason
             }
-            return AgentRunMCPSnapshot.FailureReason.classify(status: status, statusText: resolvedStatusText)
+            return AgentRunMCPSnapshot.FailureReason.classify(status: status, statusText: runStatusText)
         }()
         return AgentRunMCPSnapshot(
             sessionID: resolvedSessionID,
@@ -7424,7 +7458,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private static func sessionHoldsNoQueuedRunWork(_ session: TabSession) -> Bool {
         session.agentTask == nil
             && session.pendingInstructions.isEmpty
-            && session.claudeSteeringFlushTask == nil
+            && session.claudeSteeringFlush == nil
             && session.acpSteeringFlushTask == nil
     }
 
@@ -11438,6 +11472,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             steeringMessage: steeringMessage,
             steeringOriginRunID: expectedIdentity?.runID
         )
+        #if DEBUG
+            await test_duringMCPDispatchWake?()
+        #endif
         await Task.yield()
         Self.steeringDebugLog("[AgentRunSteeringWake] mcpDispatch yielded after steering wake sessionID=\(sessionID)")
         return true
@@ -11484,10 +11521,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async throws {
         switch delivery {
         case .queuedClaudeInterrupt:
-            let queueStarted = await runService.submitQueuedClaudeSteeringIfSupported(session: session)
+            // The refusal thrown below tells the caller, so the steer carries no undelivered note.
+            let queueStarted = await runService.submitQueuedClaudeSteeringIfSupported(
+                session: session,
+                callerReportsRefusal: true
+            )
             guard queueStarted else {
                 throw MCPError.internalError(
-                    "Claude steer could not be queued because the run is no longer ready for interruption."
+                    "Claude steer could not be queued because the run is no longer active."
                 )
             }
         case .queuedACPInterrupt:
@@ -11630,17 +11671,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         )
                     }
                 } else {
-                    if delivery == .queuedClaudeInterrupt {
-                        _ = await wakeMCPWaitersForActiveDispatch(
-                            delivery: delivery,
-                            session: session,
-                            sessionID: sessionID,
-                            steeringMessage: trimmedText,
-                            expectedIdentity: activeDispatchWakeIdentity
-                        )
-                    }
+                    // Acceptance is settled before the wake: a flush already running can send the
+                    // steer while the wake suspends, and a start after that would find the queue
+                    // empty and refuse a message that was delivered.
                     try await startQueuedProviderSteeringForMCPDispatch(delivery: delivery, session: session)
-                    if delivery.isActiveRunDispatch, delivery != .queuedClaudeInterrupt {
+                    if delivery.isActiveRunDispatch {
                         _ = await wakeMCPWaitersForActiveDispatch(
                             delivery: delivery,
                             session: session,
@@ -18170,6 +18205,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             startupTicket?.attachTask(startTask)
         } else if let route = activeProviderSteeringRoute(for: session, attachments: attachmentsToSend) {
+            let restorationWorkflowSelection = restorationSelectedWorkflow.flatMap { workflow in
+                restorationSelectedWorkflowMutationGeneration.map {
+                    TabSession.SentWorkflowSelection(workflow: workflow, mutationGeneration: $0)
+                }
+            }
             submitActiveProviderSteering(
                 route,
                 session: session,
@@ -18178,6 +18218,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 attachmentsToSend: attachmentsToSend,
                 taggedFilesToSend: taggedFilesToSend,
                 trimmedText: trimmedText,
+                restorationDraftText: restorationDraftText,
+                restorationWorkflowSelection: restorationWorkflowSelection,
                 userItem: userItem,
                 userInputTokenEstimate: userInputTokenEstimate
             )
@@ -18256,6 +18298,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         attachmentsToSend: [AgentImageAttachment],
         taggedFilesToSend: [AgentTaggedFileAttachment],
         trimmedText: String,
+        restorationDraftText: String,
+        restorationWorkflowSelection: TabSession.SentWorkflowSelection?,
         userItem: AgentChatItem,
         userInputTokenEstimate: Int
     ) {
@@ -18314,8 +18358,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         case .claudeNativeInterrupt:
-            // Claude Code preserves draft text and wakes current MCP waiters as soon
-            // as the local steering request is accepted, then sends after MCP tools idle.
+            // The run service's flush sends the steer, during the reply or after an interrupt, and
+            // returns it when it can't be sent.
             let steering = TabSession.ClaudeSteeringInstruction(
                 id: UUID(),
                 targetRunID: session.runID,
@@ -18323,13 +18367,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 providerText: wrappedText,
                 attachments: attachmentsToSend,
                 taggedFileAttachments: taggedFilesToSend,
-                draftText: trimmedText,
+                draftText: restorationDraftText,
                 optimisticUserItemID: userItem.id,
                 createdAt: Date(),
-                supersedingProtectedTurnIDs: []
+                isFromAgentRun: origin.isMCPDispatch,
+                binding: session.persistentSessionBindingIdentity,
+                workflowSelection: restorationWorkflowSelection
             )
             session.pendingClaudeSteeringInstructions.append(steering)
-            runService.protectCurrentClaudeTurnForAcceptedSteeringIfNeeded(session: session, steeringID: steering.id)
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(origin.isMCPDispatch)")
             guard !origin.isMCPDispatch else {
                 Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering flush owned by MCP dispatch tab=\(session.tabID) queue=\(session.pendingClaudeSteeringInstructions.count)")
@@ -19256,7 +19301,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             return
         }
-        let cutoffItemID = session.items.last(where: { $0.kind != .thinking })?.id
+        let unsentSteerItemIDs = session.unsentClaudeSteerItemIDs
+        let cutoffItemID = session.items
+            .last(where: { $0.kind != .thinking && !unsentSteerItemIDs.contains($0.id) })?.id
         let sourceTabName = normalizedSessionTitle(workspaceManager?.composeTabName(with: session.tabID))
         let escapedSourceTabName = sourceTabName
             .replacingOccurrences(of: "&", with: "&amp;")
@@ -19264,7 +19311,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")
         let sourceAgentName = session.selectedAgent.displayName
-        let transcriptXML = buildForkTranscriptXML(from: session, upToItemID: cutoffItemID)
+        let transcriptXML = buildForkTranscriptXML(
+            from: session,
+            upToItemID: cutoffItemID,
+            excludingItemIDs: unsentSteerItemIDs
+        )
         // delivery_id makes crash/restart retries best-effort idempotent at the prompt level.
         let deliveryID = UUID().uuidString
         let payload = await Self.composeClaudeResumeRecoveryHandoffPayload(
@@ -19969,7 +20020,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 // Search backward for a trailing assistant bubble. It may not be the
                 // very last item if system events (e.g. rate-limit telemetry) were
                 // interleaved, which can prematurely finalize the streaming segment.
-                // Walk past system items but stop at tool calls, user messages, etc.
+                // Walk past system items, and past error rows that say a steer wasn't sent, but stop
+                // at tool calls, user messages, etc.
                 // A Claude attempt never replaces a row older than its own output, so a turn
                 // Claude Code started by itself can't overwrite the previous answer.
                 let replaceableFrom = session.claudeProviderOutputBoundary.flatMap {
@@ -19979,7 +20031,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     replaceableFrom.map { session.items[index].sequenceIndex >= $0 } ?? true
                 }
                 let tailAssistantIndex: Int? = {
-                    if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session),
+                    if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingInterjections(in: session),
                        isReplaceable(streamingAssistantIndex)
                     {
                         return streamingAssistantIndex
@@ -19989,6 +20041,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         case .assistant:
                             return isReplaceable(i) ? i : nil
                         case .system:
+                            continue
+                        case .error where session.claudeUnsentSteerErrorItemIDs.contains(session.items[i].id):
                             continue
                         default:
                             return nil
@@ -20418,13 +20472,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private func resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in session: TabSession) -> Int? {
+    private func resumableStreamingAssistantIndexAcrossTrailingInterjections(in session: TabSession) -> Int? {
         for index in session.items.indices.reversed() {
             let item = session.items[index]
             if item.kind == .assistant, item.isStreaming {
                 return index
             }
-            guard item.kind == .user else {
+            guard item.kind == .user || item.isUnsentMessageNote
+                || session.claudeUnsentSteerErrorItemIDs.contains(item.id)
+            else {
                 return nil
             }
         }
@@ -20433,7 +20489,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     @discardableResult
     func applyAssistantDelta(_ delta: String, session: TabSession) -> Bool {
-        if let streamingAssistantIndex = resumableStreamingAssistantIndexAcrossTrailingUserInterjections(in: session) {
+        if let streamingAssistantIndex = resumableStreamingAssistantIndexAcrossTrailingInterjections(in: session) {
             session.mutateItem(at: streamingAssistantIndex) { item in
                 item.text += delta
             }
@@ -21660,10 +21716,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             return AgentTranscriptIO.latestAssistantPreviewText(in: lastTurn)
         case .completed, .failed, .cancelled:
-            let transcriptPreview = session.transcript.turns.last.flatMap {
-                AgentTranscriptIO.terminalAssistantResponseText(in: $0)
+            // Each Claude row is a whole message, and one run can hold two answers. Other providers
+            // can split one reply into fragments, so their rows are joined as they are. A Claude run
+            // that completed ends on its answers, even when an error row came between or after them.
+            let rows: AgentTranscriptIO.TerminalAssistantRows = if !session.selectedAgent.usesClaudeNativeRuntime {
+                .fragmentsOfOneReply
+            } else if status == .completed {
+                .wholeMessagesOfACompletedRun
+            } else {
+                .wholeMessages
             }
-            let sourcePreview = AgentTranscriptIO.terminalAssistantResponseText(from: session.items)
+            let transcriptPreview = session.transcript.turns.last.flatMap {
+                AgentTranscriptIO.terminalAssistantResponseText(in: $0, rows: rows)
+            }
+            let sourcePreview = AgentTranscriptIO.terminalAssistantResponseText(from: session.items, rows: rows)
             let projectionProtection = transcriptProjectionProtection(
                 for: session,
                 transcript: session.transcript
@@ -22565,12 +22631,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func buildForkTranscriptXML(
         from transcript: AgentTranscript,
         upToItemID: UUID? = nil,
+        excludingItemIDs: Set<UUID> = [],
         maxTranscriptItems: Int = 200,
         maxToolArgsCharacters: Int = 2000
     ) -> String {
         AgentTranscriptIO.buildForkTranscriptXML(
             from: transcript,
             upToRowID: upToItemID,
+            excludingRowIDs: excludingItemIDs,
             maxTranscriptItems: maxTranscriptItems,
             maxToolArgsCharacters: maxToolArgsCharacters
         )
@@ -22581,6 +22649,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func buildForkTranscriptXML(
         from source: TabSession,
         upToItemID: UUID? = nil,
+        excludingItemIDs: Set<UUID> = [],
         maxTranscriptItems: Int = 200,
         maxToolArgsCharacters: Int = 2000
     ) -> String {
@@ -22595,6 +22664,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return buildForkTranscriptXML(
             from: transcript,
             upToItemID: upToItemID,
+            excludingItemIDs: excludingItemIDs,
             maxTranscriptItems: maxTranscriptItems,
             maxToolArgsCharacters: maxToolArgsCharacters
         )

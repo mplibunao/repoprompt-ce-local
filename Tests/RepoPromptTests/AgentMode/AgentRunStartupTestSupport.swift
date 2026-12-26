@@ -197,7 +197,8 @@ import XCTest
         codexControllers: StartupTestCodexControllerRecorder? = nil,
         claude: StartupTestClaudeRecorder? = nil,
         idle: StartupTestIdleEnvironment? = nil,
-        acpProvider: (any ACPAgentProvider)? = nil
+        acpProvider: (any ACPAgentProvider)? = nil,
+        claudeSteeringDeliveryTimeoutSeconds: TimeInterval? = nil
     ) -> AgentModeViewModel {
         let viewModel = AgentModeViewModel(
             testWorkspacePath: storageRoot.path,
@@ -225,7 +226,8 @@ import XCTest
             },
             testClaudeActiveAgentRunWaitQuery: idle.map { idle in
                 { runID in MainActor.assumeIsolated { idle.runIDsWithActiveChildWaits.contains(runID) } }
-            }
+            },
+            testClaudeSteeringDeliveryTimeoutSeconds: claudeSteeringDeliveryTimeoutSeconds
         )
         if claude != nil || acpProvider != nil {
             viewModel.test_agentAvailabilityForRunOverride = { _ in true }
@@ -592,8 +594,15 @@ import XCTest
         /// Errors the next session starts throw, one per start in order, after the start is recorded.
         var failingStarts: [NativeAgentRuntimeControllerError] = []
         private(set) var sentMessages: [String] = []
+        /// The delivery of each sent message, in send order.
+        private(set) var sentDeliveries: [NativeAgentRuntimeMessageDelivery] = []
         /// The provider turn each sent message started, in send order.
         private(set) var sentTurnIDs: [UUID] = []
+        /// What every runtime reports as `steeringSupport`, and what a `.duringReply` send checks
+        /// when it writes.
+        var steeringSupport: NativeAgentRuntimeSteeringSupport = .interruptOnly
+        /// When set, a runtime's `steeringSupport` waits for it before answering.
+        var steeringSupportHold: StartupTestHeldGate?
         /// Events the next send emits after its write and before it registers the input, as Claude
         /// Code output that reaches the controller while the input is being written.
         var eventsDuringNextSend: [NativeAgentRuntimeEvent] = []
@@ -605,11 +614,17 @@ import XCTest
         private(set) var reconcileSentMessageCounts: [Int] = []
         /// Errors the next reconciles throw, one per reconcile in order.
         var failingReconciles: [NativeAgentRuntimeControllerError] = []
+        /// What `interruptTurn(reason:)` reports.
+        var interruptOutcome: NativeAgentRuntimeInterruptOutcome = .noTurnInFlight
+        /// When set, a runtime's process exits and its event stream ends as it answers an interrupt.
+        var exitsWhenInterrupted = false
         /// What `hasTurnInFlight` reports, read once `turnInFlightHold` is released.
         var reportsTurnInFlight = false
         /// When set, `hasTurnInFlight` waits for it before answering.
         var turnInFlightHold: StartupTestHeldGate?
         private(set) var controls: [Control] = []
+        /// Event streams the runtimes opened to replace one, not counting each runtime's first.
+        private(set) var eventStreamsReopened = 0
         private(set) var events: [Event] = []
         private(set) var shutdownsStarted = 0
         private(set) var shutdownObservations: [ShutdownObservation] = []
@@ -647,8 +662,27 @@ import XCTest
             return nil
         }
 
-        fileprivate func recordSentMessage(_ text: String, turnID: UUID, runtime: Int) {
+        /// Makes the real controller's checks and records the write in one step, as the controller
+        /// does without suspending. A cancelled caller, an exited process, or a `.duringReply`
+        /// delivery that `steeringSupport` doesn't allow throws, and nothing is recorded.
+        fileprivate func recordSentMessage(
+            _ text: String,
+            delivery: NativeAgentRuntimeMessageDelivery,
+            turnID: UUID,
+            runtime: Int,
+            processExited: Bool
+        ) throws {
+            if Task.isCancelled {
+                throw NativeAgentRuntimeControllerError.cancelledBeforeWrite
+            }
+            if processExited {
+                throw NativeAgentRuntimeControllerError.processNotRunning
+            }
+            if delivery == .duringReply, steeringSupport != .duringReply {
+                throw NativeAgentRuntimeControllerError.steeringDuringReplyUnsupported
+            }
             sentMessages.append(text)
+            sentDeliveries.append(delivery)
             sentTurnIDs.append(turnID)
             events.append(.messageSent(runtime: runtime))
         }
@@ -671,6 +705,17 @@ import XCTest
             if !failingReconciles.isEmpty {
                 throw failingReconciles.removeFirst()
             }
+        }
+
+        fileprivate func recordEventStreamReopened() {
+            eventStreamsReopened += 1
+        }
+
+        fileprivate func answerSteeringSupport() async -> NativeAgentRuntimeSteeringSupport {
+            if let steeringSupportHold {
+                await steeringSupportHold.wait()
+            }
+            return steeringSupport
         }
 
         fileprivate func answerTurnInFlight() async -> Bool {
@@ -711,6 +756,8 @@ import XCTest
         private var eventStream: AsyncStream<NativeAgentRuntimeEvent>
         private var eventContinuation: AsyncStream<NativeAgentRuntimeEvent>.Continuation
         private var eventStreamGeneration: UInt64 = 1
+        private var eventStreamFinished = false
+        private var processExited = false
 
         init(recorder: StartupTestClaudeRecorder, index: Int) {
             self.recorder = recorder
@@ -726,6 +773,11 @@ import XCTest
             get async { await recorder.answerTurnInFlight() }
         }
 
+        /// `.unavailable` once the process has exited, as the real controller reports it.
+        var steeringSupport: NativeAgentRuntimeSteeringSupport {
+            get async { processExited ? .unavailable : await recorder.answerSteeringSupport() }
+        }
+
         var events: AsyncStream<NativeAgentRuntimeEvent> {
             eventStream
         }
@@ -734,12 +786,22 @@ import XCTest
             (eventStreamGeneration, eventStream)
         }
 
-        func ensureEventsStreamReady() {}
+        /// Opens a new stream only when the last one has finished, as the real controller does.
+        func ensureEventsStreamReady() async {
+            guard eventStreamFinished else { return }
+            await replaceEventStream()
+        }
 
-        func resetEventsStreamForNewRun() {
+        func resetEventsStreamForNewRun() async {
             eventContinuation.finish()
+            await replaceEventStream()
+        }
+
+        private func replaceEventStream() async {
             eventStreamGeneration &+= 1
+            eventStreamFinished = false
             (eventStream, eventContinuation) = AsyncStream.makeStream()
+            await recorder.recordEventStreamReopened()
         }
 
         func startOrResume(
@@ -752,6 +814,7 @@ import XCTest
                 throw failure
             }
             sessionStarted = true
+            processExited = false
             let sessionID = existingSessionID ?? "startup-test-claude"
             startedSessionID = sessionID
             return NativeAgentRuntimeSessionRef(sessionID: sessionID)
@@ -770,7 +833,7 @@ import XCTest
         }
 
         /// Registers the input after the write and announces it, as the real controller does.
-        func sendUserMessage(_ text: String) async throws -> UUID {
+        func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
             let send = await recorder.beginSend()
             if let hold = send.hold {
                 await hold.wait()
@@ -779,7 +842,13 @@ import XCTest
                 throw failure
             }
             let turnID = UUID()
-            await recorder.recordSentMessage(text, turnID: turnID, runtime: index)
+            try await recorder.recordSentMessage(
+                text,
+                delivery: delivery,
+                turnID: turnID,
+                runtime: index,
+                processExited: processExited
+            )
             for event in await recorder.takeEventsDuringSend() {
                 eventContinuation.yield(event)
             }
@@ -791,14 +860,26 @@ import XCTest
             eventContinuation.yield(event)
         }
 
-        /// Ends the event stream as the process exiting does.
+        /// The process exits while its event stream stays open, as a real process's does until its
+        /// output closes. Later sends fail without a write.
+        func exitKeepingEventStreamOpen() {
+            processExited = true
+        }
+
+        /// Ends the event stream as the process exiting does. Later sends fail without a write.
         func finishEventStream() {
+            exitKeepingEventStreamOpen()
+            eventStreamFinished = true
             eventContinuation.finish()
         }
 
         func interruptTurn(reason _: String) async -> NativeAgentRuntimeInterruptOutcome {
             await recorder.recordControl(.interrupt)
-            return .noTurnInFlight
+            let outcome = await recorder.interruptOutcome
+            if await recorder.exitsWhenInterrupted {
+                finishEventStream()
+            }
+            return outcome
         }
 
         func shutdown() async {
@@ -807,6 +888,7 @@ import XCTest
                 await hold.wait()
             }
             sessionStarted = false
+            eventStreamFinished = true
             eventContinuation.finish()
             await recorder.finishShutdown(.init(
                 runtime: index,

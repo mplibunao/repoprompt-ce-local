@@ -6656,7 +6656,7 @@ extension ToolOutputFormatter {
         case "dispatched_codex_turn":
             "Delivered to the active Codex run."
         case "queued_claude_interrupt":
-            "Queued for Claude and requested an interrupt at the next decision point."
+            "Queued for delivery to the active Claude run."
         case "queued_acp_interrupt":
             "Queued for ACP and will cancel the active prompt before sending steering."
         case let raw? where !raw.isEmpty:

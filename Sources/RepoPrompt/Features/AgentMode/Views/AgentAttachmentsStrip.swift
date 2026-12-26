@@ -195,7 +195,7 @@ struct AgentAttachmentsStrip: View, Equatable {
                 }
             }
 
-            Text(title(for: attachment))
+            Text(attachment.displayName)
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
                 .foregroundColor(.secondary)
                 .lineLimit(1)
@@ -240,18 +240,6 @@ struct AgentAttachmentsStrip: View, Equatable {
         .background(Color.secondary.opacity(0.08))
         .clipShape(Capsule())
         .hoverTooltip(attachment.relativePath)
-    }
-
-    private func title(for attachment: AgentImageAttachment) -> String {
-        if let title = attachment.title, !title.isEmpty {
-            return title
-        }
-        switch attachment.source {
-        case let .localFile(path):
-            return URL(fileURLWithPath: path).lastPathComponent
-        case .url:
-            return "Image"
-        }
     }
 }
 

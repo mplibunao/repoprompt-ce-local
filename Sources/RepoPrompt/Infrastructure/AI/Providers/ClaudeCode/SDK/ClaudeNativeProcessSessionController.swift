@@ -89,6 +89,9 @@ final actor ClaudeNativeProcessSessionController {
         case turnCompleted(turnID: UUID, status: TurnStatus)
         /// The host inputs one result answers on the matched path, settled together.
         case turnsCompleted(turnIDs: [UUID], status: TurnStatus)
+        /// A result that settles a host input or a provider turn has emitted all its output. Its
+        /// completion follows, at once or after Claude Code reports `idle`.
+        case answerEnded
         case error(String)
     }
 
@@ -125,6 +128,10 @@ final actor ClaudeNativeProcessSessionController {
         case inputWriteFailed(String)
         case controlRequestTimedOut(requestID: String)
         case liveModelSwitchRequiresRestart
+        /// A `.duringReply` message was refused before anything was written.
+        case steeringDuringReplyUnsupported
+        /// The caller was cancelled before the message was written, so nothing was written.
+        case cancelledBeforeWrite
 
         var errorDescription: String? {
             switch self {
@@ -140,6 +147,10 @@ final actor ClaudeNativeProcessSessionController {
                 "Claude control request timed out: \(requestID)"
             case .liveModelSwitchRequiresRestart:
                 "Changing to the selected model requires restarting Claude because its launch environment changes."
+            case .steeringDuringReplyUnsupported:
+                "This Claude process can't take a message during its reply. No message was sent."
+            case .cancelledBeforeWrite:
+                "The message was cancelled before it was sent to Claude."
             }
         }
     }
@@ -391,6 +402,18 @@ final actor ClaudeNativeProcessSessionController {
         turnInFlight
     }
 
+    /// `.unavailable` when the process is gone, stopping, or failed. A `.duringReply` send checks
+    /// this same property, so the choice of delivery and the write read the same state.
+    var steeringSupport: NativeAgentRuntimeSteeringSupport {
+        guard canSendUserMessage else { return .unavailable }
+        return correlation.steeringSupport
+    }
+
+    /// False when the process is gone, stopping, or failed.
+    private var canSendUserMessage: Bool {
+        process != nil && !isShuttingDown && !correlationFailed
+    }
+
     func idleProbe() -> IdleProbe {
         IdleProbe(
             turnInFlight: turnInFlight,
@@ -556,16 +579,29 @@ final actor ClaudeNativeProcessSessionController {
         return true
     }
 
-    @discardableResult
-    func sendUserMessage(_ text: String) async throws -> UUID {
-        guard process != nil, !isShuttingDown, !correlationFailed else {
+    func sendUserMessage(_ text: String, delivery: NativeAgentRuntimeMessageDelivery) async throws -> UUID {
+        // A Stop that cancelled the caller while this call waited for the actor writes nothing.
+        guard !Task.isCancelled else {
+            throw ControllerError.cancelledBeforeWrite
+        }
+        guard canSendUserMessage else {
             throw ControllerError.processNotRunning
         }
+        // A direct write is never retried as a standard one; the caller chooses again.
+        if delivery == .duringReply, steeringSupport != .duringReply {
+            throw ControllerError.steeringDuringReplyUnsupported
+        }
         let id = UUID()
-        let payload = try ClaudeSDKProtocolCodec.encodeUserMessage(text: text, sessionID: sessionID, uuid: id)
+        let payload = try ClaudeSDKProtocolCodec.encodeUserMessage(
+            text: text,
+            sessionID: sessionID,
+            uuid: id,
+            delivery: delivery
+        )
         try sendLine(payload)
-        // No suspension between the write and registration, so the echo can't arrive first.
-        correlation.register(id)
+        // No suspension between the checks, the write, and registration, so the echo can't arrive
+        // first and the capability can't change before the write.
+        correlation.register(id, delivery: delivery)
         emit(.inputRegistered(turnID: id))
         return id
     }
@@ -576,6 +612,7 @@ final actor ClaudeNativeProcessSessionController {
         // could only cancel the next queued input.
         guard correlation.hasOutstanding || correlation.providerTurnID != nil else { return .noTurnInFlight }
         let target = correlation.enabled ? correlation.beginInterrupt() : nil
+        let positionalTarget = correlation.enabled ? nil : correlation.oldestOutstandingInputID
         do {
             // Wait for interrupt control-response ACK to confirm Claude received the interrupt.
             _ = try await sendControlRequest(
@@ -588,7 +625,7 @@ final actor ClaudeNativeProcessSessionController {
                 guard correlation.isInterruptPending(target) else { return .noTurnInFlight }
                 correlation.acknowledgeInterrupt(target)
             } else if !correlation.enabled {
-                turnWasInterrupted = true
+                guard armPositionalInterrupt(sentFor: positionalTarget) else { return .noTurnInFlight }
             }
             writeRawEventLogRecord(kind: "turn.interrupted", payload: [
                 "reason": reason
@@ -612,6 +649,15 @@ final actor ClaudeNativeProcessSessionController {
             ] as [String: Any])
             return .failed
         }
+    }
+
+    /// Marks the next positional result interrupted, while the input the interrupt was sent for is
+    /// still the oldest outstanding one. A result that settled that input before the acknowledgement
+    /// leaves the flag alone, so it can't mark the next input's result cancelled.
+    private func armPositionalInterrupt(sentFor target: UUID?) -> Bool {
+        guard let target, correlation.oldestOutstandingInputID == target else { return false }
+        turnWasInterrupted = true
+        return true
     }
 
     func respondToPermissionRequest(id: String, decision: AgentApprovalDecision) async {
@@ -1142,10 +1188,24 @@ final actor ClaudeNativeProcessSessionController {
     }
 
     private func handleStdoutChunk(_ data: Data) async {
-        var lines: [Data] = []
-        stdoutFramer.feed(data, onDiagnostic: { [self] diagnostic in
-            switch diagnostic {
-            case let .overflow(droppedBytes, retainedBytes):
+        // Lines and diagnostics are handled in arrival order, so an overflow sits between the
+        // frames it came between.
+        enum Item {
+            case line(Data)
+            case diagnostic(LineFramer.Diagnostic)
+        }
+        var items: [Item] = []
+        stdoutFramer.feed(data, onDiagnostic: { diagnostic in
+            items.append(.diagnostic(diagnostic))
+        }) { line in
+            items.append(.line(line))
+        }
+        for item in items {
+            switch item {
+            case let .line(line):
+                await handleLine(line)
+            case let .diagnostic(.overflow(droppedBytes, retainedBytes)):
+                correlation.breakHookBlockSequence()
                 writeRawEventLogRecord(kind: "framer.overflow", payload: [
                     "droppedBytes": droppedBytes,
                     "retainedBytes": retainedBytes
@@ -1153,14 +1213,9 @@ final actor ClaudeNativeProcessSessionController {
                 if config.enableDebugLogging {
                     print("[ClaudeNativeSession] LineFramer overflow: dropped \(droppedBytes) bytes, retained \(retainedBytes) bytes")
                 }
-            case .nonJSONCandidateQuoteStateReset:
+            case .diagnostic(.nonJSONCandidateQuoteStateReset):
                 writeRawEventLogRecord(kind: "framer.nonJSONCandidateReset")
             }
-        }) { line in
-            lines.append(line)
-        }
-        for line in lines {
-            await handleLine(line)
         }
     }
 
@@ -1170,6 +1225,7 @@ final actor ClaudeNativeProcessSessionController {
             guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(lineData) else { return }
             routeInboundMessage(inbound)
         } catch let codecError as ClaudeSDKProtocolCodec.CodecError {
+            correlation.breakHookBlockSequence()
             if case .invalidJSON = codecError {
                 if recoverConcatenatedInboundMessagesIfNeeded(from: lineData)
                     || recoverEmbeddedInboundTailIfNeeded(from: lineData)
@@ -1192,6 +1248,7 @@ final actor ClaudeNativeProcessSessionController {
             // doesn't kill an otherwise healthy Claude run.
             return
         } catch {
+            correlation.breakHookBlockSequence()
             let preview = String(data: lineData.prefix(512), encoding: .utf8) ?? "<non-utf8>"
             writeRawEventLogRecord(kind: "protocol.decode.failed", payload: [
                 "preview": preview,
@@ -1205,6 +1262,9 @@ final actor ClaudeNativeProcessSessionController {
     }
 
     private func routeInboundMessage(_ inbound: ClaudeSDKProtocolCodec.InboundMessage) {
+        if !Self.continuesHookBlockSequence(inbound) {
+            correlation.breakHookBlockSequence()
+        }
         switch inbound {
         case let .streamPayload(payload):
             writeRawEventLogRecord(kind: "protocol.inbound.streamPayload", payload: payload)
@@ -1233,6 +1293,16 @@ final actor ClaudeNativeProcessSessionController {
         }
     }
 
+    /// A main-thread lifecycle frame or a hook's block notice. Every other inbound message ends the
+    /// sequence a notice needs to retire a steer.
+    private static func continuesHookBlockSequence(_ inbound: ClaudeSDKProtocolCodec.InboundMessage) -> Bool {
+        guard case let .streamPayload(payload) = inbound else { return false }
+        if payload["type"] as? String == "command_lifecycle" {
+            return !isSubagentActivity(payload)
+        }
+        return hookBlockNotice(in: payload) != nil
+    }
+
     /// Maximum line size (in bytes) for which we attempt concatenated-segment recovery.
     /// Beyond this threshold the String conversion + brace-depth scan is too expensive.
     private static let maxConcatenatedRecoveryBytes = 2 * 1024 * 1024 // 2 MB
@@ -1246,17 +1316,22 @@ final actor ClaudeNativeProcessSessionController {
             ])
             return false
         }
-        let segments = Self.splitConcatenatedJSONObjectPayloads(lineData)
+        let (segments, endsInGap) = Self.splitConcatenatedJSONObjectPayloads(lineData)
         guard segments.count > 1 else { return false }
 
         var recoveredCount = 0
-        for segment in segments {
+        for (segment, followsGap) in segments {
+            // The text that was skipped may have held a frame.
+            if followsGap {
+                correlation.breakHookBlockSequence()
+            }
             do {
                 guard let inbound = try ClaudeSDKProtocolCodec.decodeLine(segment) else { continue }
                 recoveredCount += 1
                 writeRawEventLogRecord(kind: "protocol.inbound.recoveredSegment", payload: lineRecordPayload(from: segment))
                 routeInboundMessage(inbound)
             } catch {
+                correlation.breakHookBlockSequence()
                 let preview = String(data: segment.prefix(256), encoding: .utf8) ?? "<non-utf8>"
                 writeRawEventLogRecord(kind: "protocol.decode.recoveredSegmentSkipped", payload: [
                     "preview": preview,
@@ -1265,6 +1340,9 @@ final actor ClaudeNativeProcessSessionController {
             }
         }
 
+        if endsInGap {
+            correlation.breakHookBlockSequence()
+        }
         if recoveredCount > 0 {
             writeRawEventLogRecord(kind: "protocol.decode.recovered", payload: [
                 "segments": segments.count,
@@ -1438,9 +1516,14 @@ final actor ClaudeNativeProcessSessionController {
         return text
     }
 
-    private static func splitConcatenatedJSONObjectPayloads(_ data: Data) -> [Data] {
-        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return [] }
-        var results: [Data] = []
+    /// Splits a line into its complete JSON objects. Other text between them, or an object cut off at
+    /// the end, is skipped and reported as a gap.
+    private static func splitConcatenatedJSONObjectPayloads(
+        _ data: Data
+    ) -> (segments: [(payload: Data, followsGap: Bool)], endsInGap: Bool) {
+        guard let text = String(data: data, encoding: .utf8), !text.isEmpty else { return ([], false) }
+        var results: [(payload: Data, followsGap: Bool)] = []
+        var skippedText = false
         var start: String.Index?
         var depth = 0
         var inString = false
@@ -1455,6 +1538,8 @@ final actor ClaudeNativeProcessSessionController {
                     depth = 1
                     inString = false
                     escaping = false
+                } else if !character.isWhitespace {
+                    skippedText = true
                 }
                 index = text.index(after: index)
                 continue
@@ -1478,14 +1563,15 @@ final actor ClaudeNativeProcessSessionController {
                     let segmentEnd = text.index(after: index)
                     let segment = String(text[segmentStart ..< segmentEnd])
                     if let segmentData = segment.data(using: .utf8), !segmentData.isEmpty {
-                        results.append(segmentData)
+                        results.append((segmentData, skippedText))
+                        skippedText = false
                     }
                     start = nil
                 }
             }
             index = text.index(after: index)
         }
-        return results
+        return (results, skippedText || start != nil)
     }
 
     private func handleStreamPayload(_ payload: [String: Any]) {
@@ -1521,6 +1607,15 @@ final actor ClaudeNativeProcessSessionController {
         }
 
         guard let data = try? JSONSerialization.data(withJSONObject: payload, options: []), !correlationFailed else { return }
+        // Before any result is resolved: the blocked input joined a running execution whose result
+        // won't name it.
+        if correlation.enabled,
+           let notice = Self.hookBlockNotice(in: payload),
+           let blockedID = correlation.rejectHookBlockedInput()
+        {
+            rejectHookBlockedInput(blockedID, notice: notice)
+            return
+        }
         let isResultPayload = payload["type"] as? String == "result"
         var resolution: ClaudeNativeTurnCorrelation.Resolution?
         var ownsOutput = true
@@ -1530,13 +1625,14 @@ final actor ClaudeNativeProcessSessionController {
                 var owner = correlation.outputOwner
                 if Self.isMainThreadActivity(payload) {
                     owner = try observeActivity(payload)
-                } else if payload["type"] as? String == "command_lifecycle",
-                          !Self.isSubagentActivity(payload),
-                          payload["state"] as? String == "started",
-                          let commandID = payload["command_uuid"] as? String,
-                          UUID(uuidString: commandID) != nil
-                {
-                    owner = try observeActivity(["user_message_uuid": commandID])
+                } else if payload["type"] as? String == "command_lifecycle", !Self.isSubagentActivity(payload) {
+                    let state = payload["state"] as? String
+                    let rawCommandID = payload["command_uuid"] as? String
+                    let commandID = rawCommandID.flatMap(UUID.init(uuidString:))
+                    correlation.observeLifecycle(state: state, inputID: commandID)
+                    if state == "started", commandID != nil, let rawCommandID {
+                        owner = try observeActivity(["user_message_uuid": rawCommandID])
+                    }
                 }
                 if isResultPayload {
                     // Resolve before forwarding, so a result that answers no run forwards none of
@@ -1664,13 +1760,50 @@ final actor ClaudeNativeProcessSessionController {
                 }
                 let status = determineTurnStatus(from: payload, stopReasonHint: result.stopReason)
                 let id = dequeueTurnID()
-                emitOrDeferCompletion(DeferredCompletion(executionID: id, turnIDs: [id], status: status))
+                finishAnswer(DeferredCompletion(executionID: id, turnIDs: [id], status: status))
             }
         }
         // A result that closes no host input or provider turn settles nothing here.
-        if let completion, !completion.turnIDs.isEmpty {
-            emitOrDeferCompletion(completion)
+        if let completion {
+            finishAnswer(completion)
         }
+    }
+
+    /// The text of a main-thread notice that a prompt hook blocked a message and Claude Code dropped
+    /// it, or nil for any other frame.
+    private static func hookBlockNotice(in payload: [String: Any]) -> String? {
+        guard payload["type"] as? String == "system",
+              (payload["subtype"] as? String)?.lowercased() == "informational",
+              !isSubagentActivity(payload),
+              jsonBool(payload["prevent_continuation"]) == true,
+              let outcome = payload["prompt_submit_outcome"] as? [String: Any],
+              outcome["kind"] as? String == "blocked_by_hook",
+              jsonBool(outcome["prompt_kept"]) == false
+        else { return nil }
+        for candidate in [payload["content"], outcome["reason"]] {
+            if let text = (candidate as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+                return text
+            }
+        }
+        return "A prompt hook blocked this message."
+    }
+
+    /// The value of a JSON `true` or `false`. A cast to `Bool` also accepts the numbers 0 and 1.
+    private static func jsonBool(_ value: Any?) -> Bool? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return nil }
+        return number.boolValue
+    }
+
+    /// Reports an input that a prompt hook blocked after Claude Code took it into another input's
+    /// turn, and that correlation has already retired. That turn goes on, and no result will name
+    /// this input, so it fails now rather than at `idle`.
+    private func rejectHookBlockedInput(_ id: UUID, notice: String) {
+        writeRawEventLogRecord(kind: "turn.hookBlocked", payload: [
+            "turnID": id.uuidString,
+            "notice": notice
+        ] as [String: Any])
+        emit(.stream(AIStreamResult(type: "error", text: notice)))
+        emit(.turnsCompleted(turnIDs: [id], status: .failed))
     }
 
     /// Announces a newly observed provider turn before callers emit its output or approval request.
@@ -1713,7 +1846,12 @@ final actor ClaudeNativeProcessSessionController {
         }
     }
 
-    private func emitOrDeferCompletion(_ completion: DeferredCompletion) {
+    /// Ends the answer, then completes it now or defers completion until `idle`. A completion with no
+    /// turn IDs ends no answer and completes nothing. The positional path calls this on a result's
+    /// `message_stop`, its last output, and the keyed path after all of the result's translated output.
+    private func finishAnswer(_ completion: DeferredCompletion) {
+        guard !completion.turnIDs.isEmpty else { return }
+        emit(.answerEnded)
         if observedSessionStateChangedEvents {
             // The record keeps turnInFlight true until idle or the fallback, and a later
             // send cannot become the target of this completion.
@@ -2029,10 +2167,21 @@ final actor ClaudeNativeProcessSessionController {
 
         /// Registers a host input as `sendUserMessage` does after a successful write.
         @discardableResult
-        func test_beginTurnTracking() -> UUID {
+        func test_beginTurnTracking(delivery: NativeAgentRuntimeMessageDelivery = .standard) -> UUID {
             let id = UUID()
-            correlation.register(id)
+            correlation.register(id, delivery: delivery)
             return id
+        }
+
+        /// The input a positional interrupt sent now is meant for, as `interruptTurn` records it.
+        func test_positionalInterruptTarget() -> UUID? {
+            correlation.oldestOutstandingInputID
+        }
+
+        /// Applies a positional interrupt's acknowledgement as `interruptTurn` does, for the input
+        /// the interrupt was sent for. Returns whether the next result is marked interrupted.
+        func test_acknowledgePositionalInterrupt(sentFor target: UUID?) -> Bool {
+            armPositionalInterrupt(sentFor: target)
         }
 
         func test_storePendingPermissionRequest(id: String, request: [String: Any]) {

@@ -2381,6 +2381,30 @@ enum AgentTranscriptIO {
         AgentTranscriptDurableFrontierSupport.normalizedTranscript(transcript)
     }
 
+    private static let requestSummaryPrefix = "Work completed for "
+
+    /// `transcript` without the request of a message that was never sent, or nil when it has none.
+    /// A compacted turn is the only place left for its rows, so it stays as long as it has any. A
+    /// full turn's other rows are still source items, and the next rebuild adds them to the full turn
+    /// before it. Without one, the turn stays to hold their place, or they would end up after a later
+    /// request. A summary line that only quotes the request goes too.
+    static func transcript(_ transcript: AgentTranscript, withoutRequest requestID: UUID) -> AgentTranscript? {
+        guard let index = transcript.turns.firstIndex(where: { $0.request?.id == requestID }) else { return nil }
+        var result = transcript
+        let turn = transcript.turns[index]
+        let holdsPlaceOfItsRows = turn.retentionTier != .full
+            || !transcript.turns[..<index].contains { $0.retentionTier == .full }
+        if holdsPlaceOfItsRows, turn.hasStoredActivities || (turn.summary?.compactedActivityCount ?? 0) > 0 {
+            result.turns[index].request = nil
+            if turn.summary?.middleSummaryText?.hasPrefix(requestSummaryPrefix) == true {
+                result.turns[index].summary?.middleSummaryText = nil
+            }
+        } else {
+            result.turns.remove(at: index)
+        }
+        return normalizedTranscript(result)
+    }
+
     static func workingSourceItems(from transcript: AgentTranscript) -> [AgentChatItem] {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
@@ -3081,17 +3105,30 @@ enum AgentTranscriptIO {
         return nil
     }
 
+    /// What the trailing assistant rows of a terminal response are, which decides how they join.
+    enum TerminalAssistantRows {
+        /// Fragments of one reply: joined as they are.
+        case fragmentsOfOneReply
+        /// Whole messages: each is trimmed, an empty one is dropped, and they're joined with a
+        /// blank line.
+        case wholeMessages
+        /// Whole messages of a run that completed. Error rows between or after them didn't end the
+        /// run, such as one about a steer that went back unsent, so they're passed over.
+        case wholeMessagesOfACompletedRun
+    }
+
     /// Assemble the terminal MCP response from the contiguous trailing assistant run.
     ///
     /// This intentionally leaves historical activities and conclusion selection unchanged.
-    static func terminalAssistantResponseText(in turn: AgentTranscriptTurn) -> String? {
+    static func terminalAssistantResponseText(in turn: AgentTranscriptTurn, rows: TerminalAssistantRows) -> String? {
         contiguousTrailingAssistantText(
-            turn.allActivities.map { (kind: $0.itemKind, text: $0.text) }
+            turn.allActivities.filter { !$0.isUnsentMessageNote }.map { (kind: $0.itemKind, text: $0.text) },
+            rows: rows
         )
     }
 
     /// Source-item fallback for terminal MCP snapshots whose derived transcript is missing or stale.
-    static func terminalAssistantResponseText(from items: [AgentChatItem]) -> String? {
+    static func terminalAssistantResponseText(from items: [AgentChatItem], rows: TerminalAssistantRows) -> String? {
         let orderedItems = items.sorted { lhs, rhs in
             if lhs.sequenceIndex == rhs.sequenceIndex {
                 return lhs.timestamp < rhs.timestamp
@@ -3099,31 +3136,53 @@ enum AgentTranscriptIO {
             return lhs.sequenceIndex < rhs.sequenceIndex
         }
         return contiguousTrailingAssistantText(
-            orderedItems.map { (kind: $0.kind, text: $0.text) }
+            orderedItems.filter { !$0.isUnsentMessageNote }.map { (kind: $0.kind, text: $0.text) },
+            rows: rows
         )
     }
 
+    /// Joins the assistant rows at the end, after the last row of another kind.
     private static func contiguousTrailingAssistantText(
-        _ fragments: [(kind: AgentChatItemKind, text: String)]
+        _ fragments: [(kind: AgentChatItemKind, text: String)],
+        rows: TerminalAssistantRows
     ) -> String? {
         var trailingFragments: [String] = []
         for fragment in fragments.reversed() {
+            if rows == .wholeMessagesOfACompletedRun, fragment.kind == .error {
+                continue
+            }
             guard fragment.kind == .assistant || fragment.kind == .assistantInline else {
                 break
             }
             trailingFragments.append(fragment.text)
         }
         guard !trailingFragments.isEmpty else { return nil }
-        let text = trailingFragments.reversed().joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let orderedFragments = trailingFragments.reversed()
+        let joined = switch rows {
+        case .fragmentsOfOneReply:
+            orderedFragments.joined()
+        case .wholeMessages, .wholeMessagesOfACompletedRun:
+            orderedFragments
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n\n")
+        }
+        let text = joined.trimmingCharacters(in: .whitespacesAndNewlines)
         return AgentDisplayableText.hasDisplayableBody(text) ? text : nil
     }
 
-    /// Extract the latest error text from the transcript.
-    static func latestErrorText(from transcript: AgentTranscript, latestTurnOnly: Bool) -> String? {
+    /// Extract the latest error text from the transcript, passing over the rows in
+    /// `excludedItemIDs`.
+    static func latestErrorText(
+        from transcript: AgentTranscript,
+        latestTurnOnly: Bool,
+        excluding excludedItemIDs: Set<UUID> = []
+    ) -> String? {
         let turns = latestTurnOnly ? transcript.turns.suffix(1) : transcript.turns[...]
         for turn in turns.reversed() {
-            for activity in turn.allActivities.reversed() where activity.itemKind == .error {
+            for activity in turn.allActivities.reversed()
+                where activity.itemKind == .error && !excludedItemIDs.contains(activity.id)
+            {
                 let trimmed = activity.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     return trimmed
@@ -3636,6 +3695,7 @@ enum AgentTranscriptIO {
     static func buildForkTranscriptXML(
         from transcript: AgentTranscript,
         upToRowID: UUID? = nil,
+        excludingRowIDs: Set<UUID> = [],
         maxTranscriptItems: Int = 200,
         maxToolArgsCharacters: Int = 2000,
         preserveIntermediateAssistantNarration: Bool = false
@@ -3644,7 +3704,7 @@ enum AgentTranscriptIO {
             from: transcript,
             upToRowID: upToRowID,
             preserveIntermediateAssistantNarration: preserveIntermediateAssistantNarration
-        )
+        ).filter { entry in entry.sourceRowID.map { !excludingRowIDs.contains($0) } ?? true }
         logHandoffDebug("buildForkTranscriptXML entries=\(entries.count) transcriptTurns=\(transcript.turns.count) upToRowID=\(upToRowID?.uuidString ?? "nil") preserveIntermediateAssistantNarration=\(preserveIntermediateAssistantNarration)")
 
         // --- Phase 1: Flatten entries into prioritized fork items ---
@@ -4075,15 +4135,18 @@ enum AgentTranscriptIO {
 
     /// Post-processes handoff entries to reduce noise in the exported transcript.
     /// 1. Drops summary-only tool results (no actionable content)
-    /// 2. Drops internal diagnostic error items ([ede_diagnostic] prefix)
+    /// 2. Drops internal diagnostic error items ([ede_diagnostic] prefix) and messages that weren't sent
     /// 3. Filters intermediate assistant narration within each turn unless log export requests faithful narration
     private static func filterHandoffEntries(
         _ entries: [HandoffExportEntry],
         preserveIntermediateAssistantNarration: Bool = false
     ) -> [HandoffExportEntry] {
-        // Pass 1: Drop summary-only tool results and diagnostic errors
+        // Pass 1: Drop summary-only tool results, diagnostic errors, and messages that weren't sent
         let itemFiltered = entries.filter { entry in
             guard let item = entry.xmlItems.first else { return true }
+            if item.isUnsentMessageNote {
+                return false
+            }
             // Drop [ede_diagnostic] error items
             if item.kind == .error,
                item.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("[ede_diagnostic]")
@@ -4447,7 +4510,7 @@ enum AgentTranscriptIO {
             if let request = turn.request {
                 rows.append(request.toItem())
             }
-            rows.append(contentsOf: turn.allActivities.map { $0.toItem() })
+            rows.append(contentsOf: turn.allActivities.filter { !$0.isUnsentMessageNote }.map { $0.toItem() })
             return rows
         case .condensed, .summary, .archived:
             return AgentTranscriptProjectionBuilder.rows(for: turn, archived: turn.retentionTier == .archived)
@@ -4511,9 +4574,7 @@ enum AgentTranscriptIO {
             ($0.itemKind == .assistant || $0.itemKind == .assistantInline)
                 && AgentDisplayableText.hasDisplayableBody($0.text)
         }
-        let lastMiddleSequenceIndex = activities.last(where: {
-            $0.itemKind != .assistant && $0.itemKind != .assistantInline
-        })?.sequenceIndex ?? Int.min
+        let lastMiddleSequenceIndex = activities.last(where: \.endsReplyBeforeIt)?.sequenceIndex ?? Int.min
         let trailingAssistantActivities = assistantActivities.filter { $0.sequenceIndex > lastMiddleSequenceIndex }
         turn.conclusionActivityID = trailingAssistantActivities.reversed().first(where: \.isSubstantiveAssistant)?.id
             ?? trailingAssistantActivities.last?.id
@@ -4771,7 +4832,7 @@ enum AgentTranscriptIO {
             parts.append("warning")
         }
         if parts.isEmpty, let requestText = request?.text.trimmingCharacters(in: .whitespacesAndNewlines), !requestText.isEmpty {
-            parts.append("Work completed for \(requestText.prefix(80))")
+            parts.append("\(requestSummaryPrefix)\(requestText.prefix(80))")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " • ")
     }
