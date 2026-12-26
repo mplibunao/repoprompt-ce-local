@@ -23,6 +23,7 @@ struct ContextBuilderAgentView: View {
     ) {
         _viewModel = ObservedObject(wrappedValue: viewModel)
         _oracleViewModel = ObservedObject(wrappedValue: oracleViewModel)
+        _planningModelRaw = State(initialValue: oracleViewModel.promptViewModel.planningModelName)
         self.windowID = windowID
         self.availableWidth = availableWidth
         self.openGeneratedAnswerChat = openGeneratedAnswerChat
@@ -74,6 +75,9 @@ struct ContextBuilderAgentView: View {
 
             // Background plan generation status (always visible)
             backgroundPlanSection
+                .onReceive(oracleViewModel.promptViewModel.planningModelPublisher.removeDuplicates()) { model in
+                    planningModelRaw = model
+                }
 
             // Current/last run log (below plan status)
             if !viewModel.agentLog.isEmpty {
@@ -94,6 +98,7 @@ struct ContextBuilderAgentView: View {
     // MARK: - Background Plan Section
 
     @State private var showingPlanPreview = false
+    @State private var planningModelRaw: String
 
     /// The tab ID to use for plan status queries - single source of truth from ViewModel
     private var subjectTabID: UUID? {
@@ -176,9 +181,9 @@ struct ContextBuilderAgentView: View {
         }
     }
 
-    /// The model that will be used for plan generation
     private var planModelName: String {
-        oracleViewModel.promptViewModel.newChatAIModel.displayName
+        AIModel.fromModelName(planningModelRaw)?.displayName
+            ?? "the Oracle in Agent Models"
     }
 
     /// Text describing what MCP will do after Context Builder completes
@@ -434,17 +439,14 @@ struct ContextBuilderAgentView: View {
         }
     }
 
-    /// Inline model picker for plan generation
     private var planModelPicker: some View {
         OptimizedModelPicker(
-            selection: Binding(
-                get: { oracleViewModel.promptViewModel.newChatModelRaw },
-                set: { oracleViewModel.promptViewModel.preferredModel = $0 }
-            ),
+            destination: .planningModel(promptVM: oracleViewModel.promptViewModel),
             availableModels: oracleViewModel.promptViewModel.availableModels,
             font: .callout,
             widthStyle: .flexible()
         )
+        .id(planningModelRaw)
         .disabled(isContextBuilderRunningForTab)
         .hoverTooltip("Model for \(selectedFollowUpType.buttonLabel.lowercased()) generation")
     }
