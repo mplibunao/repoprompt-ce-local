@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 
 extension Value {
     /// Decode this Value into a Decodable type by going through JSON.
@@ -2525,6 +2526,9 @@ extension ToolOutputFormatter {
     }
 
     static func formatChatSend(args: [String: Value], value: Value, emitResources: Bool) -> [MCP.Tool.Content] {
+        if let group = formatOracleGroup(value: value, heading: "## Chat Send") {
+            return [.text(text: group, annotations: nil, _meta: nil)]
+        }
         var shortId: String? = args["chat_id"]?.stringValue
         var mode = args["mode"]?.stringValue
         var response: String?
@@ -2616,6 +2620,9 @@ extension ToolOutputFormatter {
     }
 
     static func formatAskOracle(args: [String: Value], value: Value, emitResources: Bool) -> [MCP.Tool.Content] {
+        if let group = formatOracleGroup(value: value, heading: "## Ask Oracle") {
+            return [.text(text: group, annotations: nil, _meta: nil)]
+        }
         var shortId: String? = args["chat_id"]?.stringValue
         var mode = args["mode"]?.stringValue
         var response: String?
@@ -4523,48 +4530,201 @@ extension ToolOutputFormatter {
         return formatGeneric(value: value)
     }
 
+    // MARK: - Grouped Oracle replies
+
+    /// Context Builder owns the export path and hint, but its follow-up owns the lanes.
+    private struct OracleGroupPayload {
+        let branch: ContextBuilderFollowUpBranch?
+        let reply: [String: Value]
+        let lanes: [Value]
+
+        init?(_ value: Value) {
+            guard let object = value.objectValue else { return nil }
+            let branch = ContextBuilderFollowUpBranch.select(responseType: object["response_type"]?.stringValue)
+            let reply = branch.flatMap { object[$0.rawValue]?.objectValue } ?? object
+            guard let lanes = reply["oracle_results"]?.arrayValue, lanes.count > 1 else { return nil }
+            self.branch = branch
+            self.reply = reply
+            self.lanes = lanes
+        }
+    }
+
+    static func oracleGroupExceedsReplyLimit(toolName: String, value: Value) -> Bool {
+        guard OracleGroupPayload(value) != nil else { return false }
+        return TokenCalculationService.estimateTokens(for: oracleReplyText(toolName: toolName, value: value)) > 20000
+    }
+
+    static func oracleReplyText(toolName: String, value: Value) -> String {
+        buildContentBlocks(toolName: toolName, args: [:], result: value, emitResources: false)
+            .compactMap { block -> String? in
+                guard case let .text(text, _, _) = block else { return nil }
+                return text
+            }
+            .joined(separator: "\n")
+    }
+
+    private static func oracleExportInstruction(_ object: [String: Value], laneCount: Int? = nil) -> String? {
+        object["oracle_export_instruction"]?.stringValue
+            ?? object["oracle_export_path"]?.stringValue.map { AgentOracleExport.instruction(path: $0, oracleLaneCount: laneCount) }
+    }
+
+    private static let responsesExported = "responses_exported"
+
+    /// Strip answers only after the caller has a file containing the full result.
+    static func shortenedOracleGroup(value: Value, export: OracleExportFile) -> Value {
+        guard let group = OracleGroupPayload(value), var object = value.objectValue else { return value }
+        var reply = group.reply
+        reply["response"] = nil
+        reply["oracle_results"] = .array(group.lanes.map { lane in
+            guard var fields = lane.objectValue else { return lane }
+            fields["response"] = nil
+            if var error = fields["error"]?.objectValue {
+                error["partial_response"] = nil
+                fields["error"] = .object(error)
+            }
+            return .object(fields)
+        })
+        var warnings = reply["warnings"]?.arrayValue ?? []
+        warnings.append(.object([
+            "code": .string(responsesExported),
+            "message": .string("The answers from \(group.lanes.count) Oracles are too long for one reply, so they are in `\(export.path)`.")
+        ]))
+        reply["warnings"] = .array(warnings)
+        if let branch = group.branch {
+            object[branch.rawValue] = .object(reply)
+        } else {
+            object = reply
+        }
+        object["oracle_export_path"] = .string(export.path)
+        object["oracle_export_instruction"] = .string(export.instruction)
+        return .object(object)
+    }
+
+    static func formatOracleGroup(value: Value, heading: String?) -> String? {
+        guard let group = OracleGroupPayload(value),
+              let object = value.objectValue,
+              let dto = Value.object(group.reply).decode(ToolResultDTOs.ChatSendDTO.self),
+              let lanes = dto.oracleResults
+        else { return nil }
+
+        // Completed lanes in a short reply have no response, so the full result decoder cannot read them.
+        let rows = lanes.compactMap { lane -> OracleGroupDeliveryContract.Lane? in
+            guard let status = OracleLaneResultStatus(rawValue: lane.status) else { return nil }
+            return .init(
+                laneIndex: lane.laneIndex,
+                modelID: lane.modelID,
+                chatID: lane.chatID,
+                status: status,
+                isPartial: lane.hasPartialResponse
+            )
+        }
+        let warnings = dto.warnings ?? []
+        let exported = warnings.first { $0.code == responsesExported }
+        guard rows.count == lanes.count, let preamble = OracleGroupDeliveryContract.preamble(
+            lanes: rows,
+            warnings: warnings.filter { $0.code != responsesExported }.map { .init(code: $0.code, message: $0.message) },
+            includeReadEveryLane: exported == nil
+        ) else { return nil }
+
+        let path = object["oracle_export_path"]?.stringValue
+        let instruction = oracleExportInstruction(object, laneCount: lanes.count)
+        var sections: [String] = []
+        if let exported, let instruction {
+            sections.append("\(exported.message)\n\(instruction)")
+        }
+        sections.append(preamble)
+        if group.branch != nil, let context = discoveryContext(object) {
+            sections.append(context)
+        }
+        if exported == nil {
+            if let heading {
+                sections.append(heading)
+            }
+            sections += lanes.map(laneMarkdown)
+        }
+        if let errors = dto.errors, !errors.isEmpty {
+            sections.append("### Errors\n" + errors.map { "- \($0)" }.joined(separator: "\n"))
+        }
+        if let hint = object["follow_up_hint"]?.stringValue {
+            sections.append("> 💡 \(hint)")
+        }
+        if exported == nil {
+            if let block = oracleExportBlock(path: path, instruction: instruction) {
+                sections.append(block)
+            }
+            if let marker = OracleGroupDeliveryContract.endMarker(laneCount: lanes.count) {
+                sections.append(marker)
+            }
+        }
+        return sections.joined(separator: "\n\n")
+    }
+
+    private static func laneMarkdown(_ lane: ToolResultDTOs.ChatSendDTO.OracleLaneDTO) -> String {
+        var lines = ["### \(OracleRosterContract.displayLabel(laneIndex: lane.laneIndex))"]
+        if let provider = lane.providerID {
+            lines.append("- Provider: `\(provider)`")
+        }
+        lines.append("- Model: `\(lane.modelID)`")
+        lines.append("- Chat: `\(lane.chatID)`")
+        lines.append("- Status: \(lane.status)")
+        if let response = lane.response {
+            lines.append("\n\(response)")
+        }
+        if let error = lane.error {
+            if lane.hasPartialResponse, let partial = error.partialResponse {
+                lines.append("\nPartial response:\n\(partial)")
+            }
+            lines.append("\nError [\(error.code)]: \(error.message)")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private static func discoveryContext(_ obj: [String: Value]) -> String? {
+        var out: [String] = []
+        if let statusStr = obj["status"]?.stringValue {
+            let statusLower = statusStr.lowercased()
+            if statusLower != "completed" {
+                let icon = statusLower == "cancelled" ? "⚠️" : statusIcon(success: false)
+                out.append("## Discover Context \(icon)")
+                out.append("- Status: \(statusStr)")
+            }
+        }
+        if let prompt = obj["prompt"]?.stringValue, !prompt.isEmpty {
+            if !out.isEmpty {
+                out.append("")
+            }
+            out.append("## Final Prompt")
+            out.append(prompt)
+        }
+        if let selection = obj["selection"]?.stringValue, !selection.isEmpty {
+            if !out.isEmpty {
+                out.append("")
+            }
+            out.append("## Selection")
+            out.append(selection)
+        }
+
+        return out.isEmpty ? nil : out.joined(separator: "\n")
+    }
+
     static func formatDiscoverContext(value: Value) -> [MCP.Tool.Content] {
         if case let .object(obj) = value {
-            var out: [String] = []
-            if let statusStr = obj["status"]?.stringValue {
-                let statusLower = statusStr.lowercased()
-                if statusLower != "completed" {
-                    let icon = statusLower == "cancelled" ? "⚠️" : statusIcon(success: false)
-                    out.append("## Discover Context \(icon)")
-                    out.append("- Status: \(statusStr)")
-                }
+            let responseType = obj["response_type"]?.stringValue
+            let planHeading = switch responseType {
+            case "question": "## Generated Answer"
+            case "plan": "## Generated Plan"
+            default: "## Generated Response"
             }
-            if let prompt = obj["prompt"]?.stringValue, !prompt.isEmpty {
-                if !out.isEmpty {
-                    out.append("")
-                }
-                out.append("## Final Prompt")
-                out.append(prompt)
+            let reviewHeading = "## Code Review"
+            if let group = formatOracleGroup(value: value, heading: responseType == "review" ? reviewHeading : planHeading) {
+                return [.text(text: group, annotations: nil, _meta: nil)]
             }
-            if let selection = obj["selection"]?.stringValue, !selection.isEmpty {
-                if !out.isEmpty {
-                    out.append("")
-                }
-                out.append("## Selection")
-                out.append(selection)
-            }
-
-            var blocks: [MCP.Tool.Content] = out.isEmpty ? [] : [.text(out.joined(separator: "\n"))]
+            var blocks: [MCP.Tool.Content] = discoveryContext(obj).map { [.text(text: $0, annotations: nil, _meta: nil)] } ?? []
 
             // If plan/question was generated, format it using oracle_send formatter
             if let planObj = obj["plan"], case .object = planObj {
-                // Use response_type to determine the heading
-                let responseType = obj["response_type"]?.stringValue
-                let heading = switch responseType {
-                case "question":
-                    "## Generated Answer"
-                case "plan":
-                    "## Generated Plan"
-                default:
-                    "## Generated Response"
-                }
                 let separator = blocks.isEmpty ? "" : "\n\n---\n\n"
-                blocks.append(.text("\(separator)\(heading)\n"))
+                blocks.append(.text("\(separator)\(planHeading)\n"))
                 let planBlocks = formatChatSend(args: [:], value: planObj, emitResources: false)
                 blocks.append(contentsOf: planBlocks)
             }
@@ -4572,7 +4732,7 @@ extension ToolOutputFormatter {
             // If review was generated, format it using oracle_send formatter
             if let reviewObj = obj["review"], case .object = reviewObj {
                 let separator = blocks.isEmpty ? "" : "\n\n---\n\n"
-                blocks.append(.text("\(separator)## Code Review\n"))
+                blocks.append(.text("\(separator)\(reviewHeading)\n"))
                 let reviewBlocks = formatChatSend(args: [:], value: reviewObj, emitResources: false)
                 blocks.append(contentsOf: reviewBlocks)
             }
@@ -4586,7 +4746,7 @@ extension ToolOutputFormatter {
             if let exportPath = obj["oracle_export_path"]?.stringValue,
                let handoffBlock = oracleExportBlock(
                    path: exportPath,
-                   instruction: obj["oracle_export_instruction"]?.stringValue ?? AgentOracleExport.instruction(path: exportPath)
+                   instruction: oracleExportInstruction(obj)
                )
             {
                 let prefix = blocks.isEmpty ? "" : "\n\n"

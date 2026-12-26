@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 import RepoPromptShared
 
 struct OracleExportFile: Equatable {
@@ -37,6 +38,7 @@ struct OracleExportRequest {
     let message: String
     let chatID: String?
     let response: String?
+    let groupResult: OracleGroupResult?
     let destination: OracleExportDestination?
 
     init(
@@ -45,6 +47,7 @@ struct OracleExportRequest {
         message: String,
         chatID: String?,
         response: String?,
+        groupResult: OracleGroupResult? = nil,
         destination: OracleExportDestination? = nil
     ) {
         self.sourceTool = sourceTool
@@ -52,16 +55,21 @@ struct OracleExportRequest {
         self.message = message
         self.chatID = chatID
         self.response = response
+        self.groupResult = groupResult
         self.destination = destination
     }
 }
 
 enum AgentOracleExport {
-    static func instruction(path: String) -> String {
+    static func instruction(path: String, oracleLaneCount: Int? = nil) -> String {
         let pathLiteral = jsonStringLiteral(path)
-        return """
+        let base = """
         Read the Oracle export with `read_file` using `{"path": \(pathLiteral)}`. Use this exact absolute `path` value verbatim without shortening or rewriting it, and use the file as planning context for this task.
         """
+        guard let requirement = OracleGroupDeliveryContract.exportReadingRequirement(laneCount: oracleLaneCount ?? 0) else {
+            return base
+        }
+        return base + " " + requirement
     }
 
     private static func jsonStringLiteral(_ value: String) -> String {
@@ -81,6 +89,11 @@ enum AgentOracleExport {
             "# Oracle Review"
         default:
             "# Oracle Response"
+        }
+        if let group = request.groupResult,
+           let markdown = ToolOutputFormatter.formatOracleGroup(value: .object(OracleGroupMCPCodec.groupFields(group)), heading: nil)
+        {
+            return "\(title)\n\n\(markdown)"
         }
         let response: String = if let responseText = request.response,
                                   !responseText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
