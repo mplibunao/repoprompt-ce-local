@@ -1016,8 +1016,12 @@ struct AgentRunMCPToolService {
         else {
             throw MCPError.invalidParams("The run is not currently active and cannot be cancelled.")
         }
+        // This run can end and another one can start in its tab during the waits below.
+        let target = session.runState.isActive && session.runID != nil
+            ? agentModeVM.makeRunCancelTarget(tabID: session.tabID, session: session)
+            : nil
         let metadata = await captureRequestMetadata()
-        let cancelsStartupPendingRun = !session.runState.isActive && session.mcpFollowUpRunPending
+        let cancelsStartupPendingRun = target == nil && !session.runState.isActive && session.mcpFollowUpRunPending
         let tabID = session.tabID
         let cancelResult = try await withHeartbeat(
             metadata.connectionID,
@@ -1028,7 +1032,11 @@ struct AgentRunMCPToolService {
             if cancelsStartupPendingRun {
                 await agentModeVM.setMCPFollowUpRunPending(sessionID: sessionID, false)
             }
-            await agentModeVM.cancelAgentRun(tabID: tabID, completion: .terminalPublished)
+            if let target {
+                await agentModeVM.cancelAgentRun(target: target, completion: .terminalPublished)
+            } else {
+                await agentModeVM.cancelAgentRun(tabID: tabID, completion: .terminalPublished)
+            }
             await Task.yield()
             return await currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM).toValue()
         }

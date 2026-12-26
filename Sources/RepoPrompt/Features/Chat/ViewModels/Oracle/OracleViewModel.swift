@@ -3292,6 +3292,7 @@ class OracleViewModel: ObservableObject {
         // Another send can take over the chat while this one waits for the active turn to stop.
         while isSessionStreaming(targetSessionID) {
             await cancelAIResponse(in: targetSessionID, skipPartialParseAndSave: false)
+            guard !MCPToolCallStop.isRequested else { return nil }
         }
         guard sessions.contains(where: { $0.id == targetSessionID }) else { return nil }
 
@@ -3507,7 +3508,9 @@ class OracleViewModel: ObservableObject {
                     reasoningBuffer += reasoningDelta ?? ""
                     reasoningBuffer = ReasoningTextFormatter.normalize(reasoningBuffer)
 
+                    // A chunk that was already on its way can't change an answer that a stop has saved.
                     await MainActor.run {
+                        guard self.ownsActiveResponse(queryID: aiResponseId, sessionID: targetSessionID) else { return }
                         let sawText = !delta.isEmpty
                         let sawReasoning = !(reasoningDelta?.isEmpty ?? true)
                         let now = Date()
@@ -3540,6 +3543,7 @@ class OracleViewModel: ObservableObject {
 
                         // Store token counts and cost when stream is finalized
                         await MainActor.run {
+                            guard self.ownsActiveResponse(queryID: aiResponseId, sessionID: targetSessionID) else { return }
                             self.withSessionMessages(targetSessionID) { msgs in
                                 if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
                                     msgs[idx].updateTokenInfo(tokenInfo)
@@ -3573,6 +3577,7 @@ class OracleViewModel: ObservableObject {
                         self.cancelStreamInactivityWatchdog(for: aiResponseId)
                     }
                     await MainActor.run {
+                        guard self.ownsActiveResponse(queryID: aiResponseId, sessionID: targetSessionID) else { return }
                         self.withSessionMessages(targetSessionID) { msgs in
                             if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
                                 msgs[idx].updateTokenInfo(latestTokenInfo)

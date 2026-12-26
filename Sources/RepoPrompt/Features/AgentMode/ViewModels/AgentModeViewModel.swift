@@ -3124,7 +3124,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 self?.mcpBindPendingAgentRunOracleReviewContext(tabID: tabID, runID: runID)
             },
             cancelMCPToolsForRun: { [weak self] runID, reason in
-                self?.cancelActiveToolsForRun(runID: runID, reason: reason)
+                _ = self?.mcpRunToolCanceller(runID, reason)
             },
             awaitNoActiveMCPTools: { [weak self] runID in
                 guard let self, let mcp = mcpServer else { return }
@@ -8590,6 +8590,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     switch intent {
                     case .userExecutionLocationChange(confirmation: .activeRunStop):
                         cancelPendingInstruction(for: session)
+                        mcpServer?.markActiveToolsStopped(runID: session.runID)
                         // Terminal publication synchronously detaches the old provider/controller,
                         // so rebinding does not wait on potentially non-cooperative teardown.
                         await runService.cancelRun(
@@ -20601,6 +20602,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return false
         }
         cancelPendingInstruction(for: session)
+        mcpServer?.markActiveToolsStopped(runID: session.runID)
         await runService.cancelRun(tabID: target.tabID, session: session, completion: completion)
         return true
     }
@@ -20941,10 +20943,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    /// Cancel all active MCP tool executions for a given runID.
+    /// Stops all active MCP tool executions for a given runID, for Cancel on a tool card.
     @discardableResult
     func cancelActiveToolsForRun(runID: UUID, reason: String? = nil) -> Int {
-        mcpRunToolCanceller(runID, reason)
+        mcpServer?.markActiveToolsStopped(runID: runID)
+        return mcpRunToolCanceller(runID, reason)
     }
 
     // MARK: - Share Thoughts (MCP Tool Support)
