@@ -76,13 +76,88 @@ final class OracleGroupReplyTests: XCTestCase {
         }
     }
 
-    private func makeGroup() throws -> OracleGroupResult {
-        let lanes = ["a", "b", "c"].enumerated().map { OracleLane(laneIndex: $0.offset, chatID: $0.element, modelID: "model") }
-        return try OracleGroupResult(groupID: UUID(), oracleResults: [
-            XCTUnwrap(OracleLaneResult(lane: lanes[0], response: "First answer")),
-            OracleLaneResult(lane: lanes[1], error: .init(code: .timeout, message: "Timed out.", partialResponse: "Unfinished")),
-            XCTUnwrap(OracleLaneResult(lane: lanes[2], response: "Last answer"))
-        ], warnings: [.init(code: "note", message: "Saved late.")])
+    func testSavedGroupKeepsCountsAndTheChatToOpenAfterRepeatedSaves() throws {
+        let answer = String(repeating: "Long answer", count: 250)
+        let group = try makeGroup(answers: [nil, answer, nil, answer, answer])
+        let reply = makeReply(group)
+        let direct = reply.toMCPValue()
+        XCTAssertNil(direct.objectValue?["response"])
+        let context = contextResult(reply, prompt: "Task")
+        let export = OracleExportFile(path: path, instruction: AgentOracleExport.instruction(path: path, oracleLaneCount: 5))
+        for (name, value, expectedChat) in [
+            ("oracle_send", direct, "a"),
+            ("ask_oracle", ToolOutputFormatter.shortenedOracleGroup(value: direct, export: export), "a"),
+            ("context_builder", context, "b")
+        ] {
+            let item = toolResult(name, value)
+            let summary = try XCTUnwrap(AgentToolResultPersistencePolicy.persistedToolResultSummary(for: item))
+            XCTAssertLessThan(summary.resultJSON.utf8.count, 2048)
+            XCTAssertFalse(summary.resultJSON.contains("Long answer") || summary.resultJSON.contains("Unfinished"))
+            let object = try JSONDecoder().decode(Value.self, from: Data(summary.resultJSON.utf8))
+            let saved = try XCTUnwrap((object.objectValue?["review"] ?? object).objectValue)
+            XCTAssertEqual(saved["chat_id"], .string(expectedChat), name)
+            XCTAssertEqual(saved["oracle_count"], .int(5), name)
+            XCTAssertEqual(saved["oracle_completed_count"], .int(3), name)
+            XCTAssertEqual(saved["has_response"], .bool(true), name)
+            let again = AgentToolResultPersistencePolicy.persistedToolResultSummary(for: toolResult(name, object))
+            XCTAssertEqual(again?.resultJSON, summary.resultJSON, name)
+        }
+    }
+
+    func testFollowUpStatusSurvivesSavingAndKeepsAnOuterFailure() throws {
+        let partial = try makeReply(makeGroup())
+        let failed = try makeReply(makeGroup(answers: [nil, "Answer"]))
+        let plan = contextResult(partial, prompt: "Task", type: "plan")
+        let review = contextResult(failed, prompt: "Task")
+        let cases: [(AgentChatItem, AgentTranscriptToolStatus)] = [
+            (toolResult("oracle_send", partial.toMCPValue()), .warning),
+            (toolResult("context_builder", plan), .warning),
+            (toolResult("context_builder", review), .failed),
+            (toolResult("context_builder", .object(["rawOutput": plan, "status": .string("completed")])), .warning),
+            (toolResult("context_builder", .object(["rawOutput": plan, "status": .string("failed")])), .failed)
+        ]
+        for (item, expected) in cases {
+            XCTAssertEqual(AgentTranscriptToolNormalizer.status(for: item), expected)
+            var execution = try XCTUnwrap(AgentTranscriptToolNormalizer.toolExecution(for: item))
+            execution.status = .unknown
+            let saved = try XCTUnwrap(AgentToolResultPersistencePolicy.persistedToolResultSummary(for: item, toolExecution: execution))
+            let restored = AgentChatItem(kind: .toolResult, text: "", toolName: item.toolName, toolResultJSON: saved.resultJSON)
+            XCTAssertEqual(AgentTranscriptToolNormalizer.status(for: restored), expected)
+        }
+    }
+
+    func testCompletedACPCallKeepsPartialGroupStatusAndCounts() throws {
+        let reply = try makeReply(makeGroup()).toMCPValue()
+        let rawOutput = try JSONSerialization.jsonObject(with: JSONEncoder().encode(reply))
+        let update = ACPToolUpdateResultAdapter.adaptedTerminalToolUpdatePayload(
+            ["status": "completed", "rawOutput": rawOutput],
+            sessionUpdate: "tool_call_update"
+        )
+        let data = try JSONSerialization.data(withJSONObject: XCTUnwrap(update["rawOutput"]))
+        let item = try toolResult("ask_oracle", JSONDecoder().decode(Value.self, from: data))
+        XCTAssertEqual(AgentTranscriptToolNormalizer.status(for: item), .warning)
+        let saved = try XCTUnwrap(AgentToolResultPersistencePolicy.persistedToolResultSummary(for: item))
+        XCTAssertEqual(saved.transcriptStatus, .warning)
+        let object = try JSONDecoder().decode(Value.self, from: Data(saved.resultJSON.utf8))
+        XCTAssertEqual(object.objectValue?["oracle_count"], .int(3))
+        XCTAssertEqual(object.objectValue?["oracle_completed_count"], .int(2))
+        XCTAssertEqual(object.objectValue?["has_response"], .bool(true))
+        XCTAssertEqual(AgentToolResultPersistencePolicy.persistedToolResultSummary(for: toolResult("ask_oracle", object))?.resultJSON, saved.resultJSON)
+    }
+
+    private func toolResult(_ name: String, _ value: Value) -> AgentChatItem {
+        AgentChatItem(kind: .toolResult, text: "", toolName: name, toolResultJSON: ToolOutputFormatter.rawJSONString(value))
+    }
+
+    private func makeGroup(answers: [String?] = ["First answer", nil, "Last answer"]) throws -> OracleGroupResult {
+        let results = try answers.enumerated().map { index, answer in
+            let lane = OracleLane(laneIndex: index, chatID: ["a", "b", "c", "d", "e"][index], modelID: "model")
+            if let answer {
+                return try XCTUnwrap(OracleLaneResult(lane: lane, response: answer))
+            }
+            return OracleLaneResult(lane: lane, error: .init(code: .timeout, message: "Timed out.", partialResponse: "Unfinished"))
+        }
+        return try OracleGroupResult(groupID: UUID(), oracleResults: results, warnings: [.init(code: "note", message: "Saved late.")])
     }
 
     private func makeReply(_ group: OracleGroupResult) -> ChatSendReply {
