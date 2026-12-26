@@ -317,6 +317,10 @@ final class AppSettingsMCPService: Service {
 
     private static func persistenceBlockReasonCode(_ reason: GlobalSettingsPersistenceBlockReason) -> String {
         switch reason {
+        case .writerBusy: "settings_writer_busy"
+        case .changedOnDisk: "settings_changed_on_disk"
+        case .missingOnDisk: "settings_missing_on_disk"
+        case .loadFailed: "settings_load_failed"
         case .unsupportedFutureSchema:
             "unsupported_future_schema"
         case .incompatibleSchema:
@@ -332,6 +336,8 @@ final class AppSettingsMCPService: Service {
 
     private static func persistenceBlockWarning(_ reason: GlobalSettingsPersistenceBlockReason) -> String {
         switch reason {
+        case .changedOnDisk, .missingOnDisk, .loadFailed, .writerBusy:
+            reason.message
         case let .unsupportedFutureSchema(onDiskVersion, supportedVersion):
             "Setting was applied in memory, but globalSettings.json is schema v\(onDiskVersion), newer than this RepoPrompt build supports (v\(supportedVersion)); it will not persist until the settings file is recovered."
         case .incompatibleSchema:
@@ -1271,7 +1277,7 @@ private enum AppSettingsMCPRegistry {
         guard let rawValue = value.doubleValue ?? value.intValue.map(Double.init) else { return }
         FontScaleManager.shared.applyAppSettingsRawValue(
             rawValue,
-            broadcastExternalChange: store === GlobalSettingsStore.shared
+            broadcastExternalChange: store === GlobalSettingsStore.shared && store.persistenceBlockReason == nil
         )
     }
 

@@ -1,13 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Surfaces a blocked global-settings file (e.g. an on-disk schema newer than this build
-/// supports) so the user understands why settings will not save, with a one-click recovery
-/// that backs up the offending file and writes current-schema settings. Shown only
-/// while `GlobalSettingsStore.shared.persistenceBlockReason` is non-nil.
-///
-/// RepoPrompt never auto-recovers from foreign, future, or unverifiable content; this banner
-/// exposes the explicit backup/recovery action that clears the block.
+/// Show the cause of a blocked save and offer only the actions safe for this file.
 struct GlobalSettingsPersistenceBlockBanner: View {
     let allowsSessionDismissal: Bool
 
@@ -28,7 +22,7 @@ struct GlobalSettingsPersistenceBlockBanner: View {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
-                    Text(message(for: reason))
+                    Text(reason.message)
                         .font(.callout)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
@@ -50,24 +44,17 @@ struct GlobalSettingsPersistenceBlockBanner: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 HStack {
-                    switch reason {
-                    case .saveFailed:
+                    if reason == .saveFailed || reason == .writerBusy {
                         Button("Try again") {
-                            recoveryActionError = store.retryBlockedPersistenceSave()
-                                ? nil
-                                : "Save still failed. Check file permissions or available disk space, then try again."
+                            recoveryActionError = store.retryBlockedPersistenceSave() ? nil : "RepoPrompt still couldn't save your settings."
                         }
-                        Button("Reset global settings…") { isPresentingResetConfirmation = true }
-                            .buttonStyle(.borderless)
-                    case .unsupportedFutureSchema:
-                        Button("Reset global settings…") { isPresentingResetConfirmation = true }
-                            .buttonStyle(.borderless)
-                    case .incompatibleSchema:
+                    }
+                    if reason == .incompatibleSchema {
                         Button("Import compatible settings…") { isPresentingImportConfirmation = true }
+                    }
+                    if store.canReset {
                         Button("Reset global settings…") { isPresentingResetConfirmation = true }
                             .buttonStyle(.borderless)
-                    case .corruptUnrecoverable, .automaticSchemaNormalizationFailed:
-                        Button("Reset global settings…") { isPresentingResetConfirmation = true }
                     }
                     Button("Show file") { revealGlobalSettingsFile() }
                         .buttonStyle(.borderless)
@@ -75,6 +62,7 @@ struct GlobalSettingsPersistenceBlockBanner: View {
                     Spacer(minLength: 0)
                 }
             }
+            .onChange(of: reason) { recoveryActionError = nil }
             .padding(10)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
@@ -102,12 +90,12 @@ struct GlobalSettingsPersistenceBlockBanner: View {
                 Button("Back up file and import") {
                     recoveryActionError = store.importBlockedPersistenceAfterBackup()
                         ? nil
-                        : "Import failed. The file was left in place; you can show the file, try again, or reset after backing it up."
+                        : "Import failed. Check the settings warning before trying again."
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
                 Text(
-                    "RepoPrompt will move the current globalSettings.json to the Backups folder, then import the settings this build understands into a fresh current-schema file. Settings from the other schema that this build does not understand remain in the backup."
+                    "RepoPrompt will copy the current globalSettings.json to the Backups folder, then import the settings this build understands into a fresh current-schema file. Settings this build doesn't understand remain in the backup."
                 )
             }
             .confirmationDialog(
@@ -118,11 +106,11 @@ struct GlobalSettingsPersistenceBlockBanner: View {
                 Button("Back up file and reset", role: .destructive) {
                     recoveryActionError = store.recoverBlockedPersistenceAfterBackup()
                         ? nil
-                        : "Recovery failed. Check file permissions or available disk space, then try again."
+                        : "Reset failed. Check the settings warning before trying again."
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(resetConfirmationMessage(for: reason))
+                Text("RepoPrompt will copy globalSettings.json to the Backups folder and replace the file with your current settings, including unsaved changes.")
             }
         }
     }
@@ -131,18 +119,22 @@ struct GlobalSettingsPersistenceBlockBanner: View {
         allowsSessionDismissal && store.isCurrentPersistenceBlockDismissedForSession
     }
 
-    private func resetConfirmationMessage(for reason: GlobalSettingsPersistenceBlockReason) -> String {
-        switch reason {
-        case .saveFailed:
-            "If retrying after fixing permissions or disk space does not work, RepoPrompt can move the current globalSettings.json to the Backups folder and write your current in-memory settings to a fresh current-schema file. This cannot be undone."
-        case .unsupportedFutureSchema, .incompatibleSchema, .corruptUnrecoverable,
-             .automaticSchemaNormalizationFailed:
-            "The current globalSettings.json will be moved to the Backups folder and your current in-memory settings will be written to a fresh current-schema file. Your settings will then save normally. This cannot be undone."
-        }
+    private func revealGlobalSettingsFile() {
+        NSWorkspace.shared.activateFileViewerSelecting([GlobalSettingsFileStore.defaultFileURL()])
     }
+}
 
-    private func message(for reason: GlobalSettingsPersistenceBlockReason) -> String {
-        switch reason {
+extension GlobalSettingsPersistenceBlockReason {
+    var message: String {
+        switch self {
+        case .changedOnDisk:
+            "globalSettings.json changed on disk. Your unsaved settings are still in memory. Quit and reopen RepoPrompt to load the file, then reapply any changes you want to keep."
+        case .missingOnDisk:
+            "globalSettings.json is missing. Your current settings are still in memory. Restore the file, then quit and reopen RepoPrompt."
+        case .writerBusy:
+            "Another process is updating global settings. Your changes are still in memory. Choose Try again in RepoPrompt Settings when it finishes."
+        case .loadFailed:
+            "RepoPrompt couldn't load or finish updating global settings. Changes are only in memory. Check file access, then quit and reopen RepoPrompt."
         case let .unsupportedFutureSchema(onDiskVersion, supportedVersion):
             "Global settings can't be saved: this settings file was written by a newer RepoPrompt CE build (schema v\(onDiskVersion); this build supports v\(supportedVersion)). The file is preserved and won't be modified. Use that newer build, or explicitly reset if you want this build to take over the settings file."
         case .incompatibleSchema:
@@ -154,9 +146,5 @@ struct GlobalSettingsPersistenceBlockBanner: View {
         case .automaticSchemaNormalizationFailed:
             "Global settings can't be saved: RepoPrompt identified a same-lineage schema v4 file that may only require schema v2, but couldn't safely verify, back up, and atomically normalize it. The original file is preserved. You can show the file or explicitly reset after a backup."
         }
-    }
-
-    private func revealGlobalSettingsFile() {
-        NSWorkspace.shared.activateFileViewerSelecting([GlobalSettingsFileStore.defaultFileURL()])
     }
 }

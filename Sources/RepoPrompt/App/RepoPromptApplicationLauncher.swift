@@ -49,6 +49,7 @@ public enum RepoPromptApplicationLauncher {
             + [codex.codexHome, codex.sqliteHome, CodexIntegrationConfiguration.configURL()]
             + [
                 GlobalSettingsFileStore.defaultFileURL(),
+                GlobalSettingsFileStore.defaultFileURL().appendingPathExtension("lock"),
                 GlobalSettingsFileStore.settingsDirectoryURL().appendingPathComponent("Backups", isDirectory: true),
                 PresetFileStore.defaultWorkflowFileURL(),
                 PresetFileStore.defaultModelFileURL(),

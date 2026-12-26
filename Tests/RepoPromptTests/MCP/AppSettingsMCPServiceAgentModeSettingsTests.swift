@@ -448,7 +448,7 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             defaults: defaults,
             fileStore: GlobalSettingsFileStore(
                 fileURL: fileURL,
-                normalizationBackupWriter: { _, _ in throw CocoaError(.fileWriteNoPermission) }
+                backupWriter: { _, _ in throw CocoaError(.fileWriteNoPermission) }
             )
         )
         let service = AppSettingsMCPService(store: store)
