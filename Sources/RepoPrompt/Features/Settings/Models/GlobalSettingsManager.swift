@@ -488,6 +488,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
     func globalAgentModelsProfile() -> AgentModelsSettingsProfile {
         AgentModelsSettingsProfile(
             planningModelRaw: scalarPreferences.modelSelection?.planningModel,
+            additionalOracleModelRaws: scalarPreferences.modelSelection?.additionalOracleModels,
             preferredComposeModelRaw: scalarPreferences.modelSelection?.preferredComposeModel,
             syncChatModelWithOracle: resolvedSyncChatModelWithOracleFromCurrentPreferences(),
             contextBuilderAgentRaw: globalDefaults.discoverAgentRaw,
@@ -507,6 +508,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         let normalized = normalizedAgentModelsProfile(profile)
         var modelSelection = scalarPreferences.modelSelection ?? GlobalScalarPreferences.ModelSelectionSettings()
         modelSelection.planningModel = normalized.planningModelRaw
+        modelSelection.additionalOracleModels = normalized.additionalOracleModelRaws
         modelSelection.preferredComposeModel = normalized.preferredComposeModelRaw
         modelSelection.syncChatModelWithOracle = normalized.syncChatModelWithOracle
         scalarPreferences.modelSelection = modelSelection
@@ -635,9 +637,14 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         var modelSelection = scalarPreferences.modelSelection ?? GlobalScalarPreferences.ModelSelectionSettings()
         let planning = normalized(modelSelection.planningModel)
         let compose = normalized(modelSelection.preferredComposeModel)
-        if planning != modelSelection.planningModel || compose != modelSelection.preferredComposeModel {
+        let additionalOracles = modelSelection.additionalOracleModels?.map { AIModel.rawValueWithoutOpenAIServiceTier($0) }
+        if planning != modelSelection.planningModel
+            || compose != modelSelection.preferredComposeModel
+            || additionalOracles != modelSelection.additionalOracleModels
+        {
             modelSelection.planningModel = planning
             modelSelection.preferredComposeModel = compose
+            modelSelection.additionalOracleModels = additionalOracles
             scalarPreferences.modelSelection = modelSelection
             globalChanged = true
         }
@@ -659,6 +666,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
             guard var settings = agentModelsSettingsByWorkspaceID[workspaceID], var profile = settings.profile else { continue }
             let old = profile
             profile.planningModelRaw = normalized(profile.planningModelRaw)
+            profile.additionalOracleModelRaws = profile.additionalOracleModelRaws?.map { AIModel.rawValueWithoutOpenAIServiceTier($0) }
             profile.preferredComposeModelRaw = normalized(profile.preferredComposeModelRaw)
             if let models = profile.contextBuilderModelsByAgent {
                 profile.contextBuilderModelsByAgent = models.mapValues { AIModel.rawValueWithoutOpenAIServiceTier($0) }
@@ -2171,6 +2179,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
     private func normalizedAgentModelsProfile(_ profile: AgentModelsSettingsProfile) -> AgentModelsSettingsProfile {
         var normalized = AgentModelsSettingsProfile(
             planningModelRaw: profile.planningModelRaw,
+            additionalOracleModelRaws: profile.additionalOracleModelRaws,
             preferredComposeModelRaw: profile.preferredComposeModelRaw,
             syncChatModelWithOracle: profile.syncChatModelWithOracle,
             contextBuilderAgentRaw: profile.contextBuilderAgentRaw,
@@ -2234,6 +2243,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         let contextBuilderModelRaw = profile.contextBuilderAgentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
         return [
             "planning=\(profile.planningModelRaw ?? "nil")",
+            "additionalOracles=\(profile.additionalOracleModelRaws?.joined(separator: ",") ?? "nil")",
             "compose=\(profile.preferredComposeModelRaw ?? "nil")",
             "sync=\(profile.syncChatModelWithOracle)",
             "contextBuilder=\(profile.contextBuilderAgentRaw ?? "nil"):\(contextBuilderModelRaw ?? "nil")",

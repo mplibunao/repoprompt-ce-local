@@ -164,15 +164,94 @@ actor ChatDataService {
                         continuation.resume(returning: sortedFiles)
                         return
                     }
-                    for url in sortedFiles.dropFirst(maximumCount) {
-                        try? FileManager.default.removeItem(at: url)
-                    }
-                    continuation.resume(returning: Array(sortedFiles.prefix(maximumCount)))
+                    continuation.resume(returning: enforceHistoryLimit(
+                        maximumCount,
+                        onNewestFirst: sortedFiles
+                    ))
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
+    }
+
+    /// Keeps the newest `maximumCount` conversations, deletes the other files and returns the files that
+    /// are left, newest first. There can be more of them than `maximumCount`, because a group is one
+    /// conversation, a deletion can fail, and two kinds of files are never deleted: files that can't be
+    /// read, and the files of groups that claim the same chat.
+    /// Call it on `fileSaveQueue`, so that no chat is saved between reading the files and deleting them.
+    private nonisolated static func enforceHistoryLimit(
+        _ maximumCount: Int,
+        onNewestFirst files: [URL]
+    ) -> [URL] {
+        // A lane that can't be read, or that lost its group fields to an older build, doesn't say which
+        // group it belongs to. Only its siblings do, and they can come after it. So every file is read
+        // before any conversation is counted, or such a lane would take a place of its own.
+        // A file that can't be read takes no place, because it can be one of several such lanes.
+        var groupIDs: [String: String] = [:]
+        var unreadableNames: Set<String> = []
+        var conflictingGroupIDs: Set<String> = []
+        for url in files {
+            let name = url.lastPathComponent
+            do {
+                guard let group = try oracleGroup(in: url) else { continue }
+                let groupID = group.groupID.uuidString
+                for laneName in filenames(of: group).union([name]) {
+                    guard let otherID = groupIDs.updateValue(groupID, forKey: laneName), otherID != groupID else { continue }
+                    // Only one of the two groups can own the chat, and nothing on disk says which.
+                    conflictingGroupIDs.formUnion([groupID, otherID])
+                    print("⚠️ Old chats of two Oracle groups are kept, because both groups list \(laneName)")
+                }
+            } catch {
+                unreadableNames.insert(name)
+            }
+        }
+        func conversation(of name: String) -> String {
+            groupIDs[name] ?? name
+        }
+
+        var keptConversations: Set<String> = []
+        for name in files.map(\.lastPathComponent) where !unreadableNames.contains(name) {
+            guard keptConversations.count < maximumCount else { break }
+            keptConversations.insert(conversation(of: name))
+        }
+        keptConversations.formUnion(unreadableNames.map(conversation(of:)))
+        keptConversations.formUnion(conflictingGroupIDs)
+
+        var remainingFiles: [URL] = []
+        for url in files {
+            let name = url.lastPathComponent
+            if !keptConversations.contains(conversation(of: name)) {
+                do {
+                    try FileManager.default.removeItem(at: url)
+                    continue
+                } catch {
+                    // The rest of the group stays with the file that couldn't be deleted.
+                    keptConversations.insert(conversation(of: name))
+                    print("⚠️ Failed to delete old chat \(name): \(error)")
+                }
+            }
+            remainingFiles.append(url)
+        }
+        return remainingFiles
+    }
+
+    /// Returns `nil` for a chat without a group, and throws when the file or its membership can't be read.
+    private nonisolated static func oracleGroup(in fileURL: URL) throws -> OracleGroupMembership? {
+        struct GroupHeader: Decodable {
+            let oracleGroup: OracleGroupMembership?
+        }
+        try WorkspaceStoragePaths.requireProfileLocation(fileURL, within: workspaceRootURL())
+        let data = try Data(contentsOf: fileURL, options: .mappedIfSafe)
+        return try JSONDecoder().decode(GroupHeader.self, from: data).oracleGroup
+    }
+
+    private nonisolated static func filenames(of group: OracleGroupMembership) -> Set<String> {
+        Set(group.members.map { filename(forChatID: $0.chatID) })
+    }
+
+    private nonisolated static func filename(forChatID chatID: UUID) -> String {
+        "ChatSession-\(chatID.uuidString).json"
     }
 
     #if DEBUG
@@ -264,6 +343,8 @@ actor ChatDataService {
         let selectedChatPresetID: UUID?
         let messageCount: Int?
         let messages: [StoredMessageHeader]?
+        let oracleGroup: OracleGroupMembership?
+        let oracleLaneOutcome: OracleLaneOutcome?
     }
 
     /// Read the chat history limit setting
@@ -285,8 +366,7 @@ actor ChatDataService {
         let chatsFolder = try ensureChatsFolder(for: workspace)
 
         // 2) Build file URL
-        let filename = "ChatSession-\(session.id.uuidString).json"
-        let fileURL = chatsFolder.appendingPathComponent(filename)
+        let fileURL = chatsFolder.appendingPathComponent(Self.filename(forChatID: session.id))
         try WorkspaceStoragePaths.requireProfileLocation(fileURL, within: Self.workspaceRootURL())
 
         // 3) Update session with file path & timestamp and capture it as a constant copy
@@ -437,7 +517,9 @@ actor ChatDataService {
                 preferredAIModel: header.preferredAIModel,
                 selectedChatPresetID: header.selectedChatPresetID,
                 messageCount: count,
-                shortID: shortID
+                shortID: shortID,
+                oracleGroup: header.oracleGroup,
+                oracleLaneOutcome: header.oracleLaneOutcome
             )
         } catch {
             throw ChatDataError.loadFailed(error)

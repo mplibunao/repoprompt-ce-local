@@ -20,6 +20,38 @@ enum ChatSessionError: Error {
     }
 }
 
+/// The group this chat belongs to. A group is one conversation held with several models, and each
+/// model's part of it is a lane with its own chat. Every lane stores the same ordered list, primary first.
+struct OracleGroupMembership: Codable, Equatable {
+    struct Member: Codable, Equatable {
+        let chatID: UUID
+        let modelRaw: String
+    }
+
+    let groupID: UUID
+    let members: [Member]
+}
+
+/// How this lane's latest group request ended. `nil` until that request settles.
+struct OracleLaneOutcome: Codable, Equatable {
+    enum Status: String, Codable {
+        case completed, failed, cancelled
+
+        /// A status added by a later build reads as `failed`, so the chat stays readable after a rollback.
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = Self(rawValue: raw) ?? .failed
+        }
+    }
+
+    /// The same for every lane of one request.
+    let turnID: UUID
+    let status: Status
+    let message: String?
+    /// The message in this chat with the answer, partial text or error.
+    let answerMessageID: UUID?
+}
+
 struct ChatSession: Codable, Identifiable {
     let id: UUID
     var workspaceID: UUID?
@@ -45,6 +77,9 @@ struct ChatSession: Codable, Identifiable {
     /// Human-readable short identifier combining name slug and UUID prefix
     var shortID: String
 
+    var oracleGroup: OracleGroupMembership?
+    var oracleLaneOutcome: OracleLaneOutcome?
+
     /// Creates a short ID from name and UUID
     static func makeShortID(name: String, uuid: UUID) -> String {
         let slug = name.slugify(maxLength: 24)
@@ -68,7 +103,9 @@ struct ChatSession: Codable, Identifiable {
         preferredAIModel: String? = nil,
         selectedChatPresetID: UUID? = nil,
         messageCount: Int? = nil,
-        shortID: String? = nil
+        shortID: String? = nil,
+        oracleGroup: OracleGroupMembership? = nil,
+        oracleLaneOutcome: OracleLaneOutcome? = nil
     ) {
         self.id = id
         self.workspaceID = workspaceID
@@ -85,6 +122,8 @@ struct ChatSession: Codable, Identifiable {
         self.preferredAIModel = preferredAIModel
         self.selectedChatPresetID = selectedChatPresetID
         self.shortID = shortID ?? Self.makeShortID(name: name, uuid: id)
+        self.oracleGroup = oracleGroup
+        self.oracleLaneOutcome = oracleLaneOutcome
     }
 
     enum CodingKeys: String, CodingKey {
@@ -103,6 +142,8 @@ struct ChatSession: Codable, Identifiable {
         case preferredAIModel // NEW
         case selectedChatPresetID // NEW
         case shortID
+        case oracleGroup
+        case oracleLaneOutcome
     }
 
     init(from decoder: Decoder) throws {
@@ -122,6 +163,8 @@ struct ChatSession: Codable, Identifiable {
         selectedPromptIDs = try container.decodeIfPresent([UUID].self, forKey: .selectedPromptIDs) ?? []
         preferredAIModel = try container.decodeIfPresent(String.self, forKey: .preferredAIModel)
         selectedChatPresetID = try container.decodeIfPresent(UUID.self, forKey: .selectedChatPresetID)
+        oracleGroup = try container.decodeIfPresent(OracleGroupMembership.self, forKey: .oracleGroup)
+        oracleLaneOutcome = try container.decodeIfPresent(OracleLaneOutcome.self, forKey: .oracleLaneOutcome)
 
         // Handle backward compatibility for shortID
         if let decodedShortID = try container.decodeIfPresent(String.self, forKey: .shortID) {
