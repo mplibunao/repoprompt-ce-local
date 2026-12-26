@@ -1046,6 +1046,14 @@ class OracleViewModel: ObservableObject {
         recomputeWorkspaceBusyAndFontFreeze()
     }
 
+    /// Whether `queryID` is still the turn that `sessionID` is answering. A replaced or stopped turn's
+    /// producer can keep running, so it checks this before it changes anything the chat shares between
+    /// turns. A turn owns the chat from the moment its placeholder exists, before it has a stream.
+    @MainActor
+    private func ownsActiveResponse(queryID: UUID, sessionID: UUID) -> Bool {
+        runStateBySession[sessionID]?.activeQueryId == queryID && streamingSessions.contains(sessionID)
+    }
+
     @MainActor
     private func setSessionStreaming(_ sessionID: UUID, queryId: UUID, streamId: ChatStreamID?) {
         ensureSessionStorage(sessionID)
@@ -1112,6 +1120,28 @@ class OracleViewModel: ObservableObject {
             _ override: OraclePostPackagingTransportOverride?
         ) {
             oraclePostPackagingTransportOverrideForTesting = override
+        }
+
+        enum OracleTurnCheckpoint {
+            /// The prompt is ready and nothing has reached the provider. The turn waits here until
+            /// the observer returns.
+            case promptPackaged
+            /// The turn's error handler or stream-end finalizer returned.
+            case completionHandlerReturned
+            /// A chat's file is gone and the chat is still listed. Reported with the session ID.
+            case chatFileDeleted
+            case providerStopReturned
+        }
+
+        typealias OracleTurnObserver = @MainActor @Sendable (
+            _ id: UUID,
+            _ checkpoint: OracleTurnCheckpoint
+        ) async -> Void
+
+        private var oracleTurnObserverForTesting: OracleTurnObserver?
+
+        func setOracleTurnObserverForTesting(_ observer: OracleTurnObserver?) {
+            oracleTurnObserverForTesting = observer
         }
     #endif
 
@@ -1889,6 +1919,14 @@ class OracleViewModel: ObservableObject {
                 print("Error deleting chat session file: \(error)")
             }
         }
+        #if DEBUG
+            await oracleTurnObserverForTesting?(session.id, .chatFileDeleted)
+        #endif
+        // Another client can start a turn during the waits above. Nothing may suspend between this loop
+        // and the removal below.
+        while isSessionStreaming(session.id) {
+            await cancelAIResponse(in: session.id, skipPartialParseAndSave: true)
+        }
 
         // 2) Remove from in-memory list with animation on the main actor
         withAnimation {
@@ -1919,7 +1957,8 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     func clearAllChats() async {
-        await cancelAllActiveSessionStreams()
+        // A save scheduled here could recreate a chat file after the deletion below.
+        await cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
         // 1) Identify the currently active workspace
         guard let activeWS = workspaceManager.activeWorkspace else {
             print("No active workspace found; nothing to clear.")
@@ -3235,7 +3274,8 @@ class OracleViewModel: ObservableObject {
             clearMCPSessionUIState(for: targetSessionID)
         }
 
-        if isSessionStreaming(targetSessionID) {
+        // Another send can take over the chat while this one waits for the active turn to stop.
+        while isSessionStreaming(targetSessionID) {
             await cancelAIResponse(in: targetSessionID, skipPartialParseAndSave: false)
         }
 
@@ -3356,8 +3396,7 @@ class OracleViewModel: ObservableObject {
             do {
                 let shouldContinueStreaming: () async -> Bool = {
                     await MainActor.run {
-                        self.runStateBySession[targetSessionID]?.activeQueryId == aiResponseId &&
-                            self.streamingSessions.contains(targetSessionID)
+                        self.ownsActiveResponse(queryID: aiResponseId, sessionID: targetSessionID)
                     }
                 }
                 guard await shouldContinueStreaming() else {
@@ -3391,6 +3430,9 @@ class OracleViewModel: ObservableObject {
                         reviewGitContextOverride: reviewGitContextOverride
                     )
                 }
+                #if DEBUG
+                    await oracleTurnObserverForTesting?(aiResponseId, .promptPackaged)
+                #endif
                 guard await shouldContinueStreaming() else {
                     throw CancellationError()
                 }
@@ -3410,15 +3452,14 @@ class OracleViewModel: ObservableObject {
                     )
                 #endif
 
-                guard await shouldContinueStreaming() else {
+                // Nothing may suspend between this check and the registration, or a turn replaced in
+                // between would register its stream over the replacement.
+                guard ownsActiveResponse(queryID: aiResponseId, sessionID: targetSessionID) else {
                     await aiQueriesService.cancelStream(id: streamID)
                     throw CancellationError()
                 }
-
-                await MainActor.run {
-                    self.streamIDsByQueryId[aiResponseId] = streamID
-                    self.setSessionStreaming(targetSessionID, queryId: aiResponseId, streamId: streamID)
-                }
+                streamIDsByQueryId[aiResponseId] = streamID
+                setSessionStreaming(targetSessionID, queryId: aiResponseId, streamId: streamID)
 
                 var partialBuffer = ""
                 var reasoningBuffer = ""
@@ -3542,6 +3583,9 @@ class OracleViewModel: ObservableObject {
                             partialBuffer: partialBuffer,
                             outcome: outcome
                         )
+                        #if DEBUG
+                            await self.oracleTurnObserverForTesting?(aiResponseId, .completionHandlerReturned)
+                        #endif
                         await self.cleanupOracleProviderConversation(providerCleanupHandle, model: model)
                     }
                 }
@@ -3549,11 +3593,11 @@ class OracleViewModel: ObservableObject {
                 #if DEBUG
                     OracleReviewPackagingDiagnostics.recordFailure(error)
                 #endif
-                await MainActor.run {
-                    self.clearSessionStreaming(targetSessionID)
-                }
                 Task {
                     await handleSendMessageError(error, aiResponseId: aiResponseId, sessionID: targetSessionID)
+                    #if DEBUG
+                        await self.oracleTurnObserverForTesting?(aiResponseId, .completionHandlerReturned)
+                    #endif
                     await self.cleanupOracleProviderConversation(providerCleanupHandle, model: model)
                 }
             }
@@ -3580,6 +3624,10 @@ class OracleViewModel: ObservableObject {
         partialBuffer: String,
         outcome: OracleMessageFinalizationOutcome
     ) async {
+        guard ownsActiveResponse(queryID: aiResponseId, sessionID: sessionID) else {
+            await retireReplacedResponse(aiResponseId)
+            return
+        }
         // Single-flight finalisation: provider stop, watchdogs, and cancellation can
         // all race to finalize the same message.
         if finalizingAIResponses.contains(aiResponseId) {
@@ -3592,53 +3640,45 @@ class OracleViewModel: ObservableObject {
         emitMessageLifecycleActivity(.finalizationStarted, for: aiResponseId)
         defer { finalizingAIResponses.remove(aiResponseId) }
 
-        // Cancel any watchdog to prevent duplicate finalization
-        await MainActor.run {
-            self.cancelFinalizationWatchdog(for: aiResponseId)
-            self.clearStreamActivityTracking(for: aiResponseId)
-            self.streamIDsByQueryId.removeValue(forKey: aiResponseId)
-        }
+        // Everything from the ownership check to the publication in step 5 runs without suspending,
+        // so another turn can't take over the chat before this one has cleared it.
 
-        // 1️⃣ Snapshot the final assistant text (MainActor)
-        var finalContent = await MainActor.run { () -> String in
-            messageStore[sessionID]?.first(where: { $0.id == aiResponseId })?
-                .content ?? partialBuffer
-        }
+        // Cancel any watchdog to prevent duplicate finalization
+        clearTurnTracking(for: aiResponseId)
+
+        // 1️⃣ Snapshot the final assistant text
+        var finalContent = messageStore[sessionID]?.first(where: { $0.id == aiResponseId })?
+            .content ?? partialBuffer
         if case let .providerTerminatedIncomplete(reason) = outcome {
             let error = OracleContextBuilderCompletionError.providerTerminatedIncomplete(reason: reason)
-            let incompleteContent = finalContent + "\n\n--\nError:\n\(error.localizedDescription)"
-            finalContent = incompleteContent
-            await MainActor.run {
-                self.withSessionMessages(sessionID) { msgs in
-                    if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
-                        msgs[idx].updateContent(incompleteContent)
-                    }
+            finalContent += "\n\n--\nError:\n\(error.localizedDescription)"
+            withSessionMessages(sessionID) { msgs in
+                if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
+                    msgs[idx].updateContent(finalContent)
                 }
             }
         }
 
         // 2️⃣ Process final display content before toggling the finished flags that external tools poll for.
-        await processAIResponse(finalContent, forQueryId: aiResponseId, sessionID: sessionID)
+        processAIResponse(finalContent, forQueryId: aiResponseId, sessionID: sessionID)
 
         // 3️⃣ Now – and only now – mark the message / chat turn as complete.
-        await MainActor.run {
-            self.withSessionMessages(sessionID) { msgs in
-                if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
-                    msgs[idx].setIsFinalized(true)
-                }
+        withSessionMessages(sessionID) { msgs in
+            if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
+                msgs[idx].setIsFinalized(true)
             }
-            clearSessionStreaming(sessionID)
-
-            // Clear MCP model info after response completes
-            clearMCPSessionUIState(for: sessionID)
-
-            // Trigger notification when AI response is complete
-            let sessionName = sessions.first(where: { $0.id == sessionID })?.name
-            NotificationService.shared.notifyChatComplete(
-                chatName: sessionName,
-                fallbackToDockBounce: true
-            )
         }
+        clearSessionStreaming(sessionID)
+
+        // Clear MCP model info after response completes
+        clearMCPSessionUIState(for: sessionID)
+
+        // Trigger notification when AI response is complete
+        let sessionName = sessions.first(where: { $0.id == sessionID })?.name
+        NotificationService.shared.notifyChatComplete(
+            chatName: sessionName,
+            fallbackToDockBounce: true
+        )
 
         // 4️⃣ Persist the fully‑processed session state
         // When finalizing after a delegate‑edit retry, force autosave so XML results persist
@@ -3659,17 +3699,32 @@ class OracleViewModel: ObservableObject {
         await finalisationHub.fulfil(id, outcome: outcome)
     }
 
+    private func clearTurnTracking(for queryID: UUID) {
+        cancelFinalizationWatchdog(for: queryID)
+        clearStreamActivityTracking(for: queryID)
+        streamIDsByQueryId.removeValue(forKey: queryID)
+    }
+
+    private func retireReplacedResponse(_ queryID: UUID) async {
+        clearTurnTracking(for: queryID)
+        // Deletion and workspace reload can each leave a caller waiting, and a remaining entry marks that case.
+        guard completionPolicies[queryID] != nil else { return }
+        await concludeFinalisation(queryID, outcome: .cancelled)
+    }
+
     // MARK: - Error Handling
 
     @MainActor
     private func handleSendMessageError(_ error: Error, aiResponseId: UUID, sessionID: UUID) async {
+        guard ownsActiveResponse(queryID: aiResponseId, sessionID: sessionID) else {
+            await retireReplacedResponse(aiResponseId)
+            return
+        }
+
         // Clear MCP model info on error
         clearMCPSessionUIState(for: sessionID)
 
-        // Cancel any watchdog for this response and clear activity/stream tracking
-        cancelFinalizationWatchdog(for: aiResponseId)
-        clearStreamActivityTracking(for: aiResponseId)
-        streamIDsByQueryId.removeValue(forKey: aiResponseId)
+        clearTurnTracking(for: aiResponseId)
 
         if error is CancellationError {
             emitMessageLifecycleActivity(.streamCancelled, for: aiResponseId)
@@ -3688,7 +3743,11 @@ class OracleViewModel: ObservableObject {
 
             let finalContent = messageStore[sessionID]?[index].content ?? ""
             if finalContent.isEmpty {
+                // Publish before removing the placeholder. In the other order, a caller that starts
+                // waiting in between finds neither the message nor an outcome.
                 await concludeFinalisation(aiResponseId, outcome: .cancelled)
+                // A stop or a replacing send that ran during the publication does the rest of this itself.
+                guard ownsActiveResponse(queryID: aiResponseId, sessionID: sessionID) else { return }
                 withSessionMessages(sessionID) { msgs in
                     if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
                         msgs.remove(at: idx)
@@ -3700,14 +3759,12 @@ class OracleViewModel: ObservableObject {
                 return
             }
 
-            Task {
-                await self.finalizeAIResponse(
-                    aiResponseId: aiResponseId,
-                    sessionID: sessionID,
-                    partialBuffer: finalContent,
-                    outcome: .cancelled
-                )
-            }
+            await finalizeAIResponse(
+                aiResponseId: aiResponseId,
+                sessionID: sessionID,
+                partialBuffer: finalContent,
+                outcome: .cancelled
+            )
             return
         }
 
@@ -3892,7 +3949,7 @@ class OracleViewModel: ObservableObject {
             let sessionsForTab = sessions.filter { $0.composeTabID == tabID }
             for session in sessionsForTab {
                 if streamingSessions.contains(session.id) {
-                    await cancelAIResponse(in: session.id, skipPartialParseAndSave: true)
+                    await cancelAIResponse(in: session.id, skipPartialParseAndSave: false)
                 }
             }
 
@@ -3907,31 +3964,30 @@ class OracleViewModel: ObservableObject {
         activeRetryTask?.cancel()
         activeRetryTask = nil
 
-        // Targeted cancel for the current chat stream only (not headless/context-builder streams)
-        let qid = runStateBySession[sessionID]?.activeQueryId
-        let streamId = runStateBySession[sessionID]?.activeStreamId ?? (qid.flatMap { streamIDsByQueryId[$0] })
-        if let streamId {
+        let state = runStateBySession[sessionID]
+        // Revoke ownership before deletion can trigger a provider callback that saves the chat again.
+        if skipPartialParseAndSave || state?.activeQueryId == nil {
+            clearSessionStreaming(sessionID)
+            clearMCPSessionUIState(for: sessionID)
+        }
+        guard let queryId = state?.activeQueryId else { return }
+
+        if let streamId = state?.activeStreamId ?? streamIDsByQueryId[queryId] {
             await aiQueriesService.cancelStream(id: streamId)
-        }
-        if let qid {
-            streamIDsByQueryId.removeValue(forKey: qid)
-        }
-
-        clearSessionStreaming(sessionID)
-        clearMCPSessionUIState(for: sessionID)
-
-        // Cancel any active watchdog for the current query
-        if let qid {
-            cancelFinalizationWatchdog(for: qid)
-            clearStreamActivityTracking(for: qid)
+            #if DEBUG
+                await oracleTurnObserverForTesting?(queryId, .providerStopReturned)
+            #endif
         }
 
-        guard !skipPartialParseAndSave, let queryId = qid else {
-            if let qid {
-                await concludeFinalisation(qid, outcome: .cancelled)
-            }
+        // A destructive stop gave up ownership before awaiting the provider, and a normal stop may have lost it
+        // during that wait. Going on could reprocess a finished answer or save a replacement's placeholder.
+        guard ownsActiveResponse(queryID: queryId, sessionID: sessionID) else {
+            await retireReplacedResponse(queryId)
             return
         }
+        clearSessionStreaming(sessionID)
+        clearMCPSessionUIState(for: sessionID)
+        clearTurnTracking(for: queryId)
 
         guard let idx = messageStore[sessionID]?.firstIndex(where: { $0.id == queryId && !$0.isUser }) else {
             await concludeFinalisation(queryId, outcome: .cancelled)
@@ -3956,7 +4012,7 @@ class OracleViewModel: ObservableObject {
                 msgs[index].setIsFinalized(true)
             }
         }
-        await processAIResponse(finalContent, forQueryId: queryId, sessionID: sessionID)
+        processAIResponse(finalContent, forQueryId: queryId, sessionID: sessionID)
         autosaveChatHistory(for: sessionID)
 
         // Notify any waiters that this message is finalised (cancelled)
@@ -3964,10 +4020,10 @@ class OracleViewModel: ObservableObject {
     }
 
     @MainActor
-    func cancelAllActiveSessionStreams() async {
+    func cancelAllActiveSessionStreams(skipPartialParseAndSave: Bool = false) async {
         let activeSessions = Array(streamingSessions)
         for sessionID in activeSessions {
-            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true)
+            await cancelAIResponse(in: sessionID, skipPartialParseAndSave: skipPartialParseAndSave)
         }
     }
 
@@ -3997,7 +4053,7 @@ class OracleViewModel: ObservableObject {
         _ finalContent: String,
         forQueryId queryId: UUID,
         sessionID: UUID
-    ) async {
+    ) {
         var mutableContent = finalContent
 
         // 1️⃣ Optional <chatName …/> extraction.
@@ -4006,30 +4062,24 @@ class OracleViewModel: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines),
            !extractedName.isEmpty
         {
-            await MainActor.run {
-                if let idx = sessions.firstIndex(where: { $0.id == sessionID }) {
-                    if sessions[idx].name == "New Chat" {
-                        sessions[idx].name = extractedName
-                        print("Chat session renamed to: \(extractedName)")
-                    }
-                    if let tabID = sessions[idx].composeTabID {
-                        promptViewModel.renameComposeTab(tabID, to: sessions[idx].name, onlyIfDefaultName: true)
-                    }
+            if let idx = sessions.firstIndex(where: { $0.id == sessionID }) {
+                if sessions[idx].name == "New Chat" {
+                    sessions[idx].name = extractedName
+                    print("Chat session renamed to: \(extractedName)")
+                }
+                if let tabID = sessions[idx].composeTabID {
+                    promptViewModel.renameComposeTab(tabID, to: sessions[idx].name, onlyIfDefaultName: true)
                 }
             }
-        } else {
-            await MainActor.run {
-                guard let idx = sessions.firstIndex(where: { $0.id == sessionID }),
-                      let tabID = sessions[idx].composeTabID else { return }
-                promptViewModel.renameComposeTab(tabID, to: sessions[idx].name, onlyIfDefaultName: true)
-            }
+        } else if let session = sessions.first(where: { $0.id == sessionID }),
+                  let tabID = session.composeTabID
+        {
+            promptViewModel.renameComposeTab(tabID, to: session.name, onlyIfDefaultName: true)
         }
 
-        await MainActor.run {
-            self.withSessionMessages(sessionID) { msgs in
-                if let msgIdx = msgs.firstIndex(where: { $0.id == queryId }) {
-                    msgs[msgIdx].updateContent(mutableContent)
-                }
+        withSessionMessages(sessionID) { msgs in
+            if let msgIdx = msgs.firstIndex(where: { $0.id == queryId }) {
+                msgs[msgIdx].updateContent(mutableContent)
             }
         }
     }
