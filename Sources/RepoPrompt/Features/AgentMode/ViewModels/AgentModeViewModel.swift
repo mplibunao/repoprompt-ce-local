@@ -4974,7 +4974,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) {
         let autoEditChanged = session.autoEditEnabled != snapshot.autoEditEnabled
         session.autoEditEnabled = snapshot.autoEditEnabled
-        if autoEditChanged, session.mcpControlContext == nil {
+        // A chat that is still loading has no rows to save yet. Its load saves a switch made meanwhile.
+        if autoEditChanged, session.mcpControlContext == nil, session.hasLoadedPersistedState {
             session.isDirty = true
             scheduleSave(for: session.tabID)
         }
@@ -5749,6 +5750,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     }
                 #endif
                 session.hasLoadedPersistedState = true
+                // The chat has no file yet. A switch made during the lookup is its setting, so save it.
+                if let autoEditChoice = session.autoEditChoiceWhileUnloaded {
+                    session.autoEditChoiceWhileUnloaded = nil
+                    session.userAutoEditEnabled = autoEditChoice
+                    session.isDirty = true
+                    scheduleSave(for: session.tabID)
+                }
                 #if DEBUG
                     logPerform(outcome: "noPayload")
                 #endif
@@ -5856,6 +5864,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return false
         }
         let agentSession = payload.persistedSession
+        // An Auto Edit switch the user made while the chat loaded wins over the saved value.
+        let autoEditEnabled = session.autoEditChoiceWhileUnloaded ?? agentSession.autoEditEnabled
+        session.autoEditChoiceWhileUnloaded = nil
 
         hydrateSession(
             session,
@@ -5900,7 +5911,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexDynamicModels: codexDynamicModels
             )
         }
-        session.userAutoEditEnabled = agentSession.autoEditEnabled
+        session.userAutoEditEnabled = autoEditEnabled
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
 
         session.runState = payload.normalizedRunState
@@ -5953,9 +5964,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             confidence: session.codexContextUsage?.lastTotalTokens != nil ? .bestEffort : .inferred,
             compactedAt: session.contextCompactedAt
         )
-        applyLocalSessionIndexUpsert(payload.restoredIndexEntry)
+        var restoredIndexEntry = payload.restoredIndexEntry
+        restoredIndexEntry.autoEditEnabled = autoEditEnabled
+        applyLocalSessionIndexUpsert(restoredIndexEntry)
 
-        if payload.needsReloadMigrationSave {
+        // A switch made during the load can differ from the file, and the next save writes it.
+        if payload.needsReloadMigrationSave || autoEditEnabled != agentSession.autoEditEnabled {
             session.isDirty = true
             scheduleSave(for: session.tabID)
         }

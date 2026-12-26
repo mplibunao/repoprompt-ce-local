@@ -250,6 +250,74 @@
             }
         }
 
+        /// An Auto Edit switch the user makes while the chat loads is the setting the chat has once
+        /// the load returns, and the next save writes it to the file. The switch alone doesn't save
+        /// the chat before its rows are loaded.
+        func testAutoEditSwitchWhileTheChatLoadsIsTheSettingTheChatKeeps() async throws {
+            try await withGlobalAutoEditDefault(true) {
+                try await withSavedTabFixture(savedAutoEditEnabled: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    let store = viewModel.applyEditsApprovalStore
+                    let scope = viewModel.applyEditsScope(for: fixture.tabID)
+                    let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
+                    try await waitForStartingApprovalSync(held)
+                    await fixture.prompt.switchComposeTab(fixture.tabID)
+
+                    viewModel.setAutoEditEnabled(false)
+                    try await waitUntil("the switch reaches the store and the session") {
+                        let stored = await store.autoEditEnabled(for: scope)
+                        return !stored && !held.session.autoEditEnabled
+                    }
+                    XCTAssertFalse(held.session.hasLoadedPersistedState, "Precondition: the read is still held.")
+                    let bytesBeforeLoad = try Data(contentsOf: fixture.savedFileURL)
+                    await viewModel.flushSave(for: fixture.tabID)
+                    XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), bytesBeforeLoad, "The file waits for the load.")
+                    fixture.gate.open()
+                    await held.producer.value
+
+                    XCTAssertTrue(held.session.hasLoadedPersistedState, "Precondition: hydration completed.")
+                    let storedAfterLoad = await store.autoEditEnabled(for: scope)
+                    XCTAssertFalse(storedAfterLoad, "The approval store keeps the user's switch.")
+                    try await waitForSessionAutoEdit(held, false, "the session keeps the user's switch")
+                    try await waitUntil("a save after the load completes") { !held.session.isDirty }
+                    let saved = try await AgentSessionDataService.shared.loadAgentSession(
+                        id: held.binding.sessionID,
+                        for: fixture.workspace
+                    )
+                    XCTAssertEqual(saved?.autoEditEnabled, false, "The file holds the user's switch.")
+                    XCTAssertEqual(saved?.transcript?.turns.count, 1, "The file keeps the saved row.")
+                }
+            }
+        }
+
+        /// A linked chat that has no file yet keeps an Auto Edit switch the user makes while the lookup
+        /// runs, and its first file holds it.
+        func testAutoEditSwitchDuringTheLookupOfAChatWithoutAFileIsSaved() async throws {
+            try await withGlobalAutoEditDefault(true) {
+                try await withSavedTabFixture(savedAutoEditEnabled: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
+                    try await waitForStartingApprovalSync(held)
+                    await fixture.prompt.switchComposeTab(fixture.tabID)
+                    try FileManager.default.removeItem(at: fixture.savedFileURL)
+
+                    viewModel.setAutoEditEnabled(false)
+                    try await waitForSessionAutoEdit(held, false, "the switch reaches the session")
+                    fixture.gate.open()
+                    await held.producer.value
+
+                    try await waitUntil("the chat is saved") {
+                        FileManager.default.fileExists(atPath: fixture.savedFileURL.path)
+                    }
+                    let saved = try await AgentSessionDataService.shared.loadAgentSession(
+                        id: held.binding.sessionID,
+                        for: fixture.workspace
+                    )
+                    XCTAssertEqual(saved?.autoEditEnabled, false, "The file holds the user's switch.")
+                }
+            }
+        }
+
         // MARK: - Scenario steps
 
         private struct HeldActivation {

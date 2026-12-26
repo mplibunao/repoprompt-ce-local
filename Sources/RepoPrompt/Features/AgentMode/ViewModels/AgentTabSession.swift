@@ -1024,6 +1024,9 @@ final class AgentTabSession: ObservableObject {
     private(set) var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
     private(set) var authoritativeHydratedBindingTransitionGeneration: UInt64?
     var persistedLoadTask: Task<Void, Never>?
+    /// An Auto Edit switch the user made while the saved chat wasn't loaded. The load applies it
+    /// instead of the saved value, so it doesn't undo the switch. Runtime-only.
+    var autoEditChoiceWhileUnloaded: Bool?
     var lastActivityAt: Date = .init()
     var lastUserMessageAt: Date?
     var lastCommandOutputSaveAt: Date?
@@ -1301,6 +1304,7 @@ final class AgentTabSession: ObservableObject {
     func installPersistentSessionBinding(_ binding: AgentPersistentSessionBindingIdentity?) {
         precondition(binding == nil || binding?.tabID == tabID)
         persistentSessionBindingIdentity = binding
+        autoEditChoiceWhileUnloaded = nil
         bindingTransitionInProgress = false
         onStartAdmissionReleased?()
     }
