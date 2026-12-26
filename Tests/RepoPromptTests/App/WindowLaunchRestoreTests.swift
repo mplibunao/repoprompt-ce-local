@@ -1,12 +1,14 @@
 import Combine
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 #if DEBUG
     /// Launch restore of a saved multi-window session through the shared `WindowStatesManager`.
     @MainActor
     final class WindowLaunchRestoreTests: XCTestCase {
-        /// Every window a test registers, closed by the teardown that `beginLaunchRestore()` adds.
+        /// Every window a test registers through `register(_:)`, closed by the teardown that
+        /// `beginLaunchRestore()` adds.
         private var registeredWindows: [WindowState] = []
         /// Every restore hold a test installs, opened by that teardown so no restore task hangs.
         private var restoreHolds: [WindowRestoreHold] = []
@@ -179,6 +181,244 @@ import XCTest
             }
         }
 
+        // MARK: - Working copy on a runtime
+
+        func testRestoreKeepsJournalOnlyEditsThroughTheNextSave() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let firstTab = ComposeTabState(name: "First", promptText: "first saved")
+            let secondTab = ComposeTabState(name: "Second", promptText: "second saved")
+            let workspace = WorkspaceModel(
+                name: "Journal Restore \(UUID().uuidString)",
+                repoPaths: [],
+                composeTabs: [firstTab, secondTab],
+                activeComposeTabID: firstTab.id
+            )
+            let stopped = try await startDomainRuntime(on: storage)
+            let fileURL = try await createSavedWorkspace(workspace, in: stopped, storage: storage)
+            // The app stops between the working commit and the save that would write the file.
+            try await commitWorkingDocument(of: workspace.id, in: stopped) { working in
+                working.composeTabs[0].promptText = "first journal"
+                working.composeTabs[1].promptText = "second journal"
+                working.composeTabs.append(ComposeTabState(name: "Added", promptText: "added journal"))
+            }
+            _ = await stopped.shutdown()
+
+            let runtime = try await startDomainRuntime(on: storage)
+            let windowStates = try beginLaunchRestore()
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            windowStates.finishRestoreSessionLoadForTesting(entries: [entry(for: workspace)])
+            try await waitUntil("the restore to return") { !window.isWorkspaceRestoreInFlight }
+
+            XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
+            XCTAssertEqual(window.promptManager.promptText, "first journal", "the editor")
+            XCTAssertEqual(
+                window.promptManager.currentComposeTabs.map(\.promptText),
+                ["first journal", "second journal", "added journal"],
+                "the tab strip"
+            )
+
+            var addedTab = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.last)
+            addedTab.promptText = "added after restore"
+            window.workspaceManager.updateComposeTab(addedTab)
+            await assertSaves(window)
+            XCTAssertEqual(
+                try savedWorkspace(at: fileURL).composeTabs.map(\.promptText),
+                ["first journal", "second journal", "added after restore"]
+            )
+            let journal = try await runtimeWorkspace(workspace.id, in: runtime)
+            XCTAssertNil(journal.snapshot.revisions.dirtyRevision, "the journal after the save")
+        }
+
+        func testSwitchBackKeepsEditsTheFileNeverGot() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let target = makeWorkspace("Locked Folder", prompt: "saved")
+            let other = makeWorkspace("Other", prompt: "other")
+            let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            _ = try await createSavedWorkspace(other, in: runtime, storage: storage)
+            try await switchWindow(window, to: target.id)
+            let savedBytes = try Data(contentsOf: fileURL)
+
+            do {
+                // Without write permission on the workspace folder the file write fails. The working
+                // commit still succeeds, because the runtime keeps the journal in another folder.
+                let folder = fileURL.deletingLastPathComponent().path
+                try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder)
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+                window.promptManager.promptText = "edited"
+                try await waitUntil("the typed text to reach the workspace") {
+                    window.workspaceManager.activeWorkspace?.activeTabPrompt == "edited"
+                }
+                try await switchWindow(window, to: other.id)
+                let journal = try await runtimeWorkspace(target.id, in: runtime)
+                XCTAssertEqual(journal.model.activeTabPrompt, "edited", "the journal after the failed save")
+                XCTAssertNotNil(journal.snapshot.revisions.dirtyRevision, "the journal after the failed save")
+                XCTAssertEqual(try Data(contentsOf: fileURL), savedBytes, "the file after the failed save")
+                try await switchWindow(window, to: target.id)
+            }
+            XCTAssertEqual(window.promptManager.promptText, "edited", "the editor after switching back")
+
+            await assertSaves(window)
+            XCTAssertEqual(try savedWorkspace(at: fileURL).activeTabPrompt, "edited")
+        }
+
+        func testSwitchShowsAFileReplacedWhileTheJournalIsClean() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let target = makeWorkspace("Replaced File", prompt: "saved")
+            let other = makeWorkspace("Other", prompt: "other")
+            let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            _ = try await createSavedWorkspace(other, in: runtime, storage: storage)
+            try await switchWindow(window, to: target.id)
+            try await switchWindow(window, to: other.id)
+            let journal = try await runtimeWorkspace(target.id, in: runtime)
+            XCTAssertNil(journal.snapshot.revisions.dirtyRevision, "the journal after leaving normally")
+
+            // The version counter also moves without an edit. It can't show that the window's copy
+            // is newer.
+            window.workspaceManager.markWorkspaceDirty(workspaceID: target.id)
+            try replaceFile(at: fileURL, activeTabPrompt: "replaced outside")
+            try await switchWindow(window, to: target.id)
+
+            XCTAssertEqual(window.promptManager.promptText, "replaced outside", "the editor after switching back")
+        }
+
+        func testSwitchBackTakesAnotherWindowsNewerEditAndCanSaveIt() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let target = makeWorkspace("Two Writers", prompt: "saved")
+            let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            try await waitUntil("the window to list the target") {
+                window.workspaceManager.workspace(withID: target.id) != nil
+            }
+            // Without projections the window keeps its own copy and older revisions until it
+            // switches, as when the switch runs before another window's commit is projected.
+            window.stopDomainWorkspacePresentationBridgeForTesting()
+            var ownTab = try XCTUnwrap(window.workspaceManager.workspace(withID: target.id)?.composeTabs.first)
+            ownTab.promptText = "this window"
+            window.workspaceManager.updateComposeTab(ownTab, markDirty: false)
+            window.workspaceManager.markWorkspaceDirty(workspaceID: target.id)
+            try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "another window" }
+
+            try await switchWindow(window, to: target.id)
+            XCTAssertEqual(window.promptManager.promptText, "another window", "the editor")
+            await assertSaves(window)
+            XCTAssertEqual(try savedWorkspace(at: fileURL).activeTabPrompt, "another window")
+        }
+
+        func testSwitchKeepsANewerProjectionThatArrivesWhileItWaits() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let manager = window.workspaceManager
+            let system = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
+
+            for (label, heldAnswerIsDirty) in [("held answer is dirty", true), ("held answer is clean", false)] {
+                let target = makeWorkspace("Newer Projection", prompt: "saved")
+                let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
+                if heldAnswerIsDirty {
+                    try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "older journal" }
+                }
+                try await waitUntil("\(label): the window to list the target") {
+                    manager.workspace(withID: target.id)?.activeTabPrompt == (heldAnswerIsDirty ? "older journal" : "saved")
+                }
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { _ in
+                    manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                    try? await self.commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "newer journal" }
+                    try? await self.waitUntil("\(label): the newer document's projection") {
+                        manager.workspace(withID: target.id)?.activeTabPrompt == "newer journal"
+                    }
+                }
+                try await switchWindow(window, to: target.id)
+                XCTAssertEqual(window.promptManager.promptText, "newer journal", "\(label): the editor")
+                await assertSaves(window)
+                XCTAssertEqual(try savedWorkspace(at: fileURL).activeTabPrompt, "newer journal", "\(label): the file")
+                try await switchWindow(window, to: system.id)
+            }
+        }
+
+        func testSwitchCancelledWhileItWaitsChangesNothing() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let manager = window.workspaceManager
+            let system = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
+
+            // The row that cancels after the runtime's answer runs last, because it stops the
+            // window's projections. The window then keeps an older copy than the runtime's answer.
+            let rows: [(String, WorkspaceManagerViewModel.WorkspaceSwitchTargetLoadStage)] = [
+                ("cancelled after the file read", .file),
+                ("cancelled after the runtime's answer", .runtimeAnswer)
+            ]
+            for (label, cancelStage) in rows {
+                let target = makeWorkspace("Cancelled Switch", prompt: "saved")
+                let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
+                try await waitUntil("\(label): the window to list the target") {
+                    manager.workspace(withID: target.id) != nil
+                }
+                switch cancelStage {
+                case .file:
+                    try replaceFile(at: fileURL, activeTabPrompt: "replaced outside")
+                case .runtimeAnswer:
+                    window.stopDomainWorkspacePresentationBridgeForTesting()
+                    try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "journal only" }
+                }
+                let listedBefore = try XCTUnwrap(manager.workspace(withID: target.id))
+                let baselineBefore = manager.debugDomainAuthorityBaseline(for: target.id)
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
+                    guard stage == cancelStage else { return }
+                    manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                    await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+                }
+                // Recovery puts the system workspace back before the switch returns, so the active
+                // workspace shows what the cancelled switch did only when recovery begins.
+                let recoveryBegan = expectation(description: "\(label): recovery begins")
+                manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting {
+                    manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting(nil)
+                    XCTAssertEqual(manager.activeWorkspaceID, system.id, "\(label): the active workspace")
+                    recoveryBegan.fulfill()
+                }
+                let result = await manager.requestWorkspaceSwitch(to: listedBefore, reason: "test")
+                await fulfillment(of: [recoveryBegan], timeout: 1)
+
+                guard case .cancelled = result else {
+                    XCTFail("\(label): the switch returned \(result)")
+                    continue
+                }
+                XCTAssertEqual(manager.workspace(withID: target.id), listedBefore, "\(label): the target's model")
+                let baselineAfter = manager.debugDomainAuthorityBaseline(for: target.id)
+                XCTAssertEqual(baselineAfter.revisions, baselineBefore.revisions, "\(label): the target's revisions")
+                XCTAssertEqual(baselineAfter.digest, baselineBefore.digest, "\(label): the target's digest")
+            }
+        }
+
+        func testRenamingAClosedWorkspaceKeepsAPinnedTabsJournalEdit() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let manager = window.workspaceManager
+            let closed = makeWorkspace("Closed Pinned", prompt: "saved", isPinned: true)
+            let fileURL = try await createSavedWorkspace(closed, in: runtime, storage: storage)
+            try await waitUntil("the window to list the workspace") {
+                manager.workspace(withID: closed.id) != nil
+            }
+            try await commitWorkingDocument(of: closed.id, in: runtime) { $0.activeTabPrompt = "journal" }
+            try await waitUntil("the window to receive the dirty document") {
+                manager.debugDomainAuthorityBaseline(for: closed.id).revisions?.dirtyRevision != nil
+            }
+
+            let listed = try XCTUnwrap(manager.workspace(withID: closed.id))
+            let newName = "Renamed \(UUID().uuidString)"
+            manager.renameWorkspace(listed, newName: newName)
+            try await waitUntil("the rename to reach the file") {
+                (try? self.savedWorkspace(at: fileURL))?.name == newName
+            }
+            XCTAssertEqual(try savedWorkspace(at: fileURL).composeTabs.map(\.promptText), ["journal"])
+        }
+
         // MARK: - Fixture
 
         /// Creates saved workspaces on disk, so a new window's catalog contains them.
@@ -286,6 +526,110 @@ import XCTest
             )
         }
 
+        // MARK: - Runtime fixture
+
+        /// A runtime client for a writer that isn't a test window, such as another window or a
+        /// headless process. No test window has its ID, so each window projects its commits instead
+        /// of skipping them as echoes of its own.
+        private func otherWriter(on runtime: MCPDomainRuntime) -> DomainWorkspaceAuthorityClient {
+            DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1)
+        }
+
+        private func makeWorkspace(_ label: String, prompt: String, isPinned: Bool = false) -> WorkspaceModel {
+            let tab = ComposeTabState(name: "Prompt", isPinned: isPinned, promptText: prompt)
+            return WorkspaceModel(
+                name: "\(label) \(UUID().uuidString)",
+                repoPaths: [],
+                composeTabs: [tab],
+                activeComposeTabID: tab.id
+            )
+        }
+
+        /// Creates `workspace` through the runtime, which writes its file and leaves its journal
+        /// clean, and returns the file's location.
+        private func createSavedWorkspace(
+            _ workspace: WorkspaceModel,
+            in runtime: MCPDomainRuntime,
+            storage: URL
+        ) async throws -> URL {
+            let fileURL = storage
+                .appendingPathComponent("Workspaces", isDirectory: true)
+                .appendingPathComponent(
+                    DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id),
+                    isDirectory: true
+                )
+                .appendingPathComponent("workspace.json")
+            let outcome = try await otherWriter(on: runtime).create(workspace, fileURL: fileURL)
+            XCTAssertEqual(outcome.disposition, .applied, "the creation of \(workspace.name)")
+            return fileURL
+        }
+
+        /// Commits `change` to the runtime's current document as a working document only, as
+        /// another window's capture does before its save.
+        private func commitWorkingDocument(
+            of workspaceID: UUID,
+            in runtime: MCPDomainRuntime,
+            _ change: (inout WorkspaceModel) -> Void
+        ) async throws {
+            let current = try await runtimeWorkspace(workspaceID, in: runtime)
+            var working = current.model
+            change(&working)
+            let outcome = try await otherWriter(on: runtime).replaceWorking(
+                working,
+                fileURL: current.snapshot.document.fileURL,
+                expectedWorkspaceRevision: current.snapshot.revisions.workingRevision
+            )
+            XCTAssertEqual(outcome.disposition, .applied, "the working commit")
+        }
+
+        private func runtimeWorkspace(
+            _ workspaceID: UUID,
+            in runtime: MCPDomainRuntime
+        ) async throws -> (model: WorkspaceModel, snapshot: DomainWorkspaceSnapshot) {
+            let answer = await runtime.workspaceStore.canonicalWorkspaceSnapshot(workspaceID)
+            let snapshot = try XCTUnwrap(answer, "the runtime's document")
+            let model = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                documentBytes: snapshot.document.documentBytes,
+                fileURL: snapshot.document.fileURL
+            )
+            return (model, snapshot)
+        }
+
+        private func savedWorkspace(at fileURL: URL) throws -> WorkspaceModel {
+            try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                documentBytes: Data(contentsOf: fileURL),
+                fileURL: fileURL
+            )
+        }
+
+        /// Replaces a workspace's file the way another program does.
+        private func replaceFile(at fileURL: URL, activeTabPrompt: String) throws {
+            var replaced = try savedWorkspace(at: fileURL)
+            replaced.activeTabPrompt = activeTabPrompt
+            try JSONEncoder().encode(replaced).write(to: fileURL, options: .atomic)
+        }
+
+        private func switchWindow(
+            _ window: WindowState,
+            to workspaceID: UUID,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async throws {
+            let manager = window.workspaceManager
+            try await waitUntil("the window to list the workspace") { manager.workspace(withID: workspaceID) != nil }
+            let target = try XCTUnwrap(manager.workspace(withID: workspaceID))
+            let result = await manager.requestWorkspaceSwitch(to: target, reason: "test")
+            XCTAssertEqual(result, .switched, file: file, line: line)
+        }
+
+        private func assertSaves(_ window: WindowState, file: StaticString = #filePath, line: UInt = #line) async {
+            let outcome = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync()
+            guard case .persisted = outcome else {
+                XCTFail("the save returned \(outcome)", file: file, line: line)
+                return
+            }
+        }
+
         private func waitUntil(
             _ description: String,
             timeout: Duration = .seconds(10),
@@ -293,6 +637,19 @@ import XCTest
         ) async throws {
             guard await MCPWindowTestSupport.waitUntil(timeout: timeout, condition) else {
                 throw LaunchRestoreFixtureError.timedOut(description)
+            }
+        }
+    }
+
+    private extension WorkspaceModel {
+        /// The prompt of the tab the editor shows.
+        var activeTabPrompt: String? {
+            get { composeTabs.first { $0.id == activeComposeTabID }?.promptText }
+            set {
+                guard let newValue,
+                      let index = composeTabs.firstIndex(where: { $0.id == activeComposeTabID })
+                else { return }
+                composeTabs[index].promptText = newValue
             }
         }
     }

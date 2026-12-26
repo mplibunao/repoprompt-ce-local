@@ -1638,6 +1638,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         private var workspaceHydrationGenerationDidAdvanceHandlerForTesting: (@MainActor () -> Void)?
         private var workspaceRootHydrationWillSpawnHandlerForTesting: (@MainActor (UUID) async -> Void)?
         private var workspaceRootCatalogDidCaptureRootsHandlerForTesting: (@MainActor () async -> Void)?
+        private var workspaceSwitchTargetDidLoadHandlerForTesting:
+            (@MainActor (WorkspaceSwitchTargetLoadStage) async -> Void)?
     #endif
 
     private struct WorkspaceDidSwitchListener {
@@ -4014,6 +4016,20 @@ class WorkspaceManagerViewModel: ObservableObject {
             workspaceRootCatalogDidCaptureRootsHandlerForTesting = handler
         }
 
+        enum WorkspaceSwitchTargetLoadStage {
+            case runtimeAnswer
+            case file
+        }
+
+        /// Fires after a switch has the runtime's answer for a listed target and after it has read
+        /// the target's file, each before the workspace list changes. Awaitable so a test can hold
+        /// it. Every switch calls it, so a handler meant for one switch clears itself on first use.
+        func setWorkspaceSwitchTargetDidLoadHandlerForTesting(
+            _ handler: (@MainActor (WorkspaceSwitchTargetLoadStage) async -> Void)?
+        ) {
+            workspaceSwitchTargetDidLoadHandlerForTesting = handler
+        }
+
         func republishReadyRootCatalogWithNextGenerationForTesting() {
             guard case let .ready(workspaceID, _, catalogGeneration, indexedGeneration, diagnostics) = workspaceSearchReadinessState else {
                 preconditionFailure("Expected ready workspace state before advancing its test generation")
@@ -4508,12 +4524,36 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         let diskLoadStart = Date()
         logWorkspaceSwitch("workspace disk load BEGIN target=\"\(newWorkspace.name)\"")
-        if let wsIndex = workspaces.firstIndex(where: { $0.id == newWorkspace.id }) {
-            let targetBeforeLoad = workspaces[wsIndex]
+        if workspaces.contains(where: { $0.id == newWorkspace.id }) {
             let diskURL = workspaceFileURL(for: newWorkspace)
-            if FileManager.default.fileExists(atPath: diskURL.path) {
+            let runtimeAnswer = await domainWorkspaceAuthorityClient?.canonicalWorkspaceSnapshot(newWorkspace.id)
+            #if DEBUG
+                await workspaceSwitchTargetDidLoadHandlerForTesting?(.runtimeAnswer)
+            #endif
+            if let cancellation = cancellationResult(
+                operationID: operationID,
+                targetWorkspace: newWorkspace,
+                boundary: "reading the runtime's document"
+            ) {
+                return cancellation
+            }
+            let listHasNewestCopy = adoptRuntimeDocumentForSwitch(workspaceID: newWorkspace.id, answer: runtimeAnswer)
+            guard let targetBeforeLoad = workspace(withID: newWorkspace.id) else {
+                return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
+            }
+            if !listHasNewestCopy, FileManager.default.fileExists(atPath: diskURL.path) {
                 do {
                     let upgraded = try await Self.loadWorkspaceFromFileAsync(at: diskURL, scheduleNormalizationWriteback: false)
+                    #if DEBUG
+                        await workspaceSwitchTargetDidLoadHandlerForTesting?(.file)
+                    #endif
+                    if let cancellation = cancellationResult(
+                        operationID: operationID,
+                        targetWorkspace: newWorkspace,
+                        boundary: "reading the workspace file"
+                    ) {
+                        return cancellation
+                    }
                     guard let publishIndex = workspaceIndex(for: targetBeforeLoad.id),
                           workspaces[publishIndex] == targetBeforeLoad
                     else {
@@ -5670,6 +5710,42 @@ class WorkspaceManagerViewModel: ObservableObject {
             publishPendingConsolidatedRestoreIDs()
             return .unavailable
         }
+    }
+
+    /// Puts the runtime's document into the list for a switch when it is the newest copy, and
+    /// returns whether the list now has the copy to show. A dirty runtime document has edits that
+    /// only the working journal has, which makes it newer than the file. A clean one is already in
+    /// the file. An answer is outdated when it is older than what this window already has, from a
+    /// projection or from its own save, and the list keeps that copy. Without a usable answer, a
+    /// window whose revisions are dirty keeps its model, because the file is older than that model.
+    private func adoptRuntimeDocumentForSwitch(workspaceID: UUID, answer: DomainWorkspaceSnapshot?) -> Bool {
+        let windowRevisions = domainWorkspaceRevisionsByID[workspaceID]
+        let windowIsDirty = windowRevisions?.dirtyRevision != nil
+        guard let answer else { return windowIsDirty }
+        if let windowRevisions,
+           answer.revisions.workingRevision < windowRevisions.workingRevision
+           || answer.revisions.savedRevision < windowRevisions.savedRevision
+        {
+            return true
+        }
+        guard answer.revisions.dirtyRevision != nil else { return false }
+        guard let index = workspaceIndex(for: workspaceID),
+              let runtimeModel = try? Self.decodeDomainWorkspaceProjection(
+                  documentBytes: answer.document.documentBytes,
+                  fileURL: answer.document.fileURL
+              )
+        else { return windowIsDirty }
+        workspaces[index] = runtimeModel
+        // The next save must expect the revision of the document it now edits.
+        applyDomainAuthorityBaseline(
+            workspaceID: workspaceID,
+            revisions: answer.revisions,
+            digest: answer.document.contentDigest,
+            health: answer.health,
+            catalogRevision: domainWorkspaceCatalogRevision
+        )
+        invalidateDomainReadRegistration(for: workspaceID)
+        return true
     }
 
     /// Disk load may observe the older saved phase while authority already owns a newer working

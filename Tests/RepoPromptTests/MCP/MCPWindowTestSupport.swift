@@ -1,5 +1,6 @@
 import Foundation
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 #if DEBUG
@@ -30,11 +31,11 @@ import XCTest
             }
         }
 
-        static func makeWindowWithoutAutoStart() -> WindowState {
+        static func makeWindowWithoutAutoStart(domainRuntime: MCPDomainRuntime? = nil) -> WindowState {
             let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
-            return WindowState()
+            return domainRuntime.map { WindowState(domainRuntime: $0) } ?? WindowState()
         }
 
         static func tearDown(_ window: WindowState) async {
