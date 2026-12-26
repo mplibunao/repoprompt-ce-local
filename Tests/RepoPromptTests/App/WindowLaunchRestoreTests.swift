@@ -383,14 +383,27 @@ import XCTest
             let window = await makeDomainRuntimeWindow(on: runtime)
             let manager = window.workspaceManager
 
-            for (label, answerIsDirty) in [("the answer is dirty", true), ("the answer is clean", false)] {
+            // The last row stops the window's projections. The document of the answer then reaches the
+            // window only during the wait, through a list reload.
+            let rows = [
+                (label: "the answer is dirty", answerIsDirty: true, documentArrivesFirst: false),
+                (label: "the answer is clean", answerIsDirty: false, documentArrivesFirst: false),
+                (label: "the answer's document arrives before the edit", answerIsDirty: true, documentArrivesFirst: true)
+            ]
+            for (label, answerIsDirty, documentArrivesFirst) in rows {
                 let target = makeWorkspace("Edited While Loading", prompt: "saved")
                 _ = try await createSavedWorkspace(target, in: runtime, storage: storage)
-                let listedPrompt = answerIsDirty ? "journal" : "saved"
-                if answerIsDirty {
-                    try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = listedPrompt }
-                }
                 try await waitUntil("\(label): the window to list the target") {
+                    manager.workspace(withID: target.id) != nil
+                }
+                if documentArrivesFirst {
+                    window.stopDomainWorkspacePresentationBridgeForTesting()
+                }
+                if answerIsDirty {
+                    try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "journal" }
+                }
+                let listedPrompt = answerIsDirty && !documentArrivesFirst ? "journal" : "saved"
+                try await waitUntil("\(label): the listed copy before the switch") {
                     manager.workspace(withID: target.id)?.activeTabPrompt == listedPrompt
                 }
                 let listed = try XCTUnwrap(manager.workspace(withID: target.id))
@@ -399,6 +412,11 @@ import XCTest
                 manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
                     guard stage == .runtimeAnswer else { return }
                     manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                    if documentArrivesFirst {
+                        manager.reloadWorkspacesFromDisk()
+                        await manager.test_waitForDiskReloads()
+                        XCTAssertEqual(manager.workspace(withID: target.id)?.activeTabPrompt, "journal", label)
+                    }
                     // The MCP `prompt` tool stores a prompt this way in a workspace that isn't open.
                     XCTAssertTrue(manager.updateComposeTabStoredOnly(editedTab, inWorkspaceID: target.id))
                 }

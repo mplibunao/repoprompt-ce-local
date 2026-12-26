@@ -4538,6 +4538,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             let diskURL = workspaceFileURL(for: newWorkspace)
             let targetBeforeAnswer = workspace(withID: newWorkspace.id)
             let revisionsBeforeAnswer = domainWorkspaceRevisionsByID[newWorkspace.id]
+            let versionBeforeAnswer = stateVersionByWorkspaceID[newWorkspace.id, default: 0]
             let runtimeAnswer = await domainWorkspaceAuthorityClient?.canonicalWorkspaceSnapshot(newWorkspace.id)
             #if DEBUG
                 await workspaceSwitchTargetDidLoadHandlerForTesting?(.runtimeAnswer)
@@ -4549,10 +4550,12 @@ class WorkspaceManagerViewModel: ObservableObject {
             ) {
                 return cancellation
             }
-            // A newer document that arrived during the wait moved the revisions. Without that, the
-            // change was made in this window, and neither the answer nor the file has it.
+            // A newer document that arrived during the wait moves the revisions. A change made in this
+            // window moves the version, also when it followed such a document, and neither the answer
+            // nor the file has it.
             guard workspace(withID: newWorkspace.id) == targetBeforeAnswer
-                || domainWorkspaceRevisionsByID[newWorkspace.id] != revisionsBeforeAnswer
+                || (domainWorkspaceRevisionsByID[newWorkspace.id] != revisionsBeforeAnswer
+                    && stateVersionByWorkspaceID[newWorkspace.id, default: 0] == versionBeforeAnswer)
             else {
                 return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
             }
