@@ -125,6 +125,185 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         }
     }
 
+    /// A first send copies the source tab's Auto Edit setting to the chat it opens. The approval store
+    /// holds the copied setting for the new tab, and the global default doesn't change.
+    func testFirstSendStoresTheCopiedAutoEditSettingForTheNewChat() async throws {
+        let defaultsKey = "agentModeAutoEditEnabled"
+        let previousDefault = UserDefaults.standard.object(forKey: defaultsKey)
+        defer {
+            if let previousDefault {
+                UserDefaults.standard.set(previousDefault, forKey: defaultsKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: defaultsKey)
+            }
+        }
+        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(false)
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let sourceTabID = try XCTUnwrap(workspace.activeComposeTabID)
+        let sourceSession = viewModel.session(for: sourceTabID)
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+        XCTAssertFalse(sourceSession.autoEditEnabled, "Precondition: the source tab has the setting off.")
+        // Turning the setting on in another tab sets the global default that a new tab starts from.
+        ApplyEditsApprovalStore.setGlobalDefaultAutoEditEnabled(true)
+        let draft = "Edit the readme"
+        viewModel.storeDraftText(for: sourceTabID, draft)
+        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession))
+        XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
+        var destinationTabID: UUID?
+        viewModel.test_submitUserTurnResultOverride = { _, tabID, _ in
+            destinationTabID = tabID
+            return .submitted
+        }
+        defer { viewModel.test_submitUserTurnResultOverride = nil }
+
+        let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(
+            text: draft,
+            target: target,
+            createAndActivateSessionTab: {
+                guard let tabID = await viewModel.createAndActivateSessionTab() else { return nil }
+                let newSession = viewModel.session(for: tabID)
+                // The subscription sets its ID after it stores the starting value.
+                let startingValueStored = await self.waitUntil { newSession.applyEditsApprovalSubscriptionID != nil }
+                XCTAssertTrue(startingValueStored, "Precondition: the new tab stored its starting value.")
+                XCTAssertTrue(newSession.autoEditEnabled, "Precondition: the new tab started with the global default.")
+                return tabID
+            }
+        )
+
+        XCTAssertEqual(result, .submitted)
+        let destinationScope = try viewModel.applyEditsScope(for: XCTUnwrap(destinationTabID))
+        let stored = await viewModel.applyEditsApprovalStore.autoEditEnabled(for: destinationScope)
+        XCTAssertFalse(stored, "The approval store holds the setting the new chat was given.")
+        XCTAssertTrue(ApplyEditsApprovalStore.globalDefaultAutoEditEnabled(), "Copying the setting leaves the global default alone.")
+    }
+
+    /// A first send refused because the new chat's tab gained input while the send waited removes
+    /// only what the send copied there. The source tab keeps its draft and attachments for a retry.
+    func testRefusedFirstSendKeepsInputTheNewChatGainedWhileItWaited() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let sourceTabID = try XCTUnwrap(workspace.activeComposeTabID)
+        let sourceSession = viewModel.session(for: sourceTabID)
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+        let draft = "Review the readme"
+        viewModel.storeDraftText(for: sourceTabID, draft)
+        viewModel.addPendingTaggedFile(tabID: sourceTabID, relativePath: "README.md")
+        let sourceTags = sourceSession.pendingTaggedFileAttachments
+        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession))
+        XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
+        var destinationTabID: UUID?
+        viewModel.test_beforeFirstSendDecision = {
+            guard let destinationTabID else { return }
+            viewModel.addPendingTaggedFile(tabID: destinationTabID, relativePath: "Package.swift")
+        }
+        defer { viewModel.test_beforeFirstSendDecision = nil }
+        viewModel.test_submitUserTurnResultOverride = { _, _, _ in
+            XCTFail("A refused first send must not submit a turn.")
+            return .submitted
+        }
+        defer { viewModel.test_submitUserTurnResultOverride = nil }
+
+        let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(
+            text: draft,
+            target: target,
+            createAndActivateSessionTab: {
+                destinationTabID = await viewModel.createAndActivateSessionTab()
+                return destinationTabID
+            }
+        )
+
+        XCTAssertFalse(result.isAcceptedSubmission)
+        let destination = try viewModel.session(for: XCTUnwrap(destinationTabID))
+        XCTAssertEqual(viewModel.currentTabID, destinationTabID, "Precondition: the new chat's tab stays open.")
+        XCTAssertEqual(
+            destination.pendingTaggedFileAttachments.map(\.relativePath),
+            ["Package.swift"],
+            "The new chat keeps the tag added to it and drops the one the send copied."
+        )
+        XCTAssertEqual(
+            viewModel.pendingTaggedFileAttachments,
+            destination.pendingTaggedFileAttachments,
+            "The new chat's composer shows its session's tags."
+        )
+        XCTAssertEqual(viewModel.retrieveDraftText(for: sourceTabID), draft)
+        XCTAssertEqual(sourceSession.pendingTaggedFileAttachments, sourceTags)
+    }
+
+    /// A first send refused once its new chat is open leaves that chat open when the user has typed
+    /// there, with the text kept.
+    func testRefusedFirstSendKeepsADraftTypedInTheNewChat() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let sourceTabID = try XCTUnwrap(workspace.activeComposeTabID)
+        let sourceSession = viewModel.session(for: sourceTabID)
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession))
+        XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
+        let typedDraft = "Typed in the new chat"
+        var destinationTabID: UUID?
+
+        let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(
+            text: "Review the readme",
+            target: target,
+            createAndActivateSessionTab: {
+                destinationTabID = await viewModel.createAndActivateSessionTab()
+                if let destinationTabID {
+                    viewModel.storeDraftText(for: destinationTabID, typedDraft)
+                }
+                // Refuses the send.
+                viewModel.test_setWorkspaceSwitchInFlight(true)
+                return destinationTabID
+            }
+        )
+
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+
+        XCTAssertFalse(result.isAcceptedSubmission, "Precondition: the send was refused.")
+        let newTabID = try XCTUnwrap(destinationTabID)
+        XCTAssertEqual(viewModel.currentTabID, newTabID, "The new chat's tab stays open.")
+        XCTAssertEqual(viewModel.retrieveDraftText(for: newTabID), typedDraft)
+    }
+
+    /// A workspace switch that starts while a first send waits refuses the send, and the source tab
+    /// keeps its draft.
+    func testWorkspaceSwitchWhileAFirstSendWaitsRefusesTheSend() async throws {
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+        let sourceTabID = try XCTUnwrap(workspace.activeComposeTabID)
+        let sourceSession = viewModel.session(for: sourceTabID)
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+        let draft = "Review the readme"
+        viewModel.storeDraftText(for: sourceTabID, draft)
+        let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession))
+        XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
+        viewModel.test_beforeFirstSendDecision = {
+            viewModel.test_setWorkspaceSwitchInFlight(true)
+        }
+        defer { viewModel.test_beforeFirstSendDecision = nil }
+        var submittedTurnCount = 0
+        viewModel.test_submitUserTurnResultOverride = { _, _, _ in
+            submittedTurnCount += 1
+            return .submitted
+        }
+        defer { viewModel.test_submitUserTurnResultOverride = nil }
+
+        let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(
+            text: draft,
+            target: target,
+            createAndActivateSessionTab: { await viewModel.createAndActivateSessionTab() }
+        )
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+
+        XCTAssertFalse(result.isAcceptedSubmission)
+        XCTAssertEqual(submittedTurnCount, 0, "A refused first send submits no turn.")
+        XCTAssertEqual(viewModel.retrieveDraftText(for: sourceTabID), draft)
+    }
+
     /// A first send from a worktree-scoped tab returns the attachment refusal without opening an
     /// Agent tab or submitting a turn, and keeps the draft and the tab's scope.
     func testWorktreeScopedTabFirstSendRefusesWithoutCreatingAgentTab() async throws {
@@ -360,6 +539,15 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
         window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
         return window
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !condition() {
+            guard ContinuousClock.now < deadline else { return false }
+            await Task.yield()
+        }
+        return true
     }
 
     private func makeTarget(session: AgentModeViewModel.TabSession) -> AgentComposerSubmitTarget {

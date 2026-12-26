@@ -359,7 +359,9 @@ extension AgentModeViewModel {
         let interactionTransport: AgentInteractionTransport
         let suppressUserNotifications: Bool
         let forceAutoEditEnabled: Bool
-        let autoEditEnabledBeforeOverride: Bool
+        /// The user's own setting, which control restores. `AgentTabSession.userAutoEditEnabled`
+        /// reads and writes it while control forces Auto Edit on.
+        var autoEditEnabledBeforeOverride: Bool
         /// The task label kind for this MCP-controlled run (e.g. explore, engineer).
         /// Used to customize tool advertisement and system prompts for role-specific behavior.
         let taskLabelKind: AgentModelCatalog.TaskLabelKind?

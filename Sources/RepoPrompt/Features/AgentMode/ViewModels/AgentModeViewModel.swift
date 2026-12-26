@@ -843,6 +843,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_beforePersistedHydrationPrepare: (@MainActor (UUID) async -> Void)?
         /// Runs after the last wait of a rebind, before the checks that decide it.
         var test_beforeRebindDecision: (@MainActor () async -> Void)?
+        /// Runs after the last wait of a first send that opens a new chat, before the checks that
+        /// decide it.
+        var test_beforeFirstSendDecision: (@MainActor () async -> Void)?
         /// Runs once a rebind has released the replaced chat's worktree roots or decided to keep them.
         var test_afterReplacedChatRootsDecision: (@MainActor () -> Void)?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every
@@ -4940,11 +4943,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard session.applyEditsApprovalSubscriptionTask == nil else { return }
         let tabID = session.tabID
         let scope = applyEditsScope(for: tabID)
-        let initialAutoEditEnabled = session.autoEditEnabled
         let approvalStore = applyEditsApprovalStore
-        session.applyEditsApprovalSubscriptionTask = Task { [weak self] in
+        session.applyEditsApprovalSubscriptionTask = Task { [weak self, weak session] in
+            // Read when the task runs, so the store starts with the session's current setting.
+            guard let startingAutoEditEnabled = session?.autoEditEnabled else { return }
             await approvalStore.setAutoEditEnabled(
-                initialAutoEditEnabled,
+                startingAutoEditEnabled,
                 for: scope,
                 updateGlobalDefault: false
             )
@@ -4973,7 +4977,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) {
         let autoEditChanged = session.autoEditEnabled != snapshot.autoEditEnabled
         session.autoEditEnabled = snapshot.autoEditEnabled
-        if autoEditChanged, session.mcpControlContext == nil {
+        // A chat that is still loading has no rows to save yet. Its load saves a switch made meanwhile.
+        if autoEditChanged, session.mcpControlContext == nil, session.hasLoadedPersistedState {
             session.isDirty = true
             scheduleSave(for: session.tabID)
         }
@@ -5748,6 +5753,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     }
                 #endif
                 session.hasLoadedPersistedState = true
+                // The chat has no file yet. A switch made during the lookup is its setting, so save it.
+                if let autoEditChoice = session.autoEditChoiceWhileUnloaded {
+                    session.autoEditChoiceWhileUnloaded = nil
+                    session.userAutoEditEnabled = autoEditChoice
+                    session.isDirty = true
+                    scheduleSave(for: session.tabID)
+                }
                 #if DEBUG
                     logPerform(outcome: "noPayload")
                 #endif
@@ -5855,6 +5867,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return false
         }
         let agentSession = payload.persistedSession
+        // An Auto Edit switch the user made while the chat loaded wins over the saved value.
+        let autoEditEnabled = session.autoEditChoiceWhileUnloaded ?? agentSession.autoEditEnabled
+        session.autoEditChoiceWhileUnloaded = nil
 
         hydrateSession(
             session,
@@ -5899,7 +5914,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexDynamicModels: codexDynamicModels
             )
         }
-        session.autoEditEnabled = agentSession.autoEditEnabled
+        session.userAutoEditEnabled = autoEditEnabled
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
 
         session.runState = payload.normalizedRunState
@@ -5952,38 +5967,24 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             confidence: session.codexContextUsage?.lastTotalTokens != nil ? .bestEffort : .inferred,
             compactedAt: session.contextCompactedAt
         )
-        applyLocalSessionIndexUpsert(payload.restoredIndexEntry)
+        var restoredIndexEntry = payload.restoredIndexEntry
+        restoredIndexEntry.autoEditEnabled = autoEditEnabled
+        applyLocalSessionIndexUpsert(restoredIndexEntry)
 
-        if payload.needsReloadMigrationSave {
+        // A switch made during the load can differ from the file, and the next save writes it.
+        if payload.needsReloadMigrationSave || autoEditEnabled != agentSession.autoEditEnabled {
             session.isDirty = true
             scheduleSave(for: session.tabID)
         }
         session.hasLoadedPersistedState = true
 
-        let autoEditEnabled = agentSession.autoEditEnabled
-        let tabID = session.tabID
-        Task { @MainActor [weak self] in
-            guard let self,
-                  persistentBindingTransitionIsCurrent(token.transition)
-            else {
-                return
-            }
-            await applyEditsApprovalStore.setAutoEditEnabled(
-                autoEditEnabled,
-                for: applyEditsScope(for: tabID),
-                updateGlobalDefault: false
-            )
-            guard !persistentBindingTransitionIsCurrent(token.transition),
-                  let currentSession = sessions[tabID]
-            else {
-                return
-            }
-            await applyEditsApprovalStore.setAutoEditEnabled(
-                currentSession.autoEditEnabled,
-                for: applyEditsScope(for: tabID),
-                updateGlobalDefault: false
-            )
-        }
+        // The store holds the session's setting when the load returns. Under MCP control that's
+        // control's value, and control restores the loaded one when it ends.
+        await applyEditsApprovalStore.setAutoEditEnabled(
+            session.autoEditEnabled,
+            for: applyEditsScope(for: session.tabID),
+            updateGlobalDefault: false
+        )
         return true
     }
 
@@ -6244,7 +6245,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             transition: session.persistentBindingTransitionToken(),
             requestedSessionID: binding.sessionID
         )
-        guard await applyPersistedHydration(payload, to: session, token: hydrationToken) else {
+        guard await applyPersistedHydration(payload, to: session, token: hydrationToken),
+              // The load waits for the approval store, and a workspace switch can remove the session meanwhile.
+              sessions[tabID] === session
+        else {
             return .sessionNotFound
         }
         let hydrated = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
@@ -8661,7 +8665,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             agentKindRaw: session.selectedAgent.rawValue,
             agentModelRaw: session.selectedModelRaw,
             agentReasoningEffortRaw: session.selectedReasoningEffortRaw,
-            autoEditEnabled: session.autoEditEnabled,
+            autoEditEnabled: session.userAutoEditEnabled,
             parentSessionID: parentSessionID,
             isMCPOriginated: session.isMCPOriginated
         )
@@ -15978,7 +15982,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexConversationID: session.codexConversationID,
                 codexRolloutPath: session.codexRolloutPath
             ),
-            autoEditEnabled: session.autoEditEnabled,
+            autoEditEnabled: session.userAutoEditEnabled,
             providerTokenUsageByTurn: session.providerTokenUsageByTurn,
             parentSessionID: session.parentSessionID,
             pendingHandoffPayload: session.pendingHandoff.payload,
@@ -16432,10 +16436,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 installPendingUserTurnState(pendingState, on: destinationSession)
             }
             if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
-                clearPendingUserTurnState(on: destinationSession)
+                removeCopiedPendingUserTurnState(pendingState, from: destinationSession)
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID)
                 return blocked
             }
+            // The store holds the new chat's setting before the message is submitted.
+            await applyEditsApprovalStore.setAutoEditEnabled(
+                destinationSession.autoEditEnabled,
+                for: applyEditsScope(for: destinationTabID),
+                updateGlobalDefault: false
+            )
             if preparesExecutionLocation {
                 do {
                     try await prepareInitialExecutionLocation(pendingState.initialStartLocation, for: destinationSession) {
@@ -16447,23 +16457,27 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             && Self.pendingUserTurnState(from: destinationSession) == pendingState
                     }
                 } catch {
-                    clearPendingUserTurnState(on: destinationSession)
+                    removeCopiedPendingUserTurnState(pendingState, from: destinationSession)
                     await discardFreshFirstSendDestinationIfPossible(destinationTabID)
                     return .blocked(message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
                 }
             }
+            #if DEBUG
+                await test_beforeFirstSendDecision?()
+            #endif
             guard !Task.isCancelled,
                   composerSubmitClaimIsCurrent(claim),
                   sessions[destinationTabID] === destinationSession,
                   sessions[target.tabID] === sourceSession,
                   sourceSnapshot.matches(sessions[target.tabID]),
-                  Self.pendingUserTurnState(from: destinationSession) == pendingState
+                  Self.pendingUserTurnState(from: destinationSession) == pendingState,
+                  submitTargetRejectionReason(target, session: sourceSession, validateSubmissionToken: false) == nil
             else {
-                resetRefusedFirstSendDestination(destinationSession)
+                resetRefusedFirstSendDestination(destinationSession, copied: pendingState)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
-                resetRefusedFirstSendDestination(destinationSession)
+                resetRefusedFirstSendDestination(destinationSession, copied: pendingState)
                 return blocked
             }
             destinationSession.pendingInitialStartLocation = .local
@@ -16476,7 +16490,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 rawDraftText: claim.attempt.rawDraftSnapshot
             )
             guard result.isAcceptedSubmission else {
-                resetRefusedFirstSendDestination(destinationSession)
+                resetRefusedFirstSendDestination(destinationSession, copied: pendingState)
                 return result
             }
             clearPendingUserTurnState(on: sourceSession)
@@ -16783,14 +16797,35 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// The source tab keeps the user's choices for a retry, so a destination that stays open after a
-    /// refused first send is an ordinary new chat.
-    private func resetRefusedFirstSendDestination(_ session: TabSession) {
-        clearPendingUserTurnState(on: session)
+    /// refused first send is an ordinary new chat, with any input it gained during the send.
+    private func resetRefusedFirstSendDestination(_ session: TabSession, copied: PendingUserTurnState) {
+        removeCopiedPendingUserTurnState(copied, from: session)
         codexCoordinator.dropEffortScopedToOneChat(from: session)
     }
 
+    /// A refused first send removes from the new chat only what it copied there: the copied images
+    /// and tags, and the workflow and start location while they still equal the copied ones. Input
+    /// the new chat gained during the send stays, and its composer shows what's left.
+    private func removeCopiedPendingUserTurnState(_ copied: PendingUserTurnState, from session: TabSession) {
+        if session.selectedWorkflow == copied.workflow {
+            session.selectedWorkflow = nil
+        }
+        if session.pendingInitialStartLocation == copied.initialStartLocation {
+            session.pendingInitialStartLocation = .local
+        }
+        let copiedImageIDs = Set(copied.imageAttachments.map(\.id))
+        session.pendingImageAttachments.removeAll { copiedImageIDs.contains($0.id) }
+        let copiedTagIDs = Set(copied.taggedFileAttachments.map(\.id))
+        session.pendingTaggedFileAttachments.removeAll { copiedTagIDs.contains($0.id) }
+        updateBindingsFromSession(session)
+    }
+
     private func discardFreshFirstSendDestinationIfPossible(_ tabID: UUID) async {
-        guard let session = sessions[tabID], isFreshFirstSendDestination(session) else { return }
+        guard let session = sessions[tabID],
+              isFreshFirstSendDestination(session),
+              session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              session.pendingInitialStartLocation == .local
+        else { return }
         if promptManager?.currentComposeTabs.contains(where: { $0.id == tabID }) == true {
             await promptManager?.closeComposeTab(tabID)
         } else {
@@ -22131,7 +22166,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             destSession.acpModelParameterSelections = sourceSession.acpModelParameterSelections
         }
-        destSession.autoEditEnabled = sourceSession.autoEditEnabled
+        destSession.autoEditEnabled = sourceSession.userAutoEditEnabled
         destSession.replaceItems(migratedItems)
         destSession.hasSentFirstMessage = migratedItems.contains { $0.kind == .user }
         destSession.pendingHandoff = PendingHandoffState(
@@ -22144,6 +22179,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard ensureSessionBoundToTab(destSession) != nil else {
             throw PersistentBindingMutationError.staleTransition
         }
+        // The store holds the new chat's setting before the handoff switches to its tab.
+        await applyEditsApprovalStore.setAutoEditEnabled(
+            destSession.autoEditEnabled,
+            for: applyEditsScope(for: destTabID),
+            updateGlobalDefault: false
+        )
 
         // 6) Persist destination session/tab mapping
         scheduleSave(for: destTabID)
