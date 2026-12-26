@@ -7612,6 +7612,8 @@ actor ServerNetworkManager {
         requiresExpectedAgentPID: Bool = false,
         prunesOnlyAfterSettlement: Bool = false
     ) async {
+        // A cancelled installation can't affect a later run of the same tab.
+        guard !Task.isCancelled else { return }
         let storageKey = Self.clientStorageKey(clientName)
         pruneExpiredPolicies(for: clientName)
         let sanitizedRestricted = Self.sanitizedRoutingRestrictedTools(restrictedTools)
@@ -7785,6 +7787,15 @@ actor ServerNetworkManager {
         runID: UUID,
         windowID: Int? = nil
     ) -> Bool {
+        soleUnreservedPendingPolicyID(for: clientName, runID: runID, windowID: windowID) != nil
+    }
+
+    /// The ID of the policy ``hasSoleUnreservedPendingPolicy(for:runID:windowID:)`` looks for.
+    func soleUnreservedPendingPolicyID(
+        for clientName: String,
+        runID: UUID,
+        windowID: Int? = nil
+    ) -> UUID? {
         let now = Date()
         let keys = matchingClientKeys(for: clientName, in: Array(pendingPoliciesByClient.keys))
         var soleMatch: ClientConnectionPolicy?
@@ -7797,12 +7808,12 @@ actor ServerNetworkManager {
                 }
                 guard policy.prunesOnlyAfterSettlement || now.timeIntervalSince(policy.createdAt) <= policy.ttl
                 else { continue }
-                guard soleMatch == nil else { return false }
+                guard soleMatch == nil else { return nil }
                 soleMatch = policy
             }
         }
-        guard let soleMatch else { return false }
-        return soleMatch.reservationConnectionID == nil
+        guard let soleMatch, soleMatch.reservationConnectionID == nil else { return nil }
+        return soleMatch.id
     }
 
     #if DEBUG
@@ -10255,10 +10266,12 @@ actor ServerNetworkManager {
         }
     #endif
 
+    /// With a window and a run, `policyID` narrows the removal to that one policy.
     func clearClientConnectionPolicy(
         for clientName: String,
         windowID: Int? = nil,
-        runID: UUID? = nil
+        runID: UUID? = nil,
+        policyID: UUID? = nil
     ) async {
         pruneExpiredPolicies(for: clientName)
         let keys = matchingClientKeys(for: clientName, in: Array(pendingPoliciesByClient.keys))
@@ -10285,7 +10298,9 @@ actor ServerNetworkManager {
             guard var queue = pendingPoliciesByClient[key] else { continue }
             let beforeCount = queue.count
             if let targetRunID = runID, let targetWindow = windowID {
-                queue.removeAll { $0.windowID == targetWindow && $0.runID == targetRunID }
+                queue.removeAll {
+                    $0.windowID == targetWindow && $0.runID == targetRunID && (policyID == nil || $0.id == policyID)
+                }
             } else if let targetRunID = runID {
                 queue.removeAll { $0.runID == targetRunID }
             } else if let targetWindow = windowID {
@@ -10318,6 +10333,17 @@ actor ServerNetworkManager {
                 )
             }
         #endif
+    }
+
+    /// Removes every policy pending for a run whose process has exited. That includes a policy a
+    /// connection has reserved, whose admission then sets no route. The run keeps its route and its
+    /// stored policy state. Returns false and changes nothing while a process of the run is registered
+    /// or when the task is cancelled. Nothing suspends between those checks and the removal.
+    func retirePendingPolicies(for clientName: String, windowID: Int, runID: UUID) async -> Bool {
+        guard !Task.isCancelled, expectedAgentPIDs(for: clientName, runID: runID).isEmpty else { return false }
+        pendingPolicyApplicationIDByRunID.removeValue(forKey: runID)
+        await clearClientConnectionPolicy(for: clientName, windowID: windowID, runID: runID)
+        return true
     }
 
     /// Revokes a run-scoped pending policy and invalidates any reserved/in-flight application
@@ -10944,6 +10970,15 @@ actor ServerNetworkManager {
                     )
                 }
             #endif
+        }
+
+        // An admission whose policy was retired sets no route. Nothing suspends from here until the
+        // routing generation is read below.
+        let holdsReservation = pendingPoliciesByClient[matchedQueueEntry.key]?.contains {
+            $0.id == policy.id && $0.reservationConnectionID == connectionID
+        }
+        if policy.oneShot, holdsReservation != true {
+            return .rejected(runID: policy.runID, reason: "policy_removed")
         }
 
         let restorePoint = PendingPolicyRestorePoint(

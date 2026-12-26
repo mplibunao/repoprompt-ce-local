@@ -202,6 +202,7 @@ extension MCPBootstrapReadinessError: LocalizedError {
 /// - `acquireOnEstablishedRoute()` — acquires for a run that is already routed; a failure alone does not revoke that route
 /// - `releaseWithoutRoutingWait()` — releases gate immediately (when no fresh connection is expected)
 /// - `releaseGateForDeferredRouting()` — releases the gate while retaining pending routing/policy state
+/// - `reinstallPolicyForReplacementProcess(runID:)` — installs the policy again when the run's process is replaced
 actor MCPBootstrapLease {
     private let log = Logger(subsystem: "com.repoprompt.mcp", category: "BootstrapLease")
 
@@ -223,6 +224,10 @@ actor MCPBootstrapLease {
     private var installationInFlight = false
     /// Releases waiting for the installation in flight to return; see ``releaseWithoutRoutingWait()``.
     private var installationWaiters: [CheckedContinuation<Void, Never>] = []
+    /// True while a release that waits for routing runs.
+    private var releaseInFlight = false
+    /// Callers of ``settleRouting()`` waiting for that release to return.
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
     /// Set by ``acquireOnEstablishedRoute()``.
     private var keepsEstablishedRoute = false
     private var didSignalRoutingFailure = false
@@ -591,6 +596,12 @@ actor MCPBootstrapLease {
             return .failed(.cleanedUp)
         }
         hasReleased = true
+        releaseInFlight = true
+        defer {
+            releaseInFlight = false
+            releaseWaiters.forEach { $0.resume() }
+            releaseWaiters.removeAll()
+        }
 
         let timeoutMs: Int
         let waitPolicy: MCPRoutingWaitPolicy?
@@ -742,12 +753,61 @@ actor MCPBootstrapLease {
         }
     }
 
+    // MARK: - Replacement Processes
+
+    /// Ends the routing wait as routed and returns once this lease has decided about the run's
+    /// route, running the release itself when nobody has started it. Afterward, only a cleanup or a
+    /// failed reinstallation revokes the run.
+    func settleRouting() async {
+        await MCPRoutingWaiter.notifyRouted(runID: spec.runID)
+        if !releaseInFlight {
+            // In a task of its own, the wait ends as routed for a cancelled caller too.
+            _ = await Task { await self.releaseWhenRouted() }.value
+        }
+        // Another caller may have started the release first.
+        if releaseInFlight {
+            await withCheckedContinuation { releaseWaiters.append($0) }
+        }
+    }
+
+    /// Installs this lease's policy again for the process that replaces the run's current one and
+    /// returns its ID. Exactly one policy is pending for the run afterward. No routing wait starts.
+    ///
+    /// Returns nil and changes nothing for another run, before the first installation, after a
+    /// cleanup that ended the run, while a process of the run is registered, and in a cancelled
+    /// task. Revokes the run and returns nil when a cleanup or a cancellation arrives during the
+    /// installation, or when the policy isn't the run's only one.
+    func reinstallPolicyForReplacementProcess(runID: UUID) async -> UUID? {
+        guard runID == spec.runID, policyInstalled, !cleanupRequested, let clientName = spec.clientName,
+              await ServerNetworkManager.shared.retirePendingPolicies(for: clientName, windowID: spec.windowID, runID: runID)
+        else { return nil }
+        await policyInstaller(spec)
+        let policyArmed = await expectedPIDPolicyArmer(spec)
+        let policyID = await ServerNetworkManager.shared
+            .soleUnreservedPendingPolicyID(for: clientName, runID: runID, windowID: spec.windowID)
+        // This installation gets a clear of its own.
+        policyClearOperation = nil
+        guard policyArmed, let policyID, !cleanupRequested, !Task.isCancelled else {
+            await clearPolicyOnce()
+            return nil
+        }
+        return policyID
+    }
+
+    /// Removes a reinstalled policy that no helper has used. The run keeps its route.
+    func removeReplacementPolicy(_ policyID: UUID) async {
+        guard let clientName = spec.clientName else { return }
+        await ServerNetworkManager.shared
+            .clearClientConnectionPolicy(for: clientName, windowID: spec.windowID, runID: spec.runID, policyID: policyID)
+    }
+
     // MARK: - Joinable Cleanup
 
-    /// Clears the per-run connection policy at most once and lets every caller of this helper join
+    /// Clears the per-run connection policy once per installation. Every caller of this helper joins
     /// the same in-flight clear: such a caller never returns before a clear started on another path
     /// (e.g. a racing ``cancelAndCleanup()``) has completed. Fast-path exits that skip this helper —
-    /// e.g. a repeated call on an already-released lease — are outside that barrier.
+    /// e.g. a repeated call on an already-released lease — are outside that barrier. After a
+    /// reinstallation, callers join the latest installation's clear and no earlier one.
     private func clearPolicyOnce() async {
         if let existing = policyClearOperation {
             #if DEBUG

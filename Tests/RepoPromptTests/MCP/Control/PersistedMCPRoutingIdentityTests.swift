@@ -416,6 +416,170 @@ import XCTest
             }
         }
 
+        // MARK: - Replacement processes
+
+        /// How far the lease's first helper got before its process was replaced.
+        private enum FirstHelper {
+            case connected
+            case heldAtObservation
+            case heldBeforeCommit
+        }
+
+        /// C2 is the lease's first helper, C4 the replacement's, and C3 a helper with no policy.
+        func testReplacementPolicyAdmitsOnlyTheReplacement() async throws {
+            let cases: [(first: FirstHelper, firstOutcome: String)] = [
+                (.connected, "applied"),
+                (.heldAtObservation, "rejected:policy_removed"),
+                (.heldBeforeCommit, "rejected:stale_connection")
+            ]
+            for (first, expectedFirstOutcome) in cases {
+                try await withClaudeRun { run in
+                    let manager = run.manager
+                    let label = "first helper \(first)"
+                    let lease = try await acquiredClaudeLease(in: run)
+                    switch first {
+                    case .connected: break
+                    case .heldAtObservation: await manager.debugSuspendNextPendingPolicyObservation()
+                    case .heldBeforeCommit: await manager.debugSuspendNextPendingPolicyCommit()
+                    }
+                    let firstAdmission = Task { await run.apply(run.c2, sessionKey: run.c2Token).outcome }
+                    @MainActor func finishFirstAdmission() async -> String {
+                        await manager.debugResumePendingPolicyObservation()
+                        await manager.debugResumePendingPolicyCommit()
+                        return await firstAdmission.value
+                    }
+                    run.cleanup.add { _ = await finishFirstAdmission() }
+                    let reached = await MCPWindowTestSupport.waitUntil {
+                        switch first {
+                        case .connected: await firstAdmission.value == "applied"
+                        case .heldAtObservation: await manager.debugIsPendingPolicyObservationSuspended()
+                        case .heldBeforeCommit: await manager.debugIsPendingPolicyCommitSuspended()
+                        }
+                    }
+                    XCTAssertTrue(reached, label)
+
+                    await run.clearProcess()
+                    let policyID = await lease.reinstallPolicyForReplacementProcess(runID: run.runID)
+                    XCTAssertNotNil(policyID, label)
+                    await run.registerProcess()
+                    let pending = await run.pendingPolicyCount()
+                    XCTAssertEqual(pending, 1, label)
+
+                    let unrelated = await run.apply(
+                        run.c3,
+                        sessionKey: nil,
+                        clientPid: ExpectedPIDRunFixture.unrelatedHelperPID
+                    )
+                    XCTAssertEqual(unrelated.outcome, "rejected:ownership_timeout", label)
+                    await run.assertUnrouted(run.c3)
+
+                    let replacement = await run.apply(run.c4, sessionKey: run.c4Token)
+                    XCTAssertEqual(replacement.outcome, "applied", label)
+                    await run.assertOwner(run.c4)
+                    let rights = await manager.debugEffectivePolicyState(for: run.c4)
+                    XCTAssertEqual(rights.additionalTools, AgentModeMCPPolicyInstaller.additionalTools(for: .claudeCode), label)
+                    XCTAssertEqual(rights.taskLabelKind, .engineer, label)
+                    // An Engineer sees this tool only with external-control access.
+                    let tools = try await manager.debugListToolNames(for: run.c4, hydratePersistedPolicy: false)
+                    XCTAssertTrue(tools.contains(MCPWindowToolName.agentRun), label)
+                    let binding = run.window.mcpServer.connectionBindingSnapshot(forConnection: run.c4)
+                    XCTAssertEqual(binding.tabID, run.tabID, label)
+
+                    let firstOutcome = await finishFirstAdmission()
+                    XCTAssertEqual(firstOutcome, expectedFirstOutcome, label)
+                    await run.assertOwner(run.c4)
+                    let remaining = await run.pendingPolicyCount()
+                    XCTAssertEqual(remaining, 0, label)
+                    let fresh = await run.apply(run.c3, sessionKey: nil)
+                    XCTAssertEqual(
+                        fresh.outcome,
+                        "rejected:\(BootstrapHandshakeAdmission.expectedPIDWithoutPendingPolicyReason)",
+                        label
+                    )
+                }
+            }
+        }
+
+        func testNoReplacementPolicyForALiveProcessOrAnEndedRun() async throws {
+            try await withClaudeRun { run in
+                let installation = ReadinessTestGate()
+                var holdsInstallation = false
+                let lease = try await acquiredClaudeLease(in: run) { @MainActor _ in
+                    if holdsInstallation {
+                        await installation.arriveAndWait()
+                    }
+                    await run.installRunPolicy()
+                }
+
+                let armed = await run.solePendingPolicyID()
+                XCTAssertNotNil(armed)
+                let whileLive = await lease.reinstallPolicyForReplacementProcess(runID: run.runID)
+                XCTAssertNil(whileLive, "The run's process is still registered.")
+                let unchanged = await run.solePendingPolicyID()
+                XCTAssertEqual(unchanged, armed)
+
+                await run.clearProcess()
+                holdsInstallation = true
+                let cancelled = Task { await lease.reinstallPolicyForReplacementProcess(runID: run.runID) }
+                run.cleanup.add {
+                    await installation.release()
+                    _ = await cancelled.value
+                }
+                let held = await installation.waitUntilEntered(timeout: .seconds(5))
+                XCTAssertTrue(held)
+                cancelled.cancel()
+                let laterRunID = UUID()
+                _ = try await acquiredClaudeLease(in: run, runID: laterRunID)
+                let laterPolicy = await run.solePendingPolicyID(runID: laterRunID)
+                XCTAssertNotNil(laterPolicy)
+                await installation.release()
+                let cancelledPolicy = await cancelled.value
+                XCTAssertNil(cancelledPolicy)
+                let keptPolicy = await run.solePendingPolicyID(runID: laterRunID)
+                XCTAssertEqual(keptPolicy, laterPolicy, "A cancelled installation can't affect a later run of the tab.")
+                let afterCancellation = await run.pendingPolicyCount()
+                XCTAssertEqual(afterCancellation, 0)
+
+                await lease.cancelAndCleanup()
+                let afterEnd = await lease.reinstallPolicyForReplacementProcess(runID: run.runID)
+                XCTAssertNil(afterEnd, "The run ended.")
+                let afterEndCount = await run.pendingPolicyCount()
+                XCTAssertEqual(afterEndCount, 0)
+                let stillKept = await run.solePendingPolicyID(runID: laterRunID)
+                XCTAssertEqual(stillKept, laterPolicy, "The refusal leaves the later run's policy alone.")
+            }
+        }
+
+        /// The lease's decision about a failed routing wait is over when `settleRouting()` returns.
+        /// Neither its later release nor the removal of another policy ID reaches the replacement's
+        /// policy. Ending the run removes it.
+        func testSettledLeaseKeepsTheReplacementPolicyUntilTheRunEnds() async throws {
+            try await withClaudeRun { run in
+                // A cancelled caller settles the wait as routed too, so the run keeps its route.
+                let earlierLease = try await acquiredClaudeLease(in: run)
+                let settling = Task { await earlierLease.settleRouting() }
+                settling.cancel()
+                await settling.value
+                await run.assertOwner(run.c1)
+
+                let lease = try await acquiredClaudeLease(in: run)
+                await MCPRoutingWaiter.notifyFailed(runID: run.runID)
+                await lease.settleRouting()
+
+                await run.clearProcess()
+                let policyID = await lease.reinstallPolicyForReplacementProcess(runID: run.runID)
+                XCTAssertNotNil(policyID)
+                _ = await lease.releaseWhenRouted()
+                await lease.removeReplacementPolicy(UUID())
+                let kept = await run.solePendingPolicyID()
+                XCTAssertEqual(kept, policyID)
+
+                await lease.cancelAndCleanup()
+                let afterEnd = await run.pendingPolicyCount()
+                XCTAssertEqual(afterEnd, 0)
+            }
+        }
+
         // MARK: - Recovery and cleanup
 
         func testRefusedConnectionRecoversOnSameSocketThroughNewRunPolicy() async throws {
@@ -610,6 +774,40 @@ import XCTest
             return object["result"] as? [String: Any]
         }
 
+        private func withClaudeRun(_ body: (ExpectedPIDRunFixture) async throws -> Void) async throws {
+            try await ExpectedPIDRunFixture.withEstablishedRun(
+                sessionName: "Claude replacement fixture session",
+                clientName: AgentProviderKind.claudeMCPClientID,
+                restrictedTools: AgentModeMCPToolPolicy.restrictedTools,
+                body
+            )
+        }
+
+        /// The acquired lease of a run start in the fixture's tab, for an Engineer with
+        /// external-control access.
+        private func acquiredClaudeLease(
+            in run: ExpectedPIDRunFixture,
+            runID: UUID? = nil,
+            policyInstaller: ((MCPBootstrapLeaseSpec) async -> Void)? = nil
+        ) async throws -> MCPBootstrapLease {
+            let lease = try MCPBootstrapLease(
+                spec: .agentMode(
+                    tabID: XCTUnwrap(run.tabID),
+                    runID: runID ?? run.runID,
+                    gateID: UUID(),
+                    windowID: run.window.windowID,
+                    agent: .claudeCode,
+                    taskLabelKind: .engineer,
+                    allowsAgentExternalControlTools: true
+                ),
+                policyInstaller: policyInstaller
+            )
+            run.cleanup.add { await lease.cancelAndCleanup() }
+            let acquired = await lease.acquire()
+            XCTAssertTrue(acquired)
+            return lease
+        }
+
         private func withEstablishedRun(_ body: (ExpectedPIDRunFixture) async throws -> Void) async throws {
             try await ExpectedPIDRunFixture.withEstablishedRun(sessionName: "Routing identity fixture session", body)
         }
@@ -622,7 +820,7 @@ import XCTest
     @MainActor
     final class ExpectedPIDRunFixture {
         let manager = ServerNetworkManager.shared
-        let clientName = AgentProviderKind.openCodeMCPClientID
+        let clientName: String
         let runID = UUID()
         let restrictedTools: Set<String>
         let window: WindowState
@@ -648,10 +846,12 @@ import XCTest
             window: WindowState,
             tabID: UUID?,
             sessionName: String?,
+            clientName: String,
             restrictedTools: Set<String>,
             cleanup: FixtureCleanup
         ) {
             self.window = window
+            self.clientName = clientName
             self.tabID = tabID
             self.sessionName = sessionName
             self.restrictedTools = restrictedTools
@@ -662,6 +862,7 @@ import XCTest
         /// shared state the run touched, all inside the shared-MCP lease.
         static func withEstablishedRun(
             sessionName: String,
+            clientName: String = AgentProviderKind.openCodeMCPClientID,
             restrictedTools: Set<String> = ["apply_edits"],
             _ body: (ExpectedPIDRunFixture) async throws -> Void
         ) async throws {
@@ -669,6 +870,7 @@ import XCTest
                 try await withEstablishedRun(
                     lease: lease,
                     sessionName: sessionName,
+                    clientName: clientName,
                     restrictedTools: restrictedTools,
                     body
                 )
@@ -679,6 +881,7 @@ import XCTest
         static func withEstablishedRun(
             lease _: MCPSharedServerTestLease.Ownership,
             sessionName: String,
+            clientName: String = AgentProviderKind.openCodeMCPClientID,
             restrictedTools: Set<String> = ["apply_edits"],
             _ body: (ExpectedPIDRunFixture) async throws -> Void
         ) async throws {
@@ -692,6 +895,7 @@ import XCTest
                     let established = try await establish(
                         in: window,
                         sessionName: sessionName,
+                        clientName: clientName,
                         restrictedTools: restrictedTools,
                         cleanup: cleanup
                     )
@@ -729,6 +933,7 @@ import XCTest
         static func establish(
             in window: WindowState,
             sessionName: String?,
+            clientName: String = AgentProviderKind.openCodeMCPClientID,
             restrictedTools: Set<String> = ["apply_edits"],
             cleanup: FixtureCleanup,
             file: StaticString = #filePath,
@@ -752,11 +957,11 @@ import XCTest
                 window: window,
                 tabID: tabID,
                 sessionName: sessionName,
+                clientName: clientName,
                 restrictedTools: restrictedTools,
                 cleanup: cleanup
             )
             let manager = run.manager
-            let clientName = run.clientName
             let runID = run.runID
             let windowID = window.windowID
             let connectionIDs = [run.c1, run.c2, run.c3, run.c4]
@@ -775,10 +980,8 @@ import XCTest
                 await manager.debugRemoveRoutingSessionsForTesting(run.sessionTokens)
                 await MCPRoutingWaiter.cleanup(runID: runID)
             }
-            cleanup.add {
-                await manager.clearExpectedAgentPID(getppid(), for: clientName, runID: runID)
-            }
-            await manager.registerExpectedAgentPID(getppid(), for: clientName, runID: runID)
+            cleanup.add { await run.clearProcess() }
+            await run.registerProcess()
             await run.installRunPolicy()
 
             let initial = await run.apply(run.c1, sessionKey: run.c1Token)
@@ -787,6 +990,16 @@ import XCTest
             XCTAssertFalse(pending.contains { $0.runID == runID }, "The initial one-shot policy is consumed.", file: file, line: line)
             await run.assertOwner(run.c1, file: file, line: line)
             return run
+        }
+
+        /// This process's parent stands for the run's provider process.
+        func registerProcess() async {
+            await manager.registerExpectedAgentPID(getppid(), for: clientName, runID: runID)
+        }
+
+        /// The run's provider process has exited.
+        func clearProcess() async {
+            await manager.clearExpectedAgentPID(getppid(), for: clientName, runID: runID)
         }
 
         func installRunPolicy() async {
@@ -820,6 +1033,11 @@ import XCTest
         /// Pending policies installed for this run that no connection has consumed.
         func pendingPolicyCount() async -> Int {
             await manager.debugPendingPolicySnapshot(for: clientName).count { $0.runID == runID }
+        }
+
+        /// The run's one pending policy, when no admission has reserved it.
+        func solePendingPolicyID(runID: UUID? = nil) async -> UUID? {
+            await manager.soleUnreservedPendingPolicyID(for: clientName, runID: runID ?? self.runID)
         }
 
         /// launchd's PID: a helper claiming it never descends from this run's expected agent PID.
