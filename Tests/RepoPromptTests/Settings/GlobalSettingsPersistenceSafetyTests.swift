@@ -261,10 +261,91 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         XCTAssertEqual(try Set(backups.map { try Data(contentsOf: $0) }), [baseline, corrupt])
     }
 
+    func testBusyStartupLoadsSavedValuesAndCanSaveAfterRelease() throws {
+        try makeStore().setShowTooltips(false)
+        let store = try launchWithBusyLock()
+        XCTAssertFalse(store.showTooltips())
+        XCTAssertNil(store.persistenceBlockReason)
+
+        store.setGlobalIgnoreDefaults("local/")
+        let saved = try makeStore()
+        XCTAssertEqual(saved.globalIgnoreDefaults(), "local/")
+        XCTAssertFalse(saved.showTooltips())
+    }
+
+    func testBusyStartupRefusesAChangeAfterTheRead() throws {
+        let writer = try makeStore()
+        writer.setShowTooltips(false)
+        let store = try launchWithBusyLock()
+        writer.setGlobalIgnoreDefaults("winner/")
+        let winner = try Data(contentsOf: fileURL)
+
+        store.setShowTooltips(true)
+        XCTAssertEqual(store.persistenceBlockReason, .changedOnDisk)
+        XCTAssertEqual(try Data(contentsOf: fileURL), winner)
+    }
+
+    func testBusyStartupKeepsValuesWhenMigrationCannotWrite() throws {
+        try makeStore().setShowTooltips(false)
+        var root = try readJSONObject()
+        var preferences = try XCTUnwrap(root["scalarPreferences"] as? [String: Any])
+        preferences.removeValue(forKey: "fileSystem")
+        root["scalarPreferences"] = preferences
+        try writeJSONObject(root)
+        let original = try Data(contentsOf: fileURL)
+
+        let store = try launchWithBusyLock()
+        XCTAssertFalse(store.showTooltips())
+        XCTAssertEqual(store.persistenceBlockReason, .loadFailed)
+        store.setShowTooltips(true)
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
+    }
+
+    func testBusyStartupDefersNormalizationAndPreservesTheFile() throws {
+        try makeStore().setShowTooltips(false)
+        var root = try readJSONObject()
+        root["schemaVersion"] = 4
+        try writeJSONObject(root)
+        let original = try Data(contentsOf: fileURL)
+        let store = try launchWithBusyLock()
+        XCTAssertFalse(store.showTooltips())
+        XCTAssertEqual(store.persistenceBlockReason, .automaticSchemaNormalizationFailed)
+        store.setShowTooltips(true)
+        XCTAssertEqual(try Data(contentsOf: fileURL), original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.deletingLastPathComponent().appendingPathComponent("Backups").path))
+    }
+
+    func testBusyStartupLeavesCorruptInputAlone() throws {
+        _ = try makeStore()
+        let corrupt = Data("{".utf8)
+        try corrupt.write(to: fileURL)
+        let blocked = try launchWithBusyLock()
+        XCTAssertEqual(blocked.persistenceBlockReason, .loadFailed)
+        blocked.setShowTooltips(false)
+        XCTAssertEqual(try Data(contentsOf: fileURL), corrupt)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.deletingLastPathComponent().appendingPathComponent("Backups").path))
+    }
+
+    func testFallbackLastsUntilSuccessfulImport() throws {
+        _ = try makeStore()
+        var root = try readJSONObject()
+        root["schemaLineage"] = "other"
+        try writeJSONObject(root)
+        let store = try makeStore()
+        let workspaceID = UUID()
+        XCTAssertTrue(store.codexHookApprovalStrictModeEnabled(workspaceID: nil))
+        store.setCodexHookApprovalStrictModeOverride(false, for: workspaceID, commit: false)
+        XCTAssertTrue(store.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID))
+
+        XCTAssertTrue(store.importBlockedPersistenceAfterBackup())
+        XCTAssertFalse(store.codexHookApprovalStrictModeEnabled(workspaceID: workspaceID))
+    }
+
     func testStartupUnderLockCannotSaveProvisionalDefaults() throws {
         var provisional: GlobalSettingsStore?
         let holder = GlobalSettingsFileStore(fileURL: fileURL, atomicWriter: { data, url in
-            provisional = try self.makeStore()
+            provisional = try self.makeStore(fileStore: GlobalSettingsFileStore(fileURL: url, startupLockWait: .zero))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
             try data.write(to: url, options: .atomic)
         })
         try holder.save(GlobalSettingsDocument())
@@ -890,6 +971,14 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
             .appendingPathComponent("GlobalSettingsPersistenceSafetyTests-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return root
+    }
+
+    private func launchWithBusyLock() throws -> GlobalSettingsStore {
+        let descriptor = Darwin.open(fileURL.appendingPathExtension("lock").path, O_RDWR)
+        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { Darwin.close(descriptor) }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return try makeStore(fileStore: GlobalSettingsFileStore(fileURL: fileURL, startupLockWait: .zero))
     }
 
     private func makeStore(fileStore: GlobalSettingsFileStore? = nil) throws -> GlobalSettingsStore {

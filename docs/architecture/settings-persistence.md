@@ -168,11 +168,19 @@ The settings persistence guardrail retains this frozen-ceiling behavior; the for
 
 ## Concurrent writes
 
-At startup, `GlobalSettingsFileStore` locks `globalSettings.json.lock` beside the
-settings file and reads the file once to decide what to load. It remembers the
-exact bytes, or that the file was absent. A font refresh decodes the document
-but uses only the text size. It leaves this record alone. The app ignores
-font refreshes while saves are blocked.
+At startup, `GlobalSettingsFileStore` tries to lock `globalSettings.json.lock`
+beside the settings file. If another writer holds the lock, the store retries
+for about two seconds. If the lock is still busy, the store reads the file
+without the lock. Atomic replacement means it sees a complete document.
+Either way, it remembers the exact bytes it read for the next save.
+
+The store still needs the lock to create a missing file or back up a corrupt
+one. It also needs the lock to repair a false v4 stamp or write a startup
+migration. If one of those writes has to wait, the app uses any settings
+it could decode and blocks saves until recovery.
+
+A font refresh uses only the text size and leaves the recorded bytes alone.
+The app ignores font refreshes while saves are blocked.
 
 Writers try to take the same lock without waiting. Before preparing a change,
 the store compares the file with the bytes it last loaded or wrote.
@@ -196,7 +204,7 @@ edits before quitting and reapply them after reopening.
 | --- | --- |
 | `settings_changed_on_disk` | Quit and reopen RepoPrompt to load the other writer's file. |
 | `settings_missing_on_disk` | Restore the missing file, then quit and reopen. A new launch treats an absent file as a new profile. |
-| `settings_load_failed` | Check access to the settings directory, then quit and reopen. The app also reports this if it can't lock the file at launch, finish a startup migration or replace a corrupt file after backing it up. |
+| `settings_load_failed` | Check access to the settings directory, then quit and reopen. This includes a busy lock when the app needs to create a missing file or back up a corrupt one. A failed migration or replacement after a corrupt file backup also gives this warning. |
 | `settings_writer_busy` | After the other writer finishes, choose **Try again** in Settings. The app checks the file again. |
 
 Returning the old bytes after a conflict or failed read doesn't enable saves.
