@@ -227,6 +227,7 @@ final class ClaudeAgentModeCoordinator {
         var test_idleTimerOutcomeObserver: (@MainActor (_ tabID: UUID, _ outcome: IdleTimerOutcome) -> Void)?
         /// Called when a run attempt is about to wait for the tab's resume transfer.
         var test_runAttemptWillAwaitResumeTransfer: (@MainActor (_ session: AgentTabSession) -> Void)?
+        var test_runRouteIsCommitted: (@MainActor (_ runID: UUID, _ tabID: UUID) -> Bool)?
     #endif
     var toolTrackingHooks: AgentToolTrackingHooks = .noOp {
         didSet {
@@ -758,6 +759,19 @@ final class ClaudeAgentModeCoordinator {
         intentIsCurrent(
             .runAttempt(ownership: ownership, runID: runID),
             for: session
+        )
+    }
+
+    func hasEstablishedRoute(runID: UUID, tabID: UUID) async -> Bool {
+        #if DEBUG
+            if let test_runRouteIsCommitted {
+                return test_runRouteIsCommitted(runID, tabID)
+            }
+        #endif
+        return await ServerNetworkManager.shared.isRunRouteAuthoritativelyCommitted(
+            runID: runID,
+            windowID: windowID,
+            tabID: tabID
         )
     }
 
