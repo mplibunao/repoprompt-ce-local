@@ -2970,10 +2970,20 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let snapshot = await domainWorkspaceAuthorityClient.snapshot()
                 guard snapshot.isBootstrapped else { return }
                 let loaded = snapshot.workspaces.compactMap { authoritative -> WorkspaceModel? in
+                    // An unchanged document can lag this window's pending edits, so its model stays,
+                    // as it does in the presentation bridge. The document decides the retirement
+                    // marker, so a model with another marker is replaced.
+                    let document = authoritative.document
+                    if domainWorkspaceDigestsByID[document.workspaceID] == document.contentDigest,
+                       let local = workspace(withID: document.workspaceID),
+                       local.consolidatedIntoWorkspaceID == document.metadata.consolidatedIntoWorkspaceID
+                    {
+                        return local
+                    }
                     do {
                         return try Self.decodeDomainWorkspaceProjection(
-                            documentBytes: authoritative.document.documentBytes,
-                            fileURL: authoritative.document.fileURL
+                            documentBytes: document.documentBytes,
+                            fileURL: document.fileURL
                         )
                     } catch {
                         reportDomainProjectionFailure(error)
@@ -3528,7 +3538,8 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         if !originalResult.didSwitch,
            !needsRecovery,
-           committedWorkspaceSwitchOperationID != operationID
+           committedWorkspaceSwitchOperationID != operationID,
+           case .activating = workspaceSearchReadinessState
         {
             invalidateWorkspaceSearchReadiness()
         }
@@ -4447,14 +4458,13 @@ class WorkspaceManagerViewModel: ObservableObject {
                 }
             }
         }
-        let hydrationGeneration = beginWorkspaceHydration(for: newWorkspace)
-        #if DEBUG
-            if let workspaceSwitchReadinessDidInvalidateHandlerForTesting {
-                await workspaceSwitchReadinessDidInvalidateHandlerForTesting()
-            }
-        #endif
+        // Without a save the previous workspace keeps its roots until the target is active, so its
+        // search stays too. A switch cancelled before that leaves it usable. An empty Default has
+        // nothing to search, so during a launch restore a search waits for the restored workspace.
+        let keepsPreviousSearch = !effectiveSaveState
+            && previousActiveWorkspace.map(Self.isSyntheticFallbackWorkspace) == false
+        let earlyHydrationGeneration = keepsPreviousSearch ? nil : await beginReplacingWorkspaceSearch(for: newWorkspace)
         await promptViewModel.stopTokenCountUpdateTimer()
-        await workspaceSearchService.reset()
         if let cancellation = cancellationResult(
             operationID: operationID,
             targetWorkspace: newWorkspace,
@@ -4526,6 +4536,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         logWorkspaceSwitch("workspace disk load BEGIN target=\"\(newWorkspace.name)\"")
         if workspaces.contains(where: { $0.id == newWorkspace.id }) {
             let diskURL = workspaceFileURL(for: newWorkspace)
+            let targetBeforeAnswer = workspace(withID: newWorkspace.id)
+            let revisionsBeforeAnswer = domainWorkspaceRevisionsByID[newWorkspace.id]
             let runtimeAnswer = await domainWorkspaceAuthorityClient?.canonicalWorkspaceSnapshot(newWorkspace.id)
             #if DEBUG
                 await workspaceSwitchTargetDidLoadHandlerForTesting?(.runtimeAnswer)
@@ -4536,6 +4548,13 @@ class WorkspaceManagerViewModel: ObservableObject {
                 boundary: "reading the runtime's document"
             ) {
                 return cancellation
+            }
+            // A newer document that arrived during the wait moved the revisions. Without that, the
+            // change was made in this window, and neither the answer nor the file has it.
+            guard workspace(withID: newWorkspace.id) == targetBeforeAnswer
+                || domainWorkspaceRevisionsByID[newWorkspace.id] != revisionsBeforeAnswer
+            else {
+                return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
             }
             let listHasNewestCopy = adoptRuntimeDocumentForSwitch(workspaceID: newWorkspace.id, answer: runtimeAnswer)
             guard let targetBeforeLoad = workspace(withID: newWorkspace.id) else {
@@ -4619,6 +4638,12 @@ class WorkspaceManagerViewModel: ObservableObject {
                 "workspaceSwitch.diskLoad managerID=\(instanceID.uuidString.prefix(8)) reason=\(reason) restored=\(reason == "restore") workspaceID=\(WorkspaceRestorePerfLog.shortID(newWorkspace.id)) duration=\(WorkspaceRestorePerfLog.formatMS(diskLoadDuration * 1000))"
             )
         #endif
+
+        let hydrationGeneration = if let earlyHydrationGeneration {
+            earlyHydrationGeneration
+        } else {
+            await beginReplacingWorkspaceSearch(for: newWorkspace)
+        }
 
         if let cancellation = cancellationResult(
             operationID: operationID,
@@ -8873,7 +8898,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 ]
             )
         #endif
-        let latestAppliedTab = composeTab(with: activeID) ?? activeTab
+        // Another workspace, such as a hidden recovery copy, can have a tab with the same ID.
+        let latestAppliedTab = composeTab(for: WorkspaceSelectionIdentity(workspaceID: wsID, tabID: activeID)) ?? activeTab
         #if DEBUG
             debugSelectionOwnerTraceEvent("restore.applyComposeTab.after", workspace: activeWorkspace)
         #endif
@@ -10790,6 +10816,18 @@ class WorkspaceManagerViewModel: ObservableObject {
         let generation = advanceWorkspaceHydrationGeneration()
         cancelPostCatalogRootWorkTasks()
         workspaceSearchReadinessState = .activating(workspaceID: workspace.id, generation: generation)
+        return generation
+    }
+
+    /// Ends the search of the workspace the window showed so far and returns the target's generation.
+    private func beginReplacingWorkspaceSearch(for workspace: WorkspaceModel) async -> UInt64 {
+        let generation = beginWorkspaceHydration(for: workspace)
+        #if DEBUG
+            if let workspaceSwitchReadinessDidInvalidateHandlerForTesting {
+                await workspaceSwitchReadinessDidInvalidateHandlerForTesting()
+            }
+        #endif
+        await workspaceSearchService.reset()
         return generation
     }
 

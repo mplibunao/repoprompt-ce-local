@@ -193,8 +193,20 @@ import XCTest
                 composeTabs: [firstTab, secondTab],
                 activeComposeTabID: firstTab.id
             )
+            // Duplicate cleanup leaves such a hidden copy, whose tabs keep their IDs. Its name puts it
+            // before the restored workspace in every list.
+            let recoveryCopy = WorkspaceModel(
+                name: "A Recovery Copy \(UUID().uuidString)",
+                repoPaths: [],
+                isHiddenInMenus: true,
+                consolidatedIntoWorkspaceID: workspace.id,
+                composeTabs: [ComposeTabState(id: firstTab.id, name: "First", promptText: "recovery copy")],
+                activeComposeTabID: firstTab.id
+            )
             let stopped = try await startDomainRuntime(on: storage)
             let fileURL = try await createSavedWorkspace(workspace, in: stopped, storage: storage)
+            let recoveryFileURL = try await createSavedWorkspace(recoveryCopy, in: stopped, storage: storage)
+            let recoveryBytes = try Data(contentsOf: recoveryFileURL)
             // The app stops between the working commit and the save that would write the file.
             try await commitWorkingDocument(of: workspace.id, in: stopped) { working in
                 working.composeTabs[0].promptText = "first journal"
@@ -216,6 +228,8 @@ import XCTest
                 ["first journal", "second journal", "added journal"],
                 "the tab strip"
             )
+            let restored = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            XCTAssertEqual(restored.currentPromptText, "first journal", "the workspace's own prompt field")
 
             var addedTab = try XCTUnwrap(window.workspaceManager.activeWorkspace?.composeTabs.last)
             addedTab.promptText = "added after restore"
@@ -227,6 +241,29 @@ import XCTest
             )
             let journal = try await runtimeWorkspace(workspace.id, in: runtime)
             XCTAssertNil(journal.snapshot.revisions.dirtyRevision, "the journal after the save")
+            XCTAssertEqual(try Data(contentsOf: recoveryFileURL), recoveryBytes, "the recovery copy's file")
+        }
+
+        func testSearchDuringALaunchRestoreWaitsForTheRestoredWorkspace() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let workspace = makeWorkspace("Searched While Restoring", prompt: "saved")
+            _ = try await createSavedWorkspace(workspace, in: runtime, storage: storage)
+            let windowStates = try beginLaunchRestore()
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let manager = window.workspaceManager
+            // A search takes this ticket when it arrives and waits until its workspace is ready.
+            var searchTarget: UUID?
+            manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
+                guard stage == .runtimeAnswer else { return }
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                searchTarget = manager.workspaceSearchReadinessState.ticket?.workspaceID
+            }
+            windowStates.finishRestoreSessionLoadForTesting(entries: [entry(for: workspace)])
+            try await waitUntil("the restore to return") { !window.isWorkspaceRestoreInFlight }
+
+            XCTAssertEqual(manager.activeWorkspaceID, workspace.id)
+            XCTAssertEqual(searchTarget, workspace.id)
         }
 
         func testSwitchBackKeepsEditsTheFileNeverGot() async throws {
@@ -340,6 +377,88 @@ import XCTest
             }
         }
 
+        func testSwitchKeepsAnEditMadeInThisWindowWhileItWaits() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let manager = window.workspaceManager
+
+            for (label, answerIsDirty) in [("the answer is dirty", true), ("the answer is clean", false)] {
+                let target = makeWorkspace("Edited While Loading", prompt: "saved")
+                _ = try await createSavedWorkspace(target, in: runtime, storage: storage)
+                let listedPrompt = answerIsDirty ? "journal" : "saved"
+                if answerIsDirty {
+                    try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = listedPrompt }
+                }
+                try await waitUntil("\(label): the window to list the target") {
+                    manager.workspace(withID: target.id)?.activeTabPrompt == listedPrompt
+                }
+                let listed = try XCTUnwrap(manager.workspace(withID: target.id))
+                var editedTab = try XCTUnwrap(listed.composeTabs.first)
+                editedTab.promptText = "fresh"
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
+                    guard stage == .runtimeAnswer else { return }
+                    manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                    // The MCP `prompt` tool stores a prompt this way in a workspace that isn't open.
+                    XCTAssertTrue(manager.updateComposeTabStoredOnly(editedTab, inWorkspaceID: target.id))
+                }
+                let result = await manager.requestWorkspaceSwitch(to: listed, reason: "test")
+
+                guard case .blocked = result else {
+                    XCTFail("\(label): the switch returned \(result)")
+                    continue
+                }
+                XCTAssertEqual(manager.workspace(withID: target.id)?.activeTabPrompt, "fresh", label)
+            }
+        }
+
+        func testCancellingASwitchThatDoesNotSaveKeepsSearch() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let manager = window.workspaceManager
+            let root = try makeTestDirectory(name: "SearchableRoot")
+            try "content".write(to: root.appendingPathComponent("Needle.swift"), atomically: true, encoding: .utf8)
+            let tab = ComposeTabState(name: "Prompt", promptText: "saved")
+            let searchable = WorkspaceModel(
+                name: "Searchable \(UUID().uuidString)",
+                repoPaths: [root.path],
+                composeTabs: [tab],
+                activeComposeTabID: tab.id
+            )
+            let target = makeWorkspace("Cancelled Target", prompt: "saved")
+            _ = try await createSavedWorkspace(searchable, in: runtime, storage: storage)
+            _ = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            try await switchWindow(window, to: searchable.id)
+            try await waitUntil("the window to list the target") { manager.workspace(withID: target.id) != nil }
+            let listed = try XCTUnwrap(manager.workspace(withID: target.id))
+
+            let stages: [(String, WorkspaceManagerViewModel.WorkspaceSwitchTargetLoadStage)] = [
+                ("cancelled after the runtime's answer", .runtimeAnswer),
+                ("cancelled after the file read", .file)
+            ]
+            for (label, cancelStage) in stages {
+                var switchTask: Task<WorkspaceSwitchResult, Never>?
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
+                    guard stage == cancelStage else { return }
+                    manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                    switchTask?.cancel()
+                }
+                let task = Task { await manager.requestWorkspaceSwitch(to: listed, saveState: false, reason: "test") }
+                switchTask = task
+                let result = await task.value
+
+                guard case .cancelled = result else {
+                    XCTFail("\(label): the switch returned \(result)")
+                    continue
+                }
+                XCTAssertEqual(manager.activeWorkspaceID, searchable.id, "\(label): the active workspace")
+                _ = try await manager.awaitWorkspaceSearchReadiness(timeout: .seconds(5))
+                let found = await manager.workspaceSearchService.search("Needle")
+                XCTAssertEqual(found.results.map(\.name), ["Needle.swift"], "\(label): the search")
+            }
+        }
+
         func testSwitchCancelledWhileItWaitsChangesNothing() async throws {
             let storage = try makeDomainRuntimeStorage()
             let runtime = try await startDomainRuntime(on: storage)
@@ -417,6 +536,49 @@ import XCTest
                 (try? self.savedWorkspace(at: fileURL))?.name == newName
             }
             XCTAssertEqual(try savedWorkspace(at: fileURL).composeTabs.map(\.promptText), ["journal"])
+        }
+
+        func testRenamingAnotherWorkspaceKeepsAPendingEditInAPinnedTab() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let otherWindow = await makeDomainRuntimeWindow(on: runtime)
+            let manager = window.workspaceManager
+            let pinned = makeWorkspace("Pinned", prompt: "saved", isPinned: true)
+            let unrelated = makeWorkspace("Unrelated", prompt: "unrelated")
+            let fileURL = try await createSavedWorkspace(pinned, in: runtime, storage: storage)
+            _ = try await createSavedWorkspace(unrelated, in: runtime, storage: storage)
+            try await waitUntil("both windows to list both workspaces") {
+                [window, otherWindow].allSatisfy { listing in
+                    [pinned.id, unrelated.id].allSatisfy { listing.workspaceManager.workspace(withID: $0) != nil }
+                }
+            }
+            // The other window's rename then reaches this window only through the list notification.
+            window.stopDomainWorkspacePresentationBridgeForTesting()
+            func renameUnrelatedElsewhere(to newName: String) async throws {
+                let listed = try XCTUnwrap(otherWindow.workspaceManager.workspace(withID: unrelated.id))
+                otherWindow.workspaceManager.renameWorkspace(listed, newName: newName)
+                try await waitUntil("this window to reload the list for \(newName)") {
+                    manager.workspace(withID: unrelated.id)?.name == newName
+                }
+            }
+
+            var pinnedTab = try XCTUnwrap(manager.workspace(withID: pinned.id)?.composeTabs.first)
+            pinnedTab.promptText = "pending"
+            XCTAssertTrue(manager.updateComposeTabStoredOnly(pinnedTab, inWorkspaceID: pinned.id))
+            try await renameUnrelatedElsewhere(to: "First \(UUID().uuidString)")
+            XCTAssertEqual(manager.workspace(withID: pinned.id)?.activeTabPrompt, "pending", "the listed copy")
+
+            let newName = "Renamed \(UUID().uuidString)"
+            try manager.renameWorkspace(XCTUnwrap(manager.workspace(withID: pinned.id)), newName: newName)
+            try await waitUntil("the pinned workspace's rename to reach the file") {
+                (try? self.savedWorkspace(at: fileURL))?.name == newName
+            }
+            XCTAssertEqual(try savedWorkspace(at: fileURL).activeTabPrompt, "pending", "the file")
+
+            try await commitWorkingDocument(of: pinned.id, in: runtime) { $0.activeTabPrompt = "another window" }
+            try await renameUnrelatedElsewhere(to: "Second \(UUID().uuidString)")
+            XCTAssertEqual(manager.workspace(withID: pinned.id)?.activeTabPrompt, "another window", "a real change")
         }
 
         // MARK: - Fixture
