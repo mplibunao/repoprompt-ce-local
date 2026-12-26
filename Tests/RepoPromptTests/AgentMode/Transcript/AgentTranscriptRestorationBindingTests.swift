@@ -91,9 +91,9 @@
                         await held.producer.value
 
                         XCTAssertTrue(held.session.hasLoadedPersistedState, "Precondition: hydration completed. \(label)")
-                        XCTAssertEqual(held.session.autoEditEnabled, saved, "The session holds the saved setting. \(label)")
                         let storedAfterLoad = await store.autoEditEnabled(for: scope)
                         XCTAssertEqual(storedAfterLoad, saved, "The approval store holds the saved setting. \(label)")
+                        try await waitForSessionAutoEdit(held, saved, "the session holds the saved setting. \(label)")
 
                         await fixture.prompt.switchComposeTab(fixture.tabID)
                         viewModel.setAutoEditEnabled(!saved)
@@ -107,8 +107,8 @@
         }
 
         /// MCP control keeps Auto Edit on for its run. A load that finishes while control holds the
-        /// chat leaves that in place, keeps the saved setting on the session, and makes it the one
-        /// control restores.
+        /// chat leaves that in place on the session and in the store, and makes the saved setting the
+        /// one control restores.
         func testLoadUnderMCPControlKeepsAutoEditOnAndControlRestoresTheSavedSetting() async throws {
             try await withGlobalAutoEditDefault(true) {
                 try await withSavedTabFixture(savedAutoEditEnabled: false) { fixture in
@@ -142,16 +142,69 @@
                     await held.producer.value
 
                     XCTAssertTrue(held.session.hasLoadedPersistedState, "Precondition: hydration completed.")
-                    XCTAssertFalse(held.session.autoEditEnabled, "The session keeps the saved setting, which a save writes.")
+                    XCTAssertTrue(held.session.autoEditEnabled, "Auto Edit stays on while MCP control holds the chat.")
+                    XCTAssertFalse(held.session.userAutoEditEnabled, "The user's own setting is the saved one.")
                     let storedUnderControl = await store.autoEditEnabled(for: scope)
-                    XCTAssertTrue(storedUnderControl, "Auto Edit stays on while MCP control holds the chat.")
+                    XCTAssertTrue(storedUnderControl, "The approval store keeps Auto Edit on while MCP control holds the chat.")
 
                     await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
 
                     XCTAssertNil(held.session.mcpControlContext, "Precondition: control ended.")
-                    XCTAssertFalse(held.session.autoEditEnabled, "The session holds the saved setting after control.")
                     let storedAfterControl = await store.autoEditEnabled(for: scope)
                     XCTAssertFalse(storedAfterControl, "The approval store holds the saved setting after control.")
+                    try await waitForSessionAutoEdit(held, false, "the session holds the saved setting after control")
+                }
+            }
+        }
+
+        /// A handoff from a chat under MCP control gives the new chat the user's own Auto Edit
+        /// setting. The source keeps control's value until control ends.
+        func testHandoffUnderMCPControlGivesTheNewChatTheUsersOwnAutoEditSetting() async throws {
+            try await withGlobalAutoEditDefault(false) {
+                try await withSavedTabFixture(savedAutoEditEnabled: false) { fixture in
+                    let viewModel = fixture.viewModel
+                    let store = viewModel.applyEditsApprovalStore
+                    let sourceScope = viewModel.applyEditsScope(for: fixture.tabID)
+                    let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
+                    let sourceSessionID = held.binding.sessionID
+                    try await waitForStartingApprovalSync(held)
+                    fixture.gate.open()
+                    await held.producer.value
+                    await fixture.prompt.switchComposeTab(fixture.tabID)
+                    try await viewModel.mcpActivateControlContext(
+                        forTabID: fixture.tabID,
+                        sessionID: sourceSessionID,
+                        originatingConnectionID: nil,
+                        markSessionAsMCPOriginated: false
+                    )
+                    let storedForSourceUnderControl = await store.autoEditEnabled(for: sourceScope)
+                    XCTAssertTrue(storedForSourceUnderControl, "Precondition: control holds Auto Edit on for the source.")
+
+                    let destinationTabID = try await viewModel.prepareHandoffToNewTab(
+                        upToItemID: fixture.savedRowID,
+                        destinationAgent: held.session.selectedAgent,
+                        destinationModelRaw: held.session.selectedModelRaw,
+                        destinationReasoningEffortRaw: held.session.selectedReasoningEffortRaw
+                    )
+
+                    let storedForSource = await store.autoEditEnabled(for: sourceScope)
+                    XCTAssertTrue(storedForSource, "Control still holds Auto Edit on for the source.")
+                    let destination = viewModel.session(for: destinationTabID)
+                    let destinationScope = viewModel.applyEditsScope(for: destinationTabID)
+                    let storedForDestination = await store.autoEditEnabled(for: destinationScope)
+                    XCTAssertFalse(storedForDestination, "The approval store holds the new chat's setting.")
+                    XCTAssertFalse(destination.autoEditEnabled, "The new chat has the user's own setting.")
+                    // The save the handoff scheduled can already be running, and a flush then leaves the write to it.
+                    await viewModel.flushSave(for: destinationTabID)
+                    try await waitUntil("the new chat's save completes") { !destination.isDirty }
+                    let destinationSessionID = try XCTUnwrap(destination.activeAgentSessionID)
+                    let saved = try await AgentSessionDataService.shared.loadAgentSession(
+                        id: destinationSessionID,
+                        for: fixture.workspace
+                    )
+                    XCTAssertEqual(saved?.autoEditEnabled, false, "The new chat's file holds its setting.")
+
+                    await viewModel.mcpDeactivateControlContext(sessionID: sourceSessionID, cleanupSessionStore: true)
                 }
             }
         }
@@ -187,11 +240,22 @@
         }
 
         /// Waits until the session's approval subscription has written the tab's starting value, so
-        /// only the load can change the store afterwards.
+        /// only the load can change the store afterwards. The subscription can still apply that
+        /// value to the session later, so read the session with `waitForSessionAutoEdit`.
         private func waitForStartingApprovalSync(_ held: HeldActivation) async throws {
             try await waitUntil("the session's approval subscription is installed") {
                 held.session.applyEditsApprovalSubscriptionID != nil
             }
+        }
+
+        /// The subscription applies the store's values to the session in the order the store took
+        /// them. Once it has applied the latest one, the session matches the store.
+        private func waitForSessionAutoEdit(
+            _ held: HeldActivation,
+            _ expected: Bool,
+            _ description: String
+        ) async throws {
+            try await waitUntil(description) { held.session.autoEditEnabled == expected }
         }
 
         private func assertSavedTranscriptPublished(

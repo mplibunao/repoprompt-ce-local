@@ -5900,7 +5900,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexDynamicModels: codexDynamicModels
             )
         }
-        session.autoEditEnabled = agentSession.autoEditEnabled
+        session.userAutoEditEnabled = agentSession.autoEditEnabled
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
 
         session.runState = payload.normalizedRunState
@@ -5961,19 +5961,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         session.hasLoadedPersistedState = true
 
-        if var controlContext = session.mcpControlContext, controlContext.forceAutoEditEnabled {
-            // The store keeps control's forced value until control ends and restores the loaded
-            // setting. The session keeps the loaded setting, which is the one a save writes.
-            controlContext.autoEditEnabledBeforeOverride = session.autoEditEnabled
-            session.mcpControlContext = controlContext
-        } else {
-            // The store holds the chat's setting when the load returns.
-            await applyEditsApprovalStore.setAutoEditEnabled(
-                session.autoEditEnabled,
-                for: applyEditsScope(for: session.tabID),
-                updateGlobalDefault: false
-            )
-        }
+        // The store holds the session's setting when the load returns. Under MCP control that's
+        // control's value, and control restores the loaded one when it ends.
+        await applyEditsApprovalStore.setAutoEditEnabled(
+            session.autoEditEnabled,
+            for: applyEditsScope(for: session.tabID),
+            updateGlobalDefault: false
+        )
         return true
     }
 
@@ -22125,7 +22119,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         {
             destSession.acpModelParameterSelections = sourceSession.acpModelParameterSelections
         }
-        destSession.autoEditEnabled = sourceSession.autoEditEnabled
+        destSession.autoEditEnabled = sourceSession.userAutoEditEnabled
         destSession.replaceItems(migratedItems)
         destSession.hasSentFirstMessage = migratedItems.contains { $0.kind == .user }
         destSession.pendingHandoff = PendingHandoffState(
@@ -22138,6 +22132,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard ensureSessionBoundToTab(destSession) != nil else {
             throw PersistentBindingMutationError.staleTransition
         }
+        // The store holds the new chat's setting before the handoff switches to its tab.
+        await applyEditsApprovalStore.setAutoEditEnabled(
+            destSession.autoEditEnabled,
+            for: applyEditsScope(for: destTabID),
+            updateGlobalDefault: false
+        )
 
         // 6) Persist destination session/tab mapping
         scheduleSave(for: destTabID)

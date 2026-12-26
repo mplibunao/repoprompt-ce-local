@@ -700,6 +700,23 @@ final class AgentTabSession: ObservableObject {
 
     var autoEditEnabled: Bool = true
 
+    /// The user's own Auto Edit setting. While MCP control forces Auto Edit on, `autoEditEnabled`
+    /// holds control's value and this holds the value control restores when it ends.
+    var userAutoEditEnabled: Bool {
+        get {
+            guard let context = mcpControlContext, context.forceAutoEditEnabled else { return autoEditEnabled }
+            return context.autoEditEnabledBeforeOverride
+        }
+        set {
+            guard var context = mcpControlContext, context.forceAutoEditEnabled else {
+                autoEditEnabled = newValue
+                return
+            }
+            context.autoEditEnabledBeforeOverride = newValue
+            mcpControlContext = context
+        }
+    }
+
     /// Volatile ownership for an accepted explicit write. This is intentionally
     /// separate from durable selections so stale asynchronous rollbacks cannot
     /// overwrite a newer selection, including a normalized no-op write.
