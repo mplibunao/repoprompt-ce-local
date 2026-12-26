@@ -4,7 +4,8 @@ import Foundation
 package typealias OracleLaneFailure = OracleLaneError
 
 package enum OracleGroupCoordinator {
-    /// Runs `operation` once per lane, all at the same time, and returns every lane's result in lane order.
+    /// Runs the lanes concurrently and returns their results in lane order. A lane cancelled before
+    /// it starts skips `operation` and still gets a result.
     ///
     /// Throws `OracleGroupContractError.invalidLanes`, before any lane starts, when the lanes aren't a
     /// valid group. After that, whatever a lane throws becomes that lane's result.
@@ -37,6 +38,7 @@ package enum OracleGroupCoordinator {
     ) async -> OracleLaneResult {
         let error: OracleLaneError
         do {
+            try Task.checkCancellation()
             if let answered = try await OracleLaneResult(lane: lane, response: operation(lane)) {
                 return answered
             }
@@ -46,7 +48,7 @@ package enum OracleGroupCoordinator {
         } catch is CancellationError {
             error = cancelled()
         } catch let failure {
-            error = OracleLaneError(code: .providerFailed, message: failure.localizedDescription)
+            error = OracleLaneError(code: .providerFailed, message: String(failure.localizedDescription.prefix(512)))
         }
         // A provider read that a cancellation cuts off can end as an empty answer or a provider error.
         return OracleLaneResult(

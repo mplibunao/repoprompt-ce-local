@@ -121,6 +121,23 @@ final class OracleGroupCoordinatorTests: XCTestCase {
         }
     }
 
+    func testAlreadyCancelledRunStartsNoLane() async throws {
+        let lanes = [makeLane(0), makeLane(1)]
+        let activity = LaneActivity()
+        let run = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await OracleGroupCoordinator.run(groupID: UUID(), lanes: lanes) { lane in
+                await activity.recordStart(lane)
+                return "unexpected answer"
+            }
+        }
+
+        let result = try await run.value
+        let started = await activity.started
+        XCTAssertEqual(started, [])
+        XCTAssertEqual(result.oracleResults.map(\.status), [.cancelled, .cancelled])
+    }
+
     func testCancellingTheRunKeepsAnswersAndCancelsEveryOtherLane() async throws {
         let activity = LaneActivity()
         let lanes = (0 ..< 4).map { makeLane($0) }
@@ -162,7 +179,7 @@ final class OracleGroupCoordinatorTests: XCTestCase {
             { " \n\t" },
             { nil },
             { throw OracleLaneFailure(code: .timeout, message: "no output for 10 minutes", partialResponse: "partial") },
-            { throw UncodedError() },
+            { throw UncodedError(errorDescription: "the provider's own message") },
             { throw CancellationError() }
         ]
         let result = try await OracleGroupCoordinator.run(
@@ -178,6 +195,26 @@ final class OracleGroupCoordinatorTests: XCTestCase {
         XCTAssertEqual(result.oracleResults.map(\.error?.partialResponse), [nil, nil, "partial", nil, nil])
         XCTAssertEqual(result.oracleResults[2].error?.message, "no output for 10 minutes")
         XCTAssertEqual(result.oracleResults[3].error?.message, "the provider's own message")
+    }
+
+    func testLaneErrorsReplaceBlankMessagesAndLimitOnlyUncodedErrors() async throws {
+        let prefix = String(repeating: "é", count: 512)
+        let longMessage = prefix + "end"
+        let result = try await OracleGroupCoordinator.run(
+            groupID: UUID(),
+            lanes: (0 ..< 4).map { makeLane($0) }
+        ) { lane in
+            switch lane.laneIndex {
+            case 0: throw OracleLaneFailure(code: .timeout, message: " \n")
+            case 1: throw UncodedError(errorDescription: "  ")
+            case 2: throw OracleLaneFailure(code: .providerFailed, message: longMessage)
+            default: throw UncodedError(errorDescription: longMessage)
+            }
+        }
+
+        XCTAssertEqual(result.oracleResults.map(\.error?.message), [
+            "Oracle lane failed.", "Oracle lane failed.", longMessage, prefix
+        ])
     }
 
     func testPartialTextIsKeptUnchangedAndOnlyUnderTheLanesError() async throws {
@@ -248,9 +285,22 @@ final class OracleGroupCoordinatorTests: XCTestCase {
             warnings: [OracleGroupWarning(code: "result_not_saved", message: "No result saved for Oracle 2.")]
         )
 
-        let lines = OracleGroupDeliveryContract.preamble(result).components(separatedBy: "\n")
+        let lanes = result.oracleResults.map { lane in
+            OracleGroupDeliveryContract.Lane(
+                laneIndex: lane.laneIndex,
+                modelID: lane.modelID,
+                chatID: lane.chatID,
+                status: lane.status,
+                isPartial: lane.error?.hasReadablePartialResponse == true
+            )
+        }
+        let block = try XCTUnwrap(OracleGroupDeliveryContract.preamble(lanes: lanes, warnings: result.warnings))
+        let lines = block.components(separatedBy: "\n")
 
         XCTAssertEqual(lines.first, "**3 Oracles asked, 1 answered**")
+        XCTAssertTrue(block.contains(OracleGroupDeliveryContract.defaultReconciliationGuidance))
+        let marker = try XCTUnwrap(OracleGroupDeliveryContract.endMarker(laneCount: 3))
+        XCTAssertTrue(lines.contains { $0.hasPrefix("- Read every lane") && $0.contains(marker) })
         XCTAssertEqual(lines.suffix(6), [
             "Lanes (3):",
             "- Oracle 1 (primary): `model-a`, completed, chat ID `chat-0`",
@@ -259,6 +309,13 @@ final class OracleGroupCoordinatorTests: XCTestCase {
             "",
             "No result saved for Oracle 2."
         ])
+
+        let short = OracleGroupDeliveryContract.preamble(
+            lanes: lanes,
+            warnings: result.warnings,
+            includeReadEveryLane: false
+        )
+        XCTAssertEqual(short, lines.filter { !$0.hasPrefix("- Read every lane") }.joined(separator: "\n"))
     }
 
     private func makeLane(
@@ -328,7 +385,5 @@ private actor LaneActivity {
 }
 
 private struct UncodedError: LocalizedError {
-    var errorDescription: String? {
-        "the provider's own message"
-    }
+    let errorDescription: String?
 }

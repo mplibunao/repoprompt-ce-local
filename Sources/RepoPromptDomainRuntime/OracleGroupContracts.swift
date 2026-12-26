@@ -28,7 +28,7 @@ package enum OracleRosterContract {
     }
 
     /// Chat IDs are compared trimmed, because looking a chat up by its ID trims it too.
-    static func isGroup(_ lanes: [(laneIndex: Int, chatID: String)]) -> Bool {
+    package static func isGroup(_ lanes: [(laneIndex: Int, chatID: String)]) -> Bool {
         let distinctChatIDs = Set(lanes.map { $0.chatID.trimmingCharacters(in: .whitespacesAndNewlines) })
         return groupLaneCounts.contains(lanes.count)
             && lanes.map(\.laneIndex) == Array(lanes.indices)
@@ -88,7 +88,7 @@ package struct OracleLaneError: Decodable, Equatable, LocalizedError, Sendable {
 
     package init(code: OracleLaneErrorCode, message: String, partialResponse: String? = nil) {
         self.code = code
-        self.message = message
+        self.message = nonBlank(message) ?? "Oracle lane failed."
         self.partialResponse = partialResponse
     }
 
