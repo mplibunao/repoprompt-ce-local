@@ -168,12 +168,13 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
             "running group survives only the first listing"
         )
 
-        let lockedLanes = makeGroup(laneCount: 2)
+        var claimedLanes = makeGroup(laneCount: 2)
+        claimedLanes[0].oracleGroup = nil
         try await assertTwoListings(
-            of: makeOrdinaryChats(50) + lockedLanes,
-            locked: lockedLanes[0],
-            keepNewest: 52,
-            "group past the limit whose first lane can't be deleted"
+            of: makeOrdinaryChats(49) + [claimedLanes[0]] + makeOrdinaryChats(1) + [claimedLanes[1]],
+            keepNewest: 51,
+            "the last lane identifies the 50th chat as its sibling",
+            skipping: [50]
         )
 
         try await assertTwoListings(
@@ -181,6 +182,79 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
             keepNewest: 52,
             "whole group inside the limit, whole group past it"
         )
+    }
+
+    func testOpenAndStashedTabsKeepWholeGroupsVisibleUntilUnbound() async throws {
+        let service = ChatDataService()
+        var workspace = WorkspaceModel(name: "Bindings", repoPaths: [])
+        let open = makeGroup(laneCount: 2)
+        let stashed = makeGroup(laneCount: 2)
+        let chats = makeOrdinaryChats(50) + open + stashed
+        let originals = try await saveHistory(chats, in: workspace)
+        workspace.composeTabs = [ComposeTabState(activeChatSessionID: open[1].id)]
+        workspace.stashedTabs = [StashedTab(tab: ComposeTabState(activeChatSessionID: stashed[0].id))]
+
+        let bound = try await service.listChatSessions(for: workspace)
+        XCTAssertEqual(bound, originals.map(\.url))
+        assertUnchanged(originals)
+
+        workspace.composeTabs[0].activeChatSessionID = nil
+        workspace.stashedTabs[0].tab.activeChatSessionID = nil
+        let unbound = try await service.listChatSessions(for: workspace)
+        XCTAssertEqual(unbound, originals.prefix(50).map(\.url))
+        assertUnchanged(originals)
+        for lane in open + stashed {
+            let found = try await service.findSession(for: workspace, id: lane.id.uuidString)
+            XCTAssertEqual(found?.id, lane.id)
+        }
+    }
+
+    func testOnlyPopulatedFoldersLiftTheHistoryLimitAfterRename() async throws {
+        let service = ChatDataService()
+        var workspace = WorkspaceModel(name: "Earlier", repoPaths: [])
+        let originals = try await saveHistory(makeOrdinaryChats(51), in: workspace)
+        workspace.name = "Renamed"
+        let folder = try WorkspaceSessionSidecarMigration.sessionFolder(
+            named: "Chats", for: workspace, root: ChatDataService.defaultWorkspaceRootURL()
+        )
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let earlier = try await service.listChatSessions(for: workspace)
+        XCTAssertEqual(earlier, originals.prefix(50).map(\.url))
+        assertUnchanged(originals)
+
+        // The newer duplicate is in the primary folder. The earlier sibling wins.
+        let duplicate = folder.appendingPathComponent(originals[50].url.lastPathComponent)
+        let bytes = Data("{}".utf8)
+        try bytes.write(to: duplicate, options: .withoutOverwriting)
+        let split = try await service.listChatSessions(for: workspace)
+        XCTAssertEqual(split, originals.map(\.url))
+        assertUnchanged(originals + [(duplicate, bytes)])
+    }
+
+    func testListingAnEmptyWorkspaceDoesNotCreateChats() async throws {
+        let workspace = WorkspaceModel(name: "Empty", repoPaths: [])
+        let folder = try WorkspaceSessionSidecarMigration.sessionFolder(
+            named: "Chats", for: workspace, root: ChatDataService.defaultWorkspaceRootURL()
+        )
+        let files = try await ChatDataService().listChatSessions(for: workspace)
+        XCTAssertEqual(files, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+    }
+
+    func testRecentSessionsFilterByTabBeforeApplyingTheRowLimit() async throws {
+        let service = ChatDataService()
+        let workspace = WorkspaceModel(name: "Older tab", repoPaths: [])
+        let tab = UUID()
+        var lanes = makeGroup(laneCount: 2)
+        lanes[0].composeTabID = tab
+        lanes[1].composeTabID = tab
+        let originals = try await saveHistory(makeOrdinaryChats(50) + lanes, in: workspace)
+        let recent = try await service.recentSessions(for: workspace, limit: 1, composeTabID: tab)
+        XCTAssertEqual(recent.map(\.id), [lanes[0].id])
+        XCTAssertEqual(recent.first?.oracleGroup, lanes[0].oracleGroup)
+        let latest = try await service.mostRecentSession(for: workspace, composeTabID: tab)
+        XCTAssertEqual(latest?.id, lanes[0].id)
+        assertUnchanged(originals)
     }
 
     func testStoredMessageOmitsLegacyDelegateAndCombinedTextFields() throws {
@@ -274,23 +348,16 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         return laneIDs.map { ChatSession(id: $0, name: "Lane", oracleGroup: group) }
     }
 
-    /// Saves `chats`, given newest first, in a workspace of their own, lists it twice, and checks after
-    /// each listing which files are left on disk and which it returned. Positions count from 1.
-    @MainActor
-    private func assertTwoListings(
-        of chats: [ChatSession],
-        unreadable: [ChatSession] = [],
-        locked: ChatSession? = nil,
-        running: OracleGroupMembership? = nil,
-        keepNewest keptCount: Int,
-        _ label: String,
-        line: UInt = #line
-    ) async throws {
-        let workspace = WorkspaceModel(name: "History Limit", repoPaths: ["/tmp/root"])
+    private typealias Original = (url: URL, bytes: Data)
+
+    private func saveHistory(
+        _ chats: [ChatSession],
+        in workspace: WorkspaceModel,
+        unreadable: [ChatSession] = []
+    ) async throws -> [Original] {
         let service = ChatDataService()
         let newestDate = Date(timeIntervalSince1970: 1_700_000_000)
-        var names: [String] = []
-        var folder: URL?
+        var originals: [Original] = []
         for (index, chat) in chats.enumerated() {
             let fileURL = try await service.saveChatSession(chat, for: workspace)
             if unreadable.contains(where: { $0.id == chat.id }) {
@@ -300,17 +367,30 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
                 [.modificationDate: newestDate.addingTimeInterval(TimeInterval(-60 * index))],
                 ofItemAtPath: fileURL.path
             )
-            if chat.id == locked?.id {
-                try FileManager.default.setAttributes([.immutable: true], ofItemAtPath: fileURL.path)
-                addTeardownBlock {
-                    try FileManager.default.setAttributes([.immutable: false], ofItemAtPath: fileURL.path)
-                }
-            }
-            names.append(fileURL.lastPathComponent)
-            folder = fileURL.deletingLastPathComponent()
+            try originals.append((fileURL, Data(contentsOf: fileURL)))
         }
 
-        let chatsFolder = try XCTUnwrap(folder)
+        return originals
+    }
+
+    private func assertUnchanged(_ originals: [Original], _ label: String = "", line: UInt = #line) {
+        let changed = originals.indices.filter { (try? Data(contentsOf: originals[$0].url)) != originals[$0].bytes }
+        XCTAssertEqual(changed, [], label, line: line)
+    }
+
+    @MainActor
+    private func assertTwoListings(
+        of chats: [ChatSession],
+        unreadable: [ChatSession] = [],
+        running: OracleGroupMembership? = nil,
+        keepNewest keptCount: Int,
+        _ label: String,
+        skipping: Set<Int> = [],
+        line: UInt = #line
+    ) async throws {
+        let workspace = WorkspaceModel(name: "History Limit", repoPaths: ["/tmp/root"])
+        let service = ChatDataService()
+        let originals = try await saveHistory(chats, in: workspace, unreadable: unreadable)
         for listing in 1 ... 2 {
             let active = listing == 1 ? running : nil
             if let active {
@@ -323,17 +403,11 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
             }
             let listed = try await service.listChatSessions(for: workspace)
             let expected = active == nil ? keptCount : chats.count
-            let onDisk = try FileManager.default.contentsOfDirectory(atPath: chatsFolder.path)
-            let deletedPositions = names.indices.filter { !onDisk.contains(names[$0]) }.map { $0 + 1 }
+            let visible = originals.indices.filter { !skipping.contains($0) }.prefix(expected)
+            assertUnchanged(originals, "Files changed after listing \(listing): \(label)", line: line)
             XCTAssertEqual(
-                deletedPositions,
-                (expected ..< chats.count).map { $0 + 1 },
-                "Deleted after listing \(listing): \(label)",
-                line: line
-            )
-            XCTAssertEqual(
-                listed.map(\.lastPathComponent),
-                Array(names.prefix(expected)),
+                listed,
+                visible.map { originals[$0].url },
                 "Returned by listing \(listing): \(label)",
                 line: line
             )

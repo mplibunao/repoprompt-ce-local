@@ -134,60 +134,53 @@ actor ChatDataService {
         }
     }
 
+    private typealias HistoryFile = (url: URL, modified: Date?, name: String)
+
     private nonisolated static func listChatSessionURLs(
-        in folder: URL,
-        limit: ChatHistoryLimit,
-        runningGroups: Set<UUID>
-    ) async throws -> [URL] {
-        let maximumCount = limit == .unlimited ? nil : limit.rawValue
-        return try await withCheckedThrowingContinuation {
-            (continuation: CheckedContinuation<[URL], Error>) in
+        for workspace: WorkspaceModel,
+        limit: ChatHistoryLimit = .unlimited,
+        runningGroups: Set<UUID> = [],
+        preservingChatIDs: Set<UUID> = [],
+        requireComplete: Bool = false
+    ) async throws -> [HistoryFile] {
+        try await withCheckedThrowingContinuation { continuation in
             fileSaveQueue.async {
-                do {
-                    let contents = try FileManager.default.contentsOfDirectory(
-                        at: folder,
-                        includingPropertiesForKeys: [.contentModificationDateKey],
-                        options: [.skipsHiddenFiles]
-                    )
-                    let sortedFiles = contents.filter {
-                        $0.pathExtension.lowercased() == "json"
-                            && $0.lastPathComponent.hasPrefix("ChatSession-")
+                continuation.resume(with: Result {
+                    let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL(), family: "Chats")
+                    let selection = try location.selection(requireComplete: requireComplete)
+                    let files = selection.files.map { id, url -> HistoryFile in
+                        let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+                        return (url, modified, filename(forChatID: id))
                     }.sorted { lhs, rhs in
-                        let lhsDate = (try? lhs.resourceValues(
-                            forKeys: [.contentModificationDateKey]
-                        ))?.contentModificationDate ?? .distantPast
-                        let rhsDate = (try? rhs.resourceValues(
-                            forKeys: [.contentModificationDateKey]
-                        ))?.contentModificationDate ?? .distantPast
-                        return lhsDate > rhsDate
+                        if lhs.modified == rhs.modified {
+                            return lhs.url.path < rhs.url.path
+                        }
+                        guard let left = lhs.modified else { return false }
+                        guard let right = rhs.modified else { return true }
+                        return left > right
                     }
 
-                    guard let maximumCount, sortedFiles.count > maximumCount else {
-                        continuation.resume(returning: sortedFiles)
-                        return
+                    // A combined limit could hide chats recovered under an earlier workspace name.
+                    guard selection.populatedFolders == 1, limit != .unlimited, files.count > limit.rawValue else {
+                        return files
                     }
-                    continuation.resume(returning: enforceHistoryLimit(
-                        maximumCount,
-                        onNewestFirst: sortedFiles,
-                        runningGroups: runningGroups
-                    ))
-                } catch {
-                    continuation.resume(throwing: error)
-                }
+                    return enforceHistoryLimit(
+                        limit.rawValue,
+                        onNewestFirst: files,
+                        runningGroups: runningGroups,
+                        preservingChatIDs: preservingChatIDs
+                    )
+                })
             }
         }
     }
 
-    /// Keeps the newest `maximumCount` conversations, deletes the other files and returns the files that
-    /// are left, newest first. There can be more of them than `maximumCount`, because a group is one
-    /// conversation, a deletion can fail, and two kinds of files are never deleted: files that can't be
-    /// read, and the files of groups that claim the same chat.
-    /// Call it on `fileSaveQueue`, so that no chat is saved between reading the files and deleting them.
     private nonisolated static func enforceHistoryLimit(
         _ maximumCount: Int,
-        onNewestFirst files: [URL],
-        runningGroups: Set<UUID>
-    ) -> [URL] {
+        onNewestFirst files: [HistoryFile],
+        runningGroups: Set<UUID>,
+        preservingChatIDs: Set<UUID>
+    ) -> [HistoryFile] {
         // A lane that can't be read, or that lost its group fields to an older build, doesn't say which
         // group it belongs to. Only its siblings do, and they can come after it. So every file is read
         // before any conversation is counted, or such a lane would take a place of its own.
@@ -195,8 +188,7 @@ actor ChatDataService {
         var groupIDs: [String: String] = [:]
         var unreadableNames: Set<String> = []
         var conflictingGroupIDs: Set<String> = []
-        for url in files {
-            let name = url.lastPathComponent
+        for (url, _, name) in files {
             do {
                 guard let group = try oracleGroup(in: url) else { continue }
                 let groupID = group.groupID.uuidString
@@ -215,7 +207,7 @@ actor ChatDataService {
         }
 
         var keptConversations: Set<String> = []
-        for name in files.map(\.lastPathComponent) where !unreadableNames.contains(name) {
+        for (_, _, name) in files where !unreadableNames.contains(name) {
             guard keptConversations.count < maximumCount else { break }
             keptConversations.insert(conversation(of: name))
         }
@@ -224,22 +216,10 @@ actor ChatDataService {
         // A continuation may not have written its new answers yet. Recheck the limit on the next listing.
         keptConversations.formUnion(runningGroups.map(\.uuidString))
 
-        var remainingFiles: [URL] = []
-        for url in files {
-            let name = url.lastPathComponent
-            if !keptConversations.contains(conversation(of: name)) {
-                do {
-                    try FileManager.default.removeItem(at: url)
-                    continue
-                } catch {
-                    // The rest of the group stays with the file that couldn't be deleted.
-                    keptConversations.insert(conversation(of: name))
-                    print("⚠️ Failed to delete old chat \(name): \(error)")
-                }
-            }
-            remainingFiles.append(url)
+        for id in preservingChatIDs {
+            keptConversations.insert(conversation(of: filename(forChatID: id)))
         }
-        return remainingFiles
+        return files.filter { keptConversations.contains(conversation(of: $0.name)) }
     }
 
     /// Returns `nil` for a chat without a group, and throws when the file or its membership can't be read.
@@ -276,8 +256,7 @@ actor ChatDataService {
     #endif
 
     /// Prepares a retired workspace's Oracle chat copies without changing either storage tree.
-    /// This deliberately enumerates the directory directly: `listChatSessions` enforces the user's
-    /// history limit and may delete old files, which must never happen during consolidation.
+    /// Consolidation needs every file in a single folder at each end, including chats outside the display limit.
     nonisolated static func prepareWorkspaceSessionRehome(
         from sourceWorkspace: WorkspaceModel,
         to destinationWorkspace: WorkspaceModel
@@ -537,15 +516,16 @@ actor ChatDataService {
         }
     }
 
-    /// Returns a list of "ChatSession-xxx.json" files in the workspace’s Chats folder, sorted by mod date desc.
+    /// Returns the workspace's visible conversations, newest first.
     func listChatSessions(for workspace: WorkspaceModel) async throws -> [URL] {
-        let chatsFolder = try ensureChatsFolder(for: workspace)
+        let tabs = workspace.composeTabs + workspace.stashedTabs.map(\.tab)
         let runningGroups = await OracleViewModel.runningOracleGroupIDs
         return try await Self.listChatSessionURLs(
-            in: chatsFolder,
+            for: workspace,
             limit: chatHistoryLimit,
-            runningGroups: runningGroups
-        )
+            runningGroups: runningGroups,
+            preservingChatIDs: Set(tabs.compactMap(\.activeChatSessionID))
+        ).map(\.url)
     }
 
     /// Get metadata for recent chat sessions without loading full content
@@ -554,27 +534,26 @@ actor ChatDataService {
         limit: Int = 10,
         composeTabID: UUID? = nil
     ) async throws -> [ChatSessionMeta] {
-        let files = try await listChatSessions(for: workspace)
         let clampedLimit = max(limit, 0)
         guard clampedLimit > 0 else { return [] }
+        let files = try await Self.listChatSessionURLs(for: workspace)
 
         var metadataList: [ChatSessionMeta] = []
         metadataList.reserveCapacity(clampedLimit)
 
-        for fileURL in files {
+        for (fileURL, modified, _) in files {
             do {
                 let session = try await loadChatSessionStub(from: fileURL)
                 if let composeTabID, session.composeTabID != composeTabID {
                     continue
                 }
 
-                let lastModified = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? session.savedAt
                 let meta = ChatSessionMeta(
                     id: session.id,
                     shortID: session.shortID,
                     composeTabID: session.composeTabID,
                     name: session.name,
-                    lastModified: lastModified,
+                    lastModified: modified ?? session.savedAt,
                     selectedFilePaths: session.selectedFilePaths,
                     messageCount: session.effectiveMessageCount,
                     oracleGroup: session.oracleGroup
@@ -616,13 +595,10 @@ actor ChatDataService {
         guard !trimmedID.isEmpty else { return .notFound }
 
         let targetUUID = UUID(uuidString: trimmedID)
-        // An explicit lookup can still fail. It must not prune the conversation before checking it.
-        let files = try await Self.listChatSessionURLs(
-            in: ensureChatsFolder(for: workspace), limit: .unlimited, runningGroups: []
-        )
+        let files = try await Self.listChatSessionURLs(for: workspace, requireComplete: true)
         var matchingFileURL: URL?
 
-        for fileURL in files {
+        for (fileURL, _, _) in files {
             do {
                 let stub = try await loadChatSessionStub(from: fileURL)
                 if let composeTabID, stub.composeTabID != composeTabID {
@@ -650,9 +626,9 @@ actor ChatDataService {
         for workspace: WorkspaceModel,
         composeTabID: UUID? = nil
     ) async throws -> ChatSession? {
-        let files = try await listChatSessions(for: workspace)
+        let files = try await Self.listChatSessionURLs(for: workspace)
 
-        for fileURL in files {
+        for (fileURL, _, _) in files {
             do {
                 let stub = try await loadChatSessionStub(from: fileURL)
                 if let composeTabID, stub.composeTabID != composeTabID {

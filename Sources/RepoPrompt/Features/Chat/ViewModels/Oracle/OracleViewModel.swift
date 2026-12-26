@@ -1970,44 +1970,6 @@ class OracleViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Clearing All Chats
-
-    @MainActor
-    func clearAllChats() async {
-        // A save scheduled here could recreate a chat file after the deletion below.
-        await cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
-        // 1) Identify the currently active workspace
-        guard let activeWS = workspaceManager.activeWorkspace else {
-            print("No active workspace found; nothing to clear.")
-            return
-        }
-
-        // 2) Delete chat JSON files only for this workspace
-        do {
-            let files = try await chatData.listChatSessions(for: activeWS)
-            for file in files {
-                try await chatData.deleteChatSessionFile(file)
-            }
-        } catch {
-            print("Error clearing chats for workspace \(activeWS.name): \(error)")
-        }
-
-        // 3) Remove from memory all sessions belonging to the active workspace
-        sessions.removeAll()
-        dropMessagesSafely()
-        cleanupShadowHolders()
-        clearAllSessionStorage()
-        currentSessionID = nil
-
-        if let workspace = workspaceManager.activeWorkspace {
-            for tab in workspace.composeTabs {
-                workspaceManager.setActiveChatSessionID(nil, forTabID: tab.id)
-            }
-        }
-
-        await startNewChatSession()
-    }
-
     @MainActor
     private func handleActiveComposeTabChanged(tabID: UUID?) async {
         refreshSessionLists()
@@ -2188,7 +2150,7 @@ class OracleViewModel: ObservableObject {
             )
         #endif
 
-        // 2) Load all sessions from the newly active workspace's Chats/ folder
+        // 2) Load the newly active workspace's visible chats.
         #if DEBUG
             var listedFiles: [URL] = []
             let listSessionsStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()

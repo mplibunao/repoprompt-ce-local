@@ -116,6 +116,15 @@ struct WorkspaceSessionLocation {
     }
 
     func selectedFiles(id: UUID? = nil, requireComplete: Bool = false, report: (String) -> Void = { print($0) }) throws -> [UUID: URL] {
+        try selection(id: id, requireComplete: requireComplete, report: report).files
+    }
+
+    func selection(
+        id: UUID? = nil,
+        requireComplete: Bool = false,
+        report: (String) -> Void = { print($0) }
+    ) throws -> (files: [UUID: URL], populatedFolders: Int) {
+        var populatedFolders = 0
         var chosen: [UUID: URL] = [:]
         var failure = lookupError
         for folder in folders {
@@ -126,6 +135,7 @@ struct WorkspaceSessionLocation {
                 failure = error
                 continue
             }
+            var populated = false
             for file in candidates {
                 do {
                     guard try Self.entry(file, mode_t(S_IFREG)) != nil else { continue }
@@ -135,6 +145,7 @@ struct WorkspaceSessionLocation {
                 }
                 let name = file.lastPathComponent
                 guard let id = UUID(uuidString: String(file.deletingPathExtension().lastPathComponent.dropFirst(prefix.count))) else { continue }
+                populated = true
                 if let shown = chosen[id] {
                     let key = "\(workspaceID)/\(name)"
                     let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize
@@ -148,6 +159,9 @@ struct WorkspaceSessionLocation {
                     chosen[id] = file
                 }
             }
+            if populated {
+                populatedFolders += 1
+            }
         }
         if let failure {
             if id != nil || requireComplete || folders.isEmpty {
@@ -155,6 +169,6 @@ struct WorkspaceSessionLocation {
             }
             report("[Workspace] Some chats could not be listed for \(workspaceID).")
         }
-        return chosen
+        return (chosen, populatedFolders)
     }
 }
