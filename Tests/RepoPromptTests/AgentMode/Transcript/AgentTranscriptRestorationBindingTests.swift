@@ -486,6 +486,48 @@
             }
         }
 
+        /// A chat that couldn't be loaded shows its own attachments and agent in the composer, not
+        /// those of the tab selected before it, and a change to its attachments shows at once.
+        func testUnloadedChatShowsItsOwnComposer() async throws {
+            try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let unloaded = try await activateSelectedTabAndFailLoad(fixture).session
+                @MainActor func assertComposer(shows session: AgentModeViewModel.TabSession, tags: [String], _ step: String) {
+                    let props = viewModel.ui.composer.props
+                    XCTAssertEqual(props.currentTabID, session.tabID, step)
+                    XCTAssertEqual(props.attachments.taggedFileAttachments.map(\.relativePath), tags, step)
+                    XCTAssertEqual(props.selectedAgent, session.selectedAgent, step)
+                    XCTAssertEqual(props.selectedModelRaw, session.selectedModelRaw, step)
+                }
+
+                let createdTabID = await viewModel.createAndActivateSessionTab()
+                let otherTabID = try XCTUnwrap(createdTabID, "Precondition: a second tab exists.")
+                let other = try XCTUnwrap(viewModel.sessions[otherTabID], "Precondition: the second tab has a session.")
+                other.selectedAgent = unloaded.selectedAgent == .codexExec ? .claudeCode : .codexExec
+                other.selectedModelRaw = viewModel.defaultModelRaw(for: other.selectedAgent)
+                viewModel.addPendingTaggedFile(tabID: otherTabID, relativePath: "Sources/Other.swift")
+                assertComposer(shows: other, tags: ["Sources/Other.swift"], "Precondition: the second tab's composer")
+
+                fixture.gate.close()
+                await fixture.prompt.switchComposeTab(fixture.tabID)
+                try await waitUntil("selecting the unreadable chat starts its load again") { fixture.gate.entryCount == 2 }
+                assertComposer(shows: unloaded, tags: [], "The chat is loading")
+                fixture.gate.open()
+                await waitForActivations(2, in: fixture, description: "the second load finishes")
+                XCTAssertFalse(unloaded.isSavedChatLoaded, "Precondition: the chat still isn't loaded.")
+                assertComposer(shows: unloaded, tags: [], "The load failed")
+
+                viewModel.addPendingTaggedFile(tabID: fixture.tabID, relativePath: "Sources/Unloaded.swift")
+                assertComposer(shows: unloaded, tags: ["Sources/Unloaded.swift"], "A tag is added")
+                let tag = try XCTUnwrap(unloaded.pendingTaggedFileAttachments.first)
+                viewModel.removePendingTaggedFile(tabID: fixture.tabID, attachmentID: tag.id)
+                assertComposer(shows: unloaded, tags: [], "The tag is removed")
+
+                await fixture.prompt.switchComposeTab(otherTabID)
+                assertComposer(shows: other, tags: ["Sources/Other.swift"], "The second tab is selected again")
+            }
+        }
+
         /// "+" creates the chat and its tab together, so the chat has no file to read. Its pane goes
         /// straight to the new-chat screen: a pass through the loading state would flash on every
         /// new chat.
@@ -687,8 +729,8 @@
                 let viewModel = fixture.viewModel
                 let tabID = fixture.tabID
                 let held = try await activateSelectedTabAndHoldPreparation(fixture)
-                /// Compares with the bytes before each save, so a write by one edit's save doesn't
-                /// also fail the next edit's check.
+                // Compares with the bytes before each save, so a write by one edit's save doesn't
+                // also fail the next edit's check.
                 func assertSaveLeavesFileAlone(after edit: String) async throws {
                     let bytesBefore = try Data(contentsOf: fixture.savedFileURL)
                     await viewModel.flushSave(for: tabID)

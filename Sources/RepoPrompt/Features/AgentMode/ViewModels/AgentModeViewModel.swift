@@ -12462,24 +12462,32 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return didChange
     }
 
+    /// Shows a session in the active bindings. A chat that isn't loaded has no transcript to publish,
+    /// so the pane shows its loading state. Its composer and controls are its own all the same, and
+    /// without them the previous tab's would stay on screen.
     func applySessionToBindings(_ session: TabSession) {
-        guard canBuildOrPublishActiveTranscriptBindings(for: session) else {
+        let canPublishTranscript = canBuildOrPublishActiveTranscriptBindings(for: session)
+        guard canPublishTranscript || (session.tabID == currentTabID && sessions[session.tabID] === session) else {
             if session.tabID == currentTabID {
                 publishLoadingTranscriptPresentation(tabID: session.tabID)
             }
             return
         }
-        session.markCurrentBindingHydrated()
         withActiveUISyncSuppressed {
             isRestoringState = true
             defer { isRestoringState = false }
 
-            catchUpDerivedTranscriptForActiveBindingIfNeeded(
-                for: session,
-                reason: .liveMutation,
-                validateProjectionIntegrity: true
-            )
-            publishTranscriptPresentation(from: session, forceRevision: false)
+            if canPublishTranscript {
+                session.markCurrentBindingHydrated()
+                catchUpDerivedTranscriptForActiveBindingIfNeeded(
+                    for: session,
+                    reason: .liveMutation,
+                    validateProjectionIntegrity: true
+                )
+                publishTranscriptPresentation(from: session, forceRevision: false)
+            } else {
+                publishLoadingTranscriptPresentation(tabID: session.tabID)
+            }
 
             let nextLiveBashExecutionByItemID = session.bashLiveExecutionByTranscriptItemID
             if activeBashLiveExecutionByItemID != nextLiveBashExecutionByItemID {
@@ -12550,7 +12558,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         refreshAutoEditPermissionGuidanceForActiveSession(syncUI: false)
-        updateDynamicModelPolling()
+        // A load can end after Agent Mode was left, which stopped the polling.
+        if isAgentModeActive {
+            updateDynamicModelPolling()
+        }
         syncAllActiveUIState(tabID: session.tabID)
     }
 
@@ -13000,7 +13011,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return
         }
         guard canBuildOrPublishActiveTranscriptBindings(for: session) else {
-            publishLoadingTranscriptPresentation(tabID: session.tabID)
+            applySessionToBindings(session)
             return
         }
 
