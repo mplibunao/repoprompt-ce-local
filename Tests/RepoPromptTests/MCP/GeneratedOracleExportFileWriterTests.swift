@@ -45,7 +45,7 @@ final class GeneratedOracleExportFileWriterTests: XCTestCase {
         }
     }
 
-    func testGeneratedExportWriterWritesToBoundWorktreeAndReturnsLogicalPath() async throws {
+    func testGeneratedExportWriterReturnsActualBoundWorktreePath() async throws {
         let logicalRoot = try makeTemporaryRoot(name: "OracleExportLogical")
         let worktreeRoot = try makeTemporaryRoot(name: "OracleExportWorktree")
         let store = WorkspaceFileContextStore()
@@ -71,24 +71,32 @@ final class GeneratedOracleExportFileWriterTests: XCTestCase {
         let logicalExportPath = logicalRoot.appendingPathComponent("prompt-exports/oracle-plan-worktree.md").path
         let physicalExportPath = worktreeRoot.appendingPathComponent("prompt-exports/oracle-plan-worktree.md").path
 
+        let markdown = "# Bound Worktree Export"
+
         let resolvedPath = try await GeneratedOracleExportFileWriter(store: store).write(
             path: logicalExportPath,
-            content: "# Bound Worktree Export",
+            content: markdown,
             destination: destination
         )
 
-        XCTAssertEqual(resolvedPath, StandardizedPath.absolute(logicalExportPath))
+        XCTAssertEqual(resolvedPath, StandardizedPath.absolute(physicalExportPath))
         XCTAssertFalse(FileManager.default.fileExists(atPath: logicalExportPath))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: physicalExportPath))
-        XCTAssertEqual(try String(contentsOfFile: physicalExportPath), "# Bound Worktree Export")
-        let readable = try await WorkspaceReadableFileService(store: store).resolveReadableFile(
-            lookupContext.translateInputPath(resolvedPath),
-            rootScope: lookupContext.rootScope
+        XCTAssertEqual(try String(contentsOfFile: resolvedPath, encoding: .utf8), markdown)
+
+        // A bound Agent's `read_file` resolves the returned string in the session's file namespace.
+        let roots = await store.rootRefs(scope: lookupContext.rootScope)
+        let resolution = try await WorkspaceReadableFileService(store: store).resolveReadFileRequest(
+            WorkspaceExactFileInput.parse(resolvedPath),
+            rootScope: lookupContext.rootScope,
+            rootRefs: roots,
+            namespace: lookupContext.exactFileNamespace(storeRoots: roots)
         )
-        guard case let .workspace(file) = readable else {
-            return XCTFail("Returned logical export path should translate to a readable bound-worktree file")
+        guard case let .workspace(match) = resolution else {
+            return XCTFail("The returned path should resolve to a bound-worktree file, got \(resolution)")
         }
-        XCTAssertEqual(file.standardizedFullPath, StandardizedPath.absolute(physicalExportPath))
+        XCTAssertEqual(match.file.standardizedFullPath, resolvedPath)
+        let content = try await store.readContent(rootID: match.file.rootID, relativePath: match.file.standardizedRelativePath)
+        XCTAssertEqual(content, markdown)
     }
 
     func testGeneratedExportWriterRejectsUnloadedPrimaryRootWithoutDirectFileManagerFallback() async throws {
