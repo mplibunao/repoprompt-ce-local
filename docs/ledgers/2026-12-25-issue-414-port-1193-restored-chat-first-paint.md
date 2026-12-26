@@ -11,7 +11,8 @@ Re-implement the transcript part of upstream PR 1193 (squash commit `0e014683c`)
 | 3. MCP and archiving | done | engineer · MCP and archiving for unloaded chats | `fix(agent-mode): refuse MCP calls on a chat that isn't loaded` |
 | 4. New chats, workspace switches, and the view | done | engineer · New chats, workspace switches, pane view | `fix(agent-mode): load the tab on screen after a workspace switch`, `fix(agent-mode): show a loading or failed chat instead of the new-chat screen` |
 | 5. Independent review and full check | done | Codex reviewer · Independent review: port 1193 restored chat | `fix(agent-mode): refuse a deep link to a chat that didn't load`, `docs(agent-mode): correct why an effort choice isn't saved` |
-| 6. Live checks | pending | | |
+| 6. Outside reviews | done | none, made by the orchestrator while no agent could run | `fix(agent-mode): show an unloaded chat's own composer`, `fix(agent-mode): lock model parameters until a chat has loaded`, `fix(agent-mode): refuse a new goal while its chat loads` |
+| 7. Live checks | pending | | |
 
 ## 1. Pane state, load endings, and publication
 
@@ -76,3 +77,16 @@ One reviewer from another provider, which wrote none of the code, compared the b
   - A UI test that turns saving off sees the new-chat screen, where upstream shows the failure.
 - Evidence: the `pr-ready` lane passed on the branch with 2,265 root tests. `main` moved while it ran, so the branch was rebased without conflicts and the lane runs again on the final head. The pull request description records that run.
 - After the rebase: the port of upstream PR 2270 had stopped saving an effort choice on a saved chat, because a save didn't check that the chat had loaded. This port adds that check, so the comment that gave the reason is corrected here. Saving the choice is part of #453 and stays out of this port.
+
+## 6. Outside reviews
+
+One of the reviewers, who hadn't seen the work before, said to merge the port and made two small remarks. The other asked for two fixes first.
+
+- Fixed: a chat that was loading or couldn't be loaded kept the previous tab's attachments, agent, model, and other controls on screen. The composer and its controls now come from the selected chat, loaded or not. `testUnloadedChatShowsItsOwnComposer` checks the displayed composer. Source: review finding.
+- Fixed: a model parameter chosen during a load was replaced by the saved one. The controls and their handlers are locked until the chat has loaded, as they are during a run. The other fix the reviewer offered, keeping the choice and applying it after the load, needs more state for the same result. `testModelParametersAreLockedUntilTheChatHasLoaded` covers it. Source: review finding.
+- Fixed: a new `/goal` sent while its chat loads is refused outside MCP too. The composer waits for the load before it sends, so only another caller could reach this. `/compact` still waits for the load, as the port of upstream PR 1659 has it. Source: review remark.
+- Fixed: the message for a chat that couldn't be loaded wraps and keeps a margin in a narrow pane, as in upstream PR 2172. Source: review remark.
+- Declined: a resume over MCP can read a corrupt file twice. The resume is refused either way, and nothing is written.
+- After the rebase onto the port of upstream PR 1659: that port's test for a message steered during a load expected the message to wait. This port refuses it at once, as item 3 decides, so the test now expects the refusal.
+- Fixed, from a review of these changes: a load that ends after Agent Mode was left doesn't restart the polling for provider models. The test setup turns that polling off, and no test covers this.
+- Known limit: while a workspace switch is running, a newly selected tab shows the previous tab's composer until the switch ends.
