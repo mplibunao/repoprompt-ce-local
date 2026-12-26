@@ -4504,12 +4504,17 @@ final class MCPServerViewModel: ObservableObject {
                     "The Agent session's bound tab no longer exists; the operation was not retargeted. Bind the current context again."
                 )
             }
-            return try requireTargetWindow().agentModeViewModel
+            let target = try requireTargetWindow().agentModeViewModel
                 .resolveAgentSessionLifecycleMutationTarget(
                     tabID: boundContext.tabID,
                     expectedSessionID: boundContext.activeAgentSessionID,
                     intent: intent
                 )
+            // Match the session ID before a rename. `renameSession(target:to:)` checks it again before it writes.
+            if intent == .setStatus, target.identity?.sessionID != boundContext.activeAgentSessionID {
+                throw MCPError.invalidParams("The bound session changed before its title could be updated.")
+            }
+            return target
         }
         if let resolvedConnectionID,
            let boundContext = tabContextByConnectionID[resolvedConnectionID],

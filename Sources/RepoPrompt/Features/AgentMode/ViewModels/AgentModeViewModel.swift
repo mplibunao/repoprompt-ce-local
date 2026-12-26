@@ -21417,27 +21417,32 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         scheduleSave(for: tabID)
     }
 
-    /// Rename the visible agent session for a tab.
+    /// Names the session for `set_status`, and returns the name it applied, or nil.
     ///
-    /// Agent-mode sidebar rows are session-first, but the user-facing title is also
-    /// mirrored through the compose tab so window/tab UI and persisted workspace
-    /// state stay in sync.
+    /// The name applies only while the tab still has a default name. The compose tab
+    /// owns the name, so it is renamed first, and the session index, the saved chat,
+    /// and the Codex thread name follow it only when the rename applied.
     func renameSession(
         target: AgentSessionLifecycleAuthority.MutationTarget,
         to newName: String
-    ) throws {
+    ) throws -> String? {
         let validatedName = AgentSession.validatedName(newName)
-        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !validatedName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let session = try requireCurrentAgentSessionLifecycleTarget(target, intent: .setStatus)
-        guard let identitySessionID = target.identity?.sessionID else {
-            promptManager?.renameComposeTab(target.tabID, to: validatedName)
-            return
-        }
-        guard let session, session.activeAgentSessionID == identitySessionID else {
+        let identitySessionID = target.identity?.sessionID
+        if let identitySessionID, session?.activeAgentSessionID != identitySessionID {
             throw MCPError.invalidParams(
                 "The Agent session identity changed before its title could be persisted."
             )
         }
+        // Match the session ID before a rename. No ID matches no ID, so a tab without a session
+        // can still be named.
+        guard let tab = workspaceManager?.activeWorkspace?.composeTabs.first(where: { $0.id == target.tabID }),
+              tab.activeAgentSessionID == identitySessionID,
+              session?.activeAgentSessionID == identitySessionID,
+              promptManager?.renameComposeTab(target.tabID, to: validatedName, onlyIfDefaultName: true) == true
+        else { return nil }
+        guard let identitySessionID, let session else { return validatedName }
         if var entry = ownerValidatedSessionIndex[identitySessionID] {
             entry.name = validatedName
             applyLocalSessionIndexUpsert(entry)
@@ -21451,7 +21456,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             explicitThreadID: session.codexConversationID,
             source: "renameSession.lifecycleAuthority"
         )
-        promptManager?.renameComposeTab(target.tabID, to: validatedName)
+        return validatedName
     }
 
     func renameSession(tabID: UUID, to newName: String) {
