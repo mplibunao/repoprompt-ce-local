@@ -1111,6 +1111,7 @@ final class AgentTabSession: ObservableObject {
     }
 
     // Persistence
+    var persistedSourceFileURL: URL?
     private(set) var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
     var activeAgentSessionID: UUID? {
         persistentSessionBindingIdentity?.sessionID
@@ -1425,6 +1426,9 @@ final class AgentTabSession: ObservableObject {
         isNewSession: Bool = false
     ) {
         precondition(binding == nil || binding?.tabID == tabID)
+        if binding == nil || binding != persistentSessionBindingIdentity {
+            persistedSourceFileURL = nil
+        }
         persistentSessionBindingIdentity = binding
         hasLoadedPersistedState = binding == nil || isNewSession
         autoEditChoiceWhileUnloaded = nil

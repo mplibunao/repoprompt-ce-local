@@ -73,5 +73,4 @@ struct AgentSessionHydrationPayload {
     let normalizedSelection: AgentModelCatalog.NormalizedAgentSelection
     let lastUserMessageAt: Date?
     let restoredIndexEntry: AgentSessionIndexEntry
-    let needsReloadMigrationSave: Bool
 }

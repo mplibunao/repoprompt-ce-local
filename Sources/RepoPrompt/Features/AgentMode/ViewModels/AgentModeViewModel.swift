@@ -6052,6 +6052,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return false
         }
         let agentSession = payload.persistedSession
+        session.persistedSourceFileURL = agentSession.fileURL
         // An Auto Edit switch the user made while the chat loaded wins over the saved value.
         let autoEditEnabled = session.autoEditChoiceWhileUnloaded ?? agentSession.autoEditEnabled
         session.autoEditChoiceWhileUnloaded = nil
@@ -6160,7 +6161,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         applyLocalSessionIndexUpsert(restoredIndexEntry)
 
         // A switch made during the load can differ from the file, and the next save writes it.
-        if payload.needsReloadMigrationSave || autoEditEnabled != agentSession.autoEditEnabled {
+        if autoEditEnabled != agentSession.autoEditEnabled {
             session.isDirty = true
             scheduleSave(for: session.tabID)
         }
@@ -15934,24 +15935,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
     }
 
-    private func isSaveCommitTokenCurrent(
-        _ token: SessionSaveCommitToken,
-        requireWorkspaceMatch: Bool = true
-    ) -> Bool {
+    private func saveOwner(_ token: SessionSaveCommitToken, requireWorkspaceMatch: Bool = true) -> TabSession? {
         let activeWorkspaceID = workspaceManager?.activeWorkspace?.id
         #if DEBUG
             let workspaceIDForSave = activeWorkspaceID ?? test_persistenceWorkspace?.id
         #else
             let workspaceIDForSave = activeWorkspaceID
         #endif
-        if requireWorkspaceMatch, workspaceIDForSave != token.workspaceID {
-            return false
-        }
-        guard let session = sessions[token.tabID],
+        guard !requireWorkspaceMatch || workspaceIDForSave == token.workspaceID,
+              let session = sessions[token.tabID],
               ObjectIdentifier(session) == token.sessionIdentity,
               session.persistentSessionBindingIdentity == token.binding,
               session.bindingTransitionGeneration == token.bindingTransitionGeneration,
-              !session.bindingTransitionInProgress,
+              !session.bindingTransitionInProgress
+        else { return nil }
+        return session
+    }
+
+    private func isSaveCommitTokenCurrent(_ token: SessionSaveCommitToken, requireWorkspaceMatch: Bool = true) -> Bool {
+        guard let session = saveOwner(token, requireWorkspaceMatch: requireWorkspaceMatch),
               session.sourceItemsRevision == token.sourceItemsRevision,
               session.persistenceMutationGeneration == token.persistenceMutationGeneration,
               session.saveRequestGeneration == token.saveRequestGeneration
@@ -16278,6 +16280,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             workspaceID: workspace.id,
             composeTabID: tabID,
             name: sessionName,
+            fileURL: session.persistedSourceFileURL,
             items: [],
             transcript: persistableSnapshot.transcript,
             itemCount: canonicalItemCount,
@@ -16318,7 +16321,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         do {
             let fileURL = try await agentSessionSaver(agentSession, workspace, canonicalItemCount)
-            agentSession.fileURL = fileURL
+            // A concurrent edit still needs the first save's destination.
+            saveOwner(saveToken)?.persistedSourceFileURL = fileURL
             guard isSaveCommitTokenCurrent(saveToken) else {
                 requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
                 return .deferred("The session changed while persistence was committing.")
@@ -22178,7 +22182,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             liveSession?.saveRequestGeneration &+= 1
             saveRequestedWhileInFlightSessionIDs.remove(sessionID)
             do {
-                try await dataService.deleteAgentSession(id: sessionID, for: workspace)
+                try await dataService.deleteAgentSession(id: sessionID, for: workspace, source: liveSession?.persistedSourceFileURL)
             } catch {
                 if let liveSession {
                     liveSession.isDirty = true
