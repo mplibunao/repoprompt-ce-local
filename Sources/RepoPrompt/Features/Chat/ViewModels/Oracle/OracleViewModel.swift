@@ -3950,13 +3950,16 @@ class OracleViewModel: ObservableObject {
     /// Called before compose tabs are closed. Cancels all running streams for those tabs.
     @MainActor
     private func handleComposeTabsWillClose(_ tabIDs: Set<UUID>) async {
-        let targets = Set(tabIDs.flatMap { sessions(forTabID: $0).map(\.id) })
+        var targets: Set<UUID> = []
         for tabID in tabIDs {
             if headlessRuntime.hasActiveStream(for: tabID) {
                 await cancelHeadlessStream(forTabID: tabID)
             }
+
+            // A wait can let a new chat start in this tab or a follow-up start in an earlier one.
+            targets.formUnion(sessions(forTabID: tabID).map(\.id))
+            await cancelSessionStreams(in: targets)
         }
-        await cancelSessionStreams(in: targets)
         for tabID in tabIDs {
             ephemeralDrafts.removeValue(forKey: tabID)
         }

@@ -826,6 +826,45 @@ import XCTest
             }
         }
 
+        func testClosingTwoTabsStopsANewChatCreatedWhileTheFirstTabStops() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "close-two-tabs")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let prompts = fixture.window.promptManager
+            let other = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Other tab")
+            let tabIDs: Set = try [fixture.tabID, XCTUnwrap(other).id]
+            var tabByQuery: [UUID: UUID] = [:]
+            for tabID in tabIDs {
+                let chat = try await oracle.createSession(named: "Original", tabID: tabID, activateInUI: false)
+                let turn = try await turns.start("Question", in: chat.id)
+                let stream = OracleControlledStream()
+                try await turns.submit(turn, to: stream)
+                await stream.yield(ChatStreamOutput(text: "Partial", reasoning: nil, tokens: ChatTokenInfo()))
+                try await turns.wait(until: "The tab is streaming") {
+                    oracle.messagesSnapshot(for: chat.id).last?.content == "Partial"
+                }
+                tabByQuery[turn.queryID] = tabID
+            }
+
+            turns.pauseStop = true
+            let close = Task { await prompts.closeComposeTabs(withIDs: tabIDs) }
+            try await turns.wait(until: "One tab is stopping") { tabByQuery.keys.contains(where: turns.isHeld) }
+            turns.pauseStop = false
+            let stopping = try XCTUnwrap(tabByQuery.keys.first(where: turns.isHeld))
+            // Resume a pending new_chat request where it uses the tab ID it captured before closure.
+            let laterTab = try XCTUnwrap(tabIDs.first { $0 != tabByQuery[stopping] })
+            let late = try await oracle.locateOrCreateChat(nil, forceNew: true, tabID: laterTab, activateInUI: false)
+            let query = await oracle.sendMessage("New question", sessionID: late, overrideModel: fixture.model)
+            let queryID = try XCTUnwrap(query)
+            try await turns.wait(until: "The new chat is ready to submit") { turns.isHeld(queryID) }
+            turns.release(stopping)
+            let report = await close.value
+            XCTAssertEqual(report.removedComposeTabIDs, tabIDs)
+            XCTAssertFalse(oracle.isSessionStreaming(late), "The new turn outlived its tab")
+            turns.release(queryID)
+        }
+
         func testWorkspaceStopKeepsAnotherChatBusyIfItStartsDuringTheWait() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "workspace-stop")
             addTeardownBlock { await fixture.cleanup() }
