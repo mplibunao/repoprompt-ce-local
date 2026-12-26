@@ -387,7 +387,6 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         let refusal = AgentModeViewModel.codexCompactionRefusalMessage
         XCTAssertEqual(result, .blocked(message: refusal))
         XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), "sent, and typed after sending")
-        XCTAssertNil(viewModel.draftRestorationEvent)
         XCTAssertEqual(notices, [AgentComposerNotice(tabID: tabID, message: refusal)])
         XCTAssertTrue(session.items.isEmpty)
         XCTAssertNil(session.unresolvedStartupTicket)

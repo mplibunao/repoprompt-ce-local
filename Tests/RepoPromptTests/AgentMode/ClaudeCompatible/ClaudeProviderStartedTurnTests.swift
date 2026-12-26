@@ -1476,6 +1476,79 @@ import XCTest
             XCTAssertFalse(fixture.claude.sentMessages.contains { $0.contains("waiting steer") })
         }
 
+        /// The chat shows a steer as soon as it's typed. When it comes back unsent, its request goes from
+        /// the chat, from the saved chat, and from the log that `agent_manage` returns, and only the
+        /// marked copy stays. The other rows stay as they are, once each. The session refreshes its
+        /// transcript after each change here, as one that the app opens does.
+        func testReturnedSteersLeaveOnlyTheirMarkedCopies() async throws {
+            let cases: [(label: String, steers: [String], byLimit: Bool)] = [
+                ("Stop returns one", ["steer B"], false),
+                ("Stop returns two", ["steer B", "steer C"], false),
+                ("the limit returns one and the reply goes on", ["steer B"], true)
+            ]
+            for testCase in cases {
+                let fixture = makeFixture(claudeSteeringDeliveryTimeoutSeconds: testCase.byLimit ? 0.2 : nil)
+                let viewModel = fixture.viewModel
+                _ = try await fixture.activateMCPControl()
+                fixture.session.onSourceItemsChanged = { [weak viewModel] session, _ in
+                    viewModel?.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+                }
+                var workspace = WorkspaceModel(name: "Returned steers", repoPaths: [])
+                workspace.customStoragePath = storageRoot
+                viewModel.test_setPersistenceWorkspace(workspace)
+                let savedFile = storageRoot.appendingPathComponent("chat.json")
+                var saved: AgentSession?
+                viewModel.test_setAgentSessionSaver { session, _, _ in
+                    await MainActor.run { saved = session }
+                    return savedFile
+                }
+                fixture.claude.steeringSupport = .undetermined
+                let firstTurn = try await fixture.sendHostTurn("first message")
+                let runtime = try fixture.runtime()
+                await runtime.emit(Self.content("partial answer."))
+                try await startupTestEventually { fixture.assistantTexts == ["partial answer."] }
+                fixture.claude.reportsTurnInFlight = true
+                for steer in testCase.steers {
+                    XCTAssertEqual(viewModel.submitUserTurn(text: steer, tabID: fixture.tabID), .submitted, testCase.label)
+                }
+                XCTAssertEqual(
+                    fixture.session.transcript.turns.compactMap(\.request?.text),
+                    ["first message"] + testCase.steers,
+                    testCase.label
+                )
+
+                if testCase.byLimit {
+                    await runtime.emit(Self.content(" It goes on."))
+                    try await startupTestEventually { fixture.draftText == testCase.steers[0] }
+                    try await fixture.awaitNextPublication {
+                        await runtime.emit(.turnsCompleted(turnIDs: [firstTurn], status: .completed))
+                    }
+                } else {
+                    await viewModel.cancelAgentRun(tabID: fixture.tabID)
+                }
+                await viewModel.flushSave(for: fixture.tabID)
+
+                let copies = testCase.steers.map { "This message wasn't sent:\n\($0)" }
+                let savedTranscript = try XCTUnwrap(saved?.transcript, testCase.label)
+                for (place, transcript) in [("the chat", fixture.session.transcript), ("the saved chat", savedTranscript)] {
+                    let label = "\(testCase.label): \(place)"
+                    let rows = transcript.turns.flatMap(\.allActivities)
+                    XCTAssertEqual(transcript.turns.compactMap(\.request?.text), ["first message"], label)
+                    XCTAssertEqual(rows.filter { $0.itemKind == .system }.map(\.text), copies, label)
+                    XCTAssertEqual(
+                        rows.filter { $0.itemKind == .assistant }.map(\.text).joined(),
+                        testCase.byLimit ? "partial answer. It goes on." : "partial answer.",
+                        label
+                    )
+                }
+                let log = AgentTranscriptIO.buildSpartanLogXML(from: fixture.session.transcript)
+                XCTAssertTrue(log.contains("first message") && log.contains("partial answer."), "\(testCase.label): \(log)")
+                for steer in testCase.steers {
+                    XCTAssertFalse(log.contains(steer), "\(testCase.label): \(log)")
+                }
+            }
+        }
+
         /// A steer that came back unsent and is then sent again shows one row, not two.
         func testReturnedSteerSentAgainShowsOneRow() async throws {
             let fixture = makeFixture(claudeSteeringDeliveryTimeoutSeconds: 0.2)
