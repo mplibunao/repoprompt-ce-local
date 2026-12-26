@@ -229,7 +229,7 @@ final class GlobalSettingsFileStore: GlobalSettingsFileStoring {
             )
                 && GlobalSettingsDocument.rejectedExperimentalSchemaVersions.contains(header.schemaVersion)
             let contentBlocked = Self.unportedContentPreservationDetail(data: data) != nil
-            guard (headerBlockedIncompatible && !sameLineageRejectedExperimental) || contentBlocked else { return false }
+            guard !sameLineageRejectedExperimental, headerBlockedIncompatible || contentBlocked else { return false }
             importedDocument = try Self.decoder.decode(GlobalSettingsDocument.self, from: data)
         } catch {
             print("⚠️ Failed to decode compatible global settings import at \(fileURL.path): \(error)")

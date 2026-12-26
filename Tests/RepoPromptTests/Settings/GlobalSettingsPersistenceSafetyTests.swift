@@ -310,6 +310,13 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
 
         XCTAssertFalse(fileStore.performUserInitiatedCompatibleImport())
         XCTAssertEqual(try Data(contentsOf: fileURL), v6Bytes)
+
+        // Content that blocks a file by itself doesn't open the import to v6.
+        setGlobalOracleRoster("x-ai/grok-code", in: &v6Root)
+        try writeJSONObject(v6Root)
+        let malformedV6Bytes = try Data(contentsOf: fileURL)
+        XCTAssertFalse(GlobalSettingsFileStore(fileURL: fileURL).performUserInitiatedCompatibleImport())
+        XCTAssertEqual(try Data(contentsOf: fileURL), malformedV6Bytes)
     }
 
     /// An old-writer regression to v2 that preserved the global pin content loads fine, and the
@@ -575,7 +582,7 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
     }
 
     /// Writes a valid pinned document, applies a raw JSON mutation, and asserts the mutated
-    /// content blocks the load with the bytes preserved. The shared per-test file is reset
+    /// content blocks the load and every save with the bytes preserved. The shared per-test file is reset
     /// first so each call blocks on its own mutation, independent of earlier blocked state.
     @discardableResult
     private func assertContentBlockedAfterMutation(
@@ -597,9 +604,15 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         try writeJSONObject(root)
         let blockedBytes = try Data(contentsOf: fileURL)
 
-        let blockedStore = try makeStore()
-        XCTAssertEqual(blockedStore.persistenceBlockReason, .incompatibleSchema)
-        XCTAssertEqual(try Data(contentsOf: fileURL), blockedBytes)
+        let blockedAtLoad = try makeStore()
+        XCTAssertEqual(blockedAtLoad.persistenceBlockReason, .incompatibleSchema)
+
+        // `store` loaded the file before the mutation, so only the check before a save blocks it.
+        for blockedStore in [blockedAtLoad, store] {
+            blockedStore.setAppearanceModeRaw("Dark")
+            XCTAssertEqual(blockedStore.persistenceBlockReason, .incompatibleSchema)
+            XCTAssertEqual(try Data(contentsOf: fileURL), blockedBytes)
+        }
         return (workspaceID, blockedBytes)
     }
 
