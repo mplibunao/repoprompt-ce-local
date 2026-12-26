@@ -3363,7 +3363,11 @@ func printScriptingUsage() {
         -t, --tab <name>         Resolve/bind a tab by name or UUID at startup
         --json, -j <arg>         JSON args: inline, @file, @-, or path.json
         --wait-for-server <s>    Wait up to N seconds for server
-        --tool-timeout <s>       Tool call timeout seconds (default 300, 0 disables)
+        --tool-timeout <s>       CLI response timeout in seconds. 0 disables it.
+                                 Ordinary calls default to 300 seconds.
+                                 Tools with their own waits can differ.
+                                 oracle_send, ask_oracle and context_builder
+                                 have no default CLI timeout.
         --fail-fast              Stop on first command failure
         -q, --quiet              Suppress non-essential output
         --verbose                Show debug/timing info

@@ -726,6 +726,17 @@ import XCTest
             }
         }
 
+        func testOracleSendHonorsExplicitTimeoutsAndHasNoDefaultDeadline() async {
+            let session = makeUnconnectedSession()
+            let omitted = await session.test_resolvedToolCallTimeout(toolName: "oracle_send")
+            let finite = await session.test_resolvedToolCallTimeout(.seconds(90), toolName: "oracle_send")
+            let disabled = await session.test_resolvedToolCallTimeout(.none, toolName: "oracle_send")
+
+            XCTAssertNil(omitted)
+            XCTAssertEqual(finite, 90)
+            XCTAssertNil(disabled)
+        }
+
         func testPromptContextExportsRetain300SecondClientDeadline() async {
             let session = makeUnconnectedSession()
             let cases: [(toolName: String, operation: String)] = [
