@@ -1423,8 +1423,11 @@ enum AgentToolResultPersistencePolicy {
                 return bashTextStatus
             }
         }
-        if let rawStatus = AgentTranscriptToolStatusSemantics.normalizedStatusWord(
-            stringValue(rawObject, keys: ["status", "result", "outcome", "state", "subtype"])
+        if let rawStatus = AgentTranscriptToolStatusSemantics.normalizedResultStatusWord(
+            stringValue(rawObject, keys: ["status", "result", "outcome", "state", "subtype"]),
+            toolName: normalizedToolName,
+            object: rawObject,
+            toolIsError: toolIsError
         ) {
             return rawStatus
         }
@@ -1487,10 +1490,10 @@ enum AgentToolResultPersistencePolicy {
         if normalizedToolName == "context_builder",
            let rawOutput = rawObject?["rawOutput"] as? [String: Any]
         {
-            return contextBuilderSummaryJSON(
-                statusWord: statusWord,
-                rawObject: rawOutput
-            )
+            return contextBuilderSummaryJSON(statusWord: statusWord, rawObject: rawOutput)
+        }
+        if let group = AgentTranscriptToolNormalizer.wrappedOracleGroup(toolName: normalizedToolName, object: rawObject) {
+            return oracleChatSummaryJSON(normalizedToolName: normalizedToolName, statusWord: statusWord, rawObject: group)
         }
         if let cursorSummaryJSON = cursorACPSummaryJSON(
             normalizedToolName: normalizedToolName,
@@ -2215,7 +2218,32 @@ enum AgentToolResultPersistencePolicy {
         if let mode = smallStringValue(rawReply, keys: ["mode"]) {
             reply["mode"] = mode
         }
+        addOracleGroupSummary(from: rawReply, to: &reply, openFirstAnswer: true)
         return reply
+    }
+
+    private static func addOracleGroupSummary(
+        from raw: [String: Any],
+        to summary: inout [String: Any],
+        openFirstAnswer: Bool
+    ) {
+        guard let count = intValue(raw, keys: ["oracle_count"]), count > 1 else { return }
+        let completed: Int
+        if let lanes = raw["oracle_results"] as? [[String: Any]] {
+            // An exported answer still counts even though the short reply has no response text.
+            let answered = lanes.filter { $0["status"] as? String == "completed" }
+            completed = answered.count
+            if openFirstAnswer, let chatID = smallStringValue(answered.first, keys: ["chat_id"]) {
+                summary["chat_id"] = chatID
+            }
+        } else if let saved = intValue(raw, keys: ["oracle_completed_count"]) {
+            completed = saved
+        } else {
+            return
+        }
+        summary["oracle_count"] = count
+        summary["oracle_completed_count"] = completed
+        summary["has_response"] = completed > 0
     }
 
     private static func oracleChatSummaryJSON(
@@ -2249,6 +2277,7 @@ enum AgentToolResultPersistencePolicy {
         } else if let hasResponse = boolValue(rawObject, keys: ["has_response", "hasResponse"]) {
             object["has_response"] = hasResponse
         }
+        addOracleGroupSummary(from: rawObject, to: &object, openFirstAnswer: false)
         let rawErrors = rawObject["errors"] as? [Any] ?? []
         if !rawErrors.isEmpty {
             object["error_count"] = rawErrors.count

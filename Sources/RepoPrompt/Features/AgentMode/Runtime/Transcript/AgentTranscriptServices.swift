@@ -568,7 +568,7 @@ enum AgentTranscriptToolStatusSemantics {
         switch raw {
         case "ok", "success", "succeeded", "complete", "completed", "done", "exited", "finished":
             return "success"
-        case "partial", "warning", "warn", "limited":
+        case "partial", "partial_failure", "warning", "warn", "limited":
             return "warning"
         case "error", "failed", "failure", "rejected", "denied", "timeout", "timed_out", "killed":
             return "failed"
@@ -581,6 +581,39 @@ enum AgentTranscriptToolStatusSemantics {
         default:
             return raw
         }
+    }
+
+    /// A successful ACP call or discovery can still have a failed Oracle group.
+    static func normalizedResultStatusWord(
+        _ raw: String?,
+        toolName: String?,
+        object: [String: Any]?,
+        toolIsError: Bool?
+    ) -> String? {
+        let outer = normalizedStatusWord(raw)
+        guard let object, outer == nil || outer == "success" else { return outer }
+
+        let reply: [String: Any]
+        if toolName == "context_builder" {
+            let run = object["rawOutput"] as? [String: Any] ?? object
+            let responseType = run["response_type"] as? String ?? run["responseType"] as? String
+            guard let branch = ContextBuilderFollowUpBranch.select(responseType: responseType),
+                  let followUp = run[branch.rawValue] as? [String: Any],
+                  let count = followUp["oracle_count"] as? Int, count > 1
+            else { return outer }
+            let runStatus = normalizedStatusWord(run["status"] as? String) ?? outer
+            guard runStatus == "success" else { return runStatus }
+            reply = followUp
+        } else if let group = AgentTranscriptToolNormalizer.wrappedOracleGroup(toolName: toolName, object: object) {
+            reply = group
+        } else {
+            return outer
+        }
+
+        if toolIsError == true || object["is_error"] as? Bool == true || object["isError"] as? Bool == true {
+            return "failed"
+        }
+        return normalizedStatusWord(reply["status"] as? String) ?? outer
     }
 
     static func transcriptStatus(fromNormalizedStatusWord word: String?) -> AgentTranscriptToolStatus {
@@ -1507,6 +1540,15 @@ private struct CollapsibleLeafDescriptor {
 }
 
 enum AgentTranscriptToolNormalizer {
+    /// ACP puts the tool's result inside its own status envelope.
+    static func wrappedOracleGroup(toolName: String?, object: [String: Any]?) -> [String: Any]? {
+        guard toolName == "ask_oracle" || toolName == "oracle_send",
+              let reply = object?["rawOutput"] as? [String: Any],
+              let count = reply["oracle_count"] as? Int, count > 1
+        else { return nil }
+        return reply
+    }
+
     static func stableExecutionID(for item: AgentChatItem) -> String {
         if let invocationID = item.toolInvocationID {
             return invocationID.uuidString.lowercased()
@@ -1631,8 +1673,11 @@ enum AgentTranscriptToolNormalizer {
             }
         }
         if let object = resultObject {
-            if let rawStatus = AgentTranscriptToolStatusSemantics.normalizedStatusWord(
-                stringValue(object, keys: ["status", "result", "outcome", "state"])
+            if let rawStatus = AgentTranscriptToolStatusSemantics.normalizedResultStatusWord(
+                stringValue(object, keys: ["status", "result", "outcome", "state"]),
+                toolName: normalizedToolName,
+                object: object,
+                toolIsError: item.toolIsError
             ) {
                 let status = AgentTranscriptToolStatusSemantics.transcriptStatus(fromNormalizedStatusWord: rawStatus)
                 if status != .unknown {
