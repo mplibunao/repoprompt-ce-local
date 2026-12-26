@@ -906,6 +906,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var pendingDefaultWorkspaceCreationTask: Task<Void, Never>?
     private var awaitInitialDomainWorkspaceProjection: (@MainActor () async -> Void)?
     private var domainWorkingCommitGeneration: [UUID: UInt64] = [:]
+    /// The running and waiting saves of each workspace: scheduled ones, the timer's, and the one at
+    /// quit. Each removes itself when it ends.
     private var scheduledWorkspaceSaveTasks: [UUID: [UUID: Task<Void, Never>]] = [:]
     private enum AgentAdmissionRecoveryMutation: Hashable {
         case removeTab
@@ -2826,7 +2828,9 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     func prepareForWindowClose() {
         workspaceActivityCoordinator.unregister(ownerID: instanceID)
-        stopPollTimer()
+        // Running saves go on. A canceled one can still finish and make the close save fail.
+        pollTimer?.invalidate()
+        pollTimer = nil
         reloadWorkspacesTask?.cancel()
         reloadWorkspacesTask = nil
         reloadPresetsTask?.cancel()
@@ -2839,8 +2843,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         domainWorkingCommitTasks.values.forEach { $0.cancel() }
         domainWorkingCommitTasks.removeAll()
         pendingDefaultWorkspaceCreationTask?.cancel()
-        scheduledWorkspaceSaveTasks.values.flatMap(\.values).forEach { $0.cancel() }
-        scheduledWorkspaceSaveTasks.removeAll()
         postSwitchGitDataLoadTask?.cancel()
         postSwitchGitDataLoadTask = nil
         for tasks in postCatalogRootWorkTasks.values {
@@ -2853,6 +2855,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     #if DEBUG
         var test_isPollTimerActive: Bool {
             pollTimer?.isValid == true
+        }
+
+        func test_firePollTimer() {
+            schedulePollTimerSave()
         }
 
         /// Awaits the index-driven legacy reloads so a test observes the state they applied.
@@ -2874,41 +2880,50 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func schedulePollTimerSave() {
-        guard pollTimer?.isValid == true else { return }
-        if let activeWorkspaceID,
-           agentAdmissionRecoveryOwnsWorkspace(activeWorkspaceID)
-        {
-            return
-        }
+        guard pollTimer?.isValid == true, !WindowStatesManager.shared.isTerminating,
+              // The next tick or the save at quit follows anyway.
+              let activeWorkspaceID, scheduledWorkspaceSaveTasks[activeWorkspaceID] == nil
+        else { return }
+        startTimerSave()
+    }
 
-        pollTimerSaveTask?.cancel()
-        pollTimerSaveTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-
-            // Skip while switching workspaces or performing a refresh
-            if isSwitchingWorkspace || isRefreshing {
-                return
-            }
-
-            // Check if multiple windows have the same workspace open
-            // Only check if we have a valid activeWorkspaceID
-            if let activeWorkspaceID {
-                // Safely access WindowStatesManager
-                let windowCount = WindowStatesManager.shared.countWindowsShowing(workspaceId: activeWorkspaceID)
-                if windowCount > 1 {
-                    // Skip auto-save when multiple windows have the same workspace
-                    return
-                }
-            }
+    /// The timer's save of the shown workspace. The quit runs it too, after the running saves and
+    /// even when closing has stopped the timer.
+    func startTimerSave() {
+        guard let workspaceID = activeWorkspaceID else { return }
+        pollTimerSaveTask = startSave(workspaceID: workspaceID) { manager in
+            // Skip while switching workspaces or performing a refresh, and when multiple windows
+            // have the same workspace. Check first, because the capture queues a working commit.
+            guard manager.activeWorkspaceID == workspaceID, !manager.isSwitchingWorkspace, !manager.isRefreshing,
+                  WindowStatesManager.shared.countWindowsShowing(workspaceId: workspaceID) <= 1
+            else { return .notRequired(workspaceID: workspaceID) }
 
             // Capture current state (expanded folders, selected files, prompt, etc.)
             // and persist it in one atomic call. The timer task is itself drained by recovery,
             // so it must not trigger a recovery that awaits this same task.
-            _ = await pollAndSaveStateWithOutcomeAsync(
+            return await manager.pollAndSaveStateWithOutcomeAsync(
                 source: .pollTimer,
                 allowRetainedAgentAdmissionRecoveryRetry: false
             )
         }
+    }
+
+    /// Returns when no save in `scheduledWorkspaceSaveTasks` is left.
+    func waitForSaves() async {
+        while let save = scheduledWorkspaceSaveTasks.values.first?.values.first {
+            await save.value
+        }
+    }
+
+    /// Cancels what is left when the quit stops waiting, so that no new write begins. A write that
+    /// the runtime has already begun still finishes.
+    func cancelSavesLeftAtQuit() {
+        if !scheduledWorkspaceSaveTasks.isEmpty {
+            let ids = scheduledWorkspaceSaveTasks.keys.map(\.uuidString).joined(separator: ", ")
+            Self.logger.error("Quit goes on without waiting longer for saves of workspaces \(ids, privacy: .public)")
+        }
+        scheduledWorkspaceSaveTasks.values.flatMap(\.values).forEach { $0.cancel() }
+        domainWorkingCommitTasks.values.forEach { $0.cancel() }
     }
 
     private func stopPollTimer() {
@@ -8714,12 +8729,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard let index = workspaceIndex(for: workspaceID) else { return }
         let snapshot = captureActiveTabSnapshotForWorkspaceIndex(index, source: source)
         guard let capturedWorkspace = workspace(withID: workspaceID) else { return }
-        let fileURL = workspaceFileURL(for: capturedWorkspace)
         reloadComposeTabsAfterSaveCaptureIfNeeded(capturedWorkspace, capturedSnapshot: snapshot)
         if let snapshot {
             composeTabSnapshotSubject.send(snapshot)
         }
-        scheduleSave(workspaceID: workspaceID, fileURL: fileURL, source: source)
+        scheduleSave(workspaceID: workspaceID, source: source)
     }
 
     func pollAndSaveStateAsync(
@@ -12390,11 +12404,25 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    private func scheduleSave(workspaceID: UUID, fileURL: URL, source: WorkspaceSaveSource) {
+    private func scheduleSave(workspaceID: UUID, source: WorkspaceSaveSource) {
         guard workspace(withID: workspaceID)?.isEphemeral != true,
               !agentAdmissionRecoveryOwnsWorkspace(workspaceID)
         else { return }
         abandonAgentAdmissionRecoveryWorkingCommits(workspaceID: workspaceID)
+        // The commit queued for this save would overtake one it has to wait for, which could then bring
+        // its older text back. The commit stays known, because it can already be writing.
+        domainWorkingCommitTasks[workspaceID]?.cancel()
+        startSave(workspaceID: workspaceID) { await $0.saveStoredWorkspace(withID: workspaceID, source: source) }
+    }
+
+    /// Starts a save behind the saves its workspace already has. A save waits only for earlier ones,
+    /// so no two can wait for each other.
+    @discardableResult
+    private func startSave(
+        workspaceID: UUID,
+        _ save: @escaping @MainActor (WorkspaceManagerViewModel) async -> WorkspacePersistenceOutcome
+    ) -> Task<Void, Never> {
+        let earlierSaves = scheduledWorkspaceSaveTasks[workspaceID].map { Array($0.values) } ?? []
         let taskID = UUID()
         let task = Task { @MainActor [weak self] in
             defer {
@@ -12403,13 +12431,27 @@ class WorkspaceManagerViewModel: ObservableObject {
                     self?.scheduledWorkspaceSaveTasks.removeValue(forKey: workspaceID)
                 }
             }
-            await self?.saveWorkspaceAsync(
-                workspaceID: workspaceID,
-                fileURL: fileURL,
-                source: source
-            )
+            for earlierSave in earlierSaves {
+                await earlierSave.value
+            }
+            guard !Task.isCancelled, let self else { return }
+            // Typing moves the version for a moment longer, and a save gives up after two moves. It runs
+            // once more when no tick follows. After a conflict, or beside the save that a switch or a
+            // refresh runs itself, that could overwrite newer text.
+            var outcome = await save(self)
+            if case let .rejected(rejection) = outcome,
+               rejection.category == .localSavePreparationRetryExhausted, !Task.isCancelled,
+               !isSwitchingWorkspace, !isRefreshing,
+               pollTimer?.isValid != true || WindowStatesManager.shared.isTerminating
+            {
+                outcome = await save(self)
+            }
+            guard case let .rejected(rejection) = outcome, !Task.isCancelled, WindowStatesManager.shared.isTerminating
+            else { return }
+            Self.logger.error("A save of workspace \(workspaceID, privacy: .public) failed at quit: \(rejection.category.rawValue, privacy: .public)")
         }
         scheduledWorkspaceSaveTasks[workspaceID, default: [:]][taskID] = task
+        return task
     }
 
     private struct DomainAuthoritySaveResult {
@@ -13684,11 +13726,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         workspaces[index].currentPromptText = newText
         bumpStateVersion(for: active.id)
-        scheduleSave(
-            workspaceID: active.id,
-            fileURL: workspaceFileURL(for: workspaces[index]),
-            source: .updatePromptText
-        )
+        scheduleSave(workspaceID: active.id, source: .updatePromptText)
     }
 
     func updateSelectedMetaPromptIDs(_ newIDs: [UUID]) {
@@ -13699,11 +13737,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         workspaces[index].selectedMetaPromptIDs = newIDs
         bumpStateVersion(for: active.id)
-        scheduleSave(
-            workspaceID: active.id,
-            fileURL: workspaceFileURL(for: workspaces[index]),
-            source: .updateSelectedMetaPromptIDs
-        )
+        scheduleSave(workspaceID: active.id, source: .updateSelectedMetaPromptIDs)
     }
 
     /// Sets a workspace's ephemeral property by ID

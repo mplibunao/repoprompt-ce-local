@@ -1847,6 +1847,8 @@ class WindowState: ObservableObject {
 
     func tearDown() async {
         beginClose()
+        // The window list holds a closed window only weakly, so this keeps it until its saves end.
+        await workspaceManager.waitForSaves()
         await promptManager.gitViewModel.shutdownForWindowClose()
 
         let isAppTermination = WindowStatesManager.shared.isTerminating

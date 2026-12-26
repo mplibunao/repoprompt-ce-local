@@ -53,7 +53,9 @@ import XCTest
         func makeDomainRuntimeWindow(on runtime: MCPDomainRuntime) async -> WindowState {
             let window = MCPWindowTestSupport.makeWindowWithoutAutoStart(domainRuntime: runtime)
             WindowStatesManager.shared.registerWindowState(window)
-            addTeardownBlock { @MainActor in
+            // The window list keeps an open window alive. A test can close it and watch it go.
+            addTeardownBlock { @MainActor [weak window] in
+                guard let window else { return }
                 window.beginClose()
                 await window.tearDown()
                 WindowStatesManager.shared.unregisterWindowState(window)

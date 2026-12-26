@@ -1236,6 +1236,30 @@ class WindowStatesManager: ObservableObject {
         )
     }
 
+    /// Saves the open workspaces once more and waits for the saves of closing windows. Call it after
+    /// `signalTermination()`. A save can ignore cancellation, so at `limit` the quit goes on without it.
+    func saveWorkspacesBeforeShutdown(limit: Duration = .seconds(3)) async {
+        let managers = terminationWindowSnapshot.map(\.workspaceManager)
+        managers.forEach { $0.storePendingPromptEdit() }
+        // A window that has left the list scheduled its own save when it closed.
+        allWindows.forEach { $0.workspaceManager.startTimerSave() }
+
+        let (results, result) = AsyncStream.makeStream(of: Bool.self)
+        Task {
+            for manager in managers {
+                await manager.waitForSaves()
+            }
+            result.yield(true)
+        }
+        let timer = Task {
+            try? await Task.sleep(for: limit)
+            result.yield(false)
+        }
+        defer { timer.cancel() }
+        guard await results.first(where: { _ in true }) != true else { return }
+        managers.forEach { $0.cancelSavesLeftAtQuit() }
+    }
+
     /// Shuts down all agent processes (Claude CLI, Codex app-server) across every window.
     /// Called during app termination to prevent orphaned child processes.
     /// Safe to call after `signalTermination()` — fences new work and joins provider/process

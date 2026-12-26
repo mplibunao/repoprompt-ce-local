@@ -72,6 +72,100 @@ import XCTest
             }
         }
 
+        func testQuitSavesTheLastEdit() async throws {
+            let cases: [(label: String, quit: (Row) async throws -> Void)] = [
+                ("typed in the same turn", quitInTheSameTurn),
+                ("the quit comes before the window disappears", quitBeforeTheWindowDisappears),
+                ("the window disappears before the quit", quitAfterTheWindowDisappeared),
+                ("the close save gives up before the quit", quitAfterTheCloseSaveGaveUp)
+            ]
+            for (label, quit) in cases {
+                try await runQuitRow(label) { row in
+                    try await quit(row)
+                    XCTAssertEqual(
+                        try savedWorkspace(at: row.fileURL).composeTabs.map(\.promptText),
+                        ["newest", "Second"],
+                        "\(label): the file"
+                    )
+                    try await assertRelaunchShows("newest", after: row)
+                }
+            }
+        }
+
+        func testQuitLeavesAWorkspaceAloneThatTheTimerWouldSkip() async throws {
+            try await runQuitRow("no edit since the last save") { row in
+                try await typeAndSettle("saved", in: row)
+                try await waitForACleanVersion(row.manager)
+                try await assertQuitWritesNothing(row)
+            }
+            try await runQuitRow("two windows show the workspace") { row in
+                let other = await makeDomainRuntimeWindow(on: row.stage.runtime)
+                try await switchWindow(other, to: row.workspace.id)
+                try await typeAndSettle("typed", in: row)
+                try await assertQuitWritesNothing(row)
+            }
+        }
+
+        func testABlockedSaveDoesNotHoldUpTheQuit() async throws {
+            try await runQuitRow("a blocked save") { row in
+                let hold = try await holdSave(in: row, beforeItsJournalWrite: true) { row.manager.test_firePollTimer() }
+                let before = try storedBytes(of: row)
+                row.editor.promptText = "newest"
+                let quit = await startQuit(limit: .milliseconds(200))
+                var hasReturned = false
+                Task {
+                    await quit.value
+                    hasReturned = true
+                }
+                try await waitUntil("the quit to go on") { hasReturned }
+
+                await hold.open()
+                await finishSaves(in: row)
+                XCTAssertEqual(try storedBytes(of: row), before, "a save the quit no longer waited for")
+                row.manager.test_firePollTimer()
+                await finishSaves(in: row)
+                XCTAssertEqual(try storedBytes(of: row), before, "the timer after the quit went on")
+            }
+        }
+
+        func testACloseSaveLeavesNewerTextFromAnotherWindowAlone() async throws {
+            try await runQuitRow("another window saves first") { row in
+                var newer = row.workspace
+                newer.composeTabs[1].promptText = "newer"
+                let other = otherWriter(on: row.stage.runtime)
+                // The other window's commit doesn't reach this one before it saves.
+                row.stage.window.stopDomainWorkspacePresentationBridgeForTesting()
+                row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { [newer] workspaceID, fileURL, _ in
+                    guard workspaceID == newer.id else { return }
+                    // Only once, or a repeat would meet another conflict.
+                    await row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+                    _ = try? await other.save(newer, fileURL: fileURL, expectedWorkspaceRevision: nil, expectedContentDigest: nil)
+                }
+                row.editor.promptText = "typed"
+                makeWindowDisappear(row.stage.window)
+                await row.manager.waitForSaves()
+                XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs.map(\.promptText), ["First", "newer"])
+            }
+        }
+
+        /// A write that overtakes a running save can make that save bring its older text back.
+        func testSavesOfOneWorkspaceRunInOrder() async throws {
+            let timer: (Row) -> Void = { $0.manager.test_firePollTimer() }
+            let command: (Row) -> Void = { $0.manager.pollAndSaveState() }
+            for (label, first, second) in [("the timer, then command S", timer, command), ("command S, then the timer", command, timer)] {
+                try await runQuitRow(label) { row in
+                    let hold = try await holdSave(in: row) { first(row) }
+                    try await typeAndSettle("newest", in: row)
+                    let before = try storedBytes(of: row)
+                    second(row)
+                    await assertNoWriteDuringHold(row, since: before)
+                    await hold.open()
+                    await startQuit().value
+                    try await assertRelaunchShows("newest", after: row)
+                }
+            }
+        }
+
         // MARK: - Rows
 
         private func typedWhileASelectionIsMirrored(_ row: Row) async throws {
@@ -360,11 +454,52 @@ import XCTest
             try await assertSaved(row, first: "typed", editor: "typed")
         }
 
+        private func quitInTheSameTurn(_ row: Row) async throws {
+            try await makeNextSaveGiveUp(in: row, textMoves: 3)
+            row.editor.promptText = "newest"
+            await startQuit().value
+        }
+
+        private func quitBeforeTheWindowDisappears(_ row: Row) async throws {
+            let hold = try await holdSave(in: row) { row.manager.test_firePollTimer() }
+            row.editor.promptText = "newest"
+            row.stage.window.beginClose()
+            let before = try storedBytes(of: row)
+            let quit = await startQuit()
+            // Checked at once, because the token count copies the text into the tab a moment later.
+            XCTAssertEqual(row.storedTab(row.first)?.promptText, "newest", "\(row.label): the tab when the quit starts")
+            await assertNoWriteDuringHold(row, since: before)
+            await hold.open()
+            await quit.value
+        }
+
+        private func quitAfterTheWindowDisappeared(_ row: Row) async throws {
+            let hold = try await holdSave(in: row) { row.manager.test_firePollTimer() }
+            row.editor.promptText = "newest"
+            makeWindowDisappear(row.stage.window)
+            // Only its teardown holds the window now.
+            let isGone = await MCPWindowTestSupport.waitUntil(timeout: .seconds(1)) { row.stage.window == nil }
+            XCTAssertFalse(isGone, "\(row.label): the window is gone before its saves have ended")
+            let quit = await startQuit()
+            await hold.open()
+            await quit.value
+        }
+
+        private func quitAfterTheCloseSaveGaveUp(_ row: Row) async throws {
+            // Closing removes the first of the text's two later moves.
+            try await makeNextSaveGiveUp(in: row, textMoves: 2)
+            row.editor.promptText = "newest"
+            makeWindowDisappear(row.stage.window)
+            await row.manager.waitForSaves()
+            await startQuit().value
+        }
+
         // MARK: - Fixture
 
         /// The window that all rows of a test share.
         private struct Stage {
-            let window: WindowState
+            /// The window list keeps it alive while it is open.
+            weak var window: WindowState!
             let runtime: MCPDomainRuntime
             let storage: URL
             let root: URL
@@ -473,6 +608,114 @@ import XCTest
                     false
                 }
             }
+        }
+
+        // MARK: - Quit
+
+        /// Runs `body` with a new window on a new runtime, and ends the quit it started.
+        private func runQuitRow(_ label: String, _ body: (Row) async throws -> Void) async throws {
+            defer { WindowStatesManager.shared.setTerminatingForTesting(false) }
+            do {
+                try await body(makeRow(label, on: makeStage()))
+            } catch {
+                XCTFail("\(label): \(error)")
+            }
+        }
+
+        /// Starts the quit steps up to the save, and returns when they wait for it.
+        private func startQuit(limit: Duration = .seconds(30)) async -> Task<Void, Never> {
+            WindowStatesManager.shared.signalTermination()
+            let quit = Task { await WindowStatesManager.shared.saveWorkspacesBeforeShutdown(limit: limit) }
+            await finishQueuedMainWork()
+            return quit
+        }
+
+        /// The steps of `WindowContentView` for a window that disappears.
+        private func makeWindowDisappear(_ window: WindowState) {
+            window.beginClose()
+            window.workspaceManager.pollAndSaveState()
+            WindowStatesManager.shared.unregisterWindowState(window)
+            Task { await window.tearDown() }
+        }
+
+        /// Saves a first edit with `start` and holds that save after the runtime has taken its revision.
+        private func holdSave(
+            in row: Row,
+            beforeItsJournalWrite: Bool = false,
+            start: () -> Void
+        ) async throws -> WindowRestoreHold {
+            try await typeAndSettle("held", in: row)
+            await row.manager.waitForSaves()
+            let hold = WindowRestoreHold()
+            addTeardownBlock { await hold.open() }
+            let workspaceID = row.workspace.id
+            let enterHold: @Sendable (UUID) async -> Void = { savedID in
+                guard savedID == workspaceID else { return }
+                await hold.enterAndWait(workspaceID: savedID)
+            }
+            let store = row.stage.runtime.workspaceStore
+            if beforeItsJournalWrite {
+                await store.testSetBeforeWorkingPersistence(enterHold)
+            } else {
+                await store.testSetBeforeSavedPersistence(enterHold)
+            }
+            start()
+            try await waitUntil("the save to reach its hold") { await hold.workspaceID != nil }
+            return hold
+        }
+
+        /// Moves the version in both attempts of the next save, which then gives up. The moves that the
+        /// typed text makes itself are over by then, so they can't meet the repeat.
+        private func makeNextSaveGiveUp(in row: Row, textMoves: Int) async throws {
+            // Opening the workspace moves the version too.
+            try await typeAndSettle("settled", in: row)
+            let version = row.manager.debugStateVersionForWorkspace(row.workspace.id)
+            row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { workspaceID, _, remainingRetryCount in
+                guard workspaceID == row.workspace.id else { return }
+                await row.manager.markWorkspaceDirty()
+                guard remainingRetryCount == 0 else { return }
+                _ = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
+                    row.manager.debugStateVersionForWorkspace(workspaceID) >= version + 2 + textMoves
+                }
+                await row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+            }
+        }
+
+        private func finishSaves(in row: Row) async {
+            await row.manager.waitForSaves()
+            await row.manager.debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: row.workspace.id)
+        }
+
+        /// The workspace's file and its journal.
+        private func storedBytes(of row: Row) throws -> [Data] {
+            let files = FileManager.default.enumerator(at: row.stage.storage, includingPropertiesForKeys: nil)
+            let journalURL = try XCTUnwrap(files?.lazy.compactMap { $0 as? URL }.first {
+                $0.pathComponents.suffix(2) == ["working-journals", "\(row.workspace.id.uuidString).json"]
+            }, "\(row.label): the journal")
+            return try [row.fileURL, journalURL].map { try Data(contentsOf: $0) }
+        }
+
+        /// Watches for longer than the 200 ms after which a queued working commit writes.
+        private func assertNoWriteDuringHold(_ row: Row, since before: [Data]) async {
+            let hasWritten = await MCPWindowTestSupport.waitUntil(timeout: .milliseconds(600)) {
+                (try? self.storedBytes(of: row)) != before
+            }
+            XCTAssertFalse(hasWritten, "\(row.label): a write while the first save was running")
+        }
+
+        private func assertQuitWritesNothing(_ row: Row) async throws {
+            let before = try storedBytes(of: row)
+            await startQuit().value
+            await finishSaves(in: row)
+            XCTAssertEqual(try storedBytes(of: row), before, row.label)
+        }
+
+        private func assertRelaunchShows(_ prompt: String, after row: Row) async throws {
+            WindowStatesManager.shared.setTerminatingForTesting(false)
+            _ = await row.stage.runtime.shutdown()
+            let window = try await makeDomainRuntimeWindow(on: startDomainRuntime(on: row.stage.storage))
+            try await switchWindow(window, to: row.workspace.id)
+            XCTAssertEqual(window.promptManager.promptText, prompt, "\(row.label): the editor after a relaunch")
         }
 
         private typealias Run = (connectionID: UUID, runID: UUID)
