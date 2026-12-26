@@ -843,6 +843,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_beforePersistedHydrationPrepare: (@MainActor (UUID) async -> Void)?
         /// Runs after the last wait of a rebind, before the checks that decide it.
         var test_beforeRebindDecision: (@MainActor () async -> Void)?
+        /// Runs after the last wait of a first send that opens a new chat, before the checks that
+        /// decide it.
+        var test_beforeFirstSendDecision: (@MainActor () async -> Void)?
         /// Runs once a rebind has released the replaced chat's worktree roots or decided to keep them.
         var test_afterReplacedChatRootsDecision: (@MainActor () -> Void)?
         /// Passive: runs synchronously when `onTabChanged`'s spawned activation task finishes, on every
@@ -16433,7 +16436,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 installPendingUserTurnState(pendingState, on: destinationSession)
             }
             if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
-                clearPendingUserTurnState(on: destinationSession)
+                removeCopiedPendingUserTurnState(pendingState, from: destinationSession)
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID)
                 return blocked
             }
@@ -16454,23 +16457,27 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             && Self.pendingUserTurnState(from: destinationSession) == pendingState
                     }
                 } catch {
-                    clearPendingUserTurnState(on: destinationSession)
+                    removeCopiedPendingUserTurnState(pendingState, from: destinationSession)
                     await discardFreshFirstSendDestinationIfPossible(destinationTabID)
                     return .blocked(message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
                 }
             }
+            #if DEBUG
+                await test_beforeFirstSendDecision?()
+            #endif
             guard !Task.isCancelled,
                   composerSubmitClaimIsCurrent(claim),
                   sessions[destinationTabID] === destinationSession,
                   sessions[target.tabID] === sourceSession,
                   sourceSnapshot.matches(sessions[target.tabID]),
-                  Self.pendingUserTurnState(from: destinationSession) == pendingState
+                  Self.pendingUserTurnState(from: destinationSession) == pendingState,
+                  submitTargetRejectionReason(target, session: sourceSession, validateSubmissionToken: false) == nil
             else {
-                resetRefusedFirstSendDestination(destinationSession)
+                resetRefusedFirstSendDestination(destinationSession, copied: pendingState)
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
-                resetRefusedFirstSendDestination(destinationSession)
+                resetRefusedFirstSendDestination(destinationSession, copied: pendingState)
                 return blocked
             }
             destinationSession.pendingInitialStartLocation = .local
@@ -16483,7 +16490,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 rawDraftText: claim.attempt.rawDraftSnapshot
             )
             guard result.isAcceptedSubmission else {
-                resetRefusedFirstSendDestination(destinationSession)
+                resetRefusedFirstSendDestination(destinationSession, copied: pendingState)
                 return result
             }
             clearPendingUserTurnState(on: sourceSession)
@@ -16790,14 +16797,35 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     /// The source tab keeps the user's choices for a retry, so a destination that stays open after a
-    /// refused first send is an ordinary new chat.
-    private func resetRefusedFirstSendDestination(_ session: TabSession) {
-        clearPendingUserTurnState(on: session)
+    /// refused first send is an ordinary new chat, with any input it gained during the send.
+    private func resetRefusedFirstSendDestination(_ session: TabSession, copied: PendingUserTurnState) {
+        removeCopiedPendingUserTurnState(copied, from: session)
         codexCoordinator.dropEffortScopedToOneChat(from: session)
     }
 
+    /// A refused first send removes from the new chat only what it copied there: the copied images
+    /// and tags, and the workflow and start location while they still equal the copied ones. Input
+    /// the new chat gained during the send stays, and its composer shows what's left.
+    private func removeCopiedPendingUserTurnState(_ copied: PendingUserTurnState, from session: TabSession) {
+        if session.selectedWorkflow == copied.workflow {
+            session.selectedWorkflow = nil
+        }
+        if session.pendingInitialStartLocation == copied.initialStartLocation {
+            session.pendingInitialStartLocation = .local
+        }
+        let copiedImageIDs = Set(copied.imageAttachments.map(\.id))
+        session.pendingImageAttachments.removeAll { copiedImageIDs.contains($0.id) }
+        let copiedTagIDs = Set(copied.taggedFileAttachments.map(\.id))
+        session.pendingTaggedFileAttachments.removeAll { copiedTagIDs.contains($0.id) }
+        updateBindingsFromSession(session)
+    }
+
     private func discardFreshFirstSendDestinationIfPossible(_ tabID: UUID) async {
-        guard let session = sessions[tabID], isFreshFirstSendDestination(session) else { return }
+        guard let session = sessions[tabID],
+              isFreshFirstSendDestination(session),
+              session.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              session.pendingInitialStartLocation == .local
+        else { return }
         if promptManager?.currentComposeTabs.contains(where: { $0.id == tabID }) == true {
             await promptManager?.closeComposeTab(tabID)
         } else {
