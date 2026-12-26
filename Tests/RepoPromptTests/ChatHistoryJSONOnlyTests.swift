@@ -148,6 +148,19 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
             "50th conversation behind a group with no readable lane"
         )
 
+        // The first chat of the older group wrongly lists the second chat of the newer group as its sibling.
+        let newerLanes = makeGroup(laneCount: 2)
+        var olderLanes = makeGroup(laneCount: 2)
+        olderLanes[0].oracleGroup = try OracleGroupMembership(
+            groupID: XCTUnwrap(olderLanes[0].oracleGroup).groupID,
+            members: [olderLanes[0], newerLanes[1]].map { .init(chatID: $0.id, modelRaw: "model") }
+        )
+        try await assertTwoListings(
+            of: makeOrdinaryChats(49) + newerLanes + olderLanes + makeOrdinaryChats(1),
+            keepNewest: 53,
+            "two groups that claim the same chat"
+        )
+
         let lockedLanes = makeGroup(laneCount: 2)
         try await assertTwoListings(
             of: makeOrdinaryChats(50) + lockedLanes,

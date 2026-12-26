@@ -177,7 +177,8 @@ actor ChatDataService {
 
     /// Keeps the newest `maximumCount` conversations, deletes the other files and returns the files that
     /// are left, newest first. There can be more of them than `maximumCount`, because a group is one
-    /// conversation, a file that can't be read is never deleted, and a deletion can fail.
+    /// conversation, a deletion can fail, and two kinds of files are never deleted: files that can't be
+    /// read, and the files of groups that claim the same chat.
     /// Call it on `fileSaveQueue`, so that no chat is saved between reading the files and deleting them.
     private nonisolated static func enforceHistoryLimit(
         _ maximumCount: Int,
@@ -189,12 +190,17 @@ actor ChatDataService {
         // A file that can't be read takes no place, because it can be one of several such lanes.
         var groupIDs: [String: String] = [:]
         var unreadableNames: Set<String> = []
+        var conflictingGroupIDs: Set<String> = []
         for url in files {
             let name = url.lastPathComponent
             do {
                 guard let group = try oracleGroup(in: url) else { continue }
+                let groupID = group.groupID.uuidString
                 for laneName in filenames(of: group).union([name]) {
-                    groupIDs[laneName] = group.groupID.uuidString
+                    guard let otherID = groupIDs.updateValue(groupID, forKey: laneName), otherID != groupID else { continue }
+                    // Only one of the two groups can own the chat, and nothing on disk says which.
+                    conflictingGroupIDs.formUnion([groupID, otherID])
+                    print("⚠️ Old chats of two Oracle groups are kept, because both groups list \(laneName)")
                 }
             } catch {
                 unreadableNames.insert(name)
@@ -210,6 +216,7 @@ actor ChatDataService {
             keptConversations.insert(conversation(of: name))
         }
         keptConversations.formUnion(unreadableNames.map(conversation(of:)))
+        keptConversations.formUnion(conflictingGroupIDs)
 
         var remainingFiles: [URL] = []
         for url in files {
