@@ -4676,15 +4676,7 @@ extension MCPServerViewModel {
             guard manager.updateComposeTabStoredOnly(updatedTab, inWorkspaceID: workspaceID) else { return }
         }
 
-        // An ordinary call read its starting text from the editor only when the editor shows this tab of
-        // the active workspace, so it writes the editor back under the same check. During a tab switch the
-        // workspace's active tab can already differ from the editor's.
-        let editorShowsTab = if context.runID == nil {
-            workspaceID == manager.activeWorkspaceID && promptVM.activeComposeTabID == context.tabID
-        } else {
-            manager.workspaces[workspaceIndex].activeComposeTabID == context.tabID
-        }
-        guard editorShowsTab else { return }
+        guard manager.editorShowsTab(context.tabID, in: workspaceID) else { return }
         promptVM.promptText = context.promptText
     }
 
@@ -5013,7 +5005,10 @@ extension MCPServerViewModel {
         // End-of-run flush: persist this run's final state to disk (coalesced by DiskWriter)
         guard let manager = workspaceManager else { return nil }
         await progressReporter?(.statePersistence)
-        await manager.pollAndSaveStateAsync(source: .mcpTabContextEndOfRun)
+        _ = await manager.pollAndSaveStateWithOutcomeAsync(
+            workspaceID: committedTab.identity.workspaceID,
+            source: .mcpTabContextEndOfRun
+        )
         guard isStillCurrent(), !Task.isCancelled else { return nil }
         return committedTab
     }
@@ -5177,7 +5172,10 @@ extension MCPServerViewModel {
         }
 
         var updatedTab = manager.workspaces[workspaceIndex].composeTabs[tabIndex]
-        let isActive = (manager.workspaces[workspaceIndex].activeComposeTabID == updatedTab.id)
+        var canApplyToEditor: Bool {
+            manager.editorShowsTab(context.tabID, in: workspaceID)
+                && manager.activeWorkspace?.activeComposeTabID == context.tabID
+        }
         let canonicalSelectionAdvanced = manager.selectionRevisionForMCP(
             workspaceID: workspaceID,
             tabID: context.tabID
@@ -5200,7 +5198,7 @@ extension MCPServerViewModel {
         // reloads from the workspace store, so setting this only on the local apply copy
         // would be discarded and a nil stored value would re-open the license default
         // Context Builder tab on every MCP selection commit.
-        if isActive {
+        if canApplyToEditor {
             updatedTab.activeSubView = promptVM.storedActiveSubView
         }
 
@@ -5234,7 +5232,7 @@ extension MCPServerViewModel {
         tabContextLog("commitTabContext stored selection/prompt tab=\(context.tabID) window=\(context.windowID) runID=\(context.runID?.uuidString ?? "nil") workspaceID=\(workspaceID)")
 
         // 2) Apply to live UI ONLY if this tab is the active tab and the run still owns commit.
-        guard isActive else {
+        guard canApplyToEditor else {
             tabContextLog("commitTabContext skipping live UI apply (tab not active) tab=\(updatedTab.id)")
             return committedTab
         }
