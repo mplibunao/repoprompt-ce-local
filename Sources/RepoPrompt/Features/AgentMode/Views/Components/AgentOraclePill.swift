@@ -112,16 +112,20 @@ enum AgentOraclePillLogic {
         streamingSessionIDs: Set<UUID>
     ) -> ChatSession? {
         latestStreamingSession(in: sessions, streamingSessionIDs: streamingSessionIDs)
-            ?? sessions.max(by: { $0.savedAt < $1.savedAt })
+            ?? primaryChat(for: sessions.max(by: { $0.savedAt < $1.savedAt }), in: sessions)
     }
 
     static func latestStreamingSession(
         in sessions: [ChatSession],
         streamingSessionIDs: Set<UUID>
     ) -> ChatSession? {
-        sessions
-            .filter { streamingSessionIDs.contains($0.id) }
-            .max(by: { $0.savedAt < $1.savedAt })
+        let latest = sessions.filter { streamingSessionIDs.contains($0.id) }.max { $0.savedAt < $1.savedAt }
+        return primaryChat(for: latest, in: sessions)
+    }
+
+    private static func primaryChat(for chat: ChatSession?, in sessions: [ChatSession]) -> ChatSession? {
+        guard let group = chat?.oracleGroup, let id = group.members.first?.chatID else { return chat }
+        return sessions.first { $0.id == id && $0.oracleGroup == group } ?? chat
     }
 
     static func reconciledPresentedSessionID(
@@ -210,8 +214,7 @@ struct AgentOraclePill: View {
     }
 
     private var isStreaming: Bool {
-        guard let latestTabSession else { return false }
-        return oracleViewModel.streamingSessions.contains(latestTabSession.id)
+        eligibleTabSessions.contains { oracleViewModel.streamingSessions.contains($0.id) }
     }
 
     private func presentedSession(for presentation: PopoverPresentation) -> ChatSession? {

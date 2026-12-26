@@ -1498,6 +1498,11 @@ extension OracleViewModel {
                 "is_current": .bool(meta.id == currentSessionID),
                 "is_active_for_tab": .bool(activeForTab)
             ]
+            if let group = meta.oracleGroup, let index = group.members.firstIndex(where: { $0.chatID == meta.id }) {
+                chatDict["oracle_group_id"] = .string(group.groupID.uuidString)
+                chatDict["lane_index"] = .int(index)
+                chatDict["oracle_count"] = .int(group.members.count)
+            }
             if let tabID = meta.composeTabID {
                 chatDict["context_id"] = .string(tabID.uuidString)
             }

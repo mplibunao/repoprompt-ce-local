@@ -21,7 +21,7 @@ extension OracleViewModel {
             groupID: UUID(),
             members: modelRaws.map { .init(chatID: UUID(), modelRaw: $0) }
         )
-        let base = ChatSession.validatedName(name ?? "")
+        let base = ChatSession.validatedName(name ?? "New Chat")
         pinOracleGroup(membership)
         for (index, member) in membership.members.enumerated() {
             await startNewChatSession(
@@ -185,6 +185,7 @@ extension OracleViewModel {
 
     func settleOracleGroup(
         _ turn: OracleGroupTurn,
+        notify: @MainActor (String?) -> Void = { NotificationService.shared.notifyChatComplete(chatName: $0) },
         saveSession: (@MainActor (ChatSession) async throws -> URL)? = nil
     ) async -> OracleGroupResult {
         defer { releaseOracleGroup(turn.membership) }
@@ -201,8 +202,9 @@ extension OracleViewModel {
                 continue
             }
         }
-        let name = sessions.first { $0.id == turn.membership.members.first?.chatID }?.name
-        NotificationService.shared.notifyChatComplete(chatName: name, fallbackToDockBounce: true)
+        if result.oracleResults.contains(where: { $0.status == .completed }) {
+            notify(sessions.first { $0.id == turn.membership.members.first?.chatID }?.name)
+        }
         return result
     }
 
@@ -231,6 +233,12 @@ extension OracleViewModel {
             message: lane.error?.message,
             answerMessageID: answer?.id
         )
+        if lane.laneIndex > 0, let primary = sessions.first(where: { $0.id == turn.membership.members.first?.chatID }) {
+            let suffix = " · \(OracleRosterContract.displayLabel(laneIndex: lane.laneIndex))"
+            if sessions[index].name == "New Chat" + suffix {
+                sessions[index].name = primary.name + suffix
+            }
+        }
         sessions[index].oracleLaneOutcome = outcome
         var snapshot = sessions[index]
         // A later question can already be streaming. Keep its placeholder out of the saved transcript.

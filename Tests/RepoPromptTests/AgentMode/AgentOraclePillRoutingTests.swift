@@ -332,6 +332,16 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(fixture.oracleViewModel.messagesSnapshot(for: exact.id).count, 1)
     }
 
+    func testLatestLaneOpensThePrimaryEvenWhenOnlyItsSiblingIsStreaming() {
+        let ids = [UUID(), UUID()]
+        let group = OracleGroupMembership(groupID: UUID(), members: ids.map { .init(chatID: $0, modelRaw: "model") })
+        let primary = ChatSession(id: ids[0], name: "Main", oracleGroup: group)
+        let other = ChatSession(id: ids[1], name: "Other", savedAt: primary.savedAt.addingTimeInterval(1), oracleGroup: group)
+        let chats = [primary, other]
+        XCTAssertEqual(AgentOraclePillLogic.latestSession(in: chats, streamingSessionIDs: [])?.id, primary.id)
+        XCTAssertEqual(AgentOraclePillLogic.latestStreamingSession(in: chats, streamingSessionIDs: [other.id])?.id, primary.id)
+    }
+
     func testLatestStreamingSessionDoesNotFallbackToStaleCompletedSession() {
         let workspaceID = UUID()
         let tabID = UUID()

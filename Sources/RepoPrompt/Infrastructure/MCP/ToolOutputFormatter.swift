@@ -2311,7 +2311,10 @@ extension ToolOutputFormatter {
                     let shortContext = contextID.count > 8 ? "\(contextID.prefix(8))…" : contextID
                     return " — context=\(shortContext)"
                 }()
-                let markerText = markers.isEmpty ? "" : " [\(markers)]"
+                var markerText = markers.isEmpty ? "" : " [\(markers)]"
+                if let index = o["lane_index"]?.intValue, let count = o["oracle_count"]?.intValue {
+                    markerText += " — lane \(index + 1) of \(count), a follow-up asks all \(count)"
+                }
                 out.append("• [\(id)] \(name)\(markerText) — \(msgs) msgs — \(filesPreviewText)\(contextPreview) — \(last)")
             }
         }

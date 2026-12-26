@@ -509,7 +509,9 @@ import XCTest
             let ordinary = try XCTUnwrap(oracle.sessions.first { $0.id == blank })
             XCTAssertNil(ordinary.oracleGroup)
             let unused = try await oracle.runOracleGroup(membership: first, turnID: UUID()) { _, _ in throw CancellationError() }
-            let skipped = await oracle.settleOracleGroup(unused)
+            var notifications: [String?] = []
+            let skipped = await oracle.settleOracleGroup(unused, notify: { notifications.append($0) })
+            XCTAssertTrue(notifications.isEmpty)
             XCTAssertEqual(skipped.warnings.map(\.code), ["result_not_saved", "result_not_saved"])
 
             let manager = fixture.window.workspaceManager
@@ -520,9 +522,48 @@ import XCTest
             XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), ids[0])
             XCTAssertEqual(oracle.currentSessionID, ids[0])
             try await turns.answer(ids[0], "Slow")
-            let result = try await oracle.settleOracleGroup(call.value)
+            let result = try await oracle.settleOracleGroup(call.value, notify: { notifications.append($0) })
+            XCTAssertEqual(notifications, ["Plan"])
             XCTAssertEqual(manager.composeTabName(with: fixture.tabID), "Plan")
             XCTAssertEqual(result.oracleResults.map(\.response), ["Slow", "Fast"])
+        }
+
+        func testGroupWithoutAnswersSkipsTheCompletionNotification() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-notify")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let group = await turns.newGroup(models: ["codex_cli_unknown", "codex_cli_unknown"])
+            let turn = try await turns.run(group).value
+            var notifications: [String?] = []
+            let result = await fixture.window.oracleViewModel.settleOracleGroup(turn, notify: { notifications.append($0) })
+            XCTAssertEqual(result.oracleResults.map(\.status), [.failed, .failed])
+            XCTAssertTrue(notifications.isEmpty)
+        }
+
+        func testUnnamedGroupListsBothLanesUnderTheSuggestedTitle() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-list")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup(name: nil)
+            let call = turns.run(group)
+            try await turns.answer(group.members[1].chatID, "Fast")
+            try await turns.answer(group.members[0].chatID, "<chatName=\"Plan\"/>\nSlow")
+            let result = try await oracle.settleOracleGroup(call.value)
+            let list = try await oracle.tool_chatList(args: [:])
+            let rows = try XCTUnwrap(list["chats"]?.arrayValue)
+            for lane in result.oracleResults {
+                let row = try XCTUnwrap(rows.first { $0.objectValue?["id"]?.stringValue == lane.chatID }?.objectValue)
+                XCTAssertEqual(row["name"]?.stringValue, lane.laneIndex == 0 ? "Plan" : "Plan · Oracle 2")
+                XCTAssertEqual(row["oracle_group_id"]?.stringValue, group.groupID.uuidString)
+                XCTAssertEqual(row["lane_index"]?.intValue, lane.laneIndex)
+                XCTAssertEqual(row["oracle_count"]?.intValue, 2)
+            }
+            guard case let .text(text, _, _) = ToolOutputFormatter.formatChatList(value: .object(list)).first else {
+                return XCTFail("Expected a list of chats")
+            }
+            XCTAssertTrue(text.contains("lane 2 of 2"))
+            XCTAssertTrue(text.contains("a follow-up asks all 2"))
         }
 
         func testGroupLaneStopAndProviderFailurePreserveTheOtherAnswer() async throws {
@@ -615,13 +656,13 @@ import XCTest
 
             let turn = try await call.value
             let id = group.members[0].chatID
-            let result = await oracle.settleOracleGroup(turn) { chat in
+            let result = await oracle.settleOracleGroup(turn, saveSession: { chat in
                 let url = try await oracle.autosaveSession(chat)
                 if chat.id == id, let answerID = chat.oracleLaneOutcome?.answerMessageID {
                     await oracle.removeMessage(answerID)
                 }
                 return url
-            }
+            })
             XCTAssertEqual(result.warnings.map(\.message), ["No result saved for Oracle 1."])
             let saved = try await turns.readChat(id)
             XCTAssertEqual(saved.messages.map(\.rawText), ["Question"])
@@ -641,13 +682,13 @@ import XCTest
             let saving = OracleTurnGate()
             defer { saving.open() }
             let settlement = Task {
-                await oracle.settleOracleGroup(turn) { chat in
+                await oracle.settleOracleGroup(turn, saveSession: { chat in
                     if chat.id == ids[1] {
                         await saving.hold()
                         throw CocoaError(.fileWriteNoPermission)
                     }
                     return try await oracle.autosaveSession(chat)
-                }
+                })
             }
             try await turns.wait(until: "The last save is in progress") { saving.isHolding }
             XCTAssertTrue(OracleViewModel.runningOracleGroupIDs.contains(group.groupID))
@@ -1790,7 +1831,7 @@ import XCTest
             }
         }
 
-        func newGroup(_ count: Int = 2, name: String = "Plan", models: [String]? = nil) async -> OracleGroupMembership {
+        func newGroup(_ count: Int = 2, name: String? = "Plan", models: [String]? = nil) async -> OracleGroupMembership {
             await oracle.createOracleGroupChats(
                 modelRaws: models ?? Array(repeating: fixture.model.rawValue, count: count),
                 name: name, tabContext: nil, activateInUI: true
