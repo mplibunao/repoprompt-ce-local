@@ -1549,6 +1549,107 @@ import XCTest
             }
         }
 
+        /// In a long chat, the turn that a waiting steer began can be condensed before Stop returns the
+        /// steer. Its request goes all the same, wherever the chat is shown, saved, or exported. What the
+        /// running reply added to that turn stays, once. A turn with nothing to count has a summary line
+        /// that quotes its request, and that line goes too.
+        func testReturnedSteersLeaveNoRequestInACondensedTurn() async throws {
+            // How many rows the summary of B's turn counts besides an answer, or nil when the turn goes.
+            let cases: [(label: String, rowAfterB: AgentChatItem?, countInSummary: Int?)] = [
+                ("nothing after B", nil, nil),
+                ("a part of the answer after B", .assistant("part one"), 0),
+                ("only reasoning after B", .thinking("considering"), 1)
+            ]
+            let service = AgentSessionDataService.shared
+            for testCase in cases {
+                let label = testCase.label
+                let fixture = makeFixture()
+                let viewModel = fixture.viewModel
+                let session = fixture.session
+                _ = try await fixture.activateMCPControl()
+                var workspace = WorkspaceModel(name: "Condensed steers", repoPaths: [])
+                workspace.customStoragePath = storageRoot
+                viewModel.test_setPersistenceWorkspace(workspace)
+                var savedFile: URL?
+                viewModel.test_setAgentSessionSaver { session, workspace, itemCount in
+                    let file = try await service.saveAgentSession(
+                        session,
+                        for: workspace,
+                        preparation: .alreadyCanonicalTranscript,
+                        trustedCanonicalItemCount: itemCount
+                    )
+                    await MainActor.run { savedFile = file }
+                    return file
+                }
+                session.onSourceItemsChanged = { [weak viewModel] session, _ in
+                    viewModel?.refreshDerivedTranscriptState(for: session, reason: .liveMutation)
+                }
+                for number in 1 ... 32 {
+                    session.appendItem(.user("question \(number)"))
+                    session.appendItem(.assistant("reply \(number)"))
+                }
+                _ = try await fixture.sendFirstMessageHoldingLaterSends(steeringSupport: .interruptOnly)
+                // B waits here before its write, while the reply goes on.
+                let sendHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(sendHold)
+                fixture.claude.turnInFlightHold = sendHold
+                let (rowB, flush) = try await fixture.submitSteerUntilItsSendHolds("steer B", at: sendHold)
+                if let row = testCase.rowAfterB {
+                    session.appendItem(row)
+                }
+                XCTAssertEqual(viewModel.submitUserTurn(text: "steer C", tabID: fixture.tabID), .submitted, label)
+                try await fixture.runtime().emit(Self.content("the answer"))
+                try await startupTestEventually { fixture.assistantTexts.contains("the answer") }
+                XCTAssertEqual(viewModel.submitUserTurn(text: "steer D", tabID: fixture.tabID), .submitted, label)
+                let turnB = try XCTUnwrap(session.transcript.turns.first { $0.request?.id == rowB }, label)
+                XCTAssertNotEqual(turnB.retentionTier, .full, "\(label): B's turn has to be condensed before Stop")
+                let quotesB = turnB.summary?.middleSummaryText?.contains("steer B") == true
+                XCTAssertEqual(quotesB, testCase.rowAfterB?.kind == .thinking, "\(label): B's summary line before Stop")
+
+                let stop = Task { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                fixture.cleanup.join(stop)
+                try await startupTestEventually { !session.runState.isActive }
+                sendHold.release()
+                try await startupTestJoin(stop)
+                try await startupTestJoin(flush)
+                await viewModel.flushSave(for: fixture.tabID)
+                let reopened = try await service.loadAgentSession(from: XCTUnwrap(savedFile, label))
+                await viewModel.stageResumeRecoveryHandoffIfNeeded(for: session)
+
+                let steers = ["steer B", "steer C", "steer D"]
+                let copies = steers.map { "This message wasn't sent:\n\($0)" }
+                let answers = (testCase.rowAfterB?.kind == .assistant ? ["part one"] : []) + ["the answer"]
+                let requests = (1 ... 32).map { "question \($0)" } + ["first message"]
+                for (place, transcript) in try [
+                    ("the chat", session.transcript),
+                    ("the reopened chat", XCTUnwrap(reopened.transcript, label))
+                ] {
+                    let rows = transcript.turns.flatMap(\.allActivities)
+                    XCTAssertEqual(transcript.turns.compactMap(\.request?.text), requests, "\(label): \(place)")
+                    let leftOfB = transcript.turns.first { $0.id == turnB.id }
+                    XCTAssertEqual(leftOfB?.summary?.compactedActivityCount, testCase.countInSummary, "\(label): \(place)")
+                    XCTAssertNil(leftOfB?.summary?.middleSummaryText, "\(label): \(place)")
+                    XCTAssertEqual(rows.filter(\.isUnsentMessageNote).map(\.text).sorted(), copies, "\(label): \(place)")
+                    XCTAssertEqual(
+                        rows.filter { $0.itemKind == .assistant }.map(\.text).filter { !$0.hasPrefix("reply ") },
+                        answers,
+                        "\(label): \(place)"
+                    )
+                }
+                let shown = session.baseTranscriptProjection.workingRows.map(\.text)
+                XCTAssertEqual(shown.filter { row in steers.contains { row.contains($0) } }.sorted(), copies, "\(label): on screen")
+                for (place, text) in try [
+                    ("the log", AgentTranscriptIO.buildSpartanLogXML(from: session.transcript)),
+                    ("the handoff", XCTUnwrap(session.pendingHandoff.payload, label))
+                ] {
+                    XCTAssertFalse(steers.contains { text.contains($0) }, "\(label): \(place): \(text.suffix(900))")
+                    for answer in answers {
+                        XCTAssertEqual(text.components(separatedBy: answer).count - 1, 1, "\(label): \(place): \(answer)")
+                    }
+                }
+            }
+        }
+
         /// Codex can have accepted a message whose row it removes when it's stopped, so the removal that
         /// every provider shares keeps the message's request in the chat.
         func testRemovingARowKeepsItsRequestInTheChat() {

@@ -2381,6 +2381,27 @@ enum AgentTranscriptIO {
         AgentTranscriptDurableFrontierSupport.normalizedTranscript(transcript)
     }
 
+    private static let requestSummaryPrefix = "Work completed for "
+
+    /// `transcript` without the request of a message that was never sent, or nil when it has none.
+    /// A full turn goes with its request, because its other rows are still source items. A compacted
+    /// turn is the only place left for its rows, so it stays as long as it has any. A summary line
+    /// that only quotes the request goes too.
+    static func transcript(_ transcript: AgentTranscript, withoutRequest requestID: UUID) -> AgentTranscript? {
+        guard let index = transcript.turns.firstIndex(where: { $0.request?.id == requestID }) else { return nil }
+        var result = transcript
+        let turn = transcript.turns[index]
+        if turn.retentionTier != .full, turn.hasStoredActivities || (turn.summary?.compactedActivityCount ?? 0) > 0 {
+            result.turns[index].request = nil
+            if turn.summary?.middleSummaryText?.hasPrefix(requestSummaryPrefix) == true {
+                result.turns[index].summary?.middleSummaryText = nil
+            }
+        } else {
+            result.turns.remove(at: index)
+        }
+        return normalizedTranscript(result)
+    }
+
     static func workingSourceItems(from transcript: AgentTranscript) -> [AgentChatItem] {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
@@ -4808,7 +4829,7 @@ enum AgentTranscriptIO {
             parts.append("warning")
         }
         if parts.isEmpty, let requestText = request?.text.trimmingCharacters(in: .whitespacesAndNewlines), !requestText.isEmpty {
-            parts.append("Work completed for \(requestText.prefix(80))")
+            parts.append("\(requestSummaryPrefix)\(requestText.prefix(80))")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " • ")
     }

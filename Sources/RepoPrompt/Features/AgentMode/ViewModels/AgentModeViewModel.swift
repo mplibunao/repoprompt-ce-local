@@ -3227,6 +3227,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         message: message
                     )
                 },
+                removeUnsentRequest: { [weak self] session, itemID in
+                    guard let transcript = AgentTranscriptIO.transcript(session.transcript, withoutRequest: itemID)
+                    else { return }
+                    self?.applyTranscriptPresentation(transcript, to: session)
+                    // The session's rows can be newer than the transcript, so it still needs a refresh.
+                    session.derivedTranscriptSyncState = nil
+                    session.isDirty = true
+                },
                 removeUnsentUserItem: { [weak self] session, itemID in
                     session.pendingTurnRuntimeAnchors.removeAll { $0.userItemID == itemID }
                     self?.removeUnconfirmedOptimisticUserItem(

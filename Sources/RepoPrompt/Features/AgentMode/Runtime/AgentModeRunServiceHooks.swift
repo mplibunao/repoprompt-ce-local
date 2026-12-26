@@ -83,6 +83,8 @@ extension AgentModeRunService {
             _ workflowSelection: AgentTabSession.SentWorkflowSelection?,
             _ message: String
         ) -> Void
+        /// Takes the request of a submission that no provider ever got out of the transcript.
+        let removeUnsentRequest: (_ session: AgentTabSession, _ itemID: UUID) -> Void
         /// Removes the transcript item of a submission that was queued but never sent.
         let removeUnsentUserItem: (_ session: AgentTabSession, _ itemID: UUID) -> Void
         /// Whether `session` is still its tab's live session and still shows the conversation
