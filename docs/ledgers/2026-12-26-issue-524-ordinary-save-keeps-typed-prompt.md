@@ -7,7 +7,7 @@ An ordinary save, a Context Builder settings change or a tab that was still load
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. The ordinary save keeps what was typed | done | pair (Claude Opus 5.6) | `fix(workspaces): keep typed prompt text in ordinary saves` |
-| 2. Ledger and checks | done | orchestrator | the same commit |
+| 2. Ledger and checks | done | orchestrator | the same commit, and `docs(ledgers): record the live checks for typed prompt text` |
 | 3. Fixes from the review of the finished change | done | orchestrator | `fix(workspaces): pass stored prompt text to the runs of its tab` |
 
 ## Terms
@@ -15,7 +15,7 @@ An ordinary save, a Context Builder settings change or a tab that was still load
 - **Editor:** the prompt field under **Receiving-model instructions**.
 - **Stored tab:** a tab in the window's own copy of the workspace, in memory. A save writes this copy.
 - **Pending edit:** text that was typed into the editor and that its stored tab doesn't have yet. The window copies it 120 ms after the last key.
-- **Version:** a counter per workspace that moves with every change. The timer checks every 30 seconds and saves only when the version has moved since the last save. It skips a window that is switching or refreshing, and a workspace that is open in two windows.
+- **Version:** a per-workspace counter for tracked edits. Not every change moves it. A rename, for example, doesn't. The timer checks every 30 seconds and saves only when the version has moved since the last save. It skips a window that is switching or refreshing, and a workspace that is open in two windows.
 - **Runtime:** the store that all windows of the app share. It writes a workspace's document to its journal first, and a save then writes it to `workspace.json`.
 
 ## 1. The ordinary save keeps what was typed
@@ -58,7 +58,8 @@ The six parts come from the approved plan, in its order:
 
 - Evidence: three more rows guard what already worked and have no part of their own: the closed tab, the rename of another workspace, and a run that ends in a workspace that isn't shown. These lines of the table were run again with the fixes under item 3: part 4, the retry, the text for the runs, and part 5 for the timed save, the copy of the workspace, the retry and the run's output. The others are from the first commit, and their code hasn't changed since.
 - Evidence: 592 tests in 45 suites that touch the editor, tabs, saves, Context Builder or MCP prompts pass on `c6f7e6b7a` with the first commit.
-- Not run: the live checks. They are in the pull request description: the plan's two, and a third for the first case in #524.
+- Evidence: the live checks passed on `7dd0e3170` on December 27, 2026. I typed while a tab was loading, right before a save, right before a switch to another workspace, and during a Context Builder run. I also relaunched the app. A build without this change lost the text in the first three cases, in every trial that counted. The steps and results are in the pull request description.
+- Not run: the plan's live check for unfinished input-method text, which needs real key presses in a focused window. The live checks also don't cover text typed in the last 120 ms before a Context Builder run ends. Only a test does.
 
 ### Not fixed
 
