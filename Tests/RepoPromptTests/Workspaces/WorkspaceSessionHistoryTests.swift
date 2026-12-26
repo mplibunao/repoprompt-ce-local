@@ -282,6 +282,23 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
         XCTAssertEqual(rows.map(\.name).sorted(), ["Earlier", "Shown"])
     }
 
+    func testTabLookupThrowsAndReportsOnceWhenItsOnlyFolderCannotBeListed() async throws {
+        let reports = OSAllocatedUnfairLock(initialState: [String]())
+        let store = AgentSessionDataService { message in reports.withLock { $0.append(message) } }
+        await store.test_setWorkspaceRootOverride(root)
+        let folder = try makeFolder(workspace.name, document: workspace)
+        let tab = UUID()
+        _ = try write(AgentSession(composeTabID: tab, name: "Saved"), in: folder)
+        try FileManager.default.setAttributes([.posixPermissions: 0o111], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+
+        do {
+            _ = try await store.findAgentSessionForTab(tab, for: workspace)
+            XCTFail("The tab lookup succeeded without a complete folder scan.")
+        } catch {}
+        XCTAssertEqual(reports.withLock { $0 }, ["[Workspace] Some chats could not be listed for \(workspace.id)."])
+    }
+
     func testUnreadableSiblingBlocksTheBoundChatButKeepsOtherRows() async throws {
         let store = AgentSessionDataService()
         await store.test_setWorkspaceRootOverride(root)

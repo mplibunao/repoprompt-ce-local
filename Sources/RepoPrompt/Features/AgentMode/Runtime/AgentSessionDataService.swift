@@ -1260,9 +1260,9 @@ actor AgentSessionDataService {
     }
 
     /// Select one file per chat before sorting by modification date.
-    func listAgentSessions(for workspace: WorkspaceModel) async throws -> [URL] {
+    func listAgentSessions(for workspace: WorkspaceModel, requireComplete: Bool = false) async throws -> [URL] {
         let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL())
-        let jsonFiles = try location.selectedFiles(report: reportListingIssue).values
+        let jsonFiles = try location.selectedFiles(requireComplete: requireComplete, report: reportListingIssue).values
         let datedFiles = jsonFiles.map { url in
             let modificationDate = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
             return (url: url, modificationDate: modificationDate)
@@ -1312,17 +1312,17 @@ actor AgentSessionDataService {
 
     /// Find an agent session by compose tab ID.
     func findAgentSessionForTab(_ tabID: UUID, for workspace: WorkspaceModel) async throws -> AgentSession? {
-        if let records = try? await metadataRecords(for: workspace),
-           let best = records
-               .filter({ $0.composeTabID == tabID })
-               .sortedForAgentSessionMetadataIndex()
-               .first,
+        let records = try await metadataRecords(for: workspace)
+        if let best = records
+            .filter({ $0.composeTabID == tabID })
+            .sortedForAgentSessionMetadataIndex()
+            .first,
            let session = try await loadAgentSession(id: best.id, for: workspace)
         {
             return session
         }
 
-        let files = try await listAgentSessions(for: workspace)
+        let files = try await listAgentSessions(for: workspace, requireComplete: true)
 
         for fileURL in files {
             do {
