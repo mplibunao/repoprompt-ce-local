@@ -1140,6 +1140,7 @@ class OracleViewModel: ObservableObject {
             case promptPackaged
             /// The turn's error handler or stream-end finalizer returned.
             case completionHandlerReturned
+            case groupMemberLoaded
             /// A chat's file is gone and the chat is still listed. Reported with the session ID.
             case chatFileDeleted
             case providerStopReturned
@@ -1151,7 +1152,7 @@ class OracleViewModel: ObservableObject {
             _ checkpoint: OracleTurnCheckpoint
         ) async -> Void
 
-        private var oracleTurnObserverForTesting: OracleTurnObserver?
+        private(set) var oracleTurnObserverForTesting: OracleTurnObserver?
 
         func setOracleTurnObserverForTesting(_ observer: OracleTurnObserver?) {
             oracleTurnObserverForTesting = observer
@@ -2833,6 +2834,12 @@ class OracleViewModel: ObservableObject {
         } catch {
             print("Error loading chat session: \(error)")
         }
+    }
+
+    /// A lane can be deleted while another loads. The window's list can also omit chats that still exist.
+    func oracleChatStillExists(_ chat: ChatSession) -> Bool {
+        guard !deletingSessionIDs.contains(chat.id), let url = chat.fileURL else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
     }
 
     @MainActor

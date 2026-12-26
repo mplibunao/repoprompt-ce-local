@@ -472,10 +472,50 @@ import XCTest
             try await oracle.prepareOracleGroup(group, tabContext: nil)
             XCTAssertEqual(ids.map { oracle.messagesSnapshot(for: $0).last?.content }, ["Local", "New"])
             oracle.releaseOracleGroup(group)
+
+            oracle.sessions.removeAll { $0.id == ids[1] }
+            try await oracle.prepareOracleGroup(group, tabContext: nil)
+            XCTAssertEqual(oracle.sessions.first { $0.id == ids[1] }?.messages.last?.rawText, "New")
+            oracle.releaseOracleGroup(group)
+
             _ = await oracle.sendMessage("Busy", sessionID: ids[0], overrideModel: fixture.model)
             _ = try await turns.packaged(ids[0])
             try await checkRefusal("still answering")
             await oracle.cancelStreaming(in: ids[0])
+        }
+
+        func testDeletingALaneDuringPreparationRefusesTheFollowUp() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-delete-during-load")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            for id in ids {
+                oracle.autosaveChatHistory(for: id, force: true)
+            }
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            oracle.releaseOracleGroup(group)
+            await oracle.switchToSession(ids[1])
+            let primary = try await turns.readChat(ids[0])
+            let url = try XCTUnwrap(primary.fileURL)
+            oracle.setOracleTurnObserverForTesting { [weak oracle] id, checkpoint in
+                if case .groupMemberLoaded = checkpoint, id == primary.id {
+                    await oracle?.deleteSession(primary)
+                }
+            }
+
+            let call = try turns.call("Again", in: ids[1], through: MCPWindowToolName.oracleSend)
+            let result = try await turns.outcome(of: call)
+            XCTAssertThrowsError(try result.get()) {
+                XCTAssertEqual(($0 as? ChatToolError)?.message, OracleViewModel.oracleGroupUnavailable.message)
+            }
+            XCTAssertTrue(turns.submissions.messages.isEmpty)
+            XCTAssertFalse(OracleViewModel.runningOracleGroupIDs.contains(group.groupID))
+            XCTAssertFalse(ids.contains { oracle.isSessionPinnedForTesting($0) })
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            XCTAssertFalse(oracle.sessions.contains { $0.id == primary.id })
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
         }
 
         func testOracleSendKeepsTheDraftAndContinuesTheOriginalRoster() async throws {
@@ -498,12 +538,13 @@ import XCTest
                 let call = switch step {
                 case 1: first
                 case 2: try turns.call("Explicit", in: ids[1], through: MCPWindowToolName.oracleSend)
-                default: turns.call(["message": .string("Implicit")])
+                default: turns.call(["message": .string("Implicit"), "chat_id": .null, "mode": .null, "model": .null])
                 }
                 try await turns.answer(ids[1], "Fast \(step)")
                 try await turns.answer(ids[0], "Slow \(step)")
                 let reply = try await turns.outcome(of: call).get()
                 let result = try XCTUnwrap(reply.decode(OracleGroupResult.self))
+                XCTAssertEqual(reply.objectValue?["mode"]?.stringValue, "chat")
                 XCTAssertEqual(result.groupID, group.groupID)
                 XCTAssertEqual(result.oracleResults.map(\.modelID), [fixture.model.rawValue, second])
                 XCTAssertEqual(result.oracleResults.map(\.response), ["Slow \(step)", "Fast \(step)"])
@@ -587,9 +628,10 @@ import XCTest
             try await turns.answer(fixture.sessionID, "First")
             let first = try await turns.outcome(of: explicit).get()
             XCTAssertNil(first.objectValue?["oracle_count"])
-            let implicit = turns.call(["message": .string("Continue")])
+            let implicit = turns.call(["message": .string("Continue"), "chat_id": .null, "mode": .null, "model": .null])
             try await turns.answer(fixture.sessionID, "Second")
             let second = try await turns.outcome(of: implicit).get()
+            XCTAssertEqual(second.objectValue?["mode"]?.stringValue, "chat")
             XCTAssertEqual(second.objectValue?["chat_id"], first.objectValue?["chat_id"])
 
             let manager = ModelPresetsManager.shared
@@ -2101,6 +2143,8 @@ import XCTest
             }
             oracle.setOracleTurnObserverForTesting { [weak self] id, checkpoint in
                 switch checkpoint {
+                case .groupMemberLoaded:
+                    return
                 case .emptyCancellationPublished:
                     let gate = self?.emptyStop
                     self?.emptyStop = nil

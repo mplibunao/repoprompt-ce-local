@@ -9,6 +9,7 @@ I want one request to return each model's answer and a follow-up to reach the sa
 | 3. Deliver every answer and show the group status | Done | `feat(oracle): deliver every answer and show group failures` |
 | 4. Route requests and stop the group on demand | Done | `feat(oracle): ask every model and continue the saved group` |
 | 5. Set the global roster and describe the tools | Done | `feat(settings): set additional Oracles for new conversations` |
+| 6. Check lane files and optional arguments | Done | `fix(oracle): recheck lane files and accept null arguments` |
 
 ## 1. History and the primary chat
 
@@ -41,3 +42,7 @@ I set `models.additional_oracle_models` through `app_settings`. I keep the order
 Before adding the key I got an unknown setting error. I also tried to save an option and found that it was a string. I now return each choice as a one-item list. I reloaded the settings file after saving and clearing the list. I checked that a fifth ID, a blank ID, an invalid value or a Persistent model left memory and the file unchanged. I also checked the warning when another writer had changed the file.
 
 I regenerated the canonical schema and compared it with the previous version. Only `app_settings`, `ask_oracle` and `oracle_send` changed.
+
+## 6. Follow-ups and optional arguments
+
+I continue a group only if every chat file still exists and no lane is being deleted when I finish loading the group. A lane can be outside the visible list. I treat a JSON `null` for `chat_id`, `mode` or `model` as an omitted argument.

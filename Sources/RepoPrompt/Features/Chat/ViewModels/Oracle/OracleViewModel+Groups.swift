@@ -28,7 +28,7 @@ extension OracleViewModel {
         )
         let group: OracleGroupMembership
         if let candidate, let saved = candidate.oracleGroup {
-            guard args["model"] == nil else {
+            guard args["model"]?.stringValue == nil else {
                 throw ChatToolError.invalidParams(
                     "This chat was started with several Oracles, and a follow-up keeps them. Omit model, or set new_chat: true."
                 )
@@ -156,6 +156,9 @@ extension OracleViewModel {
                 guard let chat = try? await chatData.loadChatSession(id: member.chatID, for: workspace),
                       chat.id == member.chatID else { throw Self.oracleGroupUnavailable }
                 chats.append(chat)
+                #if DEBUG
+                    await oracleTurnObserverForTesting?(chat.id, .groupMemberLoaded)
+                #endif
             }
 
             func matches(_ chat: ChatSession) -> Bool {
@@ -166,7 +169,7 @@ extension OracleViewModel {
                     )
             }
             guard workspaceManager.activeWorkspaceID == workspace.id,
-                  chats.allSatisfy(matches),
+                  chats.allSatisfy({ matches($0) && oracleChatStillExists($0) }),
                   sessions.filter({ ids.contains($0.id) }).allSatisfy(matches)
             else { throw Self.oracleGroupUnavailable }
             guard !chats.contains(where: { isSessionStreaming($0.id) }) else { throw Self.oracleGroupBusy }
