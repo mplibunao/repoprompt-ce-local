@@ -3254,6 +3254,38 @@ class OracleViewModel: ObservableObject {
 
     // MARK: - Main Send/Receive Flow
 
+    private func appendQuestion(_ question: String, in sessionID: UUID) {
+        ensureSessionStorage(sessionID)
+        let message = AIChatMessage(
+            content: question,
+            isUser: true,
+            sequenceIndex: nextSequenceIndex(for: sessionID)
+        )
+        withSessionMessages(sessionID) { $0.append(message) }
+        registerMessage(message.id, sessionID: sessionID)
+    }
+
+    func recordFailedTurn(in sessionID: UUID, question: String, error: String) async -> UUID {
+        appendQuestion(question, in: sessionID)
+        let message = appendChatError("Error: \(error)", in: sessionID)
+        clearMCPSessionUIState(for: sessionID)
+        autosaveChatHistory(for: sessionID)
+        await finalisationHub.fulfil(message.id, outcome: .failed(message: message.content))
+        return message.id
+    }
+
+    private func appendChatError(_ text: String, in sessionID: UUID) -> AIChatMessage {
+        let message = AIChatMessage(
+            content: text,
+            isUser: false,
+            isFinalized: true,
+            sequenceIndex: nextSequenceIndex(for: sessionID)
+        )
+        withSessionMessages(sessionID) { $0.append(message) }
+        registerMessage(message.id, sessionID: sessionID)
+        return message
+    }
+
     @MainActor
     @discardableResult
     func sendMessage(
@@ -3296,48 +3328,19 @@ class OracleViewModel: ObservableObject {
         }
         guard sessions.contains(where: { $0.id == targetSessionID }) else { return nil }
 
-        ensureSessionStorage(targetSessionID)
-
-        // Create the user message
-        let userId = UUID()
-        let userMessage = AIChatMessage(
-            id: userId,
-            content: newUserMessage,
-            isUser: true,
-            sequenceIndex: nextSequenceIndex(for: targetSessionID)
-        )
-        withSessionMessages(targetSessionID) { msgs in
-            msgs.append(userMessage)
-        }
-        registerMessage(userId, sessionID: targetSessionID)
-
-        let conversation = buildConversationEntries(for: targetSessionID, markUnansweredQuestions: true)
-
-        // Gather currently selected file paths
-        let selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
-
         let presetModel = promptViewModel.modelFromCurrentChatPreset()
         let model = overrideModel ?? presetModel ?? promptViewModel.preferredAIModel
-
-        // Check if the selected model is actually available (provider configured)
         if !promptViewModel.isModelAvailable(model) {
-            // Show error in chat instead of silently falling back
-            let errorMessage = AIChatMessage(
-                content: "Error: The model '\(model.displayName)' is not available. Please check that the \(model.providerType.displayName) API key is configured in Settings.",
-                isUser: false,
-                isFinalized: true
+            return await recordFailedTurn(
+                in: targetSessionID,
+                question: newUserMessage,
+                error: "The model '\(model.displayName)' is not available. Please check that the \(model.providerType.displayName) API key is configured in Settings."
             )
-            withSessionMessages(targetSessionID) { msgs in
-                msgs.append(errorMessage)
-            }
-            registerMessage(errorMessage.id, sessionID: targetSessionID)
-            autosaveChatHistory(for: targetSessionID)
-            await finalisationHub.fulfil(
-                errorMessage.id,
-                outcome: .failed(message: errorMessage.content)
-            )
-            return errorMessage.id
         }
+
+        appendQuestion(newUserMessage, in: targetSessionID)
+        let conversation = buildConversationEntries(for: targetSessionID, markUnansweredQuestions: true)
+        let selectedPaths = selectionOverride?.selectedPaths ?? promptViewModel.fileManager.selectedFiles.map(\.fullPath)
 
         let acceptedOverrideAIMessage: AIMessage?
         if let overrideAIMessage,
@@ -3354,16 +3357,7 @@ class OracleViewModel: ObservableObject {
                 // context, so a strict send fails here, before anything reaches the provider.
                 let rejection = "Context Builder prepared message was rejected: \(rejectionReason) "
                     + "No request was sent to the provider."
-                let errorMessage = AIChatMessage(
-                    content: "Error: \(rejection)",
-                    isUser: false,
-                    isFinalized: true,
-                    sequenceIndex: nextSequenceIndex(for: targetSessionID)
-                )
-                withSessionMessages(targetSessionID) { msgs in
-                    msgs.append(errorMessage)
-                }
-                registerMessage(errorMessage.id, sessionID: targetSessionID)
+                let errorMessage = appendChatError("Error: \(rejection)", in: targetSessionID)
                 clearMCPSessionUIState(for: targetSessionID)
                 autosaveChatHistory(for: targetSessionID)
                 // Chat display and the MCP reply each add their own "Error:" prefix.
@@ -3797,19 +3791,10 @@ class OracleViewModel: ObservableObject {
                     msgs[idx].setIsFinalized(true)
                 }
             }
-            autosaveChatHistory(for: sessionID)
         } else {
-            let errorMessageModel = AIChatMessage(
-                content: errorMessage,
-                isUser: false,
-                isFinalized: true
-            )
-            withSessionMessages(sessionID) { msgs in
-                msgs.append(errorMessageModel)
-            }
-            registerMessage(errorMessageModel.id, sessionID: sessionID)
-            autosaveChatHistory(for: sessionID)
+            _ = appendChatError(errorMessage, in: sessionID)
         }
+        autosaveChatHistory(for: sessionID)
 
         clearSessionStreaming(sessionID)
         await concludeFinalisation(

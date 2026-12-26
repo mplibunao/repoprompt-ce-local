@@ -354,6 +354,32 @@ import XCTest
             XCTAssertNil(fixture.window.oracleViewModel.activeQueryId(for: fixture.sessionID))
         }
 
+        func testUnavailableModelKeepsItsErrorAfterTheQuestionOnReload() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unavailable-model")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let turns = makeTurnDriver(for: fixture)
+            let first = try await turns.start("First", in: fixture.sessionID)
+            try await finish(first, in: fixture, turns: turns)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+
+            fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+            markControls(of: first, in: fixture)
+            let failed = await oracle.sendMessage("Second", sessionID: fixture.sessionID, overrideModel: .gpt5)
+            XCTAssertNil(oracle.mcpModelInfo)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let file = try XCTUnwrap(oracle.sessions.first { $0.id == fixture.sessionID }?.fileURL)
+            await oracle.loadChatSession(from: file)
+            let messages = oracle.messagesSnapshot(for: fixture.sessionID)
+            XCTAssertEqual(messages.dropLast().map(\.content), ["First", Self.replacementChunks.joined(), "Second"])
+            XCTAssertEqual(messages.last?.id, failed)
+            XCTAssertTrue(messages.last?.content.contains("not available") == true)
+
+            fixture.window.apiSettingsViewModel.isOpenAIKeyValid = true
+            let next = try await turns.start("Third", in: fixture.sessionID)
+            try await finish(next, in: fixture, turns: turns)
+        }
+
         func testOracleReplyNamesOnlyADefaultTab() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "reply-names-default-tab")
             addTeardownBlock { await fixture.cleanup() }
