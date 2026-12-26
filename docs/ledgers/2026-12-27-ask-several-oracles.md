@@ -6,7 +6,7 @@ I want one request to return each model's answer and a follow-up to reach the sa
 | --- | --- | --- |
 | 1. Keep running chats and show the primary | Done | `feat(oracle): keep running chats and open the primary` |
 | 2. Check a group before continuing it | Done | `feat(oracle): check a group before continuing it` |
-| 3. Deliver every answer and show the group status | Pending | |
+| 3. Deliver every answer and show the group status | Done | `feat(oracle): deliver every answer and show group failures` |
 | 4. Route requests and stop the group on demand | Pending | |
 | 5. Set the global roster and describe the tools | Pending | |
 
@@ -21,3 +21,9 @@ I ran the history, pill and completion tests before the fix. The first listing d
 I read every lane from disk and check the whole group before making any changes. I keep an unsaved local edit and refresh clean copies. I also check the chat again before an ordinary request can rename it, because the active chat can change during model selection.
 
 I saw an ordinary request rename a lane. With the cache alone, I could also continue after I removed a file, and I still saw the old answer after I changed it on disk. I reran the tests with both fixes. Each refusal left the chat files, draft and active chat intact. A later valid request saw the newer answer and kept the local edit.
+
+## 3. Replies and exports
+
+I measure the reply in the format the client requested. If a group exceeds 20,000 estimated tokens, I send a short reply only after I save every answer in one file. Setting `export_response` to `false` keeps them in the reply. If a write fails I also keep the answers inline.
+
+I found a reply that fit in Markdown but exceeded the limit in JSON. The original call returned the long JSON without a file. I also saw a successful tool call hide the group's failure on a card. I tested the reply formats, the file contents and the status of direct and wrapped results.

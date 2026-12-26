@@ -45,6 +45,9 @@ struct ChatSendResultCard: View {
         if item.toolIsError == true {
             return .failure
         }
+        if isOracleTool, let status = ToolResultStatusResolver.mapStatusWord(ToolResultStatusResolver.oracleGroupStatus(for: item)) {
+            return status
+        }
         if let dto {
             if let errors = dto.errors, !errors.isEmpty {
                 return .failure

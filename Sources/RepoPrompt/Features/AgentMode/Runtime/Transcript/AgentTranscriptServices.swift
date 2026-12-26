@@ -591,29 +591,34 @@ enum AgentTranscriptToolStatusSemantics {
         toolIsError: Bool?
     ) -> String? {
         let outer = normalizedStatusWord(raw)
-        guard let object, outer == nil || outer == "success" else { return outer }
-
-        let reply: [String: Any]
-        if toolName == "context_builder" {
-            let run = object["rawOutput"] as? [String: Any] ?? object
-            let responseType = run["response_type"] as? String ?? run["responseType"] as? String
-            guard let branch = ContextBuilderFollowUpBranch.select(responseType: responseType),
-                  let followUp = run[branch.rawValue] as? [String: Any],
-                  let count = followUp["oracle_count"] as? Int, count > 1
-            else { return outer }
-            let runStatus = normalizedStatusWord(run["status"] as? String) ?? outer
-            guard runStatus == "success" else { return runStatus }
-            reply = followUp
-        } else if let group = AgentTranscriptToolNormalizer.wrappedOracleGroup(toolName: toolName, object: object) {
-            reply = group
-        } else {
-            return outer
-        }
-
-        if toolIsError == true || object["is_error"] as? Bool == true || object["isError"] as? Bool == true {
+        guard let object, let groupStatus = oracleGroupStatus(in: object, toolName: toolName) else { return outer }
+        if toolIsError == true {
             return "failed"
         }
-        return normalizedStatusWord(reply["status"] as? String) ?? outer
+        return outer == nil || outer == "success" ? groupStatus : outer
+    }
+
+    static func oracleGroupStatus(in object: [String: Any], toolName: String? = nil) -> String? {
+        let run = object["rawOutput"] as? [String: Any] ?? object
+        let reply: [String: Any]
+        if let branch = ContextBuilderFollowUpBranch.select(responseType: run["response_type"] as? String ?? run["responseType"] as? String),
+           let followUp = run[branch.rawValue] as? [String: Any], toolName == nil || toolName == "context_builder"
+        {
+            reply = followUp
+        } else {
+            guard toolName == nil || toolName == "oracle_send" || toolName == "ask_oracle" else { return nil }
+            reply = run
+        }
+        guard let count = reply["oracle_count"] as? Int, count > 1 else { return nil }
+        for envelope in [object, run] {
+            if envelope["is_error"] as? Bool == true || envelope["isError"] as? Bool == true {
+                return "failed"
+            }
+            if let status = normalizedStatusWord(envelope["status"] as? String), status != "success" {
+                return status
+            }
+        }
+        return normalizedStatusWord(reply["status"] as? String)
     }
 
     static func transcriptStatus(fromNormalizedStatusWord word: String?) -> AgentTranscriptToolStatus {

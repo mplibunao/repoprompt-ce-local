@@ -4561,7 +4561,8 @@ extension ToolOutputFormatter {
 
     static func oracleGroupExceedsReplyLimit(toolName: String, value: Value) -> Bool {
         guard OracleGroupPayload(value) != nil else { return false }
-        return TokenCalculationService.estimateTokens(for: oracleReplyText(toolName: toolName, value: value)) > 20000
+        let output = ServerNetworkManager.currentRawJSON ? rawJSONString(value) : oracleReplyText(toolName: toolName, value: value)
+        return TokenCalculationService.estimateTokens(for: output) > 20000
     }
 
     static func oracleReplyText(toolName: String, value: Value) -> String {

@@ -126,6 +126,30 @@ final class OracleGroupReplyTests: XCTestCase {
         }
     }
 
+    func testSuccessfulToolEnvelopeDoesNotHideAnOracleFailure() throws {
+        let failed = try makeReply(makeGroup(answers: [nil, "Answer"]))
+        let partial = try makeReply(makeGroup())
+        let cases: [(String, Value, ToolCardStatus)] = [
+            ("oracle_send", failed.toMCPValue(), .failure),
+            ("ask_oracle", partial.toMCPValue(), .warning),
+            ("context_builder", contextResult(failed, prompt: "Review"), .failure),
+            ("context_builder", contextResult(partial, prompt: "Plan", type: "plan"), .warning)
+        ]
+        for (name, reply, expected) in cases {
+            for wrapped in [false, true] {
+                var payload: [String: Value] = try wrapped
+                    ? ["status": .string("completed"), "rawOutput": reply]
+                    : XCTUnwrap(reply.objectValue)
+                payload["is_error"] = .bool(false)
+                var item = toolResult(name, .object(payload))
+                item.toolIsError = false
+                XCTAssertEqual(AgentTranscriptToolNormalizer.status(for: item), expected == .failure ? .failed : .warning)
+                XCTAssertEqual(ToolResultStatusResolver.resolve(toolIsError: false, raw: item.toolResultJSON, fallback: .neutral), expected)
+                XCTAssertEqual(ToolResultStatusResolver.resolve(toolIsError: true, raw: item.toolResultJSON, fallback: .neutral), .failure)
+            }
+        }
+    }
+
     func testCompletedACPCallKeepsPartialGroupStatusAndCounts() throws {
         let reply = try makeReply(makeGroup()).toMCPValue()
         let rawOutput = try JSONSerialization.jsonObject(with: JSONEncoder().encode(reply))

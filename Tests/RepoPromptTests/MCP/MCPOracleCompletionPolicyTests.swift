@@ -12,6 +12,10 @@ import XCTest
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "endpoint-policy")
             addTeardownBlock { await fixture.cleanup() }
 
+            let manager = fixture.window.workspaceManager
+            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
+            manager.workspaces[index].repoPaths = []
+
             var observedPolicies: [OracleResponseCompletionPolicy] = []
             fixture.window.mcpServer.setOracleChatSendOverrideForTesting { _, _, _, completionPolicy in
                 observedPolicies.append(completionPolicy)
@@ -25,11 +29,13 @@ import XCTest
             }
 
             try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
-                _ = try await fixture.window.mcpServer.executeOracleSendForTesting(args: [
+                let single = try await fixture.window.mcpServer.executeOracleSendForTesting(args: [
                     "message": .string("strict"),
                     "mode": .string("chat"),
                     "new_chat": .bool(true)
                 ])
+                XCTAssertEqual(single.objectValue?["response"]?.stringValue, "ok")
+                XCTAssertNil(single.objectValue?["oracle_export_path"])
                 _ = try await fixture.window.mcpServer.executeAskOracleForTesting(args: [
                     "message": .string("ask"),
                     "mode": .string("chat"),

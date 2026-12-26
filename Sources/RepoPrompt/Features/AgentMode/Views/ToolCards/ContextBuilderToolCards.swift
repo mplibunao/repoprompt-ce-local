@@ -191,15 +191,19 @@ struct ContextBuilderResultCard: View {
         contextBuilderCardDetailLine(contextBuilderAgentVM: contextBuilderAgentVM)
     }
 
+    private var resultStatus: String? {
+        ToolResultStatusResolver.oracleGroupStatus(for: item) ?? dto?.status
+    }
+
     private var summary: String {
         if isActiveResultCard {
             return contextBuilderCardSubtitle(
                 contextBuilderAgentVM: contextBuilderAgentVM,
-                fallbackStatus: dto?.status,
+                fallbackStatus: resultStatus,
                 phase: phase
             )
         }
-        return contextBuilderFinalStatusLabel(dto?.status)
+        return contextBuilderFinalStatusLabel(resultStatus)
     }
 
     private var status: ToolCardStatus {
@@ -209,9 +213,9 @@ struct ContextBuilderResultCard: View {
         if item.toolIsError == true {
             return .failure
         }
-        if let dto {
-            switch dto.status?.lowercased() {
-            case "error": return .failure
+        if let resultStatus {
+            switch resultStatus.lowercased() {
+            case "error", "failed", "cancelled": return .failure
             case "partial", "warning": return .warning
             case "running", "in_progress", "pending":
                 return .success

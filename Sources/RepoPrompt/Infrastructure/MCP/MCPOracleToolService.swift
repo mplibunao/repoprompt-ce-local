@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import RepoPromptDomainRuntime
 
 @MainActor
 struct MCPOracleToolService {
@@ -216,16 +217,7 @@ struct MCPOracleToolService {
             )
         }
 
-        let exportDestination: OracleExportDestination? = if exportResponse {
-            try MCPServerViewModel.makeOracleExportDestination(
-                workspace: targetWindow.workspaceManager.activeWorkspace,
-                windowID: targetWindow.windowID,
-                tabID: tabID,
-                lookupContext: tabContext.packaging.lookupContext ?? .visibleWorkspace
-            )
-        } else {
-            nil
-        }
+        let destination = try oracleExportDestination(exportResponse, window: targetWindow, context: tabContext)
 
         var chatArgs: [String: Value] = [
             "message": .string(message),
@@ -239,7 +231,7 @@ struct MCPOracleToolService {
         await sendStageProgress(connectionID, askOracleToolName, "starting", "Starting Oracle...")
 
         let capturedChatArgs = chatArgs
-        var result = try await withHeartbeat(
+        let result = try await withHeartbeat(
             connectionID,
             askOracleToolName,
             "waiting",
@@ -248,21 +240,12 @@ struct MCPOracleToolService {
             try await sendChat(capturedChatArgs, promptVM, tabContext, .contextBuilderStrict)
         }
 
-        if exportResponse {
-            let export = try await exportOracleResponse(OracleExportRequest(
-                sourceTool: askOracleToolName,
-                mode: modeRaw,
-                message: message,
-                chatID: result["chat_id"]?.stringValue ?? normalizedChatID,
-                response: result["response"]?.stringValue,
-                destination: exportDestination
-            ))
-            result["oracle_export_path"] = .string(export.path)
-            result["oracle_export_instruction"] = .string(export.instruction)
-        }
-
+        let reply = try await deliverOracleReply(
+            result, tool: askOracleToolName, mode: modeRaw, message: message, chatID: normalizedChatID,
+            export: exportResponse, destination: destination
+        )
         await sendStageProgress(connectionID, askOracleToolName, "complete", "Oracle complete")
-        return .object(result)
+        return reply
     }
 
     // MARK: - oracle_send
@@ -289,8 +272,10 @@ struct MCPOracleToolService {
         } else {
             .unknown
         }
-        let targetWindow: WindowState? = if exportResponse || runPurpose == .agentModeRun {
+        let targetWindow: WindowState? = if exportResponse == true || runPurpose == .agentModeRun {
             try requireTargetWindow()
+        } else if exportResponse == nil {
+            try? requireTargetWindow()
         } else {
             nil
         }
@@ -322,16 +307,7 @@ struct MCPOracleToolService {
             )
         }
 
-        let exportDestination: OracleExportDestination? = if exportResponse, let targetWindow {
-            try MCPServerViewModel.makeOracleExportDestination(
-                workspace: targetWindow.workspaceManager.activeWorkspace,
-                windowID: targetWindow.windowID,
-                tabID: tabContext?.tabID,
-                lookupContext: tabContext?.packaging.lookupContext ?? .visibleWorkspace
-            )
-        } else {
-            nil
-        }
+        let destination = try oracleExportDestination(exportResponse, window: targetWindow, context: tabContext)
 
         await sendStageProgress(connectionID, oracleSendToolName, "starting", "Starting Oracle...")
 
@@ -340,7 +316,7 @@ struct MCPOracleToolService {
 
         let capturedTabContext = tabContext
         let capturedChatArgs = chatArgs
-        var result = try await withHeartbeat(
+        let result = try await withHeartbeat(
             connectionID,
             oracleSendToolName,
             "waiting",
@@ -349,28 +325,66 @@ struct MCPOracleToolService {
             try await sendChat(capturedChatArgs, promptVM, capturedTabContext, .contextBuilderStrict)
         }
 
-        if exportResponse {
-            let normalizedChatID = args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let export = try await exportOracleResponse(OracleExportRequest(
-                sourceTool: oracleSendToolName,
-                mode: modeRaw,
-                message: message,
-                chatID: result["chat_id"]?.stringValue ?? ((normalizedChatID?.isEmpty == false) ? normalizedChatID : nil),
-                response: result["response"]?.stringValue,
-                destination: exportDestination
-            ))
-            result["oracle_export_path"] = .string(export.path)
-            result["oracle_export_instruction"] = .string(export.instruction)
-        }
-
+        let reply = try await deliverOracleReply(
+            result, tool: oracleSendToolName, mode: modeRaw, message: message, chatID: args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+            export: exportResponse, destination: destination
+        )
         await sendStageProgress(connectionID, oracleSendToolName, "complete", "Oracle complete")
-        return .object(result)
+        return reply
     }
 
     // MARK: - Shared helpers
 
-    private func parseExportResponseFlag(_ args: [String: Value]) throws -> Bool {
-        guard let value = args["export_response"] else { return false }
+    private func oracleExportDestination(
+        _ requested: Bool?, window: WindowState?, context: OracleViewModel.OracleSendTabContext?
+    ) throws -> OracleExportDestination? {
+        guard requested != false, let window else { return nil }
+        do {
+            return try MCPServerViewModel.makeOracleExportDestination(
+                workspace: window.workspaceManager.activeWorkspace,
+                windowID: window.windowID,
+                tabID: context?.tabID,
+                lookupContext: context?.packaging.lookupContext ?? .visibleWorkspace
+            )
+        } catch {
+            if requested == true {
+                throw error
+            }
+            return nil
+        }
+    }
+
+    private func deliverOracleReply(
+        _ result: [String: Value], tool: String, mode: String, message: String, chatID: String?,
+        export: Bool?, destination: OracleExportDestination?
+    ) async throws -> Value {
+        let full = Value.object(result)
+        guard let destination, export == true || ToolOutputFormatter.oracleGroupExceedsReplyLimit(toolName: tool, value: full)
+        else { return full }
+        let grouped = (result["oracle_count"]?.intValue ?? 0) > 1
+        let group = grouped ? full.decode(OracleGroupResult.self) : nil
+        guard !grouped || group != nil else { return full }
+        do {
+            let file = try await exportOracleResponse(OracleExportRequest(
+                sourceTool: tool, mode: mode, message: message,
+                chatID: result["chat_id"]?.stringValue ?? (chatID?.isEmpty == false ? chatID : nil),
+                response: result["response"]?.stringValue, groupResult: group, destination: destination
+            ))
+            var reply = result
+            reply["oracle_export_path"] = .string(file.path)
+            reply["oracle_export_instruction"] = .string(file.instruction)
+            if export == nil || ToolOutputFormatter.oracleGroupExceedsReplyLimit(toolName: tool, value: .object(reply)) {
+                return ToolOutputFormatter.shortenedOracleGroup(value: full, export: file)
+            }
+            return .object(reply)
+        } catch {
+            guard grouped, !(error is CancellationError) else { throw error }
+            return full
+        }
+    }
+
+    private func parseExportResponseFlag(_ args: [String: Value]) throws -> Bool? {
+        guard let value = args["export_response"] else { return nil }
         guard let boolValue = value.boolValue else {
             throw MCPError.invalidParams("export_response must be a boolean")
         }

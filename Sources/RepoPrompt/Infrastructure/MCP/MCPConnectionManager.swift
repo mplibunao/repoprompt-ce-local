@@ -2256,6 +2256,8 @@ actor ServerNetworkManager {
     @TaskLocal
     static var currentToolDispatchAuthorization: ToolDispatchAuthorization?
     @TaskLocal
+    static var currentRawJSON = false
+    @TaskLocal
     static var currentExplicitWindowRoutingHint: MCPExplicitWindowRoutingHint?
 
     nonisolated static func explicitWindowRoutingHint(
@@ -13245,7 +13247,11 @@ actor ServerNetworkManager {
                                                 return try await EditFlowPerf.measure(
                                                     EditFlowPerf.Stage.MCPToolCall.resolvedProviderDispatch,
                                                     EditFlowPerf.Dimensions(toolName: toolName),
-                                                    operation: { try await operation(providerEntryBridge) }
+                                                    operation: {
+                                                        try await Self.$currentRawJSON.withValue(capturedRawJSON) {
+                                                            try await operation(providerEntryBridge)
+                                                        }
+                                                    }
                                                 )
                                             }
                                             guard let mutationObservation else {

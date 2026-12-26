@@ -93,6 +93,9 @@ enum ToolResultStatusResolver {
     }
 
     private static func inferStructuredStatus(fromObject object: [String: Any]) -> ToolCardStatus? {
+        if let groupStatus = AgentTranscriptToolStatusSemantics.oracleGroupStatus(in: object) {
+            return mapStatusWord(groupStatus)
+        }
         if let isError = ToolRawJSON.bool(object, key: "is_error")
             ?? ToolRawJSON.bool(object, key: "isError")
         {
@@ -178,6 +181,13 @@ enum ToolResultStatusResolver {
             return .neutral
         }
         return nil
+    }
+
+    static func oracleGroupStatus(for item: AgentChatItem) -> String? {
+        guard let object = ToolJSON.rawObject(from: item.toolResultJSON),
+              let status = AgentTranscriptToolStatusSemantics.oracleGroupStatus(in: object)
+        else { return nil }
+        return item.toolIsError == true ? "failed" : status
     }
 
     static func mapStatusWord(_ value: String?) -> ToolCardStatus? {
