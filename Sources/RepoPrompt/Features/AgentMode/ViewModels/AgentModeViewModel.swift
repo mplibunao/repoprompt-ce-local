@@ -7094,6 +7094,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             context.pendingEpochTransition = nil
         }
         session.mcpControlContext = context
+        session.clearUndeliveredAgentRunSteerNotes(unlessContinuedBy: epoch)
         guard startupStillOwnsSession else {
             await settleEpochAcceptedAfterStartupEnded(epoch, registration: registration, session: session)
             return
@@ -7210,8 +7211,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 return nil
             }
         }()
-        // Messages `agent_run` sent to this run that were accepted and then not delivered.
-        let statusParts = [runStatusText].compactMap(\.self) + session.claudeUndeliveredAgentRunSteerNotes
+        // Messages `agent_run` sent to this run that were accepted and then not delivered. While a
+        // start waits, its text stays as it is, because `agent_run` recognizes the wait by it.
+        let undeliveredNotes = runStatusText == AgentRunMCPSnapshot.startupPendingStatusText
+            ? []
+            : session.claudeUndeliveredAgentRunSteerNotes
+        let statusParts = [runStatusText].compactMap(\.self) + undeliveredNotes
         let resolvedStatusText = statusParts.isEmpty ? nil : statusParts.joined(separator: " ")
         let resolvedSessionID = context.sessionID
         let resolvedSessionName: String? = {

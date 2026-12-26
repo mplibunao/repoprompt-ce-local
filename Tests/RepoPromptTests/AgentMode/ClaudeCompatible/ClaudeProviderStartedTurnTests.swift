@@ -1625,6 +1625,68 @@ import XCTest
             XCTAssertEqual(fixture.session.claudeUndeliveredAgentRunSteerNotes, [])
         }
 
+        /// A run that continues an earlier one carries the note about a steer that wasn't delivered,
+        /// and is stopped. The message sent next doesn't continue it. While that message waits to
+        /// start, a waiting caller can tell that it's queued, and a Stop then reports nothing about
+        /// the earlier steer.
+        func testUnrelatedStartDoesNotCarryAnEarlierRunsUndeliveredSteer() async throws {
+            enum Gap: CaseIterable {
+                case preparingTheMessage
+                /// The store has the new run's epoch, and the session doesn't have it yet.
+                case installingItsEpoch
+            }
+            for gap in Gap.allCases {
+                let fixture = makeFixture(claudeSteeringDeliveryTimeoutSeconds: 0.2)
+                let viewModel = fixture.viewModel
+                let registration = try await fixture.activateMCPControl()
+                fixture.claude.steeringSupport = .undetermined
+                let firstTurn = try await fixture.sendHostTurn("first message")
+                fixture.claude.reportsTurnInFlight = true
+                let note = AgentModeRunService.ClaudeUnsentSteerReason.timedOut.agentRunNote
+                _ = try await viewModel.mcpDispatchInstruction(
+                    sessionID: fixture.sessionID,
+                    text: "agent steer",
+                    allowStartingRun: false
+                )
+                try await startupTestEventually { fixture.errorTexts == [note] && fixture.session.claudeSteeringFlush == nil }
+                fixture.session.pendingInstructions = [AgentQueuedInstruction(
+                    text: "follow-up",
+                    submissionID: nil,
+                    constituentSubmissionIDs: [],
+                    restorationDraftText: "follow-up"
+                )]
+                try await fixture.answer(firstTurn, with: "first answer", on: fixture.runtime())
+                try await startupTestEventually(seconds: 15) { fixture.claude.sentMessages.count == 2 }
+                try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(fixture.session.runID))
+                await viewModel.cancelAgentRun(tabID: fixture.tabID)
+                let stopped = await AgentRunSessionStore.snapshot(for: registration)
+                XCTAssertEqual(stopped?.statusText, "Run cancelled. \(note)", "\(gap)")
+
+                let hold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(hold)
+                switch gap {
+                case .preparingTheMessage:
+                    viewModel.test_beforeStartMessageAugmentation = { _ in await hold.wait() }
+                case .installingItsEpoch:
+                    viewModel.test_setAfterMCPStoreEpochBegan { await hold.wait() }
+                }
+                let start = try fixture.submit("unrelated message")
+                try await startupTestEventually { hold.isWaiting }
+                let waiting = try XCTUnwrap(viewModel.mcpSnapshot(for: fixture.session), "\(gap)")
+                XCTAssertTrue(waiting.isStartupPendingForMCPWait, "\(gap): \(waiting.statusText ?? "no status text")")
+
+                let stop = Task { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                fixture.cleanup.join(stop)
+                try await startupTestEventually { !fixture.session.hasPendingStartup }
+                hold.release()
+                try await startupTestJoin(stop)
+                try await startupTestJoin(start.task)
+                let result = await AgentRunSessionStore.snapshot(for: registration)
+                XCTAssertEqual(result?.status, .cancelled, "\(gap)")
+                XCTAssertEqual(result?.statusText, "Run cancelled.", "\(gap)")
+            }
+        }
+
         /// A steer sent through `agent_run` is accepted before the run's waiters are woken. A flush
         /// that is already running can send it during that wake, and its caller still gets the
         /// acceptance, not a refusal.

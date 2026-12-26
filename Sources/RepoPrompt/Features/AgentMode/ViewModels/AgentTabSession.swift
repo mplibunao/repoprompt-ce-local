@@ -306,7 +306,7 @@ final class AgentTabSession: ObservableObject {
     }
 
     /// What `agent_run` reports about messages it sent to the current or last Claude attempt that
-    /// were accepted and then not delivered, or possibly not. A new attempt clears them, unless it
+    /// were accepted and then not delivered, or possibly not. A new run clears them, unless it
     /// continues the previous one for `agent_run`'s callers.
     private(set) var claudeUndeliveredAgentRunSteerNotes: [String] = []
 
@@ -1359,6 +1359,16 @@ final class AgentTabSession: ObservableObject {
         return ticket.reservedRunID
     }
 
+    /// Drops the notes about undelivered `agent_run` steers for a run that doesn't continue the
+    /// one they are about. A queued follow-up, or a turn Claude Code starts by itself, does continue
+    /// it: a caller waiting when a queued follow-up begins, or one that first asks after that, gets
+    /// the new attempt's result, so the notes have to be in it.
+    func clearUndeliveredAgentRunSteerNotes(unlessContinuedBy epoch: AgentRunTurnEpoch?) {
+        if epoch?.transitionKind != .relatedFollowUp {
+            claudeUndeliveredAgentRunSteerNotes.removeAll()
+        }
+    }
+
     /// Claims ownership for a start that is being settled before any runner claimed it, whether
     /// cancelled or rejected, under the start's own run identity rather than the previous run's.
     func beginRunAttemptForUnclaimedStartup(_ ticket: AgentRunStartupTicket, source: String) -> AgentRunOwnership {
@@ -1549,12 +1559,7 @@ final class AgentTabSession: ObservableObject {
                 mcpControlContext = context
             }
         }
-        // A queued follow-up, or a turn Claude Code starts by itself, continues the previous
-        // attempt for `agent_run`. A caller waiting when a queued follow-up begins, or one that first
-        // asks once this attempt has begun, gets this attempt's result, so the notes have to be in it.
-        if turnEpoch?.transitionKind != .relatedFollowUp {
-            claudeUndeliveredAgentRunSteerNotes.removeAll()
-        }
+        clearUndeliveredAgentRunSteerNotes(unlessContinuedBy: turnEpoch)
         let ownership = runLifecycle.beginAttempt(
             context: .init(
                 tabID: tabID,
