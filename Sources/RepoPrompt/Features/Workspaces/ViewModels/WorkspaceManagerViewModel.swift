@@ -896,6 +896,10 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private var stateVersionByWorkspaceID: [UUID: Int] = [:]
     private var lastSavedVersionByWorkspaceID: [UUID: Int] = [:]
+    /// The tab whose prompt the editor shows. A newly selected tab is shown a moment later.
+    private var editorTab: WorkspaceSelectionIdentity?
+    /// Text typed into the editor that its tab doesn't have yet.
+    private var pendingPromptEdit: String?
     private var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingDefaultWorkspaceCreationTask: Task<Void, Never>?
     private var awaitInitialDomainWorkspaceProjection: (@MainActor () async -> Void)?
@@ -2629,7 +2633,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         promptViewModel.$promptText
             .removeDuplicates()
             .compactMap { [weak self] promptText in
-                self?.captureDeferredWorkspaceObservation(promptText)
+                self?.pendingPromptEdit = promptText
+                return self?.captureDeferredWorkspaceObservation(promptText)
             }
             .debounce(for: .milliseconds(120), scheduler: DispatchQueue.main)
             .sink { [weak self] observation in
@@ -2637,6 +2642,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 bumpStateVersion(for: observation.workspaceID)
                 // No disk save here - publish in-memory snapshot for mirroring
                 publishActiveComposeTabSnapshot(commitToMemory: true)
+                // The snapshot is skipped while files or a selection are being applied.
+                storePendingPromptEdit()
             }
             .store(in: &cancellables)
 
@@ -5912,6 +5919,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func adoptProjectedActiveWorkspaceID(_ workspaceID: UUID?) {
+        defer { showSelectedPromptIfEditorTabIsGone() }
         guard let workspaceID,
               let workspace = workspace(withID: workspaceID),
               workspace.consolidatedIntoWorkspaceID == nil,
@@ -5978,12 +5986,15 @@ class WorkspaceManagerViewModel: ObservableObject {
                 ) ?? liveUISelection
             }
             snapshot.expandedFolders = fileManager.snapshotExpandedFolderFullPaths()
-            snapshot.promptText = promptViewModel.promptText
             snapshot.selectedMetaPromptIDs = promptViewModel.getSelectedPromptIDsSnapshot()
             snapshot.activeSubView = promptViewModel.storedActiveSubView
             snapshot.contextOverrides = promptViewModel.currentContextBuilderOverridesSnapshot()
         }
         // else: keep base's values (already copied when snapshot = base)
+
+        if let activeWorkspaceID, editorShowsTab(snapshot.id, in: activeWorkspaceID) {
+            snapshot.promptText = promptViewModel.promptText
+        }
 
         return snapshot
     }
@@ -5991,7 +6002,49 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Checks both the visible workspace and the editor's tab.
     /// During a switch, the editor can still show the previous tab.
     func editorShowsTab(_ tabID: UUID, in workspaceID: UUID) -> Bool {
-        activeWorkspaceID == workspaceID && promptViewModel.activeComposeTabID == tabID
+        activeWorkspaceID == workspaceID
+            && editorTab == WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+    }
+
+    /// Puts a tab's stored prompt into the editor. That isn't an edit, so nothing is left to store.
+    private func showPrompt(of tab: ComposeTabState, in workspaceID: UUID) {
+        editorTab = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
+        promptViewModel.promptText = tab.promptText
+        pendingPromptEdit = nil
+    }
+
+    /// Shows a prompt that was replaced in its stored tab. When the editor shows another tab, the
+    /// new text appears once its own tab is loaded.
+    func showReplacedPrompt(of tab: ComposeTabState, in workspaceID: UUID) {
+        guard editorTab == WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id) else { return }
+        showPrompt(of: tab, in: workspaceID)
+    }
+
+    /// Shows the selected tab's prompt when the editor's tab was closed or its workspace isn't open
+    /// anymore. Not every such change is followed by a tab load, and text typed next would be lost.
+    func showSelectedPromptIfEditorTabIsGone() {
+        guard let workspace = activeWorkspace, let tab = activeComposeTabContext().1,
+              !workspace.composeTabs.contains(where: { editorShowsTab($0.id, in: workspace.id) })
+        else { return }
+        storePendingPromptEdit()
+        showPrompt(of: tab, in: workspace.id)
+    }
+
+    /// Stores typed text in the tab it was typed into. It writes nothing but the prompt, so it is
+    /// safe while the tab's other updates are suspended.
+    func storePendingPromptEdit() {
+        guard let text = pendingPromptEdit else { return }
+        pendingPromptEdit = nil
+        guard let editorTab,
+              let index = workspaceIndex(for: editorTab.workspaceID),
+              let tabIndex = workspaces[index].composeTabs.firstIndex(where: { $0.id == editorTab.tabID })
+        else { return }
+        if workspaces[index].composeTabs[tabIndex].promptText != text {
+            workspaces[index].composeTabs[tabIndex].promptText = text
+            // A run on this tab writes its copy of the prompt back when it ends, so it needs the text too.
+            composeTabSnapshotSubject.send(workspaces[index].composeTabs[tabIndex])
+        }
+        bumpStateVersion(for: editorTab.workspaceID)
     }
 
     /// Builds the compose-tab state payload for an MCP tab-context snapshot.
@@ -6228,7 +6281,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         markWorkspaceDirtyAfterApply: Bool,
         performFinalRecount: Bool = true
     ) async {
-        guard let initialTab = composeTabSnapshot(for: tabID) else { return }
+        storePendingPromptEdit()
+        guard let activeWorkspaceID, let initialTab = composeTabSnapshot(for: tabID) else { return }
         beginApplyingTabContext(forTabID: tabID)
         promptViewModel.tokenCountingViewModel.suspendAutomaticRecounts()
         defer {
@@ -6236,6 +6290,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             endApplyingTabContext(forTabID: tabID)
         }
 
+        showPrompt(of: initialTab, in: activeWorkspaceID)
         await applyComposeTabFastUIState(initialTab)
         #if DEBUG
             await composeTabFastStateDidApplyHandlerForTesting?(tabID)
@@ -6255,7 +6310,6 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     @MainActor
     private func applyComposeTabFastUIState(_ tab: ComposeTabState) async {
-        promptViewModel.promptText = tab.promptText
         // NOTE: We no longer apply tab.selectedMetaPromptIDs here.
         // Prompt selection should follow the copy preset, not be overridden per-tab.
         // The preset's stored prompt selection is managed at the workspace level.
@@ -6798,20 +6852,22 @@ class WorkspaceManagerViewModel: ObservableObject {
     func updateComposeTab(_ tab: ComposeTabState, markDirty: Bool = true) {
         for workspaceIndex in workspaces.indices {
             if let tabIndex = workspaces[workspaceIndex].composeTabs.firstIndex(where: { $0.id == tab.id }) {
-                let oldSelection = workspaces[workspaceIndex].composeTabs[tabIndex].selection
+                let oldTab = workspaces[workspaceIndex].composeTabs[tabIndex]
                 workspaces[workspaceIndex].composeTabs[tabIndex] = tab
                 recordSelectionRevisionIfChanged(
                     workspaceIndex: workspaceIndex,
                     tabIndex: tabIndex,
-                    oldSelection: oldSelection,
+                    oldSelection: oldTab.selection,
                     newSelection: tab.selection,
                     reason: "updateComposeTab"
                 )
                 workspaces[workspaceIndex].dateModified = Date()
                 if workspaces[workspaceIndex].id == activeWorkspaceID {
-                    // Sync promptText to live UI if updating the active tab
-                    let isActiveTab = workspaces[workspaceIndex].activeComposeTabID == tab.id
-                    promptViewModel.loadComposeTabsFromWorkspace(workspaces[workspaceIndex], syncPromptText: isActiveTab)
+                    promptViewModel.loadComposeTabsFromWorkspace(workspaces[workspaceIndex])
+                }
+                // A write that keeps the prompt leaves the editor alone, because it can hold newer text.
+                if oldTab.promptText != tab.promptText {
+                    showReplacedPrompt(of: tab, in: workspaces[workspaceIndex].id)
                 }
                 if markDirty {
                     markWorkspaceDirty()
@@ -7211,6 +7267,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     @discardableResult
     private func captureActiveTabSnapshotForWorkspaceIndex(_ index: Int, source: WorkspaceSaveSource = .pollAndSaveState) -> ComposeTabState? {
         guard workspaces.indices.contains(index) else { return nil }
+        storePendingPromptEdit()
         var workspace = workspaces[index]
         let (name, _) = activeComposeTabContext()
         if let activeTabID = workspace.activeComposeTabID,
@@ -7232,6 +7289,12 @@ class WorkspaceManagerViewModel: ObservableObject {
                 activeTabID: activeTabID
             )
             snapshot.selection = saveSelection.selection
+            // Another window can have saved newer text for the tab than this window's editor shows.
+            // The editor then gets it too, or the next keystroke would bring the old text back.
+            snapshot.promptText = workspace.composeTabs[tabIndex].promptText
+            if promptViewModel.promptText != snapshot.promptText {
+                showReplacedPrompt(of: snapshot, in: workspace.id)
+            }
             workspace.composeTabs[tabIndex] = snapshot
             updateWorkspaceState(
                 &workspace,
@@ -8688,6 +8751,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 category: .durabilityUncertain
             )
         }
+        storePendingPromptEdit()
         let cur = stateVersionByWorkspaceID[wsID, default: 0]
         let last = lastSavedVersionByWorkspaceID[wsID, default: -1]
 
@@ -12371,6 +12435,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         try Task.checkCancellation()
 
+        // Read before the wait below, so an edit stored during the wait doesn't count as saved.
+        let capturedStateVersion = stateVersionByWorkspaceID[workspace.id, default: 0]
         // An explicit save supersedes a queued presentation capture. Await cancellation so a
         // delayed working commit cannot land after the saved revision.
         if let pending = domainWorkingCommitTasks.removeValue(forKey: workspace.id) {
@@ -12405,7 +12471,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             ? domainWorkspaceDigestsByID[workspace.id]
             : nil
 
-        let capturedStateVersion = stateVersionByWorkspaceID[workspace.id, default: 0]
         let lastSyncedRepoPaths = lastSyncedRepoPathsByWorkspaceID[workspace.id]
         #if DEBUG
             workspaceSaveAttemptCountByWorkspaceIDForTesting[workspace.id, default: 0] += 1
@@ -12510,6 +12575,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             case .current:
                 break
             case let .retry(nextRemainingCount):
+                storePendingPromptEdit()
                 return try await persistWorkspaceThroughDomainAuthority(
                     workspaces[index],
                     targetURL: targetURL,

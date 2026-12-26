@@ -715,7 +715,7 @@
                 await shutDown(state, runtime: runtime)
                 throw FixtureFailure("the fixture workspace did not activate")
             }
-            state.promptManager.loadComposeTabsFromWorkspace(active, syncPromptText: true)
+            state.promptManager.loadComposeTabsFromWorkspace(active)
             let vm = state.agentModeViewModel
             vm.test_setCurrentTabIDOverride(tabID)
             let session = await vm.ensureSessionReady(tabID: tabID)

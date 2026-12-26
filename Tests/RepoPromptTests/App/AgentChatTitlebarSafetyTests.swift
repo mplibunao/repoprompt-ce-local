@@ -512,8 +512,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             window.workspaceManager.workspaces[workspaceIndex].composeTabs = [tabA, tabB]
             window.workspaceManager.workspaces[workspaceIndex].activeComposeTabID = tabAID
             window.promptManager.loadComposeTabsFromWorkspace(
-                window.workspaceManager.workspaces[workspaceIndex],
-                syncPromptText: true
+                window.workspaceManager.workspaces[workspaceIndex]
             )
 
             let viewModel = window.agentModeViewModel

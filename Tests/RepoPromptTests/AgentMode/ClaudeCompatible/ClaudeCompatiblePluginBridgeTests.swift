@@ -816,7 +816,7 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
                 let created = window.workspaceManager.createWorkspace(name: name, repoPaths: [root.path], ephemeral: true)
                 await window.workspaceManager.switchWorkspace(to: created, saveState: false, reason: "temporaryAgentSessionWindow")
                 let active = try XCTUnwrap(window.workspaceManager.activeWorkspace)
-                window.promptManager.loadComposeTabsFromWorkspace(active, syncPromptText: true)
+                window.promptManager.loadComposeTabsFromWorkspace(active)
                 let tabID = try XCTUnwrap(active.activeComposeTabID)
                 let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == active.id })
                 window.workspaceManager.workspaces[index].customStoragePath = root.appendingPathComponent("sessions", isDirectory: true)

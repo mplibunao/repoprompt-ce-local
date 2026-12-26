@@ -61,5 +61,51 @@ import XCTest
             await window.workspaceManager.awaitInitialized()
             return window
         }
+
+        /// A runtime client for a writer that isn't a test window, such as another window or a
+        /// headless process. No test window has its ID, so each window projects its commits instead
+        /// of skipping them as echoes of its own.
+        func otherWriter(on runtime: MCPDomainRuntime) -> DomainWorkspaceAuthorityClient {
+            DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1)
+        }
+
+        /// Creates `workspace` through the runtime, which writes its file and leaves its journal
+        /// clean, and returns the file's location.
+        func createSavedWorkspace(
+            _ workspace: WorkspaceModel,
+            in runtime: MCPDomainRuntime,
+            storage: URL
+        ) async throws -> URL {
+            let fileURL = storage
+                .appendingPathComponent("Workspaces", isDirectory: true)
+                .appendingPathComponent(
+                    DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id),
+                    isDirectory: true
+                )
+                .appendingPathComponent("workspace.json")
+            let outcome = try await otherWriter(on: runtime).create(workspace, fileURL: fileURL)
+            XCTAssertEqual(outcome.disposition, .applied, "the creation of \(workspace.name)")
+            return fileURL
+        }
+
+        func savedWorkspace(at fileURL: URL) throws -> WorkspaceModel {
+            try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                documentBytes: Data(contentsOf: fileURL),
+                fileURL: fileURL
+            )
+        }
+
+        func switchWindow(
+            _ window: WindowState,
+            to workspaceID: UUID,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async throws {
+            let manager = window.workspaceManager
+            _ = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) { manager.workspace(withID: workspaceID) != nil }
+            let target = try XCTUnwrap(manager.workspace(withID: workspaceID), "the window doesn't list the workspace")
+            let result = await manager.requestWorkspaceSwitch(to: target, reason: "test")
+            XCTAssertEqual(result, .switched, file: file, line: line)
+        }
     }
 #endif

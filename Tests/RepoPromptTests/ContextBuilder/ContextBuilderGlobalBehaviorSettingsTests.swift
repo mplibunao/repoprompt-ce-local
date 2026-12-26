@@ -179,8 +179,7 @@ final class ContextBuilderGlobalBehaviorSettingsTests: XCTestCase {
         composition.workspaceManager.workspaces[workspaceIndex].composeTabs = [firstTab, secondTab]
         composition.workspaceManager.workspaces[workspaceIndex].activeComposeTabID = firstTab.id
         composition.promptManager.loadComposeTabsFromWorkspace(
-            composition.workspaceManager.workspaces[workspaceIndex],
-            syncPromptText: true
+            composition.workspaceManager.workspaces[workspaceIndex]
         )
 
         var storeEmissions = 0

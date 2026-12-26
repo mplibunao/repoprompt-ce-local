@@ -536,7 +536,7 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
             reason: "agentComposerSubmissionAttemptTests"
         )
         let activeWorkspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
-        window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+        window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace)
         return window
     }
 

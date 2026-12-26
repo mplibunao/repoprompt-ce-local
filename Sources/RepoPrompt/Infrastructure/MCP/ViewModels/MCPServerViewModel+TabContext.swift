@@ -4668,16 +4668,14 @@ extension MCPServerViewModel {
         // Writing the stored tab bumps the workspace state version, and the next scoped read then
         // re-registers the whole workspace, so an unchanged prompt skips the write. The active
         // tab's editor still takes the text, since it can hold an edit that isn't stored yet.
-        let storedTab = manager.workspaces[workspaceIndex].composeTabs[tabIndex]
-        if storedTab.promptText != context.promptText {
-            var updatedTab = storedTab
+        var updatedTab = manager.workspaces[workspaceIndex].composeTabs[tabIndex]
+        if updatedTab.promptText != context.promptText {
             updatedTab.promptText = context.promptText
             updatedTab.lastModified = Date()
             guard manager.updateComposeTabStoredOnly(updatedTab, inWorkspaceID: workspaceID) else { return }
         }
 
-        guard manager.editorShowsTab(context.tabID, in: workspaceID) else { return }
-        promptVM.promptText = context.promptText
+        manager.showReplacedPrompt(of: updatedTab, in: workspaceID)
     }
 
     private func stripTaskNameTag(from prompt: String) -> (cleanPrompt: String, taskName: String?) {
@@ -5186,6 +5184,7 @@ extension MCPServerViewModel {
         } else {
             updatedTab.selection = context.selection
         }
+        let replacesPrompt = updatedTab.promptText != context.promptText
         updatedTab.promptText = context.promptText
         if context.usedAgentOutputAsPrompt {
             updatedTab.contextOverrides.useOverridePrompt = false
@@ -5205,6 +5204,10 @@ extension MCPServerViewModel {
         // 1) Persist to backing store without publishing UI snapshots (prevents tool echo)
         guard isStillCurrent(), !Task.isCancelled, manager.updateComposeTabStoredOnly(updatedTab, inWorkspaceID: workspaceID) else { return nil }
         let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: context.tabID)
+        // The tab load below stores a pending edit first. This drops it, so it can't replace the run's prompt.
+        if replacesPrompt {
+            manager.showReplacedPrompt(of: updatedTab, in: workspaceID)
+        }
         guard let storedTab = manager.composeTab(for: identity) else { return nil }
         let committedSelectionRevision = manager.selectionRevisionForMCP(
             workspaceID: identity.workspaceID,

@@ -2785,7 +2785,7 @@ class PromptViewModel: ObservableObject {
     }
 
     @MainActor
-    func loadComposeTabsFromWorkspace(_ workspace: WorkspaceModel, syncPromptText: Bool = false) {
+    func loadComposeTabsFromWorkspace(_ workspace: WorkspaceModel) {
         currentComposeTabs = workspace.composeTabs
         activeComposeTabID = workspace.activeComposeTabID ?? workspace.composeTabs.first?.id
         let validIDs = Set(workspace.composeTabs.map(\.id))
@@ -2797,14 +2797,7 @@ class PromptViewModel: ObservableObject {
             composeTabs: workspace.composeTabs,
             stashedTabs: workspace.stashedTabs
         )
-
-        // Sync promptText from the active tab to the live UI binding (only when explicitly requested)
-        if syncPromptText,
-           let activeID = activeComposeTabID,
-           let activeTab = workspace.composeTabs.first(where: { $0.id == activeID })
-        {
-            promptText = activeTab.promptText
-        }
+        workspaceManager?.showSelectedPromptIfEditorTabIsGone()
     }
 
     @MainActor
@@ -2851,6 +2844,7 @@ class PromptViewModel: ObservableObject {
         activeComposeTabID = removal.activeComposeTabID
         dirtyTabIDs = removal.dirtyTabIDs
         sidebarWorkspaceSnapshot = removal.sidebarWorkspaceSnapshot
+        workspaceManager?.showSelectedPromptIfEditorTabIsGone()
     }
 
     private struct ProvisionalAgentAdmissionTabsRemoval {
