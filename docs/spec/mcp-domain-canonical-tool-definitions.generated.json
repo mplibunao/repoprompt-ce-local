@@ -79,6 +79,13 @@
               },
               {
                 "type" : "null"
+              },
+              {
+                "description" : "For `models.additional_oracle_models`, pass up to four model IDs in order. An empty list clears the roster. Other keys take a boolean, number, string or null.",
+                "items" : {
+                  "type" : "string"
+                },
+                "type" : "array"
               }
             ]
           }
@@ -853,15 +860,15 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Agent-mode oracle send/continue tool.\n\nUse this to start or continue an oracle conversation in `chat`, `plan`, or `review` mode for the current agent tab.\n\nPass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\nUse `oracle_chat_log` after compaction to recover recent oracle messages.",
+      "description" : "Agent-mode oracle send/continue tool.\n\nUse this to start or continue an oracle conversation in `chat`, `plan`, or `review` mode for the current agent tab.\n\nPass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\nUse `oracle_chat_log` after compaction to recover recent oracle messages.\n\nIn the app, the user can configure several Oracles. The reply gives each answer separately for comparison. The standalone headless backend asks one Oracle.",
       "inputSchema" : {
         "properties" : {
           "chat_id" : {
-            "description" : "Continue a specific chat in the current agent tab",
+            "description" : "Continue a specific chat in the current agent tab. If several Oracles answered, any of their chat IDs continues the conversation with all of them.",
             "type" : "string"
           },
           "export_response" : {
-            "description" : "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt.",
+            "description" : "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt. Omit this to let the app export an oversized reply from several Oracles automatically. False prevents export.",
             "type" : "boolean"
           },
           "message" : {
@@ -880,7 +887,7 @@
             "type" : "string"
           },
           "new_chat" : {
-            "description" : "Start a new chat session (default: false; discouraged)",
+            "description" : "Start a new chat (default false, discouraged). Ask every configured Oracle, or one when a Model Preset chooses the model.",
             "type" : "boolean"
           }
         },
@@ -898,15 +905,15 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Consult a second AI for planning, review, or questions.\n\nUse this to start or continue an oracle conversation in `chat`, `plan`, or `review` mode.\nUse `oracle_utils` for passive helpers like models and sessions.\n\nPass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\nBuild context first with file reads, `manage_selection`, or `workspace_context`.",
+      "description" : "Consult a second AI for planning, review, or questions.\n\nUse this to start or continue an oracle conversation in `chat`, `plan`, or `review` mode.\nUse `oracle_utils` for passive helpers like models and sessions.\n\nPass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\nBuild context first with file reads, `manage_selection`, or `workspace_context`.\n\nIn the app, the user can configure several Oracles. The reply gives each answer separately for comparison. The standalone headless backend asks one Oracle.",
       "inputSchema" : {
         "properties" : {
           "chat_id" : {
-            "description" : "Continue a specific chat. App-backed: the follow-up uses the chat's tab and binds this connection to it.",
+            "description" : "Continue a specific chat. App-backed: the follow-up uses the chat's tab and binds this connection to it. If several Oracles answered, any of their chat IDs continues the conversation with all of them.",
             "type" : "string"
           },
           "export_response" : {
-            "description" : "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt.",
+            "description" : "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt. Omit this to let the app export an oversized reply from several Oracles automatically. False prevents export.",
             "type" : "boolean"
           },
           "message" : {
@@ -929,7 +936,7 @@
             "type" : "string"
           },
           "new_chat" : {
-            "description" : "Start a new chat session (default: false; discouraged)",
+            "description" : "Start a new chat (default false, discouraged). Ask every configured Oracle, or one when a Model Preset chooses the model.",
             "type" : "boolean"
           }
         },

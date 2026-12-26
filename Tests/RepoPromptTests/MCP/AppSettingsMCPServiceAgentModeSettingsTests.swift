@@ -436,6 +436,12 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: url), winner)
         }
 
+        let roster = try await service.handleForTesting([
+            "op": .string("set"), "key": .string("models.additional_oracle_models"), "value": .array([.string("codex_custom_a")])
+        ])
+        XCTAssertTrue(try settingsText(roster).contains("settings_changed_on_disk"))
+        XCTAssertEqual(try Data(contentsOf: url), winner)
+
         #if DEBUG
             let diagnostic = try await service.handleForTesting([
                 "op": .string("set"),
@@ -708,6 +714,55 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
         }
     }
 
+    func testAdditionalOraclesKeepTheirOrderAndLeaveWorkspaceOverridesAlone() async throws {
+        try await withContextBuilderSettings { store, service, defaults, file in
+            let workspace = UUID()
+            let local = ["codex_custom_workspace"]
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspace, profile: .init(additionalOracleModelRaws: local))
+            let key = "models.additional_oracle_models"
+            func set(_ value: Value) async throws -> Value {
+                try await service.handleForTesting(["op": .string("set"), "key": .string(key), "value": value])
+            }
+            @MainActor func reload() -> GlobalSettingsStore {
+                GlobalSettingsStore(defaults: defaults, fileStore: GlobalSettingsFileStore(fileURL: file))
+            }
+
+            let ids = ["codex_custom_a", "openai_custom_b", "codex_custom_a"]
+            let value = Value.array(ids.map(Value.string))
+            let changed = try await set(value)
+            XCTAssertEqual(changed.objectValue?["new_value"], value)
+            let text = try settingsText(changed)
+            XCTAssertEqual(text.components(separatedBy: ids[0]).count, 3)
+            XCTAssertTrue(text.contains(ids[1]))
+            let read = try await service.handleForTesting(["op": .string("get"), "key": .string(key)])
+            XCTAssertEqual(read.objectValue?["values"]?.objectValue?[key], value)
+            XCTAssertEqual(reload().globalAgentModelsProfile().additionalOracleModelRaws, ids)
+            XCTAssertEqual(reload().effectiveAgentModelsProfile(workspaceID: workspace).additionalOracleModelRaws, local)
+
+            let before = try Data(contentsOf: file)
+            let invalid: [Value] = [
+                .null, .string("codex_custom_a"), .array([.string(" ")]), .array([.int(1)]),
+                .array(Array(repeating: .string(ids[0]), count: 5)),
+                .array([.string(ids[0]), .string("codex_custom_gpt-6.3-astra-persistent")])
+            ]
+            for bad in invalid {
+                do {
+                    _ = try await set(bad)
+                    XCTFail("Saved \(bad)")
+                } catch {
+                    XCTAssertTrue("\(error)".contains(key))
+                }
+                XCTAssertEqual(store.globalAgentModelsProfile().additionalOracleModelRaws, ids)
+                XCTAssertEqual(try Data(contentsOf: file), before)
+            }
+
+            let cleared = try await set(.array([]))
+            XCTAssertEqual(cleared.objectValue?["new_value"], .array([]))
+            XCTAssertNil(reload().globalAgentModelsProfile().additionalOracleModelRaws)
+            XCTAssertEqual(reload().effectiveAgentModelsProfile(workspaceID: workspace).additionalOracleModelRaws, local)
+        }
+    }
+
     /// A Codex model whose effort is scoped to one chat can't be a saved default: the three saved model
     /// keys refuse it in both raw forms, Fast included, also before a model list advertises it, and
     /// their options leave it out. An ordinary Codex model still saves, and so does another
@@ -780,6 +835,16 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             let chatOptions = try await optionValues("models.planning_model")
             XCTAssertTrue(chatOptions.contains("codex_custom_gpt-6.3-astra-high"), "\(chatOptions)")
             XCTAssertFalse(chatOptions.contains { $0.contains("persistent") }, "\(chatOptions)")
+
+            let rosterKey = "models.additional_oracle_models"
+            let roster = try await service.handleForTesting([
+                "op": .string("options"), "key": .string(rosterKey), "agent": .string(codexRaw)
+            ])
+            let options = try XCTUnwrap(roster.objectValue?["options"]?.arrayValue)
+            let choice = try XCTUnwrap(options.first?.objectValue?["value"])
+            let saved = try await service.handleForTesting(["op": .string("set"), "key": .string(rosterKey), "value": choice])
+            XCTAssertEqual(saved.objectValue?["new_value"], choice)
+            XCTAssertEqual(choice.arrayValue?.count, 1)
 
             let cursorRaw = AgentProviderKind.cursor.rawValue
             _ = try await set("context_builder.agent", cursorRaw)

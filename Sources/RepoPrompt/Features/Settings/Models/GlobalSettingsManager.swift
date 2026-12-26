@@ -1129,6 +1129,12 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         }
     }
 
+    func setAdditionalOracleModelRaws(_ models: [String]) {
+        var profile = globalAgentModelsProfile()
+        profile.additionalOracleModelRaws = models
+        setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+    }
+
     func planningModelRaw() -> String? {
         scalarPreferences.modelSelection?.planningModel
     }

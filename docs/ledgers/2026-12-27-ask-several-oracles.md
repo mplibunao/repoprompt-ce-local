@@ -8,7 +8,7 @@ I want one request to return each model's answer and a follow-up to reach the sa
 | 2. Check a group before continuing it | Done | `feat(oracle): check a group before continuing it` |
 | 3. Deliver every answer and show the group status | Done | `feat(oracle): deliver every answer and show group failures` |
 | 4. Route requests and stop the group on demand | Done | `feat(oracle): ask every model and continue the saved group` |
-| 5. Set the global roster and describe the tools | Pending | |
+| 5. Set the global roster and describe the tools | Done | `feat(settings): set additional Oracles for new conversations` |
 
 ## 1. History and the primary chat
 
@@ -33,3 +33,11 @@ I found a reply that fit in Markdown but exceeded the limit in JSON. The origina
 I send a new question to the models in the current Agent Models profile. A preset still picks one model. For a follow-up I use the models saved with the chats, even after I clear the roster. I keep the primary's chat ID when that model fails so I can continue the conversation.
 
 I tried `oracle_send` and `ask_oracle` with two models before connecting them to the group code. Neither started a group. I now check answer order by finishing the second model first. I also read both files back after a model failed before it could answer. I check a stop as the chats open and while both models answer. When I disconnect the caller instead, I reopen both chat files and check the answers before I continue the group.
+
+## 5. Global settings
+
+I set `models.additional_oracle_models` through `app_settings`. I keep the order and allow the same ID twice. I check every ID before I write the list. I clear the list for new conversations with `[]`. This leaves workspace overrides unchanged.
+
+Before adding the key I got an unknown setting error. I also tried to save an option and found that it was a string. I now return each choice as a one-item list. I reloaded the settings file after saving and clearing the list. I checked that a fifth ID, a blank ID, an invalid value or a Persistent model left memory and the file unchanged. I also checked the warning when another writer had changed the file.
+
+I regenerated the canonical schema and compared it with the previous version. Only `app_settings`, `ask_oracle` and `oracle_send` changed.

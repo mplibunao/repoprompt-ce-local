@@ -753,6 +753,8 @@ enum AppSettingValueFormatter {
             return "`\(double)`"
         case let .string(string):
             return quotedString(string, maxChars: maxChars, markdown: true)
+        case let .array(items) where items.allSatisfy { $0.stringValue != nil }:
+            return "[" + items.map { summaryForMarkdown($0, maxChars: maxChars) }.joined(separator: ", ") + "]"
         case let .array(array):
             return "`[\(array.count) item\(array.count == 1 ? "" : "s")]`"
         case let .object(object):

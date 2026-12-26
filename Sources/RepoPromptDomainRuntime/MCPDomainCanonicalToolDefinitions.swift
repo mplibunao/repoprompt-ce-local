@@ -1150,8 +1150,11 @@ package enum MCPDomainCanonicalToolDefinitions {
         if definition.name == MCPWindowToolName.git {
             return describeGitFrozenTargetDefault(definition)
         }
-        if definition.name == MCPWindowToolName.oracleSend {
-            return describeOracleSendChatID(definition)
+        if [MCPWindowToolName.oracleSend, MCPWindowToolName.askOracle].contains(definition.name) {
+            return describeOracleSend(definition)
+        }
+        if definition.name == MCPGlobalToolName.appSettings {
+            return describeOracleRosterSetting(definition)
         }
         if definition.name == MCPWindowToolName.setStatus {
             return MCPDomainToolDefinition(
@@ -1371,22 +1374,51 @@ package enum MCPDomainCanonicalToolDefinitions {
         )
     }
 
-    /// A follow-up runs in the chat's own tab, and the connection stays bound there.
-    private static func describeOracleSendChatID(
-        _ definition: MCPDomainToolDefinition
-    ) -> MCPDomainToolDefinition {
+    private static func describeOracleRosterSetting(_ definition: MCPDomainToolDefinition) -> MCPDomainToolDefinition {
         guard case var .object(schema) = definition.inputSchema,
               case var .object(properties)? = schema["properties"],
-              case var .object(chatID)? = properties["chat_id"]
-        else {
-            return definition
-        }
-        chatID["description"] = .string(MCPOracleSendPropertyDescriptions.chatID)
-        properties["chat_id"] = .object(chatID)
+              case var .object(value)? = properties["value"],
+              case var .array(choices)? = value["anyOf"]
+        else { return definition }
+        choices.append(.object([
+            "type": .string("array"),
+            "items": .object(["type": .string("string")]),
+            "description": .string(MCPOracleSendPropertyDescriptions.roster)
+        ]))
+        value["anyOf"] = .array(choices)
+        properties["value"] = .object(value)
         schema["properties"] = .object(properties)
         return MCPDomainToolDefinition(
             name: definition.name,
             description: definition.description,
+            inputSchema: .object(schema),
+            annotations: definition.annotations,
+            isEnabledByDefault: definition.isEnabledByDefault
+        )
+    }
+
+    private static func describeOracleSend(
+        _ definition: MCPDomainToolDefinition
+    ) -> MCPDomainToolDefinition {
+        guard case var .object(schema) = definition.inputSchema,
+              case var .object(properties)? = schema["properties"],
+              case var .object(chatID)? = properties["chat_id"],
+              case var .object(newChat)? = properties["new_chat"],
+              case var .object(export)? = properties["export_response"]
+        else {
+            return definition
+        }
+        typealias Text = MCPOracleSendPropertyDescriptions
+        chatID["description"] = .string(definition.name == MCPWindowToolName.askOracle ? Text.agentChatID : Text.chatID)
+        newChat["description"] = .string(Text.newChat)
+        export["description"] = .string(Text.exportResponse)
+        properties["chat_id"] = .object(chatID)
+        properties["new_chat"] = .object(newChat)
+        properties["export_response"] = .object(export)
+        schema["properties"] = .object(properties)
+        return MCPDomainToolDefinition(
+            name: definition.name,
+            description: definition.description + "\n\n" + Text.group,
             inputSchema: .object(schema),
             annotations: definition.annotations,
             isEnabledByDefault: definition.isEnabledByDefault
@@ -1425,10 +1457,16 @@ package enum MCPManageWorkspacesPropertyDescriptions {
     package static let worktreeScopeBackend = "Worktree-scoped tabs require the app backend; standalone headless rejects worktree selectors and use of saved scoped tabs."
 }
 
-/// Single source for the `oracle_send` property descriptions that the canonical schema override
-/// and the app-side raw Tool registration both publish.
+/// Shared by the canonical schemas and the app registrations for both Oracle tools and the roster setting.
 package enum MCPOracleSendPropertyDescriptions {
-    package static let chatID = "Continue a specific chat. App-backed: the follow-up uses the chat's tab and binds this connection to it."
+    package static let group = "In the app, the user can configure several Oracles. The reply gives each answer separately for comparison. The standalone headless backend asks one Oracle."
+    private static let followUp = " If several Oracles answered, any of their chat IDs continues the conversation with all of them."
+    package static let chatID = "Continue a specific chat. App-backed: the follow-up uses the chat's tab and binds this connection to it." + followUp
+    package static let agentChatID = "Continue a specific chat in the current agent tab." + followUp
+    package static let newChat = "Start a new chat (default false, discouraged). Ask every configured Oracle, or one when a Model Preset chooses the model."
+    package static let exportResponse = "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."
+        + " Omit this to let the app export an oversized reply from several Oracles automatically. False prevents export."
+    package static let roster = "For `models.additional_oracle_models`, pass up to four model IDs in order. An empty list clears the roster. Other keys take a boolean, number, string or null."
 }
 
 /// Single source for the `set_status` description that the canonical definition and the
