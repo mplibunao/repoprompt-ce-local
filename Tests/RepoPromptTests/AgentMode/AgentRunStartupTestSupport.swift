@@ -208,7 +208,9 @@ import XCTest
                     ?? controller
             },
             claudeControllerFactory: claude.map { recorder in
-                { runID, _, _, _ in MainActor.assumeIsolated { recorder.makeRuntime(runID: runID) } }
+                { runID, _, _, launchSettings in
+                    MainActor.assumeIsolated { recorder.makeRuntime(runID: runID, launchSettings: launchSettings) }
+                }
             },
             acpProviderFactory: { agent, modelString in
                 if let acpProvider {
@@ -413,6 +415,14 @@ import XCTest
             )
         }
 
+        /// Waits until the teardown of the session's last run is done. That run has ended, so the
+        /// Stop only waits.
+        func awaitLastRunTeardown() async throws {
+            try await startupTestSettle(on: self) { [viewModel, tabID] in
+                await viewModel.cancelAgentRun(tabID: tabID, completion: .terminalTeardownCompleted)
+            }
+        }
+
         /// Waits until the session's run has ended and its terminal has committed, and fails unless
         /// it completed.
         func awaitCompletedTurn() async throws {
@@ -450,6 +460,7 @@ import XCTest
                 await startupTestAwaitBounded("a cleanup step did not finish during teardown", step)
             }
             cleanup.trackedOperations.cancelUnfinished()
+            await StartupTestClaudeRecorder.clearProcessIDs()
         }
     }
 
@@ -587,6 +598,21 @@ import XCTest
         private(set) var runtimes: [StartupTestClaudeRuntime] = []
         /// The process run ID each runtime was created for, in creation order.
         private(set) var runtimeRunIDs: [UUID] = []
+        /// The launch settings each runtime was created with, in creation order.
+        private(set) var launchSettings: [ClaudeAgentModeCoordinator.ControllerLaunchSettings?] = []
+        /// How many connection policies were pending for the run at each process start, in order. It
+        /// counts the starts `failingStarts` failed, and not a `startOrResume` on a running process,
+        /// which starts nothing.
+        private(set) var pendingPoliciesAtProcessStarts: [Int] = []
+        /// Whether a process start uses up the run's pending policies, as its MCP helper does when it
+        /// connects.
+        var processStartsUsePolicies = true
+        /// Each runtime's made-up process ID, above any ID macOS gives a process. It's registered for
+        /// the run from a process start until the runtime's `shutdown()` finishes, as the real
+        /// controller registers its process.
+        private var processIDs: [pid_t] = []
+        private static var lastProcessID: pid_t = 1_000_000
+        private static var registeredProcessIDs: Set<pid_t> = []
         /// Session starts, counting the ones `failingStarts` failed.
         private(set) var sessionStarts = 0
         /// The resume target of each session start, `nil` for a fresh start.
@@ -618,13 +644,28 @@ import XCTest
         var interruptOutcome: NativeAgentRuntimeInterruptOutcome = .noTurnInFlight
         /// When set, a runtime's process exits and its event stream ends as it answers an interrupt.
         var exitsWhenInterrupted = false
-        /// What `hasTurnInFlight` reports, read once `turnInFlightHold` is released.
-        var reportsTurnInFlight = false
+        /// The runtimes that report a turn in flight, by index.
+        private var runtimesWithTurnInFlight: Set<Int> = []
+        /// What the newest runtime's `hasTurnInFlight` reports, read once `turnInFlightHold` is
+        /// released. A runtime made later has no turn in flight until this is set again.
+        var reportsTurnInFlight: Bool {
+            get { runtimesWithTurnInFlight.contains(runtimes.count - 1) }
+            set {
+                if newValue {
+                    runtimesWithTurnInFlight.insert(runtimes.count - 1)
+                } else {
+                    runtimesWithTurnInFlight.remove(runtimes.count - 1)
+                }
+            }
+        }
+
         /// When set, `hasTurnInFlight` waits for it before answering.
         var turnInFlightHold: StartupTestHeldGate?
         private(set) var controls: [Control] = []
         /// Event streams the runtimes opened to replace one, not counting each runtime's first.
         private(set) var eventStreamsReopened = 0
+        /// Gates a runtime's `ensureEventsStreamReady()` waits for, by the runtime's index.
+        var eventSetupHolds: [Int: StartupTestHeldGate] = [:]
         private(set) var events: [Event] = []
         private(set) var shutdownsStarted = 0
         private(set) var shutdownObservations: [ShutdownObservation] = []
@@ -641,13 +682,52 @@ import XCTest
             runtimes.count
         }
 
-        func makeRuntime(runID: UUID) -> StartupTestClaudeRuntime {
+        func makeRuntime(
+            runID: UUID,
+            launchSettings: ClaudeAgentModeCoordinator.ControllerLaunchSettings? = nil
+        ) -> StartupTestClaudeRuntime {
             let index = runtimes.count
             let runtime = StartupTestClaudeRuntime(recorder: self, index: index)
             runtimes.append(runtime)
             runtimeRunIDs.append(runID)
+            self.launchSettings.append(launchSettings)
+            Self.lastProcessID += 1
+            processIDs.append(Self.lastProcessID)
             events.append(.created(runtime: index))
             return runtime
+        }
+
+        /// How many connection policies are pending for `runID`.
+        func pendingPolicyCount(runID: UUID) async -> Int {
+            await ServerNetworkManager.shared
+                .debugPendingPolicySnapshot(for: AgentProviderKind.claudeMCPClientID)
+                .count { $0.runID == runID }
+        }
+
+        fileprivate func recordProcessStart(runtime: Int) async {
+            let runID = runtimeRunIDs[runtime]
+            await pendingPoliciesAtProcessStarts.append(pendingPolicyCount(runID: runID))
+            Self.registeredProcessIDs.insert(processIDs[runtime])
+            await ServerNetworkManager.shared.registerExpectedAgentPID(
+                processIDs[runtime],
+                for: AgentProviderKind.claudeMCPClientID,
+                runID: runID
+            )
+            if processStartsUsePolicies {
+                await ServerNetworkManager.shared
+                    .clearClientConnectionPolicy(for: AgentProviderKind.claudeMCPClientID, runID: runID)
+            }
+        }
+
+        /// Clears `processIDs`, or every registered one. Fixture teardown clears those of processes
+        /// that were never shut down.
+        static func clearProcessIDs(_ processIDs: Set<pid_t>? = nil) async {
+            let cleared = processIDs ?? registeredProcessIDs
+            registeredProcessIDs.subtract(cleared)
+            for processID in cleared {
+                await ServerNetworkManager.shared
+                    .clearExpectedAgentPID(processID, for: AgentProviderKind.claudeMCPClientID)
+            }
         }
 
         /// Records a session start and returns the error it must fail with, if any.
@@ -718,11 +798,15 @@ import XCTest
             return steeringSupport
         }
 
-        fileprivate func answerTurnInFlight() async -> Bool {
+        fileprivate func answerTurnInFlight(runtime: Int) async -> Bool {
             if let turnInFlightHold {
                 await turnInFlightHold.wait()
             }
-            return reportsTurnInFlight
+            return runtimesWithTurnInFlight.contains(runtime)
+        }
+
+        fileprivate func awaitEventSetup(runtime: Int) async {
+            await eventSetupHolds[runtime]?.wait()
         }
 
         fileprivate func answerIdleProbe() async -> NativeAgentRuntimeIdleProbe {
@@ -740,7 +824,8 @@ import XCTest
             return shutdownHold
         }
 
-        fileprivate func finishShutdown(_ observation: ShutdownObservation) {
+        fileprivate func finishShutdown(_ observation: ShutdownObservation) async {
+            await Self.clearProcessIDs([processIDs[observation.runtime]])
             shutdownObservations.append(observation)
             events.append(.shutdownFinished(runtime: observation.runtime))
         }
@@ -770,7 +855,7 @@ import XCTest
         }
 
         var hasTurnInFlight: Bool {
-            get async { await recorder.answerTurnInFlight() }
+            get async { await recorder.answerTurnInFlight(runtime: index) }
         }
 
         /// `.unavailable` once the process has exited, as the real controller reports it.
@@ -788,6 +873,7 @@ import XCTest
 
         /// Opens a new stream only when the last one has finished, as the real controller does.
         func ensureEventsStreamReady() async {
+            await recorder.awaitEventSetup(runtime: index)
             guard eventStreamFinished else { return }
             await replaceEventStream()
         }
@@ -810,6 +896,9 @@ import XCTest
             effortLevel _: NativeAgentRuntimeEffortLevel?,
             systemPromptOverride _: String?
         ) async throws -> NativeAgentRuntimeSessionRef {
+            if !sessionStarted || processExited {
+                await recorder.recordProcessStart(runtime: index)
+            }
             if let failure = await recorder.recordSessionStart(runtime: index, resuming: existingSessionID) {
                 throw failure
             }

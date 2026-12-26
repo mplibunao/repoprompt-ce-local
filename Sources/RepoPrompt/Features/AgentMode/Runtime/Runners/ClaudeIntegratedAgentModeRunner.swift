@@ -82,11 +82,13 @@ final class ClaudeIntegratedAgentModeRunner {
         session.setRunningStatus("Thinking…", source: .transport)
         session.runState = .running
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .running)
-        // No bootstrap lease covers this attempt. A stopped or failed attempt ends its process, so
-        // the process run's MCP routing goes with it. A completed attempt keeps the live route.
+        // A stopped or failed attempt ends its process, so the process run's connection policy and
+        // MCP routing go with it. A completed attempt keeps the live route.
+        let lease = session.claudeBootstrapLease
         session.installRunAttemptTerminalResources(ownership: ownership) { [weak session, claudeCoordinator] terminalState in
             {
                 guard let session, terminalState == .cancelled || terminalState == .failed else { return }
+                await lease?.cancelAndCleanup()
                 await claudeCoordinator.cleanupProviderRun(session: session, runID: runID)
             }
         }
@@ -175,12 +177,18 @@ final class ClaudeIntegratedAgentModeRunner {
 
         let lease = makeLease(runID)
         let ownership = session.beginRunAttempt(source: "claudeNative")
+        session.claudeBootstrapLease = lease
         session.claudeProviderOutputBoundary = (ownership.attemptID, session.nextSequenceIndex)
-        session.installRunAttemptTerminalResources(ownership: ownership) { terminalState in
-            {
+        session.installRunAttemptTerminalResources(ownership: ownership) { [weak session] terminalState in
+            let replacementPolicyID = session?.claudeReplacementPolicy.flatMap { $0.attemptID == ownership.attemptID ? $0.policyID : nil }
+            return {
                 switch terminalState {
                 case .failed:
                     await lease.failAndRelease()
+                    // A lease that has already released ignores the call above.
+                    if let replacementPolicyID {
+                        await lease.removeReplacementPolicy(replacementPolicyID)
+                    }
                 case .cancelled:
                     await lease.cancelAndCleanup()
                 default:

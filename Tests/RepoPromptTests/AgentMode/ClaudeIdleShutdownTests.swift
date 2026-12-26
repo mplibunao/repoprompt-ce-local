@@ -375,7 +375,8 @@ import XCTest
         }
 
         /// A resume that fails is retried once on a new process. Only when the retry fails too does
-        /// the session start a new conversation from RepoPrompt's transcript, and say so.
+        /// the session start a new conversation from RepoPrompt's transcript, and say so. Each of these
+        /// processes starts with one connection policy, though the failed ones used theirs up.
         func testFailedResumeRetriesOnceThenRestartsWithNotice() async throws {
             let savedID = "saved-claude-session"
             let notice = ClaudeAgentModeCoordinator.resumeFallbackNotice
@@ -393,6 +394,7 @@ import XCTest
                     .messageSent(runtime: 1)
                 ], label)
                 XCTAssertEqual(fixture.claude.sessionStartTargets, [savedID, savedID], label)
+                XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 1], label)
                 // Replacing the failed controller leaves the run's MCP tool tracking running.
                 let runID = try XCTUnwrap(fixture.session.runID, label)
                 XCTAssertEqual(fixture.coordinator.test_trackedToolRunID(for: fixture.session), runID, label)
@@ -417,6 +419,7 @@ import XCTest
                     .messageSent(runtime: 2)
                 ], label)
                 XCTAssertEqual(fixture.claude.sessionStartTargets, [savedID, savedID, nil], label)
+                XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 1, 1], label)
                 // The new conversation receives the earlier exchange ahead of the message.
                 let sent = try XCTUnwrap(fixture.claude.sentMessages.last, label)
                 let handoff = try XCTUnwrap(sent.range(of: "</forked_session>"), "\(label): \(sent)")
@@ -432,6 +435,8 @@ import XCTest
                 let label = "the new conversation fails to start too"
                 let fixture = makeResumingFixture(providerSessionID: savedID)
                 fixture.claude.failingStarts = [.processNotRunning, .processNotRunning, .processNotRunning]
+                // No helper of the three connects.
+                fixture.claude.processStartsUsePolicies = false
                 try await fixture.submitAndAwaitFailure("after three failures")
                 XCTAssertEqual(fixture.claude.sessionStartTargets, [savedID, savedID, nil], label)
                 XCTAssertEqual(fixture.claude.sentMessages, [], label)
@@ -441,6 +446,27 @@ import XCTest
                     ["Claude native start failed: \(NativeAgentRuntimeControllerError.processNotRunning.localizedDescription)"],
                     label
                 )
+                XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts, [1, 1, 1], label)
+                try await fixture.awaitLastRunTeardown()
+                let remaining = try await fixture.claude.pendingPolicyCount(runID: XCTUnwrap(fixture.claude.runtimeRunIDs.last, label))
+                XCTAssertEqual(remaining, 0, label)
+            }
+
+            do {
+                let label = "Stop while the retry's events are being set up"
+                let fixture = makeResumingFixture(providerSessionID: savedID)
+                fixture.claude.failingStarts = [.processNotRunning]
+                let eventSetupHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(eventSetupHold)
+                fixture.claude.eventSetupHolds[1] = eventSetupHold
+                _ = try fixture.submit("stopped during the retry")
+                try await startupTestEventually { eventSetupHold.isWaiting }
+                let run = fixture.session.agentTask
+                await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+                eventSetupHold.release()
+                try await startupTestJoin(run)
+                XCTAssertEqual(fixture.claude.pendingPoliciesAtProcessStarts.count, 1, label)
+                XCTAssertEqual(fixture.claude.sentMessages, [], label)
             }
 
             do {
