@@ -391,6 +391,7 @@ import XCTest
             let fixture = try await makeFixture()
             fixture.manager.activeWorkspace = fixture.workspaceA
             fixture.prompt.loadComposeTabsFromWorkspace(fixture.workspaceA)
+            XCTAssertEqual(fixture.prompt.promptText, "remove only me", "the editor shows the provisional tab")
             let unrelatedDiskBefore = try Data(contentsOf: fixture.workspaceBURL)
             let unrelatedBefore = fixture.manager.workspace(withID: fixture.workspaceB.id)
 
@@ -430,6 +431,14 @@ import XCTest
             let snapshotValue = await fixture.client.canonicalWorkspaceSnapshot(fixture.workspaceA.id)
             let snapshot = try XCTUnwrap(snapshotValue)
             XCTAssertNil(snapshot.revisions.dirtyRevision)
+
+            XCTAssertEqual(fixture.prompt.promptText, "right prompt", "the editor after the removal")
+            fixture.prompt.promptText = "typed after the removal"
+            await fixture.manager.pollAndSaveStateAsync()
+            XCTAssertEqual(
+                fixture.manager.workspace(withID: fixture.workspaceA.id)?.composeTabs.map(\.promptText),
+                ["left prompt", "typed after the removal"]
+            )
         }
 
         func testInactiveRecoveryLeavesActivePromptAndWorkspaceUnchanged() async throws {

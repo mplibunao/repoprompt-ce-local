@@ -3281,6 +3281,9 @@ final class MCPServerViewModel: ObservableObject {
             domainReadFallbackRuntimeIdentity = fallbackIdentity
         }
         self.applyEditsApprovalStore = applyEditsApprovalStore
+        workspaceManager.storedPromptEditHandler = { [weak self] text, tab in
+            self?.updateBoundPrompts(to: text, of: tab)
+        }
 
         scheduleDomainWindowRegistration(
             activeWorkspaceID: workspaceManager.activeWorkspaceID,

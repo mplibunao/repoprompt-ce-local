@@ -2249,6 +2249,14 @@ final class ContextBuilderAgentViewModel: ObservableObject {
               let manager = workspaceManager,
               var tab = manager.composeTab(with: session.tabID) else { return }
 
+        // Every save runs this. Settings that load as the same values aren't written again.
+        let stored = tab.contextBuilder
+        let storedFollowUp = stored.followUpTypeRaw.flatMap(ContextBuilderFollowUpType.init(rawValue:)) ?? .plan
+        guard stored.instructions != session.contextBuilderInstructions
+            || storedFollowUp != session.selectedFollowUpType
+            || Set(stored.selectedContextBuilderPromptIDs) != session.selectedContextBuilderPromptIDs
+        else { return }
+
         // Persist only tab-specific Context Builder state
         tab.contextBuilder = ContextBuilderTabConfig(
             instructions: session.contextBuilderInstructions,
@@ -2832,6 +2840,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             debugLog("copyAgentOutputToPromptIfEmpty: workspaceManager is nil")
             return agentOutput
         }
+        // Text typed a moment ago counts, so the output doesn't replace it.
+        manager.storePendingPromptEdit()
 
         guard var tab = manager.composeTab(with: session.tabID) else {
             debugLog("copyAgentOutputToPromptIfEmpty: tab not found for \(session.tabID)")

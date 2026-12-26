@@ -2830,7 +2830,7 @@ import XCTest
         guard activeWorkspace.id == workspace.id else {
             throw AdmissionTestError.fixtureSetup("durable workspace activation selected the wrong target")
         }
-        window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+        window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace)
         // Finish the scheduled chat writes before tests record their workspace baseline.
         await window.oracleViewModel.loadSessionsFromWorkspace()
     }

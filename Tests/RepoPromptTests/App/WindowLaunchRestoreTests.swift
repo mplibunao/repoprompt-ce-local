@@ -708,13 +708,6 @@ import XCTest
 
         // MARK: - Runtime fixture
 
-        /// A runtime client for a writer that isn't a test window, such as another window or a
-        /// headless process. No test window has its ID, so each window projects its commits instead
-        /// of skipping them as echoes of its own.
-        private func otherWriter(on runtime: MCPDomainRuntime) -> DomainWorkspaceAuthorityClient {
-            DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -1)
-        }
-
         private func makeWorkspace(_ label: String, prompt: String, isPinned: Bool = false) -> WorkspaceModel {
             let tab = ComposeTabState(name: "Prompt", isPinned: isPinned, promptText: prompt)
             return WorkspaceModel(
@@ -723,25 +716,6 @@ import XCTest
                 composeTabs: [tab],
                 activeComposeTabID: tab.id
             )
-        }
-
-        /// Creates `workspace` through the runtime, which writes its file and leaves its journal
-        /// clean, and returns the file's location.
-        private func createSavedWorkspace(
-            _ workspace: WorkspaceModel,
-            in runtime: MCPDomainRuntime,
-            storage: URL
-        ) async throws -> URL {
-            let fileURL = storage
-                .appendingPathComponent("Workspaces", isDirectory: true)
-                .appendingPathComponent(
-                    DomainWorkspaceStoragePath.directoryName(name: workspace.name, id: workspace.id),
-                    isDirectory: true
-                )
-                .appendingPathComponent("workspace.json")
-            let outcome = try await otherWriter(on: runtime).create(workspace, fileURL: fileURL)
-            XCTAssertEqual(outcome.disposition, .applied, "the creation of \(workspace.name)")
-            return fileURL
         }
 
         /// Commits `change` to the runtime's current document as a working document only, as
@@ -775,31 +749,11 @@ import XCTest
             return (model, snapshot)
         }
 
-        private func savedWorkspace(at fileURL: URL) throws -> WorkspaceModel {
-            try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                documentBytes: Data(contentsOf: fileURL),
-                fileURL: fileURL
-            )
-        }
-
         /// Replaces a workspace's file the way another program does.
         private func replaceFile(at fileURL: URL, activeTabPrompt: String) throws {
             var replaced = try savedWorkspace(at: fileURL)
             replaced.activeTabPrompt = activeTabPrompt
             try JSONEncoder().encode(replaced).write(to: fileURL, options: .atomic)
-        }
-
-        private func switchWindow(
-            _ window: WindowState,
-            to workspaceID: UUID,
-            file: StaticString = #filePath,
-            line: UInt = #line
-        ) async throws {
-            let manager = window.workspaceManager
-            try await waitUntil("the window to list the workspace") { manager.workspace(withID: workspaceID) != nil }
-            let target = try XCTUnwrap(manager.workspace(withID: workspaceID))
-            let result = await manager.requestWorkspaceSwitch(to: target, reason: "test")
-            XCTAssertEqual(result, .switched, file: file, line: line)
         }
 
         private func assertSaves(_ window: WindowState, file: StaticString = #filePath, line: UInt = #line) async {

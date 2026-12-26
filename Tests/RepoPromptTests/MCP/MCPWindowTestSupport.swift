@@ -159,7 +159,7 @@ import XCTest
                 throw FixtureError.readinessFailed(details)
             }
             try await waitForAgentStartReadiness(of: window, workspaceID: workspace.id, file: file, line: line)
-            window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+            window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace)
             try await waitForAgentStartReadiness(of: window, workspaceID: workspace.id, file: file, line: line)
         }
 
@@ -261,7 +261,7 @@ import XCTest
                 saveState: false,
                 reason: reason
             )
-            window.promptManager.loadComposeTabsFromWorkspace(workspace, syncPromptText: true)
+            window.promptManager.loadComposeTabsFromWorkspace(workspace)
         }
 
         /// The tool result's text blocks, joined by newlines.

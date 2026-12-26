@@ -376,8 +376,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         composition.workspaceManager.workspaces[workspaceIndex].composeTabs = [ComposeTabState(id: tabID)]
         composition.workspaceManager.workspaces[workspaceIndex].activeComposeTabID = tabID
         composition.promptManager.loadComposeTabsFromWorkspace(
-            composition.workspaceManager.workspaces[workspaceIndex],
-            syncPromptText: true
+            composition.workspaceManager.workspaces[workspaceIndex]
         )
         return (composition, workspace, tabID)
     }

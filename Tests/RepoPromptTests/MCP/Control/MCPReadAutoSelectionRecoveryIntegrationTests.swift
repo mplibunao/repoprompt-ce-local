@@ -1020,8 +1020,7 @@ import XCTest
                 reason: "MCPReadAutoSelectionRecoveryIntegrationTests"
             )
             context.window.promptManager.loadComposeTabsFromWorkspace(
-                workspace,
-                syncPromptText: true
+                workspace
             )
         }
 

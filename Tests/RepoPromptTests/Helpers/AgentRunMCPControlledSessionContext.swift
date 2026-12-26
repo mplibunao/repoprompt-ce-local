@@ -49,7 +49,7 @@ final class AgentRunMCPControlledSessionContext {
             guard let activeWorkspace = window.workspaceManager.activeWorkspace else {
                 throw MCPError.internalError("Expected active ephemeral workspace")
             }
-            window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace, syncPromptText: true)
+            window.promptManager.loadComposeTabsFromWorkspace(activeWorkspace)
 
             let sessionID = UUID()
             let session: AgentModeViewModel.TabSession
