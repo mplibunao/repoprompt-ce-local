@@ -315,6 +315,12 @@ struct AgentManageMCPToolService {
         let limit = max(1, args["limit"]?.intValue ?? 100)
 
         let persisted = try await AgentSessionDataService.shared.listAgentSessionsMeta(for: workspace)
+        let activeRunStates = activeRunStatesInAllWindows()
+        // No agent process outlives the app, so a saved active state doesn't show that the chat is
+        // running. Only a window that runs it does.
+        func stateRaw(of sessionID: UUID, saved: String?) -> String? {
+            activeRunStates[sessionID]?.rawValue ?? AgentSessionRestoreSupport.coldRestoredLastRunStateRaw(saved)
+        }
         var entriesByID: [UUID: [String: Value]] = [:]
         for meta in persisted {
             entriesByID[meta.id] = sessionSummaryObject(
@@ -324,7 +330,7 @@ struct AgentManageMCPToolService {
                 itemCount: meta.itemCount,
                 agentRaw: meta.agentKind,
                 modelRaw: meta.agentModel,
-                stateRaw: meta.lastRunState,
+                stateRaw: stateRaw(of: meta.id, saved: meta.lastRunState),
                 isLive: false,
                 runtimeAttached: false,
                 parentSessionID: meta.parentSessionID,
@@ -341,7 +347,7 @@ struct AgentManageMCPToolService {
                 itemCount: entry.itemCount,
                 agentRaw: entry.agentKindRaw,
                 modelRaw: entry.agentModelRaw,
-                stateRaw: entry.lastRunStateRaw,
+                stateRaw: stateRaw(of: entry.id, saved: entry.lastRunStateRaw),
                 isLive: agentModeVM.sessions[entry.tabID] != nil,
                 runtimeAttached: agentModeVM.sessions[entry.tabID]?.hasAttachedProviderRuntime ?? false,
                 parentSessionID: entry.parentSessionID,
@@ -402,6 +408,20 @@ struct AgentManageMCPToolService {
         return .object([
             "sessions": .array(Array(filtered.prefix(limit)).map(Value.object))
         ])
+    }
+
+    /// The state of every chat that a window is running. A closing window counts while it's still
+    /// tracked, because it leaves the open list before its runs have stopped.
+    private func activeRunStatesInAllWindows() -> [UUID: AgentSessionRunState] {
+        let windows = WindowStatesManager.shared
+        var states: [UUID: AgentSessionRunState] = [:]
+        for window in windows.allWindows + windows.closingWindows {
+            for session in window.agentModeViewModel.sessions.values where session.runState.isActive {
+                guard let sessionID = session.activeAgentSessionID else { continue }
+                states[sessionID] = session.runState
+            }
+        }
+        return states
     }
 
     private func executeGetLog(args: [String: Value]) async throws -> Value {

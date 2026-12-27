@@ -10,8 +10,8 @@
     /// saved rows, which state the pane shows, and Retry after a load that failed. Several start the
     /// load from a workspace switch while the prompt doesn't show a tab, then select the tab. They also
     /// cover the saved Auto Edit setting, which the session and the approval store share. The last group
-    /// covers how MCP callers resume saved chats, and what they and archiving do with a chat that isn't
-    /// loaded.
+    /// covers how MCP callers resume and list saved chats, and what they and archiving do with a chat
+    /// that isn't loaded.
     @MainActor
     final class AgentTranscriptRestorationBindingTests: XCTestCase {
         private static let waitTimeout: TimeInterval = 5
@@ -688,7 +688,8 @@
                 await waitForActivations(1, in: fixture, description: "first window loads the sibling")
                 XCTAssertEqual(held.session.persistedSourceFileURL, fixture.savedFileURL)
 
-                await withSecondWindow(fixture) { model in
+                await withSecondWindow(fixture) { second in
+                    let model = second.agentModeViewModel
                     let tab = fixture.tabID
                     let session = await model.ensureSessionReady(tabID: tab)
                     XCTAssertEqual(session.persistedSourceFileURL, fixture.savedFileURL)
@@ -1115,6 +1116,62 @@
             }
         }
 
+        /// No agent process outlives the app, so after a relaunch `list_sessions` reports a chat that
+        /// was saved during a run as idle, before anyone opens it. While another window runs the
+        /// chat, it's listed with that run's state.
+        func testMCPListShowsASavedRunAsActiveOnlyWhileAWindowRunsIt() async throws {
+            try await withSavedTabFixture { fixture in
+                let savedOnly = UUID()
+                let savedAndIndexed = UUID()
+                for sessionID in [savedOnly, savedAndIndexed] {
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(
+                        AgentSession(
+                            id: sessionID,
+                            workspaceID: fixture.workspace.id,
+                            composeTabID: UUID(),
+                            name: "Saved while running",
+                            lastRunState: AgentSessionRunState.running.rawValue
+                        ),
+                        for: fixture.workspace
+                    )
+                }
+                indexSavedChat(savedAndIndexed, tabID: UUID(), name: "Saved while running", lastRunState: .running, in: fixture.viewModel)
+                let service = makeAgentManageService(fixture.window)
+                func listedStates(filter: String? = nil) async throws -> [String: String] {
+                    var args: [String: Value] = ["op": .string("list_sessions")]
+                    args["state"] = filter.map(Value.string)
+                    let reply = try await service.execute(args: args)
+                    let sessions = try XCTUnwrap(reply.objectValue?["sessions"]?.arrayValue).compactMap(\.objectValue)
+                    return Dictionary(uniqueKeysWithValues: sessions.compactMap { session in
+                        guard let id = session["session_id"]?.stringValue else { return nil }
+                        return (id, session["state"]?.stringValue ?? "none")
+                    })
+                }
+
+                let afterRelaunch = try await listedStates()
+                XCTAssertEqual(afterRelaunch, [
+                    fixture.sessionID.uuidString: "completed",
+                    savedOnly.uuidString: "idle",
+                    savedAndIndexed.uuidString: "idle"
+                ])
+                let runningAfterRelaunch = try await listedStates(filter: "running")
+                XCTAssertEqual(runningAfterRelaunch, [:])
+
+                await withSecondWindow(fixture) { second in
+                    for sessionID in [savedOnly, savedAndIndexed] {
+                        let session = second.agentModeViewModel.session(for: UUID())
+                        session.testInstallPersistentSessionBinding(sessionID: sessionID)
+                        session.runState = .running
+                    }
+                    let runningElsewhere = try await listedStates(filter: "running")
+                    XCTAssertEqual(runningElsewhere, [
+                        savedOnly.uuidString: "running",
+                        savedAndIndexed.uuidString: "running"
+                    ])
+                }
+            }
+        }
+
         /// An MCP caller that resumes a chat whose file can't be read gets the reason, not a tab
         /// that holds none of the chat. The tab made for the resume goes away again and the file
         /// stays as it was. The file is matched to a tab by the tab ID it was saved under, and the
@@ -1462,7 +1519,8 @@
 
                 try await closeWindow(fixture)
 
-                await withSecondWindow(fixture) { model in
+                await withSecondWindow(fixture) { second in
+                    let model = second.agentModeViewModel
                     let reopened = await model.ensureSessionReady(tabID: fixture.tabID)
                     XCTAssertEqual(reopened.draftText, "Returned follow-up")
                     XCTAssertEqual(reopened.pendingTaggedFileAttachments.map(\.relativePath), [taggedFile.relativePath])
@@ -1838,7 +1896,7 @@
         /// Opens another window on the fixture's workspace and tab for `body`, then closes it.
         private func withSecondWindow(
             _ fixture: SavedTabFixture,
-            _ body: (AgentModeViewModel) async throws -> Void
+            _ body: (WindowState) async throws -> Void
         ) async {
             let previous = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -1853,7 +1911,7 @@
                 activeComposeTabID: fixture.tabID
             )
             do {
-                try await body(second.agentModeViewModel)
+                try await body(second)
             } catch {
                 XCTFail("Using the second window failed: \(error)")
             }
