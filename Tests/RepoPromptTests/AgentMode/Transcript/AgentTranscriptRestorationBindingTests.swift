@@ -687,18 +687,8 @@
                 await waitForActivations(1, in: fixture, description: "first window loads the sibling")
                 XCTAssertEqual(held.session.persistedSourceFileURL, fixture.savedFileURL)
 
-                let previous = GlobalSettingsStore.shared.mcpAutoStart()
-                GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-                let second = WindowState()
-                WindowStatesManager.shared.registerWindowState(second)
-                GlobalSettingsStore.shared.setMCPAutoStart(previous, commit: false)
-                do {
-                    await second.workspaceManager.awaitInitialized()
-                    second.workspaceManager.workspaces = [fixture.workspace]
-                    second.workspaceManager.activeWorkspace = fixture.workspace
+                await withSecondWindow(fixture) { model in
                     let tab = fixture.tabID
-                    second.promptManager.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(fixture.workspace.composeTabs, activeComposeTabID: tab)
-                    let model = second.agentModeViewModel
                     let session = await model.ensureSessionReady(tabID: tab)
                     XCTAssertEqual(session.persistedSourceFileURL, fixture.savedFileURL)
                     try await AgentSessionDataService.shared.deleteAgentSession(id: fixture.sessionID, for: fixture.workspace)
@@ -718,13 +708,7 @@
                     await model.flushSave(for: tab)
                     XCTAssertEqual(try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: primary)).name, "Reopened edit")
                     XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
-                } catch {
-                    XCTFail("Opening the second window failed: \(error)")
                 }
-                second.beginClose()
-                await second.tearDown()
-                await second.workspaceFilesViewModel.stopFileWatchers()
-                WindowStatesManager.shared.unregisterWindowState(second)
             }
         }
 
@@ -1363,6 +1347,7 @@
                 let held = try await activateSelectedTabAndFailLoad(fixture)
                 viewModel.renameSession(tabID: tabID, to: "Renamed after the failed load")
                 XCTAssertTrue(held.session.isDirty, "Precondition: the rename isn't saved.")
+                viewModel.storeEditorDraftText(for: tabID, "Typed after the failed load")
 
                 let report = await fixture.prompt.stashTab(tabID)
 
@@ -1370,6 +1355,193 @@
                 XCTAssertEqual(report.removedComposeTabIDs, [tabID], "The chat was archived.")
                 XCTAssertEqual(fixture.gate.entryCount, 1, "Archiving started no other load.")
                 XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes)
+                XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), "Typed after the failed load", "The file can't take the text, so the tab keeps it.")
+            }
+        }
+
+        // MARK: - Unsent messages
+
+        /// Archiving drops the tab's session, so an unsent message comes back only from the chat's
+        /// file. The editor stores its text again when it leaves the archived tab, which must not
+        /// double it. An image whose copy is gone by then is left out, and cleared text stays cleared.
+        func testArchivedChatComesBackWithItsUnsentMessageOnce() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let held = try await loadSavedChat(fixture)
+
+                let text = "Not sent yet"
+                let taggedPath = "Sources/Tagged.swift"
+                let imageURLs = ["kept.png", "cleaned.png"].map { fixture.rootURL.appendingPathComponent($0) }
+                for url in imageURLs {
+                    try Data(url.lastPathComponent.utf8).write(to: url)
+                }
+                viewModel.storeEditorDraftText(for: tabID, text)
+                viewModel.attachImages(tabID: tabID, urls: imageURLs)
+                viewModel.addPendingTaggedFile(tabID: tabID, relativePath: taggedPath)
+                viewModel.selectWorkflow(AgentWorkflow.review.definition)
+                let images = held.session.pendingImageAttachments
+                let copies = images.compactMap { image -> String? in
+                    guard case let .localFile(path) = image.source else { return nil }
+                    return path
+                }
+                defer { copies.forEach { try? FileManager.default.removeItem(atPath: $0) } }
+                XCTAssertEqual(copies.count, 2, "Precondition: both images are attached.")
+
+                let archived = await fixture.prompt.stashTab(tabID)
+                XCTAssertEqual(archived.removedComposeTabIDs, [tabID], "Precondition: the chat was archived.")
+                viewModel.storeEditorDraftText(for: tabID, text)
+                try FileManager.default.removeItem(atPath: copies[1])
+
+                let reopened = try await reopenArchivedTab(fixture)
+                XCTAssertFalse(reopened === held.session, "Precondition: the tab got a new session.")
+                XCTAssertEqual(viewModel.mergeDraftForEditor(tabID: tabID, editorText: nil), text)
+                XCTAssertEqual(reopened.pendingImageAttachments.map(\.id), [images[0].id])
+                XCTAssertEqual(reopened.pendingTaggedFileAttachments.map(\.relativePath), [taggedPath])
+                XCTAssertEqual(reopened.selectedWorkflow?.id, AgentWorkflow.review.definition.id)
+                XCTAssertEqual(reopened.items.map(\.id), [fixture.savedRowID], "Nothing was sent.")
+                XCTAssertFalse(reopened.isDirty, "Opening the chat doesn't change it.")
+
+                viewModel.storeEditorDraftText(for: tabID, "")
+                _ = await fixture.prompt.stashTab(tabID)
+                let reopenedAgain = try await reopenArchivedTab(fixture)
+                XCTAssertEqual(reopenedAgain.draftText, "")
+                XCTAssertEqual(reopenedAgain.pendingImageAttachments.map(\.id), [images[0].id])
+            }
+        }
+
+        /// Text typed while the chat still loads goes below the message its file holds, and
+        /// archiving at that moment waits for the load, so both reach the file.
+        func testDraftTypedDuringALoadJoinsTheSavedOne() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                _ = try await loadSavedChat(fixture)
+                viewModel.storeEditorDraftText(for: tabID, "Saved draft")
+                _ = await fixture.prompt.stashTab(tabID)
+
+                fixture.gate.close()
+                _ = await fixture.prompt.restoreStashedComposeTab(containingTabID: tabID)
+                try await waitUntil("the second load reaches preparation") { fixture.gate.entryCount == 2 }
+                viewModel.storeEditorDraftText(for: tabID, "Typed meanwhile")
+                var archiveHasFinished = false
+                let archive = Task {
+                    defer { archiveHasFinished = true }
+                    return await fixture.prompt.stashTab(tabID)
+                }
+                // Gives archiving time to finish, which it must not do while the load is held.
+                for _ in 0 ..< 200 {
+                    await Task.yield()
+                }
+                XCTAssertFalse(archiveHasFinished, "Archiving didn't wait for the load.")
+                fixture.gate.open()
+                let report = await archive.value
+                XCTAssertEqual(report.removedComposeTabIDs, [tabID])
+
+                let reopened = try await reopenArchivedTab(fixture)
+                XCTAssertEqual(reopened.draftText, "Saved draft\nTyped meanwhile")
+            }
+        }
+
+        /// A follow-up that Stop gave back is only in the composer. Closing the window writes it to
+        /// the chat's file, and the next window shows it without sending it.
+        func testClosingTheWindowKeepsAMessageGivenBackToTheComposer() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let held = try await loadSavedChat(fixture)
+                let taggedFile = AgentTaggedFileAttachment(relativePath: "Sources/Tagged.swift", displayName: "Tagged.swift")
+                fixture.viewModel.restoreRejectedManualSubmissionComposerState(
+                    tabID: fixture.tabID,
+                    session: held.session,
+                    draftText: "Returned follow-up",
+                    images: [],
+                    taggedFiles: [taggedFile],
+                    selectedWorkflow: nil,
+                    selectedWorkflowMutationGeneration: nil,
+                    message: ""
+                )
+
+                try await closeWindow(fixture)
+
+                await withSecondWindow(fixture) { model in
+                    let reopened = await model.ensureSessionReady(tabID: fixture.tabID)
+                    XCTAssertEqual(reopened.draftText, "Returned follow-up")
+                    XCTAssertEqual(reopened.pendingTaggedFileAttachments.map(\.relativePath), [taggedFile.relativePath])
+                    XCTAssertEqual(reopened.items.map(\.id), [fixture.savedRowID], "Nothing was sent.")
+                }
+            }
+        }
+
+        /// A workspace switch drops the session with its unsent message. The editor stores its text
+        /// again when it leaves the tab, after the switch, which must not double the text.
+        func testSwitchingWorkspacesAndBackKeepsTheUnsentMessage() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                _ = try await loadSavedChat(fixture)
+                viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
+
+                _ = try await switchToAnotherWorkspace(fixture)
+                viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
+                try await switchWorkspace(of: fixture, to: fixture.workspace.id)
+
+                let reopened = await viewModel.ensureSessionReady(tabID: tabID)
+                XCTAssertEqual(reopened.draftText, "Not sent yet")
+                XCTAssertEqual(reopened.items.map(\.id), [fixture.savedRowID], "Nothing was sent.")
+            }
+        }
+
+        /// A link can open another chat in the tab. The unsent message stays with the chat it was typed
+        /// in. The editor still holds it at that moment, and must not store it in the linked chat.
+        func testLinkToAnotherChatInTheTabLeavesTheUnsentMessageWithItsOwnChat() async throws {
+            for linkedText in ["", "Typed in the linked chat"] {
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    let tabID = fixture.tabID
+                    let text = "Typed in the first chat"
+                    _ = try await loadSavedChat(fixture)
+                    viewModel.storeEditorDraftText(for: tabID, text)
+                    viewModel.selectWorkflow(AgentWorkflow.review.definition)
+                    var linkedChat = AgentSession(workspaceID: fixture.workspace.id, composeTabID: tabID, name: "Linked")
+                        .withItems([.user("Sent in the linked chat")])
+                    if !linkedText.isEmpty {
+                        linkedChat.unsentMessage = AgentUnsentMessage(text: linkedText, images: [], taggedFiles: [], workflowID: nil)
+                    }
+                    let linkedURL = try await AgentSessionDataService.shared.saveAgentSession(linkedChat, for: fixture.workspace)
+
+                    let result = await viewModel.activateRoutedAgentSession(tabID: tabID, sessionID: linkedChat.id, workspace: fixture.workspace)
+
+                    XCTAssertEqual(result, .ready)
+                    XCTAssertEqual(viewModel.draftRestorationEvent?.tabID, tabID, "The editor on screen isn't told.")
+                    viewModel.storeEditorDraftText(for: tabID, text)
+                    XCTAssertEqual(viewModel.mergeDraftForEditor(tabID: tabID, editorText: text), linkedText)
+                    let linked = try XCTUnwrap(viewModel.sessions[tabID])
+                    XCTAssertNil(linked.selectedWorkflow)
+                    linked.isDirty = true
+                    try await closeWindow(fixture)
+
+                    let first = try savedChat(fixture).unsentMessage
+                    XCTAssertEqual(first?.text, text)
+                    XCTAssertEqual(first?.workflowID, AgentWorkflow.review.definition.id)
+                    let second = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: linkedURL))
+                    XCTAssertEqual(second.unsentMessage?.text ?? "", linkedText)
+                    XCTAssertNil(second.unsentMessage?.workflowID)
+                }
+            }
+        }
+
+        /// Closing a window waits for a chat that is still loading, so the text typed meanwhile
+        /// reaches its file.
+        func testClosingTheWindowDuringALoadKeepsTheTypedText() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                _ = try await activateSelectedTabAndHoldPreparation(fixture)
+                fixture.viewModel.storeEditorDraftText(for: fixture.tabID, "Typed during the load")
+                fixture.gate.open()
+
+                try await closeWindow(fixture)
+
+                let onDisk = try savedChat(fixture)
+                XCTAssertEqual(onDisk.unsentMessage?.text, "Typed during the load")
+                XCTAssertEqual(try userMessages(in: onDisk), [fixture.savedRowID])
             }
         }
 
@@ -1618,6 +1790,43 @@
             try await waitUntil("the chat's file holds the messages \(label)") {
                 (try? self.userMessages(in: self.savedChat(fixture))) == expected
             }
+        }
+
+        /// Restores the archived tab and returns its session once the chat has loaded.
+        private func reopenArchivedTab(_ fixture: SavedTabFixture) async throws -> AgentModeViewModel.TabSession {
+            let restored = await fixture.prompt.restoreStashedComposeTab(containingTabID: fixture.tabID)
+            XCTAssertEqual(restored?.id, fixture.tabID, "Precondition: the archived tab was restored.")
+            let session = await fixture.viewModel.ensureSessionReady(tabID: fixture.tabID)
+            XCTAssertTrue(session.isSavedChatLoaded, "Precondition: the chat loaded.")
+            return session
+        }
+
+        /// Opens another window on the fixture's workspace and tab for `body`, then closes it.
+        private func withSecondWindow(
+            _ fixture: SavedTabFixture,
+            _ body: (AgentModeViewModel) async throws -> Void
+        ) async {
+            let previous = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            let second = WindowState()
+            WindowStatesManager.shared.registerWindowState(second)
+            GlobalSettingsStore.shared.setMCPAutoStart(previous, commit: false)
+            await second.workspaceManager.awaitInitialized()
+            second.workspaceManager.workspaces = [fixture.workspace]
+            second.workspaceManager.activeWorkspace = fixture.workspace
+            second.promptManager.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                fixture.workspace.composeTabs,
+                activeComposeTabID: fixture.tabID
+            )
+            do {
+                try await body(second.agentModeViewModel)
+            } catch {
+                XCTFail("Using the second window failed: \(error)")
+            }
+            second.beginClose()
+            await second.tearDown()
+            await second.workspaceFilesViewModel.stopFileWatchers()
+            WindowStatesManager.shared.unregisterWindowState(second)
         }
 
         private struct HeldActivation {

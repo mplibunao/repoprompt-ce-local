@@ -144,6 +144,19 @@ struct AgentContextWindowCapacity: Codable, Equatable {
     }
 }
 
+/// What the user typed and attached in a chat and hasn't sent.
+struct AgentUnsentMessage: Codable, Equatable {
+    let text: String
+    let images: [AgentImageAttachment]
+    let taggedFiles: [AgentTaggedFileAttachment]
+    let workflowID: String?
+
+    var isEmpty: Bool {
+        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && images.isEmpty && taggedFiles.isEmpty && workflowID == nil
+    }
+}
+
 // MARK: - Agent Session
 
 /// Persisted agent mode session containing the chat transcript and configuration
@@ -240,6 +253,9 @@ struct AgentSession: Codable, Identifiable {
     var pendingHandoffCreatedAt: Date?
     var pendingHandoffSourceItemID: UUID?
     var pendingHandoffDefersProviderLockUntilSend: Bool
+
+    /// Builds that don't know this key ignore it, so it needs no new serialization version.
+    var unsentMessage: AgentUnsentMessage?
 
     init(
         id: UUID = UUID(),
@@ -357,6 +373,7 @@ struct AgentSession: Codable, Identifiable {
         case pendingHandoffCreatedAt
         case pendingHandoffSourceItemID
         case pendingHandoffDefersProviderLockUntilSend
+        case unsentMessage
         case isMCPOriginated
         case worktreeBindings
         case worktreeMergeOperations
@@ -404,6 +421,8 @@ struct AgentSession: Codable, Identifiable {
         pendingHandoffCreatedAt = try container.decodeIfPresent(Date.self, forKey: .pendingHandoffCreatedAt)
         pendingHandoffSourceItemID = try container.decodeIfPresent(UUID.self, forKey: .pendingHandoffSourceItemID)
         pendingHandoffDefersProviderLockUntilSend = try container.decodeIfPresent(Bool.self, forKey: .pendingHandoffDefersProviderLockUntilSend) ?? false
+        // Decoded leniently, like the capacity above.
+        unsentMessage = try? container.decodeIfPresent(AgentUnsentMessage.self, forKey: .unsentMessage)
         isMCPOriginated = try container.decodeIfPresent(Bool.self, forKey: .isMCPOriginated) ?? false
         worktreeBindings = try container.decodeIfPresent([AgentSessionWorktreeBinding].self, forKey: .worktreeBindings) ?? []
         worktreeMergeOperations = try container.decodeIfPresent([AgentSessionWorktreeMergeOperation].self, forKey: .worktreeMergeOperations) ?? []

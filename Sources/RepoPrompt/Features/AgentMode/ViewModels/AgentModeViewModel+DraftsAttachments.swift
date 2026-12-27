@@ -96,9 +96,38 @@ extension AgentModeViewModel {
         )
     }
 
+    /// Puts the unsent message from the chat's file back into the composer, above anything typed
+    /// while the chat loaded. An image whose copy is gone is left out.
+    func restoreUnsentMessage(_ saved: AgentUnsentMessage?, to session: TabSession) {
+        let previous = session.savedUnsentMessage
+        session.savedUnsentMessage = saved
+        // A chat that is only read again already holds the message, with any edits made since.
+        guard let saved, saved != previous else { return }
+        let wasDirty = session.isDirty
+        restoreRejectedManualSubmissionComposerState(
+            tabID: session.tabID,
+            session: session,
+            // The editor stores its text again when it leaves a tab whose session was dropped, so
+            // the text can already be here.
+            draftText: session.draftText.hasPrefix(saved.text) ? "" : saved.text,
+            images: saved.images.filter { image in
+                guard case let .localFile(path) = image.source else { return true }
+                return FileManager.default.fileExists(atPath: path)
+            },
+            taggedFiles: saved.taggedFiles,
+            selectedWorkflow: AgentWorkflowStore.shared.featureableWorkflows.first { $0.id == saved.workflowID },
+            selectedWorkflowMutationGeneration: session.userWorkflowSelectionMutationGeneration,
+            message: ""
+        )
+        // The file already holds all of it.
+        session.isDirty = wasDirty
+    }
+
     /// Stores what the tab's editor holds, below any returned text it hasn't shown yet.
     func storeEditorDraftText(for tabID: UUID, _ text: String) {
-        let notShown = session(for: tabID, createIfNeeded: false)?.returnedDraftTextNotShown ?? ""
+        let session = session(for: tabID, createIfNeeded: false)
+        guard session?.editorShowsReplacedChat != true else { return }
+        let notShown = session?.returnedDraftTextNotShown ?? ""
         storeDraftText(for: tabID, AgentComposerDraftRestorationReducer.compose(restoredText: notShown, above: text))
     }
 
@@ -109,7 +138,9 @@ extension AgentModeViewModel {
         if let editorText {
             storeEditorDraftText(for: tabID, editorText)
         }
-        session(for: tabID, createIfNeeded: false)?.returnedDraftTextNotShown = ""
+        let session = session(for: tabID, createIfNeeded: false)
+        session?.returnedDraftTextNotShown = ""
+        session?.editorShowsReplacedChat = false
         return retrieveDraftText(for: tabID)
     }
 

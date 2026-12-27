@@ -928,6 +928,10 @@ final class AgentTabSession: ObservableObject {
     /// what came back.
     var returnedDraftTextNotShown = ""
 
+    /// A link opened this chat in the tab, whose editor still holds the text of the chat before it.
+    /// Until the editor shows this chat's draft, what it stores doesn't belong here.
+    var editorShowsReplacedChat = false
+
     /// Selected workflow template for next message
     var selectedWorkflow: AgentWorkflowDefinition?
     var userWorkflowSelectionMutationGeneration: UInt64 = 0
@@ -935,6 +939,19 @@ final class AgentTabSession: ObservableObject {
     // Pending image attachments for the next user turn
     @Published var pendingImageAttachments: [AgentImageAttachment] = []
     @Published var pendingTaggedFileAttachments: [AgentTaggedFileAttachment] = []
+    /// What the composer holds, in the form the chat's file keeps, or nil when there is nothing to keep.
+    var unsentMessage: AgentUnsentMessage? {
+        let message = AgentUnsentMessage(
+            text: draftText,
+            images: pendingImageAttachments,
+            taggedFiles: pendingTaggedFileAttachments,
+            workflowID: selectedWorkflow?.id
+        )
+        return message.isEmpty ? nil : message
+    }
+
+    /// The unsent message the chat's file holds.
+    var savedUnsentMessage: AgentUnsentMessage?
     var attachmentsPendingProviderConsumptionCleanup: [AgentImageAttachment] = []
     var attachmentTurnState: AgentModeViewModel.AttachmentTurnState = .idle
 
@@ -1226,6 +1243,13 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
+    /// Whether the chat's file is out of date. Typing doesn't set `isDirty`, because that would
+    /// write the whole chat at every pause. The next save takes the text, or the step that drops the
+    /// session.
+    var needsSave: Bool {
+        isDirty || unsentMessage != savedUnsentMessage
+    }
+
     var sourceItemsRevision: Int = 0
     var pendingSourceItemsMutationSummary: AgentModeViewModel.PendingSourceItemsMutationSummary?
     var pendingDerivedTranscriptRefreshReason: AgentModeViewModel.DerivedTranscriptRefreshReason?
@@ -1508,6 +1532,7 @@ final class AgentTabSession: ObservableObject {
         precondition(binding == nil || binding?.tabID == tabID)
         if binding == nil || binding != persistentSessionBindingIdentity {
             persistedSourceFileURL = nil
+            savedUnsentMessage = nil
         }
         persistentSessionBindingIdentity = binding
         hasLoadedPersistedState = binding == nil || isNewSession
