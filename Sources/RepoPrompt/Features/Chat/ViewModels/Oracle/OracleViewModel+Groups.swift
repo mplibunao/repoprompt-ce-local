@@ -153,7 +153,8 @@ extension OracleViewModel {
             await drainTrackedAutosaves(for: workspace.id)
             var chats: [ChatSession] = []
             for member in group.members {
-                guard let chat = try? await chatData.loadChatSession(id: member.chatID, for: workspace),
+                let source = sessions.first { $0.id == member.chatID }?.fileURL
+                guard let chat = try? await chatData.loadChatSession(id: member.chatID, for: workspace, source: source),
                       chat.id == member.chatID else { throw Self.oracleGroupUnavailable }
                 chats.append(chat)
                 #if DEBUG
@@ -396,7 +397,8 @@ extension OracleViewModel {
                 try await autosaveSession(snapshot)
             }
             await drainTrackedAutosaves(for: workspaceID)
-            guard let settled = currentIndex(), sessions[settled].oracleLaneOutcome == outcome else { return false }
+            guard let settled = currentIndex(), savedSessionIndex(snapshot, url: url) == settled,
+                  sessions[settled].oracleLaneOutcome == outcome else { return false }
             if let answer, finalizedAssistantContent(for: queryID, in: chatID) != answer.content {
                 sessions[settled].oracleLaneOutcome = nil
                 try await rewriteTranscriptAfterOwnershipMiss(sessionID: chatID, saveSession: saveSession)

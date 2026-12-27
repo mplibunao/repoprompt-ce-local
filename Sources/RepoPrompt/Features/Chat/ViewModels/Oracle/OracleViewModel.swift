@@ -659,6 +659,7 @@ class OracleViewModel: ObservableObject {
     private var latestTokenCountsTask: Task<Void, Never>?
     private var upcomingTokenEstimateTask: Task<Void, Never>?
     private var autosaveTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
+    private var staleAutosaveBaselines: Set<UUID> = []
 
     /// Store Combine cancellables
     private var cancellables = Set<AnyCancellable>()
@@ -1012,6 +1013,7 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     private func purgeSessionStorage(_ sessionID: UUID) {
+        staleAutosaveBaselines.remove(sessionID)
         let messageIDs: [UUID]
         if let stored = messageStore.removeValue(forKey: sessionID) {
             messageStoreRevision &+= 1
@@ -1041,6 +1043,7 @@ class OracleViewModel: ObservableObject {
     @MainActor
     private func clearAllSessionStorage() {
         sessionSwitchGeneration += 1
+        staleAutosaveBaselines.removeAll()
         messageStore.removeAll(keepingCapacity: false)
         messageStoreRevision &+= 1
         sessionIDByMessageId.removeAll(keepingCapacity: false)
@@ -1704,10 +1707,10 @@ class OracleViewModel: ObservableObject {
         }
         // The save suspended as well. If a resend replaced the answer meanwhile, the file now
         // holds a stale transcript: refresh it from the current one and report the miss.
+        guard let sessionIndex = savedSessionIndex(sessionSnapshot, url: fileURL) else { throw OracleContextBuilderCompletionError.missingExactQuery }
         guard sessionIDByMessageId[queryID] == sessionID,
               let currentMessages = messageStore[sessionID],
-              currentMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized }),
-              let sessionIndex = sessions.firstIndex(where: { $0.id == sessionID })
+              currentMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized })
         else {
             try await rewriteTranscriptAfterOwnershipMiss(sessionID: sessionID, saveSession: saveSession)
             throw OracleContextBuilderCompletionError.missingExactQuery
@@ -1721,6 +1724,7 @@ class OracleViewModel: ObservableObject {
         sessions[sessionIndex].fileURL = fileURL
         guard currentMessages.map(\.id) != liveMessages.map(\.id) else { return }
 
+        sessionSnapshot.fileURL = fileURL
         let correctedURL: URL = if let saveSession {
             try await saveSession(sessions[sessionIndex])
         } else {
@@ -1728,10 +1732,10 @@ class OracleViewModel: ObservableObject {
         }
         // The corrective save suspended too, so ownership is proven once more before settlement
         // may report success for this chat and this answer.
+        guard let settledIndex = savedSessionIndex(sessionSnapshot, url: correctedURL) else { throw OracleContextBuilderCompletionError.missingExactQuery }
         guard sessionIDByMessageId[queryID] == sessionID,
               let settledMessages = messageStore[sessionID],
-              settledMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized }),
-              let settledIndex = sessions.firstIndex(where: { $0.id == sessionID })
+              settledMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized })
         else {
             try await rewriteTranscriptAfterOwnershipMiss(sessionID: sessionID, saveSession: saveSession)
             throw OracleContextBuilderCompletionError.missingExactQuery
@@ -1758,12 +1762,13 @@ class OracleViewModel: ObservableObject {
         else { return }
         sessions[index].messages = Self.storedMessages(from: liveMessages)
         sessions[index].savedAt = Date()
+        let snapshot = sessions[index]
         let fileURL: URL = if let saveSession {
-            try await saveSession(sessions[index])
+            try await saveSession(snapshot)
         } else {
-            try await autosaveSession(sessions[index])
+            try await autosaveSession(snapshot)
         }
-        if let index = sessions.firstIndex(where: { $0.id == sessionID }) {
+        if let index = savedSessionIndex(snapshot, url: fileURL) {
             sessions[index].fileURL = fileURL
         }
     }
@@ -1986,15 +1991,16 @@ class OracleViewModel: ObservableObject {
            sessions.contains(where: { $0.id == activeID })
         {
             await switchToSession(activeID, setActiveForTab: false)
-            return activeID
+            return currentSessionID == activeID ? activeID : nil
         }
 
         if let candidate = sessions(forTabID: tabID)
             .sorted(by: { $0.savedAt > $1.savedAt })
             .first
         {
-            workspaceManager.setActiveChatSessionID(candidate.id, forTabID: tabID)
             await switchToSession(candidate.id, setActiveForTab: false)
+            guard currentSessionID == candidate.id else { return nil }
+            workspaceManager.setActiveChatSessionID(candidate.id, forTabID: tabID)
             return candidate.id
         }
 
@@ -2009,21 +2015,47 @@ class OracleViewModel: ObservableObject {
         let needsLoad = sessionNeedsMessageLoad(session)
         guard needsLoad else { return session }
 
-        var resolved = session
-        if session.isListStub, let fileURL = session.fileURL {
+        if session.isListStub {
+            guard let workspace = workspaceManager.activeWorkspace, workspace.id == session.workspaceID,
+                  let fileURL = session.fileURL else { return nil }
+            let generation = workspaceChatSessionLoadGeneration
             do {
-                resolved = try await chatData.loadChatSession(from: fileURL)
+                let resolved = try await chatData.loadChatSession(id: session.id, for: workspace, source: fileURL)
+                guard resolved.composeTabID == session.composeTabID,
+                      resolved.agentModeSessionID == session.agentModeSessionID,
+                      resolved.agentModeRunID == session.agentModeRunID else { return nil }
+
+                // Keep the stub visible until the transcript is ready. Another load may finish first.
+                let parsed = await Self.parseStoredMessages(resolved.messages)
+                guard workspaceManager.activeWorkspace?.id == workspace.id, !Task.isCancelled,
+                      generation == workspaceChatSessionLoadGeneration,
+                      let index = sessions.firstIndex(where: { $0.id == session.id }) else { return nil }
+                let current = sessions[index]
+                if current != session {
+                    guard !sessionNeedsMessageLoad(current), current.workspaceID == workspace.id,
+                          current.fileURL == fileURL, current.composeTabID == session.composeTabID,
+                          current.agentModeSessionID == session.agentModeSessionID,
+                          current.agentModeRunID == session.agentModeRunID else { return nil }
+                    return current
+                }
+                sessions[index] = resolved
+                nextSequenceIndexBySession[session.id] = (parsed.last?.sequenceIndex ?? -1) + 1
+                installMessages(parsed, for: resolved)
+                if currentSessionID == session.id {
+                    setDisplayedSession(session.id)
+                }
+                return resolved
             } catch {
                 print("Warning: Failed to load full session for background use: \(error)")
                 return nil
             }
         }
 
-        if let idx = sessions.firstIndex(where: { $0.id == resolved.id }) {
-            sessions[idx] = resolved
+        if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
+            sessions[idx] = session
         }
-        await reloadSessionFromMemory(resolved)
-        return resolved
+        await reloadSessionFromMemory(session)
+        return session
     }
 
     @MainActor
@@ -2176,6 +2208,7 @@ class OracleViewModel: ObservableObject {
             #endif
             let batch = await chatData.loadChatSessionStubs(
                 from: files,
+                for: workspace,
                 maxConcurrent: workspaceSwitchChatStubLoadConcurrency
             )
 
@@ -2593,7 +2626,13 @@ class OracleViewModel: ObservableObject {
         sessionSwitchGeneration += 1
         let switchGeneration = sessionSwitchGeneration
         sessionSwitchInProgressID = id
+
+        let workspaceGeneration = workspaceChatSessionLoadGeneration
+        pinSession(id)
         defer {
+            if workspaceChatSessionLoadGeneration == workspaceGeneration {
+                unpinSession(id, unload: false)
+            }
             if sessionSwitchGeneration == switchGeneration {
                 sessionSwitchInProgressID = nil
             }
@@ -2607,7 +2646,8 @@ class OracleViewModel: ObservableObject {
             autosaveChatHistory(for: currentSessionID)
         }
 
-        let targetTabID = await ensureTabForSession(existingSession)
+        guard let resolvedSession = await ensureSessionLoadedForBackground(existingSession), sessionSwitchGeneration == switchGeneration else { return }
+        let targetTabID = await ensureTabForSession(resolvedSession)
         guard sessionSwitchGeneration == switchGeneration else { return }
         if setActiveForTab, let targetTabID {
             workspaceManager.setActiveChatSessionID(id, forTabID: targetTabID)
@@ -2622,21 +2662,12 @@ class OracleViewModel: ObservableObject {
         }
         guard sessionSwitchGeneration == switchGeneration else { return }
 
-        let shouldPreload = sessionNeedsMessageLoad(existingSession)
-        let resolvedSession: ChatSession
-        if shouldPreload {
-            guard let loadedSession = await ensureSessionLoadedForBackground(existingSession), sessionSwitchGeneration == switchGeneration else { return }
-            resolvedSession = loadedSession
-        } else {
-            resolvedSession = sessions.first(where: { $0.id == id }) ?? existingSession
-        }
-
         currentSessionID = id
         setDisplayedSession(id)
         updateLatestTokenCounts()
         updateUpcomingInputTokenText()
-        guard sessionSwitchGeneration == switchGeneration else { return }
-        await workspaceManager.restoreChatSessionState(resolvedSession, restoreSelection: false)
+        guard sessionSwitchGeneration == switchGeneration, let currentSession, currentSession.id == id else { return }
+        await workspaceManager.restoreChatSessionState(currentSession, restoreSelection: false)
         guard sessionSwitchGeneration == switchGeneration else { return }
         unloadNonCurrentSessions()
     }
@@ -2783,7 +2814,9 @@ class OracleViewModel: ObservableObject {
     /// Loads the specified file (a ChatSession JSON) from disk, then updates in-memory.
     func loadChatSession(from fileURL: URL) async {
         do {
-            let session = try await chatData.loadChatSession(from: fileURL)
+            guard let workspace = workspaceManager.activeWorkspace else { return }
+            let session = try await chatData.loadChatSession(from: fileURL, for: workspace)
+            guard workspaceManager.activeWorkspace?.id == workspace.id else { return }
             if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
                 sessions[idx] = session
             } else {
@@ -2840,23 +2873,10 @@ class OracleViewModel: ObservableObject {
         }
     }
 
-    @MainActor
-    private func reloadSessionFromMemory(_ session: ChatSession) async {
-        let shouldAffectDisplayed = (session.id == currentSessionID)
-        if shouldAffectDisplayed {
-            // Clear existing messages first but maintain ephemeral state
-            isBatchLoadingMessages = true
-            clearMessagesGradually()
-        }
-
-        // Sort messages by sequence index
-        let sortedMessages = session.messages.sorted { $0.sequenceIndex < $1.sequenceIndex }
-        nextSequenceIndexBySession[session.id] = (sortedMessages.map(\.sequenceIndex).max() ?? -1) + 1
-
-        // Parse messages in parallel
+    private nonisolated static func parseStoredMessages(_ messages: [StoredMessage]) async -> [AIChatMessage] {
         var newMessages = [AIChatMessage]()
         await withTaskGroup(of: AIChatMessage?.self) { group in
-            for storedMsg in sortedMessages {
+            for storedMsg in messages {
                 group.addTask {
                     Self.parseSingleRawMessage(storedMsg)
                 }
@@ -2868,7 +2888,20 @@ class OracleViewModel: ObservableObject {
             }
         }
 
-        let newSortedMessages = newMessages.sorted { $0.sequenceIndex < $1.sequenceIndex }
+        return newMessages.sorted { $0.sequenceIndex < $1.sequenceIndex }
+    }
+
+    @MainActor
+    private func reloadSessionFromMemory(_ session: ChatSession) async {
+        let shouldAffectDisplayed = (session.id == currentSessionID)
+        if shouldAffectDisplayed {
+            // Clear existing messages first but maintain ephemeral state
+            isBatchLoadingMessages = true
+            clearMessagesGradually()
+        }
+
+        nextSequenceIndexBySession[session.id] = (session.messages.map(\.sequenceIndex).max() ?? -1) + 1
+        let newSortedMessages = await Self.parseStoredMessages(session.messages)
         installMessages(newSortedMessages, for: session)
 
         if shouldAffectDisplayed {
@@ -2919,9 +2952,10 @@ class OracleViewModel: ObservableObject {
 
         // Stub-safe: if the session is a stub (messages unloaded), we need to
         // load the full session from disk first to avoid wiping messages.
-        if session.isListStub, let fileURL = session.fileURL {
+        if session.isListStub {
+            guard let fileURL = session.fileURL else { throw CocoaError(.fileReadNoSuchFile) }
             do {
-                let fullSession = try await chatData.loadChatSession(from: fileURL)
+                let fullSession = try await chatData.loadChatSession(id: session.id, for: ws, source: fileURL)
                 // Merge any updated metadata from the stub into the full session
                 sessionToSave = fullSession
                 sessionToSave.name = session.name
@@ -2958,6 +2992,14 @@ class OracleViewModel: ObservableObject {
     }
 
     // MARK: - Autosave
+
+    func savedSessionIndex(_ snapshot: ChatSession, url: URL) -> Int? {
+        guard snapshot.fileURL == nil || snapshot.fileURL == url else { return nil }
+        return sessions.firstIndex {
+            $0.id == snapshot.id && $0.workspaceID == snapshot.workspaceID &&
+                ($0.fileURL == snapshot.fileURL || $0.fileURL == url)
+        }
+    }
 
     func scheduleTrackedAutosave(
         for session: ChatSession,
@@ -3048,7 +3090,7 @@ class OracleViewModel: ObservableObject {
         let filePathsChanged = Set(session.selectedFilePaths) != Set(selectedFilePaths)
         let promptIDsChanged = Set(session.selectedPromptIDs) != Set(selectedPromptIDs)
 
-        let shouldSkipChangeCheck = sessionID != currentSessionID || session.isListStub
+        let shouldSkipChangeCheck = sessionID != currentSessionID || session.isListStub || staleAutosaveBaselines.contains(sessionID)
         let nothingChanged =
             session.messages.count == liveMessages.count &&
             !filePathsChanged &&
@@ -3118,27 +3160,25 @@ class OracleViewModel: ObservableObject {
         // ------------------------------------------------------------------
         // 7️⃣  Persist to disk
         // ------------------------------------------------------------------
+        let generation = workspaceChatSessionLoadGeneration
         scheduleTrackedAutosave(for: sessionCopy) { [weak self] in
             guard let self else { return }
             do {
                 let fileURL = try await autosaveSession(sessionCopy)
-                if let idx = sessions.firstIndex(where: { $0.id == sessionCopy.id }) {
-                    var updated = sessionCopy
+                guard generation == workspaceChatSessionLoadGeneration,
+                      let idx = savedSessionIndex(sessionCopy, url: fileURL) else { return }
+                // Change detection compares live messages to the last saved transcript.
+                if sessions[idx] == session {
+                    staleAutosaveBaselines.remove(sessionID)
+                    var updated = sessionCopy.id != currentSessionID && !isSessionPinned(sessionCopy.id) ? sessionCopy.listStub() : sessionCopy
                     updated.fileURL = fileURL
-                    updated.savedAt = sessionCopy.savedAt
-
-                    // Keep only the active session loaded; list entries should be lightweight.
-                    // Skip stubbing if a caller has pinned the session.
-                    if sessionCopy.id != currentSessionID, !isSessionPinned(sessionCopy.id) {
-                        updated = updated.listStub()
-                        updated.fileURL = fileURL
-                        updated.savedAt = sessionCopy.savedAt
-                    }
-                    // A newer group question may have cleared the previous outcome during this write.
-                    updated.oracleLaneOutcome = sessions[idx].oracleLaneOutcome
                     sessions[idx] = updated
+                    unloadNonCurrentSessions()
+                } else {
+                    // Another save or edit changed the row. It no longer describes the file we wrote.
+                    staleAutosaveBaselines.insert(sessionID)
+                    sessions[idx].fileURL = fileURL
                 }
-                unloadNonCurrentSessions()
                 workspaceManager.pollAndSaveState()
             } catch {
                 print("Autosave failed: \(error)")
@@ -4152,7 +4192,7 @@ class OracleViewModel: ObservableObject {
                 do {
                     let savedURL = try await autosaveSession(sessionToSave)
                     // Update the sessions array with the saved fileURL
-                    if let idx = sessions.firstIndex(where: { $0.id == id }) {
+                    if let idx = savedSessionIndex(sessionToSave, url: savedURL) {
                         sessions[idx].fileURL = savedURL
                         sessions[idx].savedAt = Date()
                     }

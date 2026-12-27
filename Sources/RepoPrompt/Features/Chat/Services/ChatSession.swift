@@ -52,7 +52,7 @@ struct OracleLaneOutcome: Codable, Equatable {
     let answerMessageID: UUID?
 }
 
-struct ChatSession: Codable, Identifiable {
+struct ChatSession: Codable, Identifiable, Equatable {
     let id: UUID
     var workspaceID: UUID?
     var composeTabID: UUID?

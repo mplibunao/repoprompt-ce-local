@@ -2,15 +2,31 @@
 
 I want to reopen and continue Oracle chats saved under either workspace name. This part of #498 builds on #571 and the group counting rule from #546.
 
-| Item | Outcome | Commit |
+| Item | Outcome | Commit or follow-up |
 |---|---|---|
 | 1. List chats without deleting files | done | Keep older Oracle chats on disk when listing workspace history |
-| 2. Save each chat in its original folder | pending | |
-| 3. Restore and open the requested conversation | pending | |
-| 4. Continue the original group | pending | |
+| 2. Save each chat in its original folder | done | Save Oracle chats in the folder I opened them from |
+| 3. Restore and open the requested conversation | parked | #498 |
+| 4. Continue the original group | parked | #498 |
 
 ## 1. List chats without deleting files
 
-I used the workspace ID lookup from #571 and counted populated folders before choosing a copy. With two populated folders I show both histories once per chat ID. With one I apply the display limit to conversations and keep whole groups for running requests and bindings in open or stashed tabs. Past the limit I read each group header because a later chat can identify an earlier one as a lane (one model’s chat in the group). Listing leaves the files untouched.
+I used the workspace ID lookup from #571 and counted populated folders before choosing a copy. With two populated folders I show both histories once per chat ID. With one I apply the display limit to conversations and keep whole groups for running requests and bindings in open or stashed tabs. Past the limit I read each group header because a later chat can identify an earlier one as a lane (one model's chat in the group). Listing leaves the files untouched.
 
 With the revised `testHistoryLimitKeepsOrDropsWholeOracleGroups` and the source from `0ad48fb53`, 11 file checks failed. It caught three missing lanes past the limit and two more after their group stopped running. I checked file contents after both listings and the order of the visible rows. All 45 tests passed across `ChatHistoryJSONOnlyTests`, `WorkspaceSessionHistoryTests` and `DebugProfilePersistenceIsolationTests`.
+
+## 2. Save each chat in its original folder
+
+When I find one workspace document, I use its folder as the primary folder for new chats. For duplicate IDs I follow #571. I open a copy outside the primary folder first, preferring the current name and then sorting by path. If that copy fails to load, I leave the other one alone. Edits go to the file I opened.
+
+Before each write I rebuild the location and check the folder's owner, the folder and file types, the path within the profile and the filename. I never reuse a location or URL from before a wait.
+
+I load the transcript before switching chats or saving a new title. If two requests open the same chat, the second can use the first one's result and keep any live edits. If the chat changes during a save, I save it again on the next request even if the messages now match the row in memory. Otherwise I could mistake a later edit for the text I wrote.
+
+On `a0ee3785b`, `testRenamedWorkspaceSavesOpenedChatsInPlaceAndNewChatsBesideTheDocument` failed four checks. I saved a new chat twice and both writes went to the wrong folder. After I renamed the workspace back, an edit went to the wrong copy and changed the file I expected to keep intact.
+
+`testRepeatedStubLoadKeepsTheLiveEdit` caught a second open returning no chat. `testTabSwitchKeepsTheLoadedTranscriptUntilDisplay` caught a switch to the right chat with an empty message list. The same test caught a stale prompt selection. I keep the incoming chat loaded until the switch finishes and restore its latest controls. All 154 focused tests passed across nine suites.
+
+## Remaining work
+
+I split #498 after listing and saving because those changes alone added 307 source lines. I still need to restore a bound chat missing from the list, open answers found only on disk and recheck every lane together before a follow-up. #556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.

@@ -387,6 +387,136 @@ import XCTest
             try await finish(next, in: fixture, turns: turns)
         }
 
+        func testAutosaveDoesNotMarkALaterEditAsSaved() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "later-edit")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let answer = StoredMessage(isUser: false, rawText: "First", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: fixture.workspaceID, messages: [answer])
+            oracle.refreshOracleChat(chat)
+            oracle.currentSessionID = chat.id
+            oracle.autosaveChatHistory(force: true)
+            oracle.updateMessage(withId: answer.id) { $0.updateContent("Edited") }
+            let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chat.id })
+            // An overlapping save publishes the same text the user has just reverted to.
+            oracle.sessions[index].messages = OracleViewModel.storedMessages(from: oracle.messagesSnapshot(for: chat.id))
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let row = try XCTUnwrap(oracle.sessions.first { $0.id == chat.id })
+            XCTAssertEqual(row.messages.last?.rawText, "Edited")
+            let file = try XCTUnwrap(row.fileURL)
+            let first = try await oracle.chatData.loadChatSession(from: file)
+            XCTAssertEqual(first.messages.last?.rawText, "First")
+
+            oracle.autosaveChatHistory()
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let second = try await oracle.chatData.loadChatSession(from: file)
+            XCTAssertEqual(second.messages.last?.rawText, "Edited")
+        }
+
+        func testTabSwitchKeepsTheLoadedTranscriptUntilDisplay() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "switch-unload")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let prompts = fixture.window.promptManager
+            let other = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Other tab")
+            let tabID = try XCTUnwrap(other).id
+            let answer = StoredMessage(isUser: false, rawText: "Saved answer", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: fixture.workspaceID, composeTabID: tabID, messages: [answer])
+            var stub = chat.listStub()
+            stub.fileURL = try await oracle.autosaveSession(chat)
+            oracle.sessions.append(stub)
+
+            // Trigger the same unload as an outgoing autosave while the new tab is opening.
+            oracle.pinSession(fixture.sessionID)
+            let promptID = UUID()
+            let unload = prompts.$activeComposeTabID.first { $0 == tabID }
+                .sink { _ in
+                    oracle.unpinSession(fixture.sessionID)
+                    if let index = oracle.sessions.firstIndex(where: { $0.id == chat.id }) {
+                        oracle.sessions[index].selectedPromptIDs = [promptID]
+                    }
+                }
+            defer { unload.cancel() }
+
+            await oracle.switchToSession(chat.id)
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(fixture.sessionID))
+            XCTAssertEqual(oracle.currentSessionID, chat.id)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Saved answer"])
+            XCTAssertEqual(prompts.selectedPromptIDsForChat, [promptID])
+            XCTAssertNil(oracle.sessionSwitchInProgressID)
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(chat.id))
+        }
+
+        func testRepeatedStubLoadKeepsTheLiveEdit() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "repeated-stub")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let answer = StoredMessage(isUser: false, rawText: "Saved", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, messages: [answer])
+            var stub = chat.listStub()
+            stub.fileURL = try await oracle.autosaveSession(chat)
+            oracle.sessions.append(stub)
+
+            let first = await oracle.ensureSessionLoadedForBackground(stub)
+            XCTAssertEqual(first?.messages.first?.rawText, "Saved")
+            oracle.updateMessage(withId: answer.id) { $0.updateContent("Edited") }
+
+            let second = await oracle.ensureSessionLoadedForBackground(stub)
+            XCTAssertEqual(second?.id, chat.id)
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).first?.content, "Edited")
+        }
+
+        func testMissingTranscriptPreventsActivationAndRename() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "missing-transcript")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            let workspace = try XCTUnwrap(manager.activeWorkspace)
+            let folder = try WorkspaceSessionLocation(workspace, root: fixture.storageRoot, family: "Chats").primary
+            var stub = ChatSession(workspaceID: workspace.id, composeTabID: fixture.tabID, name: "Original", messageCount: 1)
+            stub.fileURL = folder.appendingPathComponent("ChatSession-\(stub.id).json")
+            oracle.sessions.append(stub)
+            manager.setActiveChatSessionID(fixture.sessionID, forTabID: fixture.tabID)
+
+            do {
+                try await oracle.locateOrCreateChat(stub.id.uuidString, desiredName: "Replacement", tabID: fixture.tabID)
+                XCTFail("Expected the missing transcript to prevent activation")
+            } catch let error as ChatToolError {
+                XCTAssertEqual(error.code, .internalError)
+            }
+            XCTAssertEqual(oracle.sessions.first { $0.id == stub.id }?.name, "Original")
+            XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), fixture.sessionID)
+
+            await oracle.switchToSession(stub.id)
+            XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), fixture.sessionID)
+        }
+
+        func testStubRenameRequiresItsOwnReadableTranscript() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "stub-rename")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let answer = StoredMessage(isUser: false, rawText: "Answer", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: fixture.workspaceID, messages: [answer])
+            let url = try await oracle.autosaveSession(chat)
+            var stub = chat.listStub()
+            stub.name = "Edited"
+            for source in [nil, url.deletingLastPathComponent().appendingPathComponent("ChatSession-\(UUID()).json")] {
+                stub.fileURL = source
+                do {
+                    _ = try await oracle.autosaveSession(stub)
+                    XCTFail("A stub without its source must not save")
+                } catch {}
+            }
+            stub.fileURL = url
+            _ = try await oracle.autosaveSession(stub)
+            let saved = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(saved.name, "Edited")
+            XCTAssertEqual(saved.messages.map(\.id), [answer.id])
+            XCTAssertEqual(saved.shortID, chat.shortID)
+        }
+
         func testOrdinarySendCannotRenameAGroupWhileChoosingAChat() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-name")
             addTeardownBlock { await fixture.cleanup() }

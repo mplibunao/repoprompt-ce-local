@@ -45,6 +45,92 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         XCTAssertEqual(loaded.messages[0].rawText, "assistant reply")
     }
 
+    func testRenamedWorkspaceSavesOpenedChatsInPlaceAndNewChatsBesideTheDocument() async throws {
+        let service = ChatDataService()
+        var workspace = WorkspaceModel(name: "Earlier", repoPaths: [])
+        var chat = ChatSession(name: "Original")
+        let originals = try await saveHistory([chat, ChatSession(name: "Earlier only")], in: workspace)
+        let primary = originals[0].url.deletingLastPathComponent()
+        try JSONEncoder().encode(workspace).write(to: primary.deletingLastPathComponent().appendingPathComponent("workspace.json"))
+
+        workspace.name = "Renamed"
+        let sibling = try WorkspaceSessionSidecarMigration.sessionFolder(
+            named: "Chats", for: workspace, root: ChatDataService.defaultWorkspaceRootURL()
+        )
+        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        let winner = sibling.appendingPathComponent(originals[0].url.lastPathComponent)
+        chat.fileURL = originals[0].url
+        chat.messages = [StoredMessage(isUser: false, rawText: "Sibling answer", sequenceIndex: 0)]
+        try JSONEncoder().encode(chat).write(to: winner)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 100)], ofItemAtPath: winner.path)
+
+        var opened = try await service.loadChatSession(id: chat.id, for: workspace)
+        XCTAssertEqual(opened.messages.first?.rawText, "Sibling answer")
+        XCTAssertEqual(opened.fileURL, winner)
+        let fresh = ChatSession(name: "New")
+        for _ in 1 ... 2 {
+            let saved = try await service.saveChatSession(fresh, for: workspace)
+            XCTAssertEqual(saved.deletingLastPathComponent(), primary)
+        }
+        workspace.name = "Earlier"
+        opened.name = "Edited"
+        let saved = try await service.saveChatSession(opened, for: workspace)
+        XCTAssertEqual(saved, winner)
+        let reopened = try await ChatDataService().loadChatSession(id: chat.id, for: workspace)
+        XCTAssertEqual(reopened.name, "Edited")
+        XCTAssertEqual(reopened.messages.first?.rawText, "Sibling answer")
+        assertUnchanged(originals)
+    }
+
+    func testShortIDLookupCountsMatchesAcrossFoldersWithinTheRequestedTab() async throws {
+        let service = ChatDataService()
+        var workspace = WorkspaceModel(name: "Earlier", repoPaths: [])
+        let earlier = ChatSession(composeTabID: UUID(), shortID: "shared")
+        let unreadable = ChatSession()
+        let files = try await saveHistory([earlier, unreadable], in: workspace, unreadable: [unreadable])
+        workspace.name = "Current"
+        let folder = try WorkspaceSessionSidecarMigration.sessionFolder(
+            named: "Chats", for: workspace, root: ChatDataService.defaultWorkspaceRootURL()
+        )
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let current = ChatSession(composeTabID: UUID(), shortID: "shared")
+        let url = try await service.saveChatSession(current, for: workspace)
+        XCTAssertEqual(url.deletingLastPathComponent(), folder)
+        guard case .ambiguous = try await service.findSessionResult(for: workspace, id: "shared") else {
+            return XCTFail("Both folders contain this short ID")
+        }
+        let match = try await service.findSession(for: workspace, id: " shared ", composeTabID: earlier.composeTabID)
+        XCTAssertEqual(match?.fileURL, files[0].url)
+        let wrongTab = try await service.findSession(for: workspace, id: current.id.uuidString, composeTabID: earlier.composeTabID)
+        XCTAssertNil(wrongTab)
+        try Data("{".utf8).write(to: folder.deletingLastPathComponent().appendingPathComponent("workspace.json"))
+        do {
+            _ = try await service.findSession(for: workspace, id: "shared")
+            XCTFail("An incomplete lookup cannot establish uniqueness")
+        } catch is DecodingError {}
+    }
+
+    func testScopedReadsRejectWrongIdentitiesAndKeepLegacyRowsInOrder() async throws {
+        let service = ChatDataService()
+        let workspace = WorkspaceModel(name: "Identity", repoPaths: [])
+        let chats = makeOrdinaryChats(5)
+        let urls = try await saveHistory(chats, in: workspace).map(\.url)
+        try JSONEncoder().encode(chats[0]).write(to: urls[0])
+        try JSONEncoder().encode(chats[0]).write(to: urls[1])
+        try JSONEncoder().encode(ChatSession(id: chats[2].id, workspaceID: UUID())).write(to: urls[2])
+        try JSONEncoder().encode(ChatSession(id: chats[3].id, oracleGroup: makeGroup(laneCount: 2)[0].oracleGroup)).write(to: urls[3])
+        let batch = await service.loadChatSessionStubs(from: urls, for: workspace, maxConcurrent: 4)
+        XCTAssertEqual(batch.failures.map(\.index), [1, 2, 3])
+        XCTAssertEqual(batch.sessions.map(\.fileURL), [urls[0], urls[4]])
+        XCTAssertEqual(batch.sessions.first?.workspaceID, workspace.id)
+        for index in 1 ... 3 {
+            do {
+                _ = try await service.findSession(for: workspace, id: chats[index].id.uuidString)
+                XCTFail("Invalid exact lookup at index \(index) returned without an error")
+            } catch ChatDataError.loadFailed {}
+        }
+    }
+
     func testOracleGroupFieldsSurviveSaveListingAndReload() async throws {
         let question = StoredMessage(isUser: true, rawText: "question", sequenceIndex: 0)
         let answer = StoredMessage(isUser: false, rawText: "partial answer", sequenceIndex: 1)
