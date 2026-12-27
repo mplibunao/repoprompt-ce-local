@@ -925,7 +925,7 @@ private extension String {
 // MARK: - Additional Views
 
 /// A small bubble view for displaying errors (e.g. unloadable files).
-private struct ErrorMessagesBubbleView: View {
+struct ErrorMessagesBubbleView: View {
     let errors: [String]
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
