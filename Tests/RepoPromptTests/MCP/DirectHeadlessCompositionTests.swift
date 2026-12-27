@@ -18,7 +18,9 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: snapshotURL), generated)
     }
 
-    func testHeadlessBindContextRejectsAdvertisedWindowSelectorWithoutChangingScope() async throws {
+    private func withHeadlessRuntime(
+        _ body: (MCPDomainRuntime, DomainStandaloneScopeID, DirectHeadlessDomainContext, DomainDirectSettingsStore) async throws -> Void
+    ) async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("rp-headless-bind-window-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -41,6 +43,44 @@ final class DirectHeadlessCompositionTests: XCTestCase {
             persistence: runtime.persistenceCoordinator,
             profileIdentifier: runtime.configuration.profileIdentifier
         )
+        do {
+            try await body(runtime, scopeID, context, settingsStore)
+        } catch {
+            _ = await runtime.shutdown()
+            throw error
+        }
+        _ = await runtime.shutdown()
+    }
+
+    func testHeadlessRejectsAdditionalOraclesBeforeCheckingProviderInputs() async throws {
+        try await withHeadlessRuntime { runtime, _, context, store in
+            let backend = DirectHeadlessConversationBackend(coordinator: DirectHeadlessProviderCoordinator(
+                runtime: runtime, context: context, settingsStore: store, environment: [:]
+            ))
+            for value in [Value.array([]), .null, .string("model"), .array([.string("model")])] {
+                let request = try DomainPhysicalToolRequest(
+                    argumentsJSON: JSONEncoder().encode(["additional_oracles": value]), securityContext: nil
+                )
+                for call in [backend.startOracleConversation, backend.continueOracleConversation, backend.buildContext] {
+                    do {
+                        _ = try await call(request)
+                        XCTFail("Accepted additional_oracles: \(value)")
+                    } catch {
+                        XCTAssertTrue(error.localizedDescription.contains("additional_oracles"), "\(error)")
+                    }
+                }
+            }
+        }
+    }
+
+    func testHeadlessBindContextRejectsAdvertisedWindowSelectorWithoutChangingScope() async throws {
+        try await withHeadlessRuntime(checkWindowSelector)
+    }
+
+    private func checkWindowSelector(
+        runtime: MCPDomainRuntime, scopeID: DomainStandaloneScopeID,
+        context: DirectHeadlessDomainContext, settingsStore: DomainDirectSettingsStore
+    ) async throws {
         let global = DirectHeadlessGlobalBackend(
             runtime: runtime,
             scopeID: scopeID,
@@ -121,9 +161,7 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         XCTAssertEqual(bindingAfter, bindingBefore)
         let workspaceCountAfter = await runtime.workspaceStore.snapshot().workspaces.count
         XCTAssertEqual(workspaceCountAfter, workspaceCountBefore)
-
         await MCPDomainStandaloneToolInstaller.uninstall(installation, runtime: runtime)
-        _ = await runtime.shutdown()
     }
 
     /// Headless has no worktree projections, so a saved tab with a worktree scope is refused
@@ -280,7 +318,9 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         let description = try XCTUnwrap(properties["export_response"]?.objectValue?["description"]?.stringValue)
         XCTAssertTrue(tool.description.contains(MCPContextBuilderDescriptions.workflow))
         XCTAssertEqual(description, MCPContextBuilderDescriptions.exportResponse)
-        XCTAssertTrue(tool.description.contains("App-backed: when the user has configured several Oracles, `question`, `plan` and `review` return each one's answer separately. For a workspace that isn't open in the window, only the first one answers."))
+        let choice = try XCTUnwrap(properties["additional_oracles"]?.objectValue)
+        XCTAssertEqual(choice["maxItems"], .int(4))
+        XCTAssertEqual(choice["items"]?.objectValue?["type"], .string("string"))
         XCTAssertTrue(description.hasSuffix("Omit it, and a reply from several Oracles that is too long for one reply is still written to a file. False prevents that."))
     }
 

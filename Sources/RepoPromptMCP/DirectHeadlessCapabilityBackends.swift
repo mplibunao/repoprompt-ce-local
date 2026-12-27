@@ -702,8 +702,16 @@ actor DirectHeadlessConversationBackend: DomainConversationCapabilityBackend {
         ])
     }
 
-    func startOracleConversation(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+    private func singleOracleArguments(_ request: DomainPhysicalToolRequest) throws -> [String: Value] {
         let args = try request.mcpArguments()
+        guard args["additional_oracles"] == nil else {
+            throw MCPError.invalidParams("additional_oracles is unavailable with --backend headless. Omit it.")
+        }
+        return args
+    }
+
+    func startOracleConversation(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
+        let args = try singleOracleArguments(request)
         guard let message = args["message"]?.stringValue, !message.isEmpty else {
             throw MCPError.invalidParams("ask_oracle requires message")
         }
@@ -721,7 +729,7 @@ actor DirectHeadlessConversationBackend: DomainConversationCapabilityBackend {
     }
 
     func continueOracleConversation(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
-        let args = try request.mcpArguments()
+        let args = try singleOracleArguments(request)
         guard let rawID = args["chat_id"]?.stringValue,
               let id = UUID(uuidString: rawID),
               let message = args["message"]?.stringValue,
@@ -752,7 +760,7 @@ actor DirectHeadlessConversationBackend: DomainConversationCapabilityBackend {
     }
 
     func buildContext(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
-        let args = try request.mcpArguments()
+        let args = try singleOracleArguments(request)
         guard let instructions = args["instructions"]?.stringValue, !instructions.isEmpty else {
             throw MCPError.invalidParams("context_builder requires instructions")
         }

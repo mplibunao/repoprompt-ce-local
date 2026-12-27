@@ -538,6 +538,127 @@ import XCTest
             }
         }
 
+        func testContextBuilderRejectsInvalidOracleChoicesBeforeDiscovery() async throws {
+            let provider = ContextBuilderRoutedReplyProvider(reply: "Discovery ran.")
+            try await withLeasedFixture(contextBuilderProviderFactory: { _, _, _, _ in provider }) { fixture, endpoint in
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                Self.prepareSyntheticContextBuilderRun(fixture.contextA, receipts: ContextBuilderCommitReceipts())
+                let settings = GlobalSettingsStore.shared
+                let manager = ModelPresetsManager.shared
+                let previous = manager.presets
+                let enabled = settings.mcpShowModelPresets()
+                let disabled = settings.mcpTemporarilyDisablePresets()
+                defer {
+                    manager.presets = previous
+                    settings.setMCPShowModelPresets(enabled, commit: false)
+                    settings.setMCPTemporarilyDisablePresets(disabled, commit: false)
+                }
+                let id = fixture.contextA.workspaceID
+                var profile = settings.effectiveAgentModelsProfile(workspaceID: id)
+                profile.additionalOracleModelRaws = [AIModel.gpt5.rawValue]
+                settings.setWorkspaceAgentModelsProfile(workspaceID: id, profile: profile)
+                fixture.contextA.window.apiSettingsViewModel.isOpenAIKeyValid = true
+                manager.presets = [ModelPreset(name: "Plan", model: .gpt54)]
+                settings.setMCPTemporarilyDisablePresets(false, commit: false)
+                let cases: [(String?, [String], Bool, String)] = [
+                    ("plan", ["unknown"], false, "Valid IDs (counts): \(AIModel.gpt5.rawValue) (1)"),
+                    ("clarify", [], false, "additional_oracles requires a response_type"),
+                    (nil, [], false, "additional_oracles requires a response_type"),
+                    ("plan", [AIModel.gpt5.rawValue], true, "A Model Preset chooses one Oracle")
+                ]
+                for (mode, ids, usePreset, expected) in cases {
+                    settings.setMCPShowModelPresets(usePreset, commit: false)
+                    var args: [String: Any] = ["instructions": "Check this.", "additional_oracles": ids]
+                    args["response_type"] = mode
+                    let result = try await endpoint.callTool(name: MCPWindowToolName.contextBuilder, arguments: args)
+                    XCTAssertTrue(result.rawJSON.contains("\"isError\":true"), result.rawJSON)
+                    XCTAssertTrue(result.rawJSON.contains(expected), result.rawJSON)
+                    XCTAssertEqual(provider.userMessages, [])
+                }
+            }
+        }
+
+        func testContextBuilderRejectsAChosenGroupIfTheWorkspaceChangesBeforeDiscovery() async throws {
+            let provider = ContextBuilderRoutedReplyProvider(reply: "Discovery ran.")
+            try await withLeasedFixture(contextBuilderProviderFactory: { _, _, _, _ in provider }) { fixture, endpoint in
+                let context = fixture.contextA
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                let manager = context.window.workspaceManager
+                let other = manager.createWorkspace(name: "Other", repoPaths: [context.rootURL.path], ephemeral: true)
+                let settings = GlobalSettingsStore.shared
+                let presets = settings.mcpShowModelPresets()
+                settings.setMCPShowModelPresets(false, commit: false)
+                defer { settings.setMCPShowModelPresets(presets, commit: false) }
+                Self.prepareSyntheticContextBuilderRun(context, receipts: ContextBuilderCommitReceipts()) {
+                    let result = await manager.switchWorkspace(to: other, saveState: false)
+                    XCTAssertTrue(result.didSwitch)
+                }
+                var profile = settings.effectiveAgentModelsProfile(workspaceID: context.workspaceID)
+                profile.planningModelRaw = AIModel.gpt54.rawValue
+                profile.additionalOracleModelRaws = [AIModel.gpt5.rawValue]
+                settings.setWorkspaceAgentModelsProfile(workspaceID: context.workspaceID, profile: profile)
+                let result = try await endpoint.callTool(name: MCPWindowToolName.contextBuilder, arguments: [
+                    "instructions": "Check this.", "response_type": "plan", "additional_oracles": [AIModel.gpt5.rawValue]
+                ])
+                XCTAssertEqual(manager.activeWorkspaceID, other.id)
+                XCTAssertTrue(result.rawJSON.contains("Only the primary Oracle"), result.rawJSON)
+                XCTAssertEqual(provider.userMessages, [])
+            }
+        }
+
+        func testContextBuilderSendsThePlanOnlyToTheChosenOracles() async throws {
+            let prompt = "Check cafe\u{301}.\r\nThen report."
+            let provider = ContextBuilderRoutedReplyProvider(reply: prompt)
+            try await withLeasedFixture(contextBuilderProviderFactory: { _, _, _, _ in provider }) { fixture, endpoint in
+                let context = fixture.contextA
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                let settings = GlobalSettingsStore.shared
+                let presets = settings.mcpShowModelPresets()
+                let disabled = settings.mcpTemporarilyDisablePresets()
+                let manager = ModelPresetsManager.shared
+                let previous = manager.presets
+                defer {
+                    manager.presets = previous
+                    settings.setMCPShowModelPresets(presets, commit: false)
+                    settings.setMCPTemporarilyDisablePresets(disabled, commit: false)
+                }
+                manager.presets = [ModelPreset(name: "Plan", model: .gpt5)]
+                settings.setMCPTemporarilyDisablePresets(false, commit: false)
+                context.window.apiSettingsViewModel.isOpenAIKeyValid = true
+                var sends: [(AIModel, [Data])] = []
+                context.window.mcpServer.setOraclePostPackagingTransportOverrideForTesting { message, model in
+                    sends.append((model, message.conversationMessages.map { Data($0.content.utf8) }))
+                    return (UUID(), Self.completedOracleStream("Done."))
+                }
+                for choice in [[AIModel.gpt54], []] {
+                    settings.setMCPShowModelPresets(false, commit: false)
+                    sends.removeAll()
+                    _ = try await endpoint.callTool(name: MCPWindowToolName.manageSelection, arguments: [
+                        "op": "set", "paths": [context.fileURL.path]
+                    ])
+                    Self.prepareSyntheticContextBuilderRun(context, receipts: ContextBuilderCommitReceipts()) {
+                        var changed = settings.effectiveAgentModelsProfile(workspaceID: context.workspaceID)
+                        changed.planningModelRaw = AIModel.gpt5.rawValue
+                        changed.additionalOracleModelRaws = [AIModel.gpt61SolHigh.rawValue]
+                        settings.setWorkspaceAgentModelsProfile(workspaceID: context.workspaceID, profile: changed)
+                        settings.setMCPShowModelPresets(true, commit: false)
+                    }
+                    var profile = settings.effectiveAgentModelsProfile(workspaceID: context.workspaceID)
+                    profile.planningModelRaw = AIModel.gpt61SolHigh.rawValue
+                    profile.additionalOracleModelRaws = [AIModel.gpt5.rawValue, AIModel.gpt54.rawValue]
+                    settings.setWorkspaceAgentModelsProfile(workspaceID: context.workspaceID, profile: profile)
+                    let result = try await endpoint.callTool(name: MCPWindowToolName.contextBuilder, arguments: [
+                        "instructions": prompt, "response_type": "plan", "additional_oracles": choice.map(\.rawValue)
+                    ], timeoutSeconds: 30)
+                    XCTAssertFalse(result.rawJSON.contains("\"isError\":true"), result.rawJSON)
+                    XCTAssertEqual(sends.map(\.0.rawValue).sorted(), ([.gpt61SolHigh] + choice).map(\.rawValue).sorted())
+                    if choice.isEmpty {
+                        XCTAssertEqual(sends.first?.1, [Data("<user_instructions>\n\(prompt)\n</user_instructions>".utf8)])
+                    }
+                }
+            }
+        }
+
         func testContextBuilderSeedsFromCurrentBackgroundPrompt() async throws {
             let staleSeed = "stale-seed-\(UUID().uuidString)"
             let currentSeed = "current-seed-\(UUID().uuidString)"
@@ -5120,7 +5241,8 @@ import XCTest
         private static func prepareSyntheticContextBuilderRun(
             _ context: PersistentMCPTestContext,
             receipts: ContextBuilderCommitReceipts,
-            followUpModel: AIModel? = nil
+            followUpModel: AIModel? = nil,
+            validate: @escaping @MainActor @Sendable () async -> Void = {}
         ) {
             let window = context.window
             window.apiSettingsViewModel.isClaudeCodeConnected = true
@@ -5142,7 +5264,7 @@ import XCTest
                     resolveMCPFollowUpModel: followUpModel.map { model in
                         { _ in (model: model, chatPresetID: nil, mcpControlInfo: nil) }
                     },
-                    validateContextBuilderProviders: {},
+                    validateContextBuilderProviders: validate,
                     committedTabSnapshotCaptured: { _, snapshot in
                         receipts.values.append(snapshot)
                     }
