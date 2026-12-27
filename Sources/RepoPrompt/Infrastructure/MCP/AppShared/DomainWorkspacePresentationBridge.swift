@@ -157,12 +157,14 @@ struct DomainWorkspaceAuthorityClient {
         fileURL: URL,
         expectedWorkspaceRevision: UInt64,
         expectedContentDigest: String,
-        operationIDs: DomainWorkspaceSaveOperationIDs = .init()
+        operationIDs: DomainWorkspaceSaveOperationIDs = .init(),
+        willSend: WillSend = { _, _ in }
     ) async throws -> DomainWorkspaceFailClosedSaveOutcome {
         let document = try document(for: workspace, fileURL: fileURL)
         var saveRevision = expectedWorkspaceRevision
         var workingOutcome: DomainCommandOutcome?
         if document.contentDigest != expectedContentDigest {
+            await willSend(expectedWorkspaceRevision &+ 1, document.contentDigest)
             let working = await executeStable(.init(
                 operationID: operationIDs.working,
                 expectedWorkspaceRevision: expectedWorkspaceRevision,
@@ -253,7 +255,6 @@ final class DomainWorkspacePresentationBridge {
         private var defaultWorkspaceCreationWillBeginHandlerForTesting:
             (@MainActor (UUID) async -> Void)?
     #endif
-    private var projectedDigests: [UUID: String] = [:]
     private var projectedHealth: [UUID: DomainAuthorityHealth] = [:]
     private var projectedModels: [UUID: WorkspaceModel] = [:]
 
@@ -270,7 +271,6 @@ final class DomainWorkspacePresentationBridge {
         subscriptionTask?.cancel()
         subscriptionTask = nil
         completeInitialProjection()
-        projectedDigests.removeAll(keepingCapacity: false)
         projectedHealth.removeAll(keepingCapacity: false)
         projectedModels.removeAll(keepingCapacity: false)
     }
@@ -410,7 +410,6 @@ final class DomainWorkspacePresentationBridge {
         // remains responsible for authoritative replacement when a two-phase cleanup save does not
         // complete. The outcome does not depend on re-encoding the model to compare digests.
         projectedModels[workspaceID] = model
-        projectedDigests[workspaceID] = workspace.document.contentDigest
         projectedHealth[workspaceID] = workspace.health
         workspaceManager?.applyDomainAuthorityBaseline(
             workspaceID: workspaceID,
@@ -438,7 +437,9 @@ final class DomainWorkspacePresentationBridge {
             ($0.document.workspaceID, $0.revisions)
         })
         let changedIDs = Set(snapshot.workspaces.compactMap { workspace -> UUID? in
-            projectedDigests[workspace.document.workspaceID] == workspace.document.contentDigest
+            // This window can have a base for a workspace it has just created. It still needs the projection.
+            projectedModels[workspace.document.workspaceID] != nil
+                && workspaceManager?.baseDigest(of: workspace.document.workspaceID) == workspace.document.contentDigest
                 ? nil
                 : workspace.document.workspaceID
         })
@@ -447,7 +448,6 @@ final class DomainWorkspacePresentationBridge {
             || !removedIDs.isEmpty
             || (force && projectedModels.isEmpty && !snapshot.workspaces.isEmpty)
         guard requiresModelProjection else {
-            projectedDigests = nextDigests
             projectedHealth = nextHealth
             lastPublicationSequence = snapshot.publicationSequence
             workspaceManager?.applyDomainAuthorityMetadataProjection(
@@ -493,7 +493,6 @@ final class DomainWorkspacePresentationBridge {
             return
         }
         projectedModels = nextModels
-        projectedDigests = nextDigests
         projectedHealth = nextHealth
         lastPublicationSequence = snapshot.publicationSequence
         workspaceManager?.applyDomainWorkspaceProjection(

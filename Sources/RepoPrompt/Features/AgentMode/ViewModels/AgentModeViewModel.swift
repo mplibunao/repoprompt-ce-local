@@ -3654,7 +3654,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func installAgentSessionLifecycleProjectionAuthority() {
-        workspaceManager?.setAgentSessionProjectionReconciler { [weak self] projected, current in
+        workspaceManager?.setAgentSessionProjectionReconciler { [weak self] projected, current, mergedWorkspaceIDs in
             guard let self else {
                 return AgentSessionLifecycleAuthority.ProjectionOutcome(
                     workspaces: projected,
@@ -3665,6 +3665,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return sessionLifecycleAuthority.reconcileProjection(
                 projectedWorkspaces: projected,
                 currentWorkspaces: current,
+                mergedWorkspaceIDs: mergedWorkspaceIDs,
                 claims: agentSessionLifecycleProtectionClaims(in: current)
             )
         }

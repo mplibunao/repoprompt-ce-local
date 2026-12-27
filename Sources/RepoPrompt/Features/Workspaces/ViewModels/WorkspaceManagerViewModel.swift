@@ -904,10 +904,18 @@ class WorkspaceManagerViewModel: ObservableObject {
     var storedPromptEditHandler: ((_ text: String, _ tab: WorkspaceSelectionIdentity) -> Void)?
     /// What this window has sent to the runtime, by digest. `revision` is the one the document was meant
     /// to get. It lands at a later one when another write overlaps with it and lands first.
-    private(set) var sentDocuments: [(workspaceID: UUID, revision: UInt64, digest: String)] = []
+    private(set) var sentDocuments: [(workspaceID: UUID, revision: UInt64, digest: String, workspace: WorkspaceModel)] = []
     /// The digests of the writes that haven't ended yet, by write. The runtime can still replay such a
     /// document at a later revision.
     private var digestsUnderWay: [UUID: String] = [:]
+    /// Shows which of two documents of a workspace is newer. A workspace that was deleted and created again
+    /// starts over at a low revision, but every creation raises the catalog's revision.
+    private typealias DocumentVersion = (catalog: UInt64, document: UInt64)
+    /// The document this window's copy of each workspace comes from. Its version and digest are kept here,
+    /// because a refused write moves `domainWorkspaceRevisionsByID` and `domainWorkspaceDigestsByID` too.
+    private var baseDocumentByID: [UUID: (workspace: WorkspaceModel, version: DocumentVersion, digest: String)] = [:]
+    /// The text this window last put into each `(other window)` tab, by that tab's ID.
+    private var copyTexts: [UUID: String] = [:]
     private var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingDefaultWorkspaceCreationTask: Task<Void, Never>?
     private var awaitInitialDomainWorkspaceProjection: (@MainActor () async -> Void)?
@@ -1584,7 +1592,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     private let workspaceAgentAdmissionCoordinator: WorkspaceAgentAdmissionCoordinator
     private var agentSessionProjectionReconciler: ((
         _ projectedWorkspaces: [WorkspaceModel],
-        _ currentWorkspaces: [WorkspaceModel]
+        _ currentWorkspaces: [WorkspaceModel],
+        _ mergedWorkspaceIDs: Set<UUID>
     ) -> AgentSessionLifecycleAuthority.ProjectionOutcome)?
     private var lastDomainProjectionSequence: UInt64 = 0
     private lazy var checkoutRefreshService = WorkspaceCheckoutRefreshService(
@@ -1609,7 +1618,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     func setAgentSessionProjectionReconciler(
         _ reconciler: @escaping (
             _ projectedWorkspaces: [WorkspaceModel],
-            _ currentWorkspaces: [WorkspaceModel]
+            _ currentWorkspaces: [WorkspaceModel],
+            _ mergedWorkspaceIDs: Set<UUID>
         ) -> AgentSessionLifecycleAuthority.ProjectionOutcome
     ) {
         agentSessionProjectionReconciler = reconciler
@@ -3004,7 +3014,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     // as it does in the presentation bridge. The document decides the retirement
                     // marker, so a model with another marker is replaced.
                     let document = authoritative.document
-                    if domainWorkspaceDigestsByID[document.workspaceID] == document.contentDigest,
+                    if baseDigest(of: document.workspaceID) == document.contentDigest,
                        let local = workspace(withID: document.workspaceID),
                        local.consolidatedIntoWorkspaceID == document.metadata.consolidatedIntoWorkspaceID
                     {
@@ -5246,7 +5256,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     fileURL: fileURL,
                     expectedWorkspaceRevision: expectedWorkspaceRevision,
                     operationID: operationID,
-                    willSend: rememberDocument(of: workspaceID, writeID: operationID)
+                    willSend: rememberDocument(workspace, writeID: operationID)
                 )
                 #if DEBUG
                     let abandonAfterOutcome = cancelWorkingCommitAfterOutcomeWorkspaceIDsForTesting.remove(workspaceID) != nil
@@ -5285,6 +5295,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ outcome: DomainCommandOutcome,
         workspaceID: UUID
     ) {
+        confirmSentDocument(of: workspaceID, version: (outcome.catalogRevision, outcome.after?.workingRevision ?? 0), digest: outcome.resultingDigest)
         applyDomainAuthorityBaseline(
             workspaceID: workspaceID,
             revisions: outcome.workspace?.revisions ?? outcome.after,
@@ -5301,13 +5312,21 @@ class WorkspaceManagerViewModel: ObservableObject {
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_outcome")
     }
 
+    /// Pass `document` when the window now shows the runtime's document as it is.
     func applyDomainAuthorityBaseline(
         workspaceID: UUID,
         revisions: DomainRevisionState,
         digest: String,
         health: DomainAuthorityHealth,
-        catalogRevision: UInt64
+        catalogRevision: UInt64,
+        document: WorkspaceModel? = nil
     ) {
+        let version = (catalogRevision, revisions.workingRevision)
+        if let document {
+            baseDocumentByID[workspaceID] = (document, version, digest)
+        } else {
+            confirmSentDocument(of: workspaceID, version: version, digest: digest)
+        }
         domainWorkspaceRevisionsByID[workspaceID] = revisions
         domainWorkspaceDigestsByID[workspaceID] = digest
         domainWorkspaceHealthByID[workspaceID] = health
@@ -5802,7 +5821,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             revisions: answer.revisions,
             digest: answer.document.contentDigest,
             health: answer.health,
-            catalogRevision: domainWorkspaceCatalogRevision
+            catalogRevision: domainWorkspaceCatalogRevision,
+            document: runtimeModel
         )
         invalidateDomainReadRegistration(for: workspaceID)
         return true
@@ -5838,8 +5858,20 @@ class WorkspaceManagerViewModel: ObservableObject {
     ) {
         guard publicationSequence >= lastDomainProjectionSequence else { return }
         lastDomainProjectionSequence = publicationSequence
-        let persistedProjection = projectedWorkspaces.filter { !$0.isEphemeral }.map {
-            keepingNewerPrompts(in: $0, digest: digestsByWorkspaceID[$0.id])
+        var mergedWorkspaceIDs = Set<UUID>()
+        var unsavedWorkspaceIDs = Set<UUID>()
+        let persistedProjection = projectedWorkspaces.filter { !$0.isEphemeral }.map { projected in
+            guard let revision = revisionsByWorkspaceID[projected.id]?.workingRevision,
+                  let digest = digestsByWorkspaceID[projected.id]
+            else { return projected }
+            let copy = copyTakingIn(projected, version: (catalogRevision, revision), digest: digest)
+            if copy.isMerged {
+                mergedWorkspaceIDs.insert(projected.id)
+            }
+            if copy.isUnsaved {
+                unsavedWorkspaceIDs.insert(projected.id)
+            }
+            return copy.workspace
         }
         let persistedWorkspaceIDs = Set(persistedProjection.map(\.id))
         let localProjection = Self.preservingLocalEphemeralWorkspaces(
@@ -5860,6 +5892,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             domainWorkspaceRevisionsByID = revisionsByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceDigestsByID = digestsByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceHealthByID = healthByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
+            baseDocumentByID = baseDocumentByID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceCatalogRevision = catalogRevision
             forgetOlderDocuments()
         } else {
@@ -5871,17 +5904,25 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         let lifecycleProjection = agentSessionProjectionReconciler?(
             localProjection,
-            workspaces
+            workspaces,
+            mergedWorkspaceIDs
         )
         let reconciledWorkspaces = lifecycleProjection?.workspaces ?? localProjection
         workspaces = reconciledWorkspaces
+        // The editor would keep the old text otherwise, and the next key press would store it over the new one.
+        if pendingPromptEdit == nil, let editorTab, let tab = composeTab(for: editorTab),
+           tab.promptText != promptViewModel.promptText
+        {
+            showPrompt(of: tab, in: editorTab.workspaceID)
+        }
         scheduleAuthorityIncompleteRestoreClassification(
             workspaces: reconciledWorkspaces,
             fileURLsByWorkspaceID: domainWorkspaceFileURLsByID,
             revisionsByWorkspaceID: domainWorkspaceRevisionsByID,
             publicationSequence: publicationSequence
         )
-        recordRepoPathBaselines(for: reconciledWorkspaces)
+        // A folder added here isn't in the runtime's document yet, so it must not look saved.
+        recordRepoPathBaselines(for: reconciledWorkspaces.map { baseDocumentByID[$0.id]?.workspace ?? $0 })
         let preferredWorkspace = preferredActiveWorkspaceID.flatMap { preferredID in
             reconciledWorkspaces.first { $0.id == preferredID }
         }
@@ -5914,10 +5955,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 adoptProjectedActiveWorkspaceID(fallback?.id)
             }
         }
-        if let protectedWorkspaceIDs = lifecycleProjection?.protectedWorkspaceIDs {
-            for workspaceID in protectedWorkspaceIDs {
-                bumpStateVersion(for: workspaceID)
-            }
+        for workspaceID in unsavedWorkspaceIDs.union(lifecycleProjection?.protectedWorkspaceIDs ?? []) {
+            bumpStateVersion(for: workspaceID)
         }
         if domainWorkspaceAuthorityIssue?.kind == .projectionFailure {
             publishDomainAuthorityIssueIfChanged(nil)
@@ -5925,22 +5964,49 @@ class WorkspaceManagerViewModel: ObservableObject {
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
     }
 
-    /// A change of another workspace can bring a document that this window has sent, before the window
-    /// has handled that write's event. The stored prompts then stay, because they can have been edited
-    /// since. Any other document comes from outside and is taken as it is.
-    private func keepingNewerPrompts(in projected: WorkspaceModel, digest: String?) -> WorkspaceModel {
-        guard sentDocuments.contains(where: { $0.workspaceID == projected.id && $0.digest == digest }) else { return projected }
-        var result = projected
-        for (index, tab) in projected.composeTabs.enumerated() {
-            let identity = WorkspaceSelectionIdentity(workspaceID: projected.id, tabID: tab.id)
-            result.composeTabs[index].promptText = composeTab(for: identity)?.promptText ?? tab.promptText
+    /// This window's copy of a workspace after `document` has come from the runtime. That document becomes the
+    /// base, and this window's changes to the previous one stay.
+    private func copyTakingIn(
+        _ document: WorkspaceModel,
+        version: DocumentVersion,
+        digest: String
+    ) -> (workspace: WorkspaceModel, isMerged: Bool, isUnsaved: Bool) {
+        let workspaceID = document.id
+        storePendingPromptEdit()
+        let local = workspace(withID: workspaceID)
+        if baseDigest(of: workspaceID) == digest, let local,
+           local.consolidatedIntoWorkspaceID == document.consolidatedIntoWorkspaceID
+        {
+            return (local, false, false)
         }
-        return result
+        confirmSentDocument(of: workspaceID, version: version, digest: digest)
+        let base = baseDocumentByID[workspaceID]
+        if let base, let local, version < base.version {
+            return (local, false, false)
+        }
+        baseDocumentByID[workspaceID] = (document, version, digest)
+        guard let base, let local, !local.isEphemeral,
+              let merged = WorkspaceDocumentMerge.merge(base: base.workspace, local: local, incoming: document, copyTexts: &copyTexts)
+        else { return (document, false, false) }
+        // A change to a document this window sent has moved the version already.
+        return (merged.workspace, true, merged.keepsOwnChanges && base.digest != digest)
     }
 
-    private func rememberDocument(of workspaceID: UUID, writeID: UUID) -> DomainWorkspaceAuthorityClient.WillSend {
+    func baseDigest(of workspaceID: UUID) -> String? {
+        baseDocumentByID[workspaceID]?.digest
+    }
+
+    /// Makes a document this window sent the base when the runtime has it. The digest shows that.
+    private func confirmSentDocument(of workspaceID: UUID, version: DocumentVersion, digest: String?) {
+        guard version > baseDocumentByID[workspaceID]?.version ?? (0, 0),
+              let sent = sentDocuments.last(where: { $0.workspaceID == workspaceID && $0.digest == digest })
+        else { return }
+        baseDocumentByID[workspaceID] = (sent.workspace, version, sent.digest)
+    }
+
+    private func rememberDocument(_ workspace: WorkspaceModel, writeID: UUID) -> DomainWorkspaceAuthorityClient.WillSend {
         { revision, digest in
-            self.sentDocuments.append((workspaceID, revision, digest))
+            self.sentDocuments.append((workspace.id, revision, digest, workspace))
             self.digestsUnderWay[writeID] = digest
         }
     }
@@ -8171,7 +8237,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             revisions: snapshot.revisions,
             digest: snapshot.document.contentDigest,
             health: snapshot.health,
-            catalogRevision: domainWorkspaceCatalogRevision
+            catalogRevision: domainWorkspaceCatalogRevision,
+            document: appliedCanonicalToUnchangedState ? workspace(withID: identity.workspaceID) : nil
         )
         if let removal,
            appliedCanonicalToUnchangedState,
@@ -8306,7 +8373,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             revisions: snapshot.revisions,
             digest: snapshot.document.contentDigest,
             health: snapshot.health,
-            catalogRevision: domainWorkspaceCatalogRevision
+            catalogRevision: domainWorkspaceCatalogRevision,
+            document: stateVersionUnchanged ? canonical : nil
         )
         if stateVersionUnchanged,
            snapshot.revisions.dirtyRevision == nil,
@@ -8482,7 +8550,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         if refreshedWorkspace != currentWorkspace {
             var projected = workspaces
             projected[currentIndex] = refreshedWorkspace
-            let lifecycleProjection = agentSessionProjectionReconciler?(projected, workspaces)
+            let lifecycleProjection = agentSessionProjectionReconciler?(projected, workspaces, [])
             workspaces = lifecycleProjection?.workspaces ?? projected
             if let protectedWorkspaceIDs = lifecycleProjection?.protectedWorkspaceIDs {
                 for protectedWorkspaceID in protectedWorkspaceIDs {
@@ -9509,7 +9577,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 )
                 let lifecycleProjection = agentSessionProjectionReconciler?(
                     localProjection,
-                    workspaces
+                    workspaces,
+                    []
                 )
                 workspaces = lifecycleProjection?.workspaces ?? localProjection
             }
@@ -9710,7 +9779,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             )
             // `saveWorkspaceToFileAsync` suppresses the originating window's authority echo using
             // this manager's current model. Publish the exact outbound value before the await so the
-            // bridge cannot cache the old model under the new authoritative digest.
+            // window cannot keep the old model under the new revision.
             workspaces[commitCanonicalIndex] = merged
 
             do {
@@ -9729,7 +9798,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 await WorkspaceDiskWriter.shared.flush(url: mergedURL)
             } catch {
                 if domainWorkspaceAuthorityClient != nil {
-                    _ = await reconcileDuplicateCleanupAuthorityAfterFailedSave()
+                    _ = await reconcileDuplicateCleanupAuthorityAfterFailedSave(of: merged, original: canonicalBeforeMerge)
                 } else if let rollbackIndex = workspaceIndex(for: canonicalBeforeMerge.id),
                           workspaces[rollbackIndex] == merged
                 {
@@ -9882,11 +9951,26 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     /// A domain save can commit its working document before the saved-document phase fails. The
-    /// outcome is therefore uncertain: rolling back locally can teach the presentation bridge a
-    /// false model for the authoritative digest. Re-project the complete catalog instead. An empty
+    /// outcome is therefore uncertain, and only the runtime's document shows it. Re-project the
+    /// complete catalog instead of rolling back locally. An empty
     /// bootstrapped catalog is valid here and authoritatively removes any local records.
-    private func reconcileDuplicateCleanupAuthorityAfterFailedSave() async -> Bool {
+    private func reconcileDuplicateCleanupAuthorityAfterFailedSave(
+        of attempted: WorkspaceModel,
+        original: WorkspaceModel
+    ) async -> Bool {
         guard let domainWorkspaceAuthorityClient else { return false }
+        // A projection keeps this window's changes, and the attempt must not be one of them. If the runtime has
+        // accepted it, the runtime's document brings it back.
+        func withoutAttempt(_ workspace: WorkspaceModel) -> WorkspaceModel {
+            WorkspaceDocumentMerge.merge(base: attempted, local: workspace, incoming: original, copyTexts: &copyTexts)?.workspace ?? workspace
+        }
+        sentDocuments.removeAll { $0.workspace == attempted }
+        if let index = workspaceIndex(for: attempted.id) {
+            workspaces[index] = withoutAttempt(workspaces[index])
+        }
+        if let base = baseDocumentByID[attempted.id] {
+            baseDocumentByID[attempted.id] = (withoutAttempt(base.workspace), base.version, "")
+        }
         let snapshot = await domainWorkspaceAuthorityClient.snapshot()
         guard snapshot.isBootstrapped else {
             reportDomainProjectionFailure(NSError(
@@ -9906,8 +9990,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             applyDuplicateCleanupAuthorityProjection((projectedWorkspaces, snapshot))
             return true
         } catch {
-            // Keep the attempted prepublication until the bridge can provide a valid projection;
-            // restoring a guessed fallback is what poisons its self-echo cache.
+            // The bridge's next valid projection shows whether the runtime has accepted the attempt.
             reportDomainProjectionFailure(error)
             return false
         }
@@ -10220,7 +10303,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             await WorkspaceDiskWriter.shared.flush(url: retiredURL)
         } catch {
             if domainWorkspaceAuthorityClient != nil {
-                _ = await reconcileDuplicateCleanupAuthorityAfterFailedSave()
+                _ = await reconcileDuplicateCleanupAuthorityAfterFailedSave(of: retired, original: duplicateBeforeRetirement)
             } else if let rollbackIndex = workspaceIndex(for: duplicate.id),
                       workspaces[rollbackIndex] == retired
             {
@@ -10723,7 +10806,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                     revisions: authoritativeState.revisions,
                     digest: authoritativeState.contentDigest,
                     health: authoritativeState.health,
-                    catalogRevision: authoritativeState.catalogRevision
+                    catalogRevision: authoritativeState.catalogRevision,
+                    document: authoritativeState.workspace
                 )
                 if let index = workspaces.firstIndex(where: { $0.id == workspace.id }) {
                     workspaces[index] = authoritativeState.workspace
@@ -10881,7 +10965,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             return updated
         } catch {
             if domainWorkspaceAuthorityClient != nil {
-                let reconciled = await reconcileDuplicateCleanupAuthorityAfterFailedSave()
+                let reconciled = await reconcileDuplicateCleanupAuthorityAfterFailedSave(of: updated, original: original)
                 if reconciled {
                     _ = await refreshAuthorityConsolidatedRestoreClassification(
                         workspaceID: original.id
@@ -12690,6 +12774,9 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         let outcome: DomainCommandOutcome
         var workingCommitted = false
+        let writeID = UUID()
+        defer { digestsUnderWay[writeID] = nil }
+        let willSend = rememberDocument(workspaceToSave, writeID: writeID)
         if requiresExactSnapshotAttempt {
             // Exact cleanup attempts established presence and pinned CAS above. Avoid the ordinary
             // create-or-save discovery suspension: a local edit could land during it, and a
@@ -12704,7 +12791,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 fileURL: targetURL,
                 expectedWorkspaceRevision: exactExpectedWorkspaceRevision,
                 expectedContentDigest: exactExpectedContentDigest,
-                operationIDs: .init()
+                operationIDs: .init(),
+                willSend: willSend
             )
             if let working = phasedOutcome.working {
                 applyDomainAuthorityOutcome(working, workspaceID: workspaceToSave.id)
@@ -12728,9 +12816,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             let exists = snapshot.workspaces.contains {
                 $0.document.workspaceID == workspaceToSave.id
             }
-            let writeID = UUID()
-            defer { digestsUnderWay[writeID] = nil }
-            let willSend = rememberDocument(of: workspaceToSave.id, writeID: writeID)
             outcome = if exists {
                 try await domainWorkspaceAuthorityClient.save(
                     workspaceToSave,
