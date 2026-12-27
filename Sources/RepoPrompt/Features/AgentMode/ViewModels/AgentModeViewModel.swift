@@ -496,6 +496,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     @Published private(set) var sessions: [UUID: TabSession] = [:] {
         didSet {
+            for tabID in oldValue.keys where sessions[tabID] == nil {
+                ui.transcript.clearDisclosureChoices(for: tabID)
+            }
             syncSidebarUIState(refresh: true, reason: .sessionList)
         }
     }
@@ -6459,6 +6462,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         cancelPersistedLoad(for: session)
         session.hasLoadedPersistedState = false
         session.parentSessionID = nil
+        ui.transcript.clearDisclosureChoices(for: session.tabID)
         session.setItemsSilently([], reason: .routeActivation)
         session.clearDerivedTranscriptCaches()
         session.hasSentFirstMessage = false
@@ -21827,6 +21831,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     func clearChat(tabID: UUID) {
         guard let session = sessions[tabID] else { return }
 
+        ui.transcript.clearDisclosureChoices(for: tabID)
         session.setItemsSilently([], reason: .clearedChat)
         session.clearDerivedTranscriptCaches()
         session.pendingImageAttachments.removeAll()

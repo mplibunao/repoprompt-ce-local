@@ -4,14 +4,14 @@ import SwiftUI
 struct ApplyEditsResultCard: View {
     let item: AgentChatItem
     let isMostRecentEdit: Bool
-    @State private var isExpanded: Bool
+    @AgentTranscriptDisclosure private var isExpanded: Bool
     @State private var cachedPresentation: Presentation?
     private static let legacySummaryDiffScanByteThreshold = 24000
 
     init(item: AgentChatItem, isMostRecentEdit: Bool = true) {
         self.item = item
         self.isMostRecentEdit = isMostRecentEdit
-        _isExpanded = State(initialValue: Self.shouldAutoExpandInitially(item: item, isMostRecentEdit: isMostRecentEdit))
+        _isExpanded = AgentTranscriptDisclosure(wrappedValue: Self.shouldAutoExpandInitially(item: item, isMostRecentEdit: isMostRecentEdit))
         _cachedPresentation = State(initialValue: nil)
     }
 

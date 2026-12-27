@@ -296,6 +296,9 @@ struct AgentTranscriptRow: View, @MainActor Equatable {
             \.agentLiveBashExecutionByItemID,
             inputs.liveBashExecution.map { [inputs.item.id: $0] } ?? [:]
         )
+        .environment(\.agentTranscriptDisclosureScope, inputs.tabID.map {
+            AgentTranscriptDisclosureScope(store: agentModeVM.ui.transcript, tabID: $0, itemID: inputs.item.id)
+        })
         .environment(\.agentApprovalVisible, inputs.approvalVisible)
         #if DEBUG
             .environment(\.agentTranscriptProbeRowID, inputs.item.id)
