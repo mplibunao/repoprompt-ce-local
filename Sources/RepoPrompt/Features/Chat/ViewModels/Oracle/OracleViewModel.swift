@@ -523,6 +523,7 @@ class OracleViewModel: ObservableObject {
     private var oracleLaneQueryIDs: Set<UUID> = []
 
     // Sessions pinned in memory (e.g. MCP tool calls building a reply).
+    /// Kept across a workspace switch, because every holder still releases its own pin afterwards.
     private var pinnedSessionRefCounts: [UUID: Int] = [:]
     private var recentDisplayedSessionIDs: [UUID] = []
     private let recentDisplayedSessionLimit = 2
@@ -1096,7 +1097,6 @@ class OracleViewModel: ObservableObject {
         runStateBySession.removeAll(keepingCapacity: false)
         nextSequenceIndexBySession.removeAll(keepingCapacity: false)
         streamingSessions.removeAll()
-        pinnedSessionRefCounts.removeAll(keepingCapacity: false)
         recentDisplayedSessionIDs.removeAll(keepingCapacity: false)
         mcpUIStateBySession.removeAll(keepingCapacity: false)
         sessionSwitchInProgressID = nil
@@ -2715,12 +2715,9 @@ class OracleViewModel: ObservableObject {
         let switchGeneration = sessionSwitchGeneration
         sessionSwitchInProgressID = id
 
-        let workspaceGeneration = workspaceChatSessionLoadGeneration
         pinSession(id)
         defer {
-            if workspaceChatSessionLoadGeneration == workspaceGeneration {
-                unpinSession(id, unload: false)
-            }
+            unpinSession(id, unload: false)
             if sessionSwitchGeneration == switchGeneration {
                 sessionSwitchInProgressID = nil
             }
