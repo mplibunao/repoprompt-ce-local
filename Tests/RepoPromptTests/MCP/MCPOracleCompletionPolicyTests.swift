@@ -1602,6 +1602,53 @@ import XCTest
             XCTAssertEqual(failed.oracleLaneOutcome?.status, .failed)
         }
 
+        func testOnlyAReplyWithoutTextBesideAToolRequestFailsItsLane() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-tool-request")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let request = oracleToolRequestReply
+            let replies = [
+                "Answer",
+                "<chatName=\"Review\"/>\n\n\(request)",
+                "Answer\n\n\(request)",
+                "\(request)\n\nAnswer",
+                "\(request)\nAnswer\n\(request)"
+            ]
+            let group = await turns.newGroup(replies.count)
+            let ids = group.members.map(\.chatID)
+            let call = turns.run(group)
+            for (id, reply) in zip(ids, replies) {
+                try await turns.answer(id, reply)
+            }
+            let result = try await oracle.settleOracleGroup(call.value)
+
+            let reason = "asked to run a tool instead of answering"
+            XCTAssertEqual(result.oracleResults.map(\.status), [.completed, .failed, .completed, .completed, .completed])
+            XCTAssertEqual(result.oracleResults.map(\.response), [replies[0], nil, replies[2], replies[3], replies[4]])
+            XCTAssertEqual(result.oracleResults[1].error?.message, reason)
+            XCTAssertNil(result.oracleResults[1].error?.partialResponse)
+            let saved = try await turns.readChat(ids[1])
+            XCTAssertEqual(saved.oracleLaneOutcome?.status, .failed)
+            XCTAssertEqual(saved.oracleLaneOutcome?.message, reason)
+        }
+
+        func testSingleOracleThatOnlyRequestsAToolReturnsAnErrorAndMarksTheReply() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "single-tool-request")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let turn = try await turns.start("Question", in: fixture.sessionID)
+            try await turns.answer(fixture.sessionID, oracleToolRequestReply)
+
+            let reason = "asked to run a tool instead of answering"
+            let outcome = try await turns.outcome(of: turn)
+            XCTAssertThrowsError(try outcome.get()) { XCTAssertEqual($0.localizedDescription, reason) }
+            XCTAssertEqual(
+                fixture.window.oracleViewModel.messagesSnapshot(for: fixture.sessionID).map(\.content),
+                ["Question", "\(oracleToolRequestReply)\n\n--\nError:\n\(reason)"]
+            )
+        }
+
         func testGroupInterruptionHidesOldResultsEvenAfterAnOrdinaryEdit() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-interrupted")
             addTeardownBlock { await fixture.cleanup() }

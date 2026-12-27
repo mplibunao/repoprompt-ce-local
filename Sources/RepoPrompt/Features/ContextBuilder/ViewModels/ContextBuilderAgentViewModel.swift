@@ -5638,7 +5638,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     if !Task.isCancelled {
                         await oracleViewModel.cancelStreaming(in: chat, ifActiveQueryIs: query)
                     }
-                    if error is OracleLaneFailure || error as? OracleContextBuilderCompletionError == .emptyProcessedContent {
+                    let completionError = error as? OracleContextBuilderCompletionError
+                    if error is OracleLaneFailure || completionError == .emptyProcessedContent || completionError == .toolRequestOnly {
                         throw error
                     }
                     throw OracleLaneFailure(

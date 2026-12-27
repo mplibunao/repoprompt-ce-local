@@ -42,3 +42,12 @@ actor OracleControlledStream {
         continuation = nil
     }
 }
+
+/// A whole reply that DeepSeek Flash gave through OpenCode, with a shorter command.
+let oracleToolRequestReply = """
+<｜｜DSML｜｜ calls>
+<｜｜DSML｜｜ invoke name="bash">
+<｜｜DSML｜｜ parameter name="command" string="true">git status --short</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>
+"""
