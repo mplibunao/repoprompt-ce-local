@@ -1277,10 +1277,11 @@ final class AgentModeRunService {
                 let steering = session.pendingClaudeSteeringInstructions.removeFirst()
                 steeringDebugLog("[AgentRunSteeringWake] Claude flush dequeued steering id=\(steering.id) tab=\(tabID) runID=\(runID) attempt=\(runAttemptID) remaining=\(session.pendingClaudeSteeringInstructions.count)")
                 session.claudeSteersBeingSent[steering.id] = .init(steering: steering)
-                // The steer's estimate leaves the queue with it, whether it's sent or comes back.
-                if let itemID = steering.optimisticUserItemID {
-                    session.removeQueuedUserInputTokenEstimates(forSubmissions: [itemID])
-                }
+                // The steer's estimate leaves the queue with it, whether it's sent or comes back. It
+                // joins the turn's total only once sent, because a result that arrives during the
+                // send saves the total, and a refused steer couldn't be taken out again.
+                let steeringTokens = steering.optimisticUserItemID
+                    .flatMap(session.takeQueuedUserInputTokenEstimate(forSubmission:))?.tokens ?? 0
                 let inputAttemptChanged: @MainActor (Bool) -> Void = {
                     session.claudeSteersBeingSent[steering.id]?.inputWasAttempted = $0
                 }
@@ -1318,6 +1319,7 @@ final class AgentModeRunService {
                 let unsent: (reason: ClaudeUnsentSteerReason, composerMessage: String)
                 switch sendOutcome {
                 case .sent:
+                    hooks.usage.addUserInputTokensToActiveNonCodexTurn(steeringTokens, session)
                     await hooks.continuation.signalMCPInstructionDelivered(session)
                     continue
                 case let .failed(message):
