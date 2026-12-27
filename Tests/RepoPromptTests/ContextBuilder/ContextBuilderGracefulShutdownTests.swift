@@ -872,7 +872,7 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
                 automaticFollowUp: nil
             ),
             responseType: nil,
-            planningModelRaw: nil,
+            oracleRoster: .init(profile: .init()),
             isSystemWorkspace: false
         )
         return ContextBuilderResolvedRunAuthority(

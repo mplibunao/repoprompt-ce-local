@@ -1150,6 +1150,22 @@ package enum MCPDomainCanonicalToolDefinitions {
         if definition.name == MCPWindowToolName.git {
             return describeGitFrozenTargetDefault(definition)
         }
+        if definition.name == MCPWindowToolName.oracleUtils,
+           case var .object(schema) = definition.inputSchema,
+           case var .object(properties)? = schema["properties"],
+           case var .object(op)? = properties["op"]
+        {
+            op["description"] = .string(MCPOracleSendPropertyDescriptions.utilityOperation)
+            properties["op"] = .object(op)
+            schema["properties"] = .object(properties)
+            return MCPDomainToolDefinition(
+                name: definition.name,
+                description: MCPOracleSendPropertyDescriptions.utilityDescription,
+                inputSchema: .object(schema),
+                annotations: definition.annotations,
+                isEnabledByDefault: definition.isEnabledByDefault
+            )
+        }
         if [MCPWindowToolName.oracleSend, MCPWindowToolName.askOracle].contains(definition.name) {
             return describeOracleSend(definition)
         }
@@ -1284,6 +1300,12 @@ package enum MCPDomainCanonicalToolDefinitions {
         }
         responseType["description"] = .string(MCPContextBuilderDescriptions.responseType)
         properties["response_type"] = .object(responseType)
+        properties["additional_oracles"] = .object([
+            "type": .string("array"),
+            "items": .object(["type": .string("string")]),
+            "maxItems": .int(OracleRosterContract.maximumAdditionalCount),
+            "description": .string(MCPContextBuilderDescriptions.additionalOracles)
+        ])
         export["description"] = .string(MCPContextBuilderDescriptions.exportResponse)
         properties["export_response"] = .object(export)
         schema["properties"] = .object(properties)
@@ -1417,6 +1439,12 @@ package enum MCPDomainCanonicalToolDefinitions {
         export["description"] = .string(Text.exportResponse)
         properties["chat_id"] = .object(chatID)
         properties["new_chat"] = .object(newChat)
+        properties["additional_oracles"] = .object([
+            "type": .string("array"),
+            "items": .object(["type": .string("string")]),
+            "maxItems": .int(OracleRosterContract.maximumAdditionalCount),
+            "description": .string(Text.additionalOracles)
+        ])
         properties["export_response"] = .object(export)
         schema["properties"] = .object(properties)
         return MCPDomainToolDefinition(
@@ -1466,7 +1494,10 @@ package enum MCPOracleSendPropertyDescriptions {
     private static let followUp = " If several Oracles answered, any of their chat IDs continues the conversation with all of them."
     package static let chatID = "Continue a specific chat. App-backed: the follow-up uses the chat's tab and binds this connection to it." + followUp
     package static let agentChatID = "Continue a specific chat in the current agent tab." + followUp
-    package static let newChat = "Start a new chat (default false, discouraged). Ask every configured Oracle, or one when a Model Preset chooses the model."
+    package static let newChat = "Start a new chat (default false, discouraged). A Model Preset chooses one Oracle."
+    package static let additionalOracles = "New conversations only: which of the configured additional Oracles also answer, as model IDs. Omit for all of them; `[]` asks only the primary. An ID configured twice selects both. An unknown ID returns the valid ones."
+    package static let utilityDescription = "Oracle helper utilities."
+    package static let utilityOperation = "`models` lists model choices and the configured additional Oracles; `sessions` lists chats."
     package static let exportResponse = "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."
         + " Omit this to let the app export an oversized reply from several Oracles automatically. False prevents export."
     package static let roster = "For `models.additional_oracle_models`, pass up to four model IDs in order. An empty list clears the roster. Other keys take a boolean, number, string or null."
@@ -1486,7 +1517,8 @@ package enum MCPSetStatusDescriptions {
 /// app-side raw Tool registration both publish.
 package enum MCPContextBuilderDescriptions {
     package static let workflow = "**Workflow**: Runs in the tab this connection is bound to, in that tab's worktree if it has one. An unbound connection gets a new tab and is bound to it; an Agent Mode run uses its own tab. To target a worktree without an Agent session, first create a tab scoped to it with `manage_workspaces` `create_tab`. Refine with `manage_selection`."
-        + " App-backed: when the user has configured several Oracles, `question`, `plan` and `review` return each one's answer separately. For a workspace that isn't open in the window, only the first one answers."
+        + " App-backed: each Oracle answers separately. If the workspace isn't open in the window, omit `additional_oracles` or pass `[]` for the primary alone."
+    package static let additionalOracles = "With `question`, `plan` or `review`: which of the configured additional Oracles also answer, as model IDs. Omit for all of them; `[]` asks only the primary. An ID configured twice selects both. An unknown ID returns the valid ones."
     package static let exportResponse = "When true, export the generated response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Requires a response_type that generates a response. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."
         + " Omit it, and a reply from several Oracles that is too long for one reply is still written to a file. False prevents that."
     package static let responseType = "Optional: 'plan' to generate implementation plan, 'question' to ask a question, or 'review' to generate a code review. Omit or 'clarify' to just return context. For review, select the files under review first: discovery's git calls default to their repositories."

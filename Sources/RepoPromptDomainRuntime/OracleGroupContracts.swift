@@ -23,6 +23,42 @@ package enum OracleRosterContract {
     /// A request to one Oracle is an ordinary request, so a group starts at two lanes.
     package static let groupLaneCounts = 2 ... (1 + maximumAdditionalCount)
 
+    package static func parseAdditionalOracles(_ value: Value?) throws -> [String]? {
+        guard let value, !value.isNull else { return nil }
+        guard case let .array(items) = value, items.count <= maximumAdditionalCount else {
+            throw MCPError.invalidParams("additional_oracles must be an array of model IDs (at most four).")
+        }
+        return try items.map { item in
+            guard case let .string(id) = item else {
+                throw MCPError.invalidParams("additional_oracles must be an array of model IDs.")
+            }
+            return id
+        }
+    }
+
+    package static func choices(in configured: [String]) -> [(id: String, label: String)] {
+        var seen = Set<String>()
+        return configured.compactMap { id in
+            guard seen.insert(id).inserted else { return nil }
+            return (id, "\(id) (\(configured.count { $0 == id }))")
+        }
+    }
+
+    package static func selectAdditionalOracles(_ requested: [String]?, from configured: [String]) throws -> [String] {
+        guard let requested else { return configured }
+        var selected = Set<String>()
+        for id in requested {
+            let known = configured.contains(id)
+            guard known, selected.insert(id).inserted else {
+                let choices = choices(in: configured).map(\.label)
+                throw MCPError.invalidParams(
+                    "\(known ? "Repeated" : "Unknown") additional_oracles ID '\(id)'. Valid IDs (counts): \(choices.isEmpty ? "none" : choices.joined(separator: ", "))."
+                )
+            }
+        }
+        return configured.filter(selected.contains)
+    }
+
     package static func displayLabel(laneIndex: Int) -> String {
         "Oracle \(laneIndex + 1)"
     }

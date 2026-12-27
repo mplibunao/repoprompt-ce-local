@@ -26,6 +26,11 @@ extension OracleViewModel {
             chatID, tabID: tabID, activateInUI: activate,
             agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID
         )
+        let requested = try OracleRosterContract.parseAdditionalOracles(args["additional_oracles"])
+        let start = candidate == nil || (candidate?.oracleGroup == nil && chatID == nil && liveMessageCount(for: candidate?.id) == 0)
+        guard requested == nil || start else {
+            throw MCPError.invalidParams("Use additional_oracles only for a new conversation. Omit it or set new_chat: true.")
+        }
         let group: OracleGroupMembership
         if let candidate, let saved = candidate.oracleGroup {
             guard args["model"]?.stringValue == nil else {
@@ -49,17 +54,20 @@ extension OracleViewModel {
                 throw Self.oracleGroupUnavailable
             }
         } else {
-            let start = candidate == nil || (chatID == nil && liveMessageCount(for: candidate?.id) == 0)
             let profile = start ? oracleGroupProfile(workspaceID: tabContext?.workspaceID ?? workspaceManager.activeWorkspaceID) : nil
-            let extra = profile?.additionalOracleModelRaws ?? []
+            let configured = profile?.additionalOracleModelRaws ?? []
+            let extra = try OracleRosterContract.selectAdditionalOracles(requested, from: configured)
             let selection = try await selectModel(
                 modelParam: args["model"]?.stringValue, mode: Self.oracleMode(args),
                 allPresets: ModelPresetsManager.shared.allPresets(), promptVM: promptVM,
-                planningModelRawOverride: extra.isEmpty ? nil : profile?.planningModelRaw ?? "",
+                planningModelRawOverride: configured.isEmpty ? nil : profile?.planningModelRaw ?? "",
                 additionalOracleModels: extra
             )
             switch selection {
             case let .single(selected):
+                if requested?.isEmpty == false {
+                    throw ChatToolError.invalidParams("A Model Preset chooses one Oracle. Omit additional_oracles or pass [].")
+                }
                 return try await tool_chatSend(
                     args: args, promptVM: promptVM, completionPolicy: completionPolicy, tabContext: tabContext, selected: selected
                 )
@@ -104,7 +112,7 @@ extension OracleViewModel {
         return oracleReply(fields, tabID: tabID, tabContext: tabContext)
     }
 
-    private func oracleGroupProfile(workspaceID: UUID?) -> AgentModelsSettingsProfile {
+    func oracleGroupProfile(workspaceID: UUID?) -> AgentModelsSettingsProfile {
         #if DEBUG
             if let oracleProfileForTesting {
                 return oracleProfileForTesting

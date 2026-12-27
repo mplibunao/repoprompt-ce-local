@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 
 enum ContextBuilderRunOrigin: Equatable {
     case ui
@@ -301,14 +302,43 @@ final class ContextBuilderProviderStart {
     }
 }
 
+struct ContextBuilderOracleRoster {
+    var primary: String?
+    let additional: [String]
+    let selection: OracleViewModel.ModelSelectionResult?
+
+    init(profile: AgentModelsSettingsProfile) {
+        primary = profile.planningModelRaw
+        additional = profile.additionalOracleModelRaws ?? []
+        selection = nil
+    }
+
+    init(selection: OracleViewModel.ModelSelectionResult) {
+        self.selection = selection
+        switch selection {
+        case let .single(selected):
+            primary = selected.model.rawValue
+            additional = []
+        case let .group(models):
+            primary = models.first
+            additional = Array(models.dropFirst())
+        }
+    }
+
+    func validateWorkspace(isActive: Bool) throws {
+        if !isActive, case .group? = selection {
+            throw MCPError.invalidParams("Only the primary Oracle can answer for a workspace that isn't open in this window. Omit additional_oracles or pass [].")
+        }
+    }
+}
+
 struct ContextBuilderMCPRunConfiguration {
     let identity: WorkspaceSelectionIdentity
     let nestedTabContext: MCPServerViewModel.TabContextSnapshot
     let providerWorkspacePath: String
     let runBehavior: ContextBuilderRunBehavior
     let responseType: String?
-    let planningModelRaw: String?
-    var additionalOracleModels: [String] = []
+    let oracleRoster: ContextBuilderOracleRoster
     let isSystemWorkspace: Bool
 
     var effectiveTokenBudget: Int {

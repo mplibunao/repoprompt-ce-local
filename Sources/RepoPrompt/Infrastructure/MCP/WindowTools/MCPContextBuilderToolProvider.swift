@@ -2,6 +2,7 @@ import Foundation
 import JSONSchema
 import MCP
 import Ontology
+import RepoPromptDomainRuntime
 
 /// An unsatisfied prerequisite rejects discovery without rolling back earlier selection or binding effects.
 enum MCPContextBuilderSelectionPrerequisiteError: Error, Equatable, LocalizedError, CustomStringConvertible {
@@ -392,6 +393,10 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                 properties: [
                     "instructions": .string(description: "Your request, ideally structured with XML tags: <task> for the main goal, <context> for background/constraints/file references, <discovery_agent-guidelines> for optional starting hints. Describe what you need — the agent finds the right files."),
                     "response_type": .string(description: MCPContextBuilderDescriptions.responseType, enum: ["plan", "question", "review", "clarify"]),
+                    "additional_oracles": .array(
+                        description: MCPContextBuilderDescriptions.additionalOracles,
+                        items: .string(), maxItems: OracleRosterContract.maximumAdditionalCount
+                    ),
                     "export_response": .boolean(description: MCPContextBuilderDescriptions.exportResponse)
                 ],
                 required: []
@@ -414,6 +419,10 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
         let instructions = args["instructions"]?.stringValue ?? ""
         let metadata = await dependencies.context.captureRequestMetadata()
         let responseType = try ContextBuilderResponseType.parse(from: args["response_type"])
+        let requested = try OracleRosterContract.parseAdditionalOracles(args["additional_oracles"])
+        if requested != nil, responseType?.wantsResponse != true {
+            throw MCPError.invalidParams("additional_oracles requires a response_type that generates a response (plan, question, or review).")
+        }
         let exportResponse: Bool?
         if let value = args["export_response"] {
             guard let boolValue = value.boolValue else {
@@ -453,12 +462,25 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
             store: dependencies.context.promptVM.workspaceFileContextStore
         )
         let contextBuilderVM = targetWindow.contextBuilderAgentViewModel
+        let selectedRoster: ContextBuilderOracleRoster?
+        if let requested, let mode = responseType?.headlessMode {
+            let selection = try await contextBuilderVM.selectMCPOracles(
+                requested, workspaceID: resolvedIdentity.workspaceID, mode: mode, oracle: targetWindow.oracleViewModel
+            )
+            if !requested.isEmpty, case .single = selection {
+                throw MCPError.invalidParams("A Model Preset chooses one Oracle. Omit additional_oracles or pass [].")
+            }
+            selectedRoster = ContextBuilderOracleRoster(selection: selection)
+        } else {
+            selectedRoster = nil
+        }
 
         // Everything above only reads. The claim comes before the first step that changes caller
         // or tab state, so a call refused for a busy tab leaves both exactly as it found them.
         let tabIDForCleanup = finalTabID
         let mcpControlToken = try await MainActor.run {
-            try contextBuilderVM.beginMCPControlledRun(
+            try selectedRoster?.validateWorkspace(isActive: targetWindow.workspaceManager.activeWorkspaceID == resolvedIdentity.workspaceID)
+            return try contextBuilderVM.beginMCPControlledRun(
                 forTabID: finalTabID,
                 workspaceID: resolvedIdentity.workspaceID,
                 responseType: responseType?.rawValue,
@@ -537,14 +559,15 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                 identity: resolvedIdentity,
                 nestedTabContext: nestedTabContext,
                 workspaceContext: workspaceContext,
-                responseType: responseType?.rawValue
+                responseType: responseType?.rawValue,
+                selectedRoster: selectedRoster
             )
             try requireControlOwnership()
 
             // swiftformat:disable conditionalAssignment
             let capturedOracleExportDestination: OracleExportDestination?
             let wantsResponse = responseType?.wantsResponse ?? false
-            if exportResponse == true || (exportResponse == nil && wantsResponse && !runAuthority.configuration.additionalOracleModels.isEmpty) {
+            if exportResponse == true || (exportResponse == nil && wantsResponse && !runAuthority.configuration.oracleRoster.additional.isEmpty) {
                 // Freeze the final tab's root before discovery, even for a possible automatic export.
                 do {
                     capturedOracleExportDestination = try dependencies.execution.makeOracleExportDestination(
@@ -565,32 +588,17 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
             let promptManager = targetWindow.promptManager
 
             let planModelName: String? = await wantsResponse ? MainActor.run {
-                let settingsStore = GlobalSettingsStore.shared
-                let useModelPresets = settingsStore.mcpShowModelPresets()
-                let temporarilyDisabled = settingsStore.mcpTemporarilyDisablePresets()
-
-                if !useModelPresets {
-                    return runAuthority.configuration.planningModelRaw
-                        .flatMap(AIModel.fromModelName)?.displayName
+                if selectedRoster == nil,
+                   GlobalSettingsStore.shared.mcpShowModelPresets(),
+                   !GlobalSettingsStore.shared.mcpTemporarilyDisablePresets(),
+                   let preset = ModelPresetsManager.shared.presets.first(where: {
+                       responseType?.supportsPresetMode($0) == true && promptManager.isModelAvailable($0.model)
+                   })
+                {
+                    return preset.model.displayName
                 }
 
-                let allPresets = ModelPresetsManager.shared.presets
-                let effectivePresets = temporarilyDisabled ? [] : allPresets
-
-                if effectivePresets.isEmpty {
-                    return runAuthority.configuration.planningModelRaw
-                        .flatMap(AIModel.fromModelName)?.displayName
-                }
-
-                let modeFiltered = effectivePresets.filter { preset in
-                    responseType?.supportsPresetMode(preset) ?? false
-                }
-                for preset in modeFiltered {
-                    if promptManager.isModelAvailable(preset.model) {
-                        return preset.model.displayName
-                    }
-                }
-                return runAuthority.configuration.planningModelRaw
+                return runAuthority.configuration.oracleRoster.primary
                     .flatMap(AIModel.fromModelName)?.displayName
             } : nil
 

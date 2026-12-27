@@ -822,7 +822,7 @@
       "annotations" : {
 
       },
-      "description" : "Oracle helper utilities.\n\nUse this for read-only oracle-specific helpers:\n- `op=\"models\"`   → list model choices relevant to oracle sends\n- `op=\"sessions\"` → list oracle/chat sessions for the current workspace. Pass context_id to filter to a specific context's sessions.\n\nUse `ask_oracle` for all send/continue turns.",
+      "description" : "Oracle helper utilities.",
       "inputSchema" : {
         "properties" : {
           "context_id" : {
@@ -834,7 +834,7 @@
             "type" : "integer"
           },
           "op" : {
-            "description" : "Helper operation",
+            "description" : "`models` lists model choices and the configured additional Oracles; `sessions` lists chats.",
             "enum" : [
               "models",
               "sessions"
@@ -863,6 +863,14 @@
       "description" : "Agent-mode oracle send/continue tool.\n\nUse this to start or continue an oracle conversation in `chat`, `plan`, or `review` mode for the current agent tab.\n\nPass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\nUse `oracle_chat_log` after compaction to recover recent oracle messages.\n\nIn the app, the user can configure several Oracles. The reply gives each answer separately for comparison. The standalone headless backend asks one Oracle.",
       "inputSchema" : {
         "properties" : {
+          "additional_oracles" : {
+            "description" : "New conversations only: which of the configured additional Oracles also answer, as model IDs. Omit for all of them; `[]` asks only the primary. An ID configured twice selects both. An unknown ID returns the valid ones.",
+            "items" : {
+              "type" : "string"
+            },
+            "maxItems" : 4,
+            "type" : "array"
+          },
           "chat_id" : {
             "description" : "Continue a specific chat in the current agent tab. If several Oracles answered, any of their chat IDs continues the conversation with all of them.",
             "type" : "string"
@@ -887,7 +895,7 @@
             "type" : "string"
           },
           "new_chat" : {
-            "description" : "Start a new chat (default false, discouraged). Ask every configured Oracle, or one when a Model Preset chooses the model.",
+            "description" : "Start a new chat (default false, discouraged). A Model Preset chooses one Oracle.",
             "type" : "boolean"
           }
         },
@@ -908,6 +916,14 @@
       "description" : "Consult a second AI for planning, review, or questions.\n\nUse this to start or continue an oracle conversation in `chat`, `plan`, or `review` mode.\nUse `oracle_utils` for passive helpers like models and sessions.\n\nPass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\nBuild context first with file reads, `manage_selection`, or `workspace_context`.\n\nIn the app, the user can configure several Oracles. The reply gives each answer separately for comparison. The standalone headless backend asks one Oracle.",
       "inputSchema" : {
         "properties" : {
+          "additional_oracles" : {
+            "description" : "New conversations only: which of the configured additional Oracles also answer, as model IDs. Omit for all of them; `[]` asks only the primary. An ID configured twice selects both. An unknown ID returns the valid ones.",
+            "items" : {
+              "type" : "string"
+            },
+            "maxItems" : 4,
+            "type" : "array"
+          },
           "chat_id" : {
             "description" : "Continue a specific chat. App-backed: the follow-up uses the chat's tab and binds this connection to it. If several Oracles answered, any of their chat IDs continues the conversation with all of them.",
             "type" : "string"
@@ -936,7 +952,7 @@
             "type" : "string"
           },
           "new_chat" : {
-            "description" : "Start a new chat (default false, discouraged). Ask every configured Oracle, or one when a Model Preset chooses the model.",
+            "description" : "Start a new chat (default false, discouraged). A Model Preset chooses one Oracle.",
             "type" : "boolean"
           }
         },
@@ -1274,9 +1290,17 @@
         "openWorldHint" : false,
         "readOnlyHint" : false
       },
-      "description" : "Intelligently explore the codebase and build optimal file context for a task.\n\nA Context Builder agent analyzes your codebase, selects relevant files within a token budget, and rewrites your instructions into a clarified prompt. Describe **what** you need, not **where** to look — the agent discovers the right files autonomously. Mention what you know and what you're unsure about; being too prescriptive narrows discovery.\n\n**response_type** (what happens after context building):\n| Type | Behavior |\n|------|----------|\n| (omit) or `clarify` | Context only — returns selection and prompt for you to use |\n| `question` | Answers a question about the codebase using built context |\n| `plan` | Generates implementation plan for the task |\n| `review` | Generates code review with git diff context |\n\n**Structuring instructions** (XML tags):\n- `<task>`: Main goal\n- `<context>`: Background, constraints, known file references\n- `<discovery_agent-guidelines>`: Optional starting hints for the agent (not passed to follow-up model). The agent explores beyond these freely — omit if you don't have specific leads.\n\n**Example**:\n```\n<task>Add user authentication using JWT</task>\n<context>The app has an existing session system. See docs/auth-spec.md for requirements.</context>\n<discovery_agent-guidelines>There may be auth-related code in src/auth/ already</discovery_agent-guidelines>\n```\n\n**Exporting**: Pass `export_response: true` (requires a `response_type` that generates a response) to write the result to a file and get back `oracle_export_path` plus `oracle_export_instruction`. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\n**Workflow**: Runs in the tab this connection is bound to, in that tab's worktree if it has one. An unbound connection gets a new tab and is bound to it; an Agent Mode run uses its own tab. To target a worktree without an Agent session, first create a tab scoped to it with `manage_workspaces` `create_tab`. Refine with `manage_selection`. App-backed: when the user has configured several Oracles, `question`, `plan` and `review` return each one's answer separately. For a workspace that isn't open in the window, only the first one answers.\n\n**Timing**: 30s-5min depending on codebase size and task complexity.",
+      "description" : "Intelligently explore the codebase and build optimal file context for a task.\n\nA Context Builder agent analyzes your codebase, selects relevant files within a token budget, and rewrites your instructions into a clarified prompt. Describe **what** you need, not **where** to look — the agent discovers the right files autonomously. Mention what you know and what you're unsure about; being too prescriptive narrows discovery.\n\n**response_type** (what happens after context building):\n| Type | Behavior |\n|------|----------|\n| (omit) or `clarify` | Context only — returns selection and prompt for you to use |\n| `question` | Answers a question about the codebase using built context |\n| `plan` | Generates implementation plan for the task |\n| `review` | Generates code review with git diff context |\n\n**Structuring instructions** (XML tags):\n- `<task>`: Main goal\n- `<context>`: Background, constraints, known file references\n- `<discovery_agent-guidelines>`: Optional starting hints for the agent (not passed to follow-up model). The agent explores beyond these freely — omit if you don't have specific leads.\n\n**Example**:\n```\n<task>Add user authentication using JWT</task>\n<context>The app has an existing session system. See docs/auth-spec.md for requirements.</context>\n<discovery_agent-guidelines>There may be auth-related code in src/auth/ already</discovery_agent-guidelines>\n```\n\n**Exporting**: Pass `export_response: true` (requires a `response_type` that generates a response) to write the result to a file and get back `oracle_export_path` plus `oracle_export_instruction`. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\n**Workflow**: Runs in the tab this connection is bound to, in that tab's worktree if it has one. An unbound connection gets a new tab and is bound to it; an Agent Mode run uses its own tab. To target a worktree without an Agent session, first create a tab scoped to it with `manage_workspaces` `create_tab`. Refine with `manage_selection`. App-backed: each Oracle answers separately. If the workspace isn't open in the window, omit `additional_oracles` or pass `[]` for the primary alone.\n\n**Timing**: 30s-5min depending on codebase size and task complexity.",
       "inputSchema" : {
         "properties" : {
+          "additional_oracles" : {
+            "description" : "With `question`, `plan` or `review`: which of the configured additional Oracles also answer, as model IDs. Omit for all of them; `[]` asks only the primary. An ID configured twice selects both. An unknown ID returns the valid ones.",
+            "items" : {
+              "type" : "string"
+            },
+            "maxItems" : 4,
+            "type" : "array"
+          },
           "export_response" : {
             "description" : "When true, export the generated response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Requires a response_type that generates a response. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt. Omit it, and a reply from several Oracles that is too long for one reply is still written to a file. False prevents that.",
             "type" : "boolean"

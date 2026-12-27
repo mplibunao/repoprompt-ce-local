@@ -292,11 +292,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         var preparationCancellation: PreparationCancellation?
 
-        /// An empty primary means discovery captured a missing model. Only nil allows a fresh lookup.
-        var mcpRoster: (primary: String, additional: [String])?
+        /// Only a missing roster allows a fresh lookup, even when discovery captured no primary.
+        var mcpRoster: ContextBuilderOracleRoster?
 
         func captureMCPFollowUp(_ configuration: ContextBuilderMCPRunConfiguration, planModelName: String?) {
-            mcpRoster = (configuration.planningModelRaw ?? "", configuration.additionalOracleModels)
+            mcpRoster = configuration.oracleRoster
             mcpResponseType = configuration.responseType
             mcpPlanModel = planModelName
         }
@@ -2150,11 +2150,23 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     @MainActor
+    func selectMCPOracles(
+        _ requested: [String], workspaceID: UUID, mode: HeadlessMode, oracle: OracleViewModel
+    ) async throws -> OracleViewModel.ModelSelectionResult {
+        let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID)
+        let selected = try OracleRosterContract.selectAdditionalOracles(requested, from: profile.additionalOracleModelRaws ?? [])
+        return try await oracle.resolveMCPFollowUpModel(
+            mode: mode.mcpModeName, primary: profile.planningModelRaw ?? "", additional: selected
+        )
+    }
+
+    @MainActor
     func resolveMCPRunAuthority(
         identity: WorkspaceSelectionIdentity,
         nestedTabContext: MCPServerViewModel.TabContextSnapshot,
         workspaceContext: ContextBuilderWorkspaceContext?,
-        responseType: String?
+        responseType: String?,
+        selectedRoster: ContextBuilderOracleRoster? = nil
     ) async throws -> ContextBuilderResolvedRunAuthority {
         guard nestedTabContext.workspaceID == identity.workspaceID,
               nestedTabContext.tabID == identity.tabID,
@@ -2235,8 +2247,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             providerWorkspacePath: StandardizedPath.absolute(providerWorkspacePath),
             runBehavior: runBehavior,
             responseType: responseType,
-            planningModelRaw: profile.planningModelRaw,
-            additionalOracleModels: profile.additionalOracleModelRaws ?? [],
+            oracleRoster: selectedRoster ?? ContextBuilderOracleRoster(profile: profile),
             isSystemWorkspace: workspace.isSystemWorkspace
         )
         return ContextBuilderResolvedRunAuthority(
@@ -2309,6 +2320,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         let session = session(for: tabID)
 
         try requireMCPControlOwnership(forTabID: tabID, controlToken: mcpControlToken)
+        try configuration.oracleRoster.validateWorkspace(isActive: workspaceManager?.activeWorkspaceID == identity.workspaceID)
         session.operationToken?.workspaceID = identity.workspaceID
         session.captureMCPFollowUp(configuration, planModelName: planModelName)
         updateRuntimeBindings(from: session)
@@ -2469,8 +2481,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 providerWorkspacePath: base.providerWorkspacePath,
                 runBehavior: runBehavior,
                 responseType: responseType,
-                planningModelRaw: base.planningModelRaw,
-                additionalOracleModels: base.additionalOracleModels,
+                oracleRoster: base.oracleRoster,
                 isSystemWorkspace: base.isSystemWorkspace
             )
             // An explicit agent/model override changes the pin eligibility target, so only a run
@@ -5813,10 +5824,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             throw CancellationError()
         }
         let claimID = session.operationToken?.id
-        let roster = session.mcpRoster ?? {
-            let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: identity.workspaceID)
-            return (primary: profile.planningModelRaw ?? "", additional: profile.additionalOracleModelRaws ?? [])
-        }()
+        let roster = session.mcpRoster ?? ContextBuilderOracleRoster(
+            profile: settingsManager.effectiveAgentModelsProfile(workspaceID: identity.workspaceID)
+        )
         let ownsSession: @MainActor () -> Bool = { [weak self] in
             guard let self else { return false }
             return isPresentSession(session) && session.operationToken?.id == claimID
@@ -5831,8 +5841,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     return .single(.init(model: model.model, mcpControlInfo: model.mcpControlInfo, chatPresetID: model.chatPresetID))
                 }
             #endif
+            // Presets can change during discovery. Only an omitted choice uses the current presets.
+            if let selection = roster.selection {
+                return selection
+            }
             return try await oracleViewModel.resolveMCPFollowUpModel(
-                mode: modeName, primary: roster.primary, additional: roster.additional
+                mode: modeName, primary: roster.primary ?? "", additional: roster.additional
             )
         }
         let modelSelection = try await resolve()
@@ -5840,6 +5854,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard ownsSession() else { throw CancellationError() }
 
         if workspaceManager?.activeWorkspaceID != identity.workspaceID {
+            try roster.validateWorkspace(isActive: false)
             let (primary, reduced) = try await oracleViewModel.headlessFollowUpModel(modelSelection, mode: modeName)
             try Task.checkCancellation()
             guard ownsSession() else { throw CancellationError() }
