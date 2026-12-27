@@ -2455,6 +2455,72 @@ enum AgentTranscriptIO {
         return normalizedTranscript(result)
     }
 
+    /// Remove only the non-retained IDs from the working items, then rebuild with the same policy.
+    /// The returned transcript may contain an empty turn reserving a live reply's position.
+    static func withdrawingRequests(
+        _ requestIDs: Set<UUID>,
+        from transcript: AgentTranscript,
+        workingItems: [AgentChatItem],
+        policy: AgentTranscriptImportPolicy
+    ) -> (transcript: AgentTranscript, retainedIDs: Set<UUID>) {
+        let matches = Dictionary(grouping: workingItems.filter { requestIDs.contains($0.id) }, by: \.id)
+        var eligible = matches.compactMapValues { rows -> AgentTranscriptRequestAnchor? in
+            guard rows.count == 1, let row = rows.first, row.kind == .user,
+                  row.codexGoalMode == nil, !row.isLocalControlPlaneEcho else { return nil }
+            return AgentTranscriptRequestAnchor(from: row)
+        }
+
+        var seen = Set<UUID>()
+        for turn in transcript.turns {
+            for activity in turn.responseSpans.lazy.flatMap(\.activities) where requestIDs.contains(activity.id) {
+                eligible.removeValue(forKey: activity.id)
+            }
+            guard let request = turn.request, let anchor = eligible[request.id] else { continue }
+            guard seen.insert(request.id).inserted, request == anchor, turn.retentionTier == .full,
+                  !turn.hasStoredActivities, (turn.summary?.compactedActivityCount ?? 0) == 0
+            else {
+                eligible.removeValue(forKey: request.id)
+                continue
+            }
+        }
+
+        // A question can disappear while a prompt is open. Only a stable leading reply can
+        // hold its own slot. Later replies would move to the preceding turn.
+        let rows = filteredLegacyItems(workingItems).sorted(by: exportRowOrder)
+        let firstVisible = rows.first { shouldIncludeLegacyItem($0, policy: policy) }
+        let hidingQuestions = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: true)
+        for (row, next) in zip(rows, rows.dropFirst()) where next.kind != .user {
+            if row.id != firstVisible?.id || !shouldIncludeLegacyItem(next, policy: hidingQuestions) {
+                eligible.removeValue(forKey: row.id)
+            }
+        }
+
+        guard let first = transcript.turns.firstIndex(where: { $0.retentionTier == .full }) else {
+            return (transcript, requestIDs.subtracting(eligible.keys))
+        }
+        // A hidden leading slot shifts requests back one turn. Only remove rows with a matching slot.
+        let firstTurn = transcript.turns[first]
+        if firstTurn.request == nil, firstVisible?.kind == .user, firstVisible?.id != rows.first?.id {
+            eligible = eligible.filter { seen.contains($0.key) }
+        }
+
+        var result = transcript
+        result.turns.removeAll { turn in
+            guard let id = turn.request?.id else { return false }
+            return eligible[id] != nil
+        }
+
+        // A requestless turn already reserves the leading reply's place before later ID matches.
+        let removedFirstRow = firstVisible.map { eligible[$0.id] != nil } ?? false
+        if let firstRequest = firstTurn.request, eligible[firstRequest.id] != nil || removedFirstRow,
+           let reply = rows.first(where: { eligible[$0.id] == nil && shouldIncludeLegacyItem($0, policy: policy) }),
+           reply.kind != .user
+        {
+            result.turns.insert(AgentTranscriptTurn(id: reply.id, startedAt: reply.timestamp), at: first)
+        }
+        return (result, requestIDs.subtracting(eligible.keys))
+    }
+
     static func workingSourceItems(from transcript: AgentTranscript) -> [AgentChatItem] {
         #if DEBUG
             let startedAt = Date.timeIntervalSinceReferenceDate
