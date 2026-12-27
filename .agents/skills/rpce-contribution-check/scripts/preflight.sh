@@ -248,10 +248,10 @@ run_pr_ready_path_validations() {
   local control_plane_paths_pattern='^(Scripts/conductor\.py|Scripts/conductor_diagnostics\.py|Scripts/debug_app_process\.py|Scripts/guardrails\.sh|Scripts/install_local_production\.sh|Scripts/load_release_metadata\.sh|Scripts/local_release_(archive|env|restore)\.sh|Scripts/test_codex_app_server_schema\.py|Scripts/test_contribution_preflight_guard\.py|Scripts/test_debug_app_process\.py|Scripts/test_ci_app_test_runner\.py|Scripts/test_conductor_diagnostics\.py|Scripts/test_conductor_fair_heavy\.py|Scripts/test_local_production_installer\.py|Scripts/test_local_release_archive\.py|Scripts/test_security_inventory\.py|Scripts/script_test_support\.py|\.agents/skills/rpce-contribution-check/scripts/preflight(_timing\.py|\.sh)|Makefile)$'
   local ci_app_test_runner_paths_pattern='^(Scripts/ci_app_test_runner\.py|Scripts/test_ci_app_test_runner\.py|\.github/workflows/ci\.yml)$'
   local swift_paths_pattern='\.swift$'
-  local root_test_paths_pattern='^(Sources/RepoPrompt/|Tests/RepoPrompt[^/]*Tests/)'
+  local root_test_paths_pattern='^(Sources/|Tests/RepoPrompt[^/]*Tests/)'
   local provider_package_paths_pattern='^Packages/RepoPromptAgentProviders/'
-  local repoprompt_product_paths_pattern='^Sources/RepoPrompt/'
-  local mcp_product_paths_pattern='^(Sources/RepoPromptMCP/|Sources/RepoPromptShared/)'
+  local repoprompt_product_paths_pattern='^Sources/'
+  local mcp_product_paths_pattern='^Sources/(CSwiftPCRE2|RepoPrompt(C|CodeMapCore|DomainRuntime|MCP|RegexCore|Shared|WorkspaceCore)|TreeSitterScannerSupport)/'
   local xcode_full_validation_paths_pattern='^(Package\.swift|Package\.resolved|Makefile|Scripts/generate_xcode_workspace\.py|Scripts/xcode_developer_workflow\.sh|\.github/workflows/xcode-workspace\.yml)$'
 
   local has_control_plane_changes=0

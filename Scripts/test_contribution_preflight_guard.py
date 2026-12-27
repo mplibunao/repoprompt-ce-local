@@ -316,7 +316,10 @@ class ContributionPreflightRemoteGuardTests(unittest.TestCase):
         (self.repo / "Makefile").write_text(
             "guardrails:\n\t@:\n\n"
             "conductor-selftest:\n\t@echo CONDUCTOR_SELFTEST_SELECTED\n\n"
-            "dev-smoke-launch:\n\t@echo DEBUG_APP_SMOKE_SELECTED\n",
+            "dev-smoke-launch:\n\t@echo DEBUG_APP_SMOKE_SELECTED\n\n"
+            "dev-lint:\n\t@:\n\n"
+            "dev-test:\n\t@echo ROOT_TESTS_SELECTED\n\n"
+            "dev-swift-build:\n\t@echo $(PRODUCT)_BUILD_SELECTED\n",
             encoding="utf-8",
         )
         self.git("add", "Makefile")
@@ -351,6 +354,19 @@ class ContributionPreflightRemoteGuardTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, self.output(result))
         self.assertIn("Computed outgoing range", self.output(result))
         self.assertNotIn("CONDUCTOR_SELFTEST_SELECTED", self.output(result))
+
+    def test_pr_ready_tests_and_builds_what_a_library_change_reaches(self) -> None:
+        for relative_path in (
+            "Sources/RepoPromptDomainRuntime/DomainPersistence.swift",
+            "Sources/CSwiftPCRE2/bridge.c",
+        ):
+            with self.subTest(path=relative_path):
+                self.setUp()
+                result = self.run_lane_for_change(relative_path)
+                self.assertEqual(result.returncode, 0, self.output(result))
+                self.assertIn("ROOT_TESTS_SELECTED", self.output(result))
+                self.assertIn("RepoPrompt_BUILD_SELECTED", self.output(result))
+                self.assertIn("repoprompt-mcp_BUILD_SELECTED", self.output(result))
 
     def test_candidate_selects_debug_app_smoke_for_packaging_change(self) -> None:
         result = self.run_lane_for_change("Scripts/package_app.sh", mode="candidate")
