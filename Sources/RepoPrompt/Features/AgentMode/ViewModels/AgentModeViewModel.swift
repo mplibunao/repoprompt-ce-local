@@ -17994,10 +17994,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             if startupTicket == nil {
                 gate.onStop(dispatchTicket) {
-                    settle(.cancelled, nil, session.activeRunAttemptID)
+                    settle(.cancelled, nil, session.activeRunAttemptID, deferAutomatedWithdrawal: true)
                     if codexAttemptID != nil, delivery.matches(session) {
                         gate.reportAfterCurrentSend {
                             guard delivery.matches(session) else { return }
+                            self.withdrawUnsentCodexRequests([userItem.id], from: session)
                             let message = "This message wasn't sent:\n\(restorationDraftText)"
                             self.reportCodexDeliveryIssue(message, after: userItem.id, in: session, originalItems: [userItem])
                         }
@@ -18057,7 +18058,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             func settle(
                 _ sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome?,
                 _ dispatchStartupTicket: AgentRunStartupTicket?,
-                _ originalAttempt: UUID?
+                _ originalAttempt: UUID?,
+                deferAutomatedWithdrawal: Bool = false
             ) {
                 if sendOutcome?.didSend != true {
                     clearPendingCodexComputerUseActivationIfMatched(
@@ -18093,7 +18095,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
                 let sentAttempt = dispatchStartupTicket?.ownership?.attemptID ?? originalAttempt
                 let sameAttempt = session.activeRunAttemptID == nil || session.activeRunAttemptID == sentAttempt
-                if delivery.state == .unsent, sendOutcome?.didSend != true, codexAttemptID != nil {
+                if delivery.state == .unsent, sendOutcome?.didSend != true, codexAttemptID != nil, !deferAutomatedWithdrawal {
                     withdrawUnsentCodexRequests([userItem.id], from: session)
                 }
                 let rejectedManualSubmissionMessage: String? = switch sendOutcome {
@@ -20627,8 +20629,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         completion: AgentModeRunService.CancellationCompletion = .terminalPublished
     ) async {
         guard let session = sessions[tabID] else { return }
+        let reports = session.codexDispatchSerialGate.stopWaitingSubmissions(excluding: session.unresolvedStartupTicket)
         cancelPendingInstruction(for: session)
         await runService.cancelRun(tabID: tabID, session: session, completion: completion)
+        reports.forEach { $0() }
     }
 
     /// Cancel a render-time run target, refusing if the live tab no longer matches that target.
@@ -20648,10 +20652,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             resyncAfterRejectedCancelTarget(target)
             return false
         }
-        session.codexDispatchSerialGate.stopWaitingSubmissions()
+        let reports = session.codexDispatchSerialGate.stopWaitingSubmissions(excluding: session.unresolvedStartupTicket)
         cancelPendingInstruction(for: session)
         mcpServer?.markActiveToolsStopped(runID: session.runID)
         await runService.cancelRun(tabID: target.tabID, session: session, completion: completion)
+        reports.forEach { $0() }
         return true
     }
 

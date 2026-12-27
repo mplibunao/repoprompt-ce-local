@@ -463,16 +463,16 @@ final class AgentTabSession: ObservableObject {
             stopHandlers.removeValue(forKey: ticket) != nil
         }
 
-        func stopWaitingSubmissions() {
+        func stopWaitingSubmissions(excluding startup: AgentRunStartupTicket?) -> [() -> Void] {
             // Each restored draft goes above the previous one. Claim them before waking any task.
             let head = servingTicket
             for ticket in stopHandlers.keys.sorted(by: >) where ticket >= head && !cancelledTickets.contains(ticket) {
+                guard startup?.followerDispatchGateTickets.contains(ticket) != true else { continue }
                 stopHandlers.removeValue(forKey: ticket)?()
                 cancel(ticket)
             }
-            if servingTicket != head {
-                publishStoppedSteers(after: head)
-            }
+            // With no send in progress, let the caller withdraw queued drafts before adding errors.
+            return servingTicket != head ? takeStoppedSteers(after: head) : []
         }
 
         /// An error inserted before the held send withdraws would count as its reply and keep it saved.
@@ -480,8 +480,9 @@ final class AgentTabSession: ObservableObject {
             stoppedSteerReports[servingTicket, default: []].append(report)
         }
 
-        private func publishStoppedSteers(after ticket: UInt64) {
-            stoppedSteerReports.removeValue(forKey: ticket)?.forEach { $0() }
+        private func takeStoppedSteers(after ticket: UInt64) -> [() -> Void] {
+            // Replace the oldest request first so a later error can't count as its reply.
+            (stoppedSteerReports.removeValue(forKey: ticket) ?? []).reversed()
         }
 
         func issueTicket() -> UInt64 {
@@ -508,7 +509,7 @@ final class AgentTabSession: ObservableObject {
         }
 
         func finish(_ ticket: UInt64) {
-            publishStoppedSteers(after: ticket)
+            takeStoppedSteers(after: ticket).forEach { $0() }
             cancel(ticket)
         }
 
