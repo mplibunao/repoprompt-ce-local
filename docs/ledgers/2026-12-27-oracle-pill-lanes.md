@@ -7,7 +7,7 @@ I want to read each Oracle’s answer and stop one Oracle while the others keep 
 | 1. Limit stream updates to the open transcript | done | `perf(oracle): limit streaming updates to the displayed chat` |
 | 2. Show the latest group and each lane’s status | done | `feat(agent-mode): show each Oracle and its latest status` |
 | 3. Open the selected transcript and guard its actions | done | `feat(agent-mode): open the selected Oracle transcript` |
-| 4. Stop the selected lane | pending | |
+| 4. Stop the selected lane | done | `fix(agent-mode): stop only the selected Oracle` |
 
 ## 1. Limit stream updates to the open transcript
 
@@ -34,3 +34,21 @@ I keep one popover open and load the chosen chat without changing the tab’s ac
 I reproduced a short ID opening a different session’s group. I now check the session and run when I follow a chat link or select a lane. I also dismiss a popover that loses its chat and release the pin when I close it. View in Chat keeps its read-only policy across lane changes. When I open the group from the pill, I offer Edit and Fork only for the tab’s current chat.
 
 I caught two changes to single-Oracle chats in the tests. I’d disabled actions when another chat was current and hidden older chats with no workspace ID. I restored both behaviors. All 22 tests in `AgentOraclePillRoutingTests` passed. I still need to check rapid switching and dismissal on screen.
+
+## 4. Stop the selected lane
+
+I show Stop only for a streaming lane in the standard popover. I check the session and run and capture the chat ID and query ID together. I use `cancelStreaming(in:ifActiveQueryIs:)` so an old click can’t cancel a later question in the same chat.
+
+In `testStopLeavesTheSiblingAndTheNextQueryAnswering`, both streams were active and the Stop action was missing before the change. I stopped the second Oracle and sent another word to the first. Its transcript gained the word. I then started a new query in the second chat and called the old action again. The new query kept running. I checked that Stop doesn’t appear on a read-only route or for a different run. All 23 routing tests passed.
+
+### One visible transcript
+
+I repeated the measurement on the second display with three controlled streams and one visible transcript. I mounted the popover content inline alongside the status pills, session list and open Context Builder drawer. I sent one word at a time, three times per lane with the first chat visible, then again with the second. WindowServer confirmed that no other window covered the transcript. I checked that the answer showed each new word.
+
+| SwiftUI body evaluations per word | Before at `d3c104c78` | After all four changes |
+| --- | --- | --- |
+| Transcript when its Oracle sends a word | 1 | 1 |
+| Transcript when another Oracle sends a word | 1 | 0 |
+| Other views I measured outside the transcript, for any word | 6 | 0 |
+
+Before the change I counted one update each for the status row, the Oracle, Context and Workflow pills, the Context Builder tab and the builder view. The sessions sidebar and session list stayed at zero. The new lane buttons also stayed at zero. After the change only the visible answer and its controls updated. I removed the counters after checking all 36 samples. I still need to check the native popover under sustained output in the debug app.

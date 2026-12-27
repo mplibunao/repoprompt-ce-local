@@ -263,6 +263,21 @@ struct AgentOraclePill: View {
         return session
     }
 
+    func stopAction(for presentation: PopoverPresentation) -> (@MainActor () async -> Void)? {
+        guard presentation.route == .standard, presentation.anchor.oracleGroup != nil,
+              let session = presentedSession(for: presentation),
+              OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                  session, agentModeSessionID: activeAgentSessionID, agentModeRunID: activeRunID
+              ),
+              oracleViewModel.isSessionStreaming(session.id),
+              let queryID = oracleViewModel.activeQueryId(for: session.id) else { return nil }
+
+        return { [sessionID = session.id] in
+            guard presentedSession(for: presentation) != nil else { return }
+            await oracleViewModel.cancelStreaming(in: sessionID, ifActiveQueryIs: queryID)
+        }
+    }
+
     private func popoverSubtitle(_ session: ChatSession) -> String {
         if session.id == latestTabSession?.id {
             return "Latest tab chat"
@@ -381,6 +396,12 @@ struct AgentOraclePill: View {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.7)
+                }
+                if let stop = stopAction(for: presentation) {
+                    Button("Stop") {
+                        Task { await stop() }
+                    }
+                    .controlSize(.small)
                 }
                 Spacer()
                 Text(popoverSubtitle(session))

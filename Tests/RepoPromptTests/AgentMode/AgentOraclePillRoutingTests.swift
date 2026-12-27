@@ -820,6 +820,54 @@ final class AgentOraclePillRoutingTests: XCTestCase {
     }
 
     #if DEBUG
+        private func installStreams(in fixture: Fixture, models: [AIModel]) -> [AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] {
+            fixture.composition.apiSettingsViewModel.isOpenAIKeyValid = true
+            let streams = models.map { _ in AsyncThrowingStream<ChatStreamOutput, Error>.makeStream() }
+            fixture.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, model in
+                let index = try XCTUnwrap(models.firstIndex { $0.rawValue == model.rawValue })
+                return (UUID(), streams[index].stream)
+            }
+            return streams.map(\.continuation)
+        }
+
+        func testStopLeavesTheSiblingAndTheNextQueryAnswering() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.cleanup() }
+            let oracle = fixture.oracleViewModel
+            let (laterRun, group) = installGroup(in: fixture)
+            let primary = oracle.sessions[0]
+            let selected = oracle.sessions[1]
+            let pill = AgentOraclePill(
+                oracleViewModel: oracle, windowID: 1, currentTabID: fixture.tabID,
+                activeAgentSessionID: selected.agentModeSessionID, activeRunID: selected.agentModeRunID
+            )
+            let choice = AgentOraclePill.PopoverPresentation(anchor: selected, isExplicit: false, route: .standard)
+            oracle.currentSessionID = primary.id
+            let models = group.members.map { AIModel.openaiCustom(name: $0.modelRaw) }
+            let streams = installStreams(in: fixture, models: models)
+            defer { streams.forEach { $0.finish() } }
+
+            let continued = XCTestExpectation(description: "The primary received another word after Stop")
+            await oracle.sendMessage("Question", sessionID: primary.id, overrideModel: models[0]) { _, _ in continued.fulfill() }
+            await oracle.sendMessage("Question", sessionID: selected.id, overrideModel: models[1])
+            XCTAssertEqual(oracle.streamingSessions, [primary.id, selected.id])
+            XCTAssertNil(laterRun.stopAction(for: choice))
+            XCTAssertNil(pill.stopAction(for: .init(anchor: selected, isExplicit: true, route: .generatedAnswerReadOnly)))
+            let stop = try XCTUnwrap(pill.stopAction(for: choice))
+            await stop()
+            XCTAssertNil(pill.stopAction(for: choice))
+            XCTAssertEqual(oracle.streamingSessions, [primary.id])
+            streams[0].yield(ChatStreamOutput(text: "Still answering", reasoning: nil, tokens: ChatTokenInfo()))
+            await fulfillment(of: [continued], timeout: 5)
+            XCTAssertEqual(oracle.messagesSnapshot(for: primary.id).last?.content, "Still answering")
+
+            await oracle.sendMessage("Next", sessionID: selected.id, overrideModel: models[2])
+            let replacement = try XCTUnwrap(oracle.activeQueryId(for: selected.id))
+            await stop()
+            XCTAssertEqual(oracle.activeQueryId(for: selected.id), replacement)
+            await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+        }
+
         /// Detached token estimates can publish while the test is waiting for a word.
         @TaskLocal private static var inStream = false
 
@@ -827,19 +875,14 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             let fixture = try await makeFixture()
             defer { fixture.cleanup() }
             let oracle = fixture.oracleViewModel
-            fixture.composition.apiSettingsViewModel.isOpenAIKeyValid = true
             let chats = (0 ..< 3).map {
                 ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Chat \($0)", messages: [])
             }
             oracle.sessions = chats
             oracle.currentSessionID = chats[0].id
             let models = chats.map { AIModel.openaiCustom(name: $0.name) }
-            let streams = chats.map { _ in AsyncThrowingStream<ChatStreamOutput, Error>.makeStream() }
-            defer { streams.forEach { $0.continuation.finish() } }
-            oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
-                let index = try XCTUnwrap(models.firstIndex { $0.rawValue == model.rawValue })
-                return (UUID(), streams[index].stream)
-            }
+            let streams = installStreams(in: fixture, models: models)
+            defer { streams.forEach { $0.finish() } }
 
             var progress: XCTestExpectation?
             await Self.$inStream.withValue(true) {
@@ -854,7 +897,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             func deliver(_ i: Int, text: String, reasoning: String? = nil) async {
                 let delivered = expectation(description: "Chat \(i) applied the delta")
                 progress = delivered
-                streams[i].continuation.yield(ChatStreamOutput(text: text, reasoning: reasoning, tokens: ChatTokenInfo()))
+                streams[i].yield(ChatStreamOutput(text: text, reasoning: reasoning, tokens: ChatTokenInfo()))
                 await fulfillment(of: [delivered], timeout: 5)
             }
             for i in chats.indices {
