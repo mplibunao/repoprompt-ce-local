@@ -907,6 +907,67 @@ import XCTest
             XCTAssertNotEqual(replacement, deleted.id)
         }
 
+        func testBlankTabLeavesTheFileOfAnUneditedChatUnchanged() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unedited-chat")
+            addTeardownBlock { await fixture.cleanup() }
+            let chat = try await openOldChat(in: fixture)
+            let file = try XCTUnwrap(chat.fileURL)
+            let original = try Data(contentsOf: file)
+
+            try await openBlankTab(in: fixture)
+            XCTAssertNotEqual(fixture.window.oracleViewModel.currentSessionID, chat.id)
+            XCTAssertEqual(try Data(contentsOf: file), original)
+        }
+
+        func testLeavingAChatWhoseFileIsMissingWritesItAgain() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "missing-file")
+            addTeardownBlock { await fixture.cleanup() }
+            let chat = try await openOldChat(in: fixture)
+            try FileManager.default.removeItem(at: XCTUnwrap(chat.fileURL))
+
+            try await openBlankTab(in: fixture)
+            let saved = try await savedMessages(of: chat.id, in: fixture)
+            XCTAssertEqual(saved.map(\.rawText), ["Question", "Answer"])
+        }
+
+        func testMessagesKeepTheirTimesThroughLaterSaves() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "message-times")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let chat = try await openOldChat(in: fixture)
+
+            // An unavailable model adds a question and its error without waiting for a provider.
+            fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+            let sent = Date()
+            _ = await oracle.sendMessage("Next question", sessionID: chat.id, overrideModel: .gpt5)
+            let extended = try await savedMessages(of: chat.id, in: fixture)
+            XCTAssertEqual(extended.count, 4)
+            XCTAssertEqual(extended.prefix(2).map(\.timestamp), chat.messages.map(\.timestamp))
+            XCTAssertTrue(extended.dropFirst(2).allSatisfy { $0.timestamp >= sent })
+
+            // The chat is left while only a message before the last one has unsaved text.
+            oracle.updateMessage(withId: chat.messages[1].id) { $0.updateContent("Edited answer") }
+            try await openBlankTab(in: fixture)
+            let edited = try await savedMessages(of: chat.id, in: fixture)
+            XCTAssertEqual(edited.map(\.rawText), ["Question", "Edited answer"] + extended.dropFirst(2).map(\.rawText))
+            XCTAssertEqual(edited.map(\.timestamp), extended.map(\.timestamp))
+        }
+
+        func testForkIsSavedWithTheTimesOfItsCopiedMessages() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "fork-times")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let chat = try await openOldChat(in: fixture)
+            await oracle.forkChatSession(from: chat.messages[1].id)
+            let fork = try XCTUnwrap(oracle.currentSessionID)
+            XCTAssertNotEqual(fork, chat.id)
+
+            try await openBlankTab(in: fixture)
+            let saved = try await savedMessages(of: fork, in: fixture)
+            XCTAssertEqual(saved.map(\.rawText), ["Question", "Answer"])
+            XCTAssertEqual(saved.map(\.timestamp), chat.messages.map(\.timestamp))
+        }
+
         func testQueuedSaveUsesCurrentWorkspaceStorage() async throws {
             guard #available(macOS 26, *) else { throw XCTSkip("Starting the save synchronously requires Task.immediate") }
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "queued-save")
@@ -2880,6 +2941,42 @@ import XCTest
             let openedStreamID = await fixture.stream.streamID
             let streamID = try XCTUnwrap(openedStreamID)
             return await fixture.window.oracleViewModel.aiQueriesService.isStreamCancelledForTesting(streamID)
+        }
+
+        /// Opens a chat that was last saved long ago. A save through the app would replace `savedAt`,
+        /// so the dates are written straight to the file.
+        private func openOldChat(in fixture: MCPOracleCompletionPolicyFixture) async throws -> ChatSession {
+            let oracle = fixture.window.oracleViewModel
+            let prompts = fixture.window.promptManager
+            let asked = Date(timeIntervalSinceReferenceDate: 1000)
+            // The chat has the window's model and preset, so that only its messages can make it count as changed.
+            // Chats from a headless run store an empty list of paths.
+            var chat = ChatSession(
+                workspaceID: fixture.workspaceID,
+                composeTabID: fixture.tabID,
+                savedAt: asked,
+                messages: [
+                    StoredMessage(isUser: true, rawText: "Question", timestamp: asked, sequenceIndex: 0, allowedFilePaths: []),
+                    StoredMessage(isUser: false, rawText: "Answer", timestamp: asked + 60, sequenceIndex: 1, allowedFilePaths: [])
+                ],
+                preferredAIModel: prompts.preferredModel,
+                selectedChatPresetID: prompts.selectedChatPresetID
+            )
+            let file = try await oracle.autosaveSession(chat)
+            chat.fileURL = file
+            try JSONEncoder().encode(chat).write(to: file)
+            oracle.sessions.append(chat.listStub())
+            await oracle.switchToSession(chat.id)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Question", "Answer"])
+            return chat
+        }
+
+        private func openBlankTab(in fixture: MCPOracleCompletionPolicyFixture) async throws {
+            let prompts = fixture.window.promptManager
+            let tab = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Blank")
+            try await prompts.switchComposeTab(XCTUnwrap(tab).id)
+            await fixture.window.oracleViewModel.ensureActiveSessionForCurrentTab()
+            await fixture.window.oracleViewModel.drainTrackedAutosaves(for: fixture.workspaceID)
         }
 
         private func savedMessages(

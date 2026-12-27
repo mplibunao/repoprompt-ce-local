@@ -13,6 +13,8 @@ struct AIChatMessage: Identifiable, Equatable {
     let id: UUID
     private(set) var content: String
     let isUser: Bool
+    /// When the message was created. Loading and saving a chat keep it.
+    let timestamp: Date
 
     /// The sequence index determining message order.
     let sequenceIndex: Int
@@ -46,7 +48,8 @@ struct AIChatMessage: Identifiable, Equatable {
         sequenceIndex: Int = 0,
         allowedFilePaths: [String] = [],
         reasoningContent: String = "",
-        modelName: String? = nil
+        modelName: String? = nil,
+        timestamp: Date = Date()
     ) {
         self.id = id
         self.content = content
@@ -56,6 +59,7 @@ struct AIChatMessage: Identifiable, Equatable {
         self.isFinalized = isFinalized
         self.reasoningContent = reasoningContent
         self.modelName = modelName
+        self.timestamp = timestamp
     }
 
     static func == (lhs: AIChatMessage, rhs: AIChatMessage) -> Bool {

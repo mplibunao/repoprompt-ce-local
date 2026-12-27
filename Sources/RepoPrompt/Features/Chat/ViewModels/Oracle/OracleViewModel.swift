@@ -1778,6 +1778,10 @@ class OracleViewModel: ObservableObject {
         // was in flight stays, and the file is rewritten (and awaited) so it carries that turn too
         // before settlement reports success.
         sessions[sessionIndex].messages = Self.storedMessages(from: currentMessages)
+        if sessions[sessionIndex].messages != sessionSnapshot.messages {
+            // The file holds the snapshot. If no later save succeeds, leaving the chat has to save it.
+            staleAutosaveBaselines.insert(sessionID)
+        }
         sessions[sessionIndex].savedAt = sessionSnapshot.savedAt
         sessions[sessionIndex].fileURL = fileURL
         guard currentMessages.map(\.id) != liveMessages.map(\.id) else { return }
@@ -1820,6 +1824,8 @@ class OracleViewModel: ObservableObject {
         else { return }
         sessions[index].messages = Self.storedMessages(from: liveMessages)
         sessions[index].savedAt = Date()
+        // The row is ahead of its file until this save succeeds.
+        staleAutosaveBaselines.insert(sessionID)
         let snapshot = sessions[index]
         let fileURL: URL = if let saveSession {
             try await saveSession(snapshot)
@@ -1837,7 +1843,7 @@ class OracleViewModel: ObservableObject {
                 id: message.id,
                 isUser: message.isUser,
                 rawText: message.content,
-                timestamp: Date(),
+                timestamp: message.timestamp,
                 sequenceIndex: message.sequenceIndex,
                 allowedFilePaths: message.allowedFilePaths.isEmpty ? nil : message.allowedFilePaths,
                 promptTokens: message.promptTokens,
@@ -2483,7 +2489,7 @@ class OracleViewModel: ObservableObject {
         if let existingSession = currentSession {
             let hasMessages = !(messageStore[existingSession.id]?.isEmpty ?? messages.isEmpty)
             if hasMessages, !isSessionStreaming(existingSession.id) {
-                autosaveChatHistory(for: existingSession.id, force: true)
+                autosaveChatHistory(for: existingSession.id)
             }
         }
 
@@ -2649,20 +2655,7 @@ class OracleViewModel: ObservableObject {
         }
 
         // Create the list of messages for the new session (up to and including the fork point)
-        let messagesToCopy = Array(liveMessages.prefix(through: forkMessageIndex)).map { msg in
-            StoredMessage(
-                id: msg.id,
-                isUser: msg.isUser,
-                rawText: msg.content,
-                timestamp: Date(),
-                sequenceIndex: msg.sequenceIndex,
-                allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
-                promptTokens: msg.promptTokens,
-                completionTokens: msg.completionTokens,
-                cost: msg.cost,
-                modelName: msg.modelName
-            )
-        }
+        let messagesToCopy = Self.storedMessages(from: Array(liveMessages.prefix(through: forkMessageIndex)))
 
         // Determine a unique name for the forked session
         // First, extract the base name by removing any existing fork indicators
@@ -3204,16 +3197,11 @@ class OracleViewModel: ObservableObject {
             ? Array(promptViewModel.selectedPromptIDsForChat)
             : session.selectedPromptIDs
 
-        // Did the last message itself change?
-        let lastStored = session.messages.last
-        let lastLive = liveMessages.last
-        let lastMessageUnchanged: Bool = {
-            guard let stored = lastStored,
-                  let live = lastLive
-            else { return true } // no messages → treat as unchanged
-            return stored.id == live.id &&
-                stored.rawText == live.content
-        }()
+        // A file can hold an empty list of paths where a save writes none, so both sides are built the same way.
+        let storedMessages = Self.storedMessages(from: liveMessages)
+        let messagesUnchanged = storedMessages == Self.storedMessages(from: session.messages.map(Self.parseSingleRawMessage))
+        // A fork has no file until its first save, and a file can go missing while its chat is open.
+        let lacksFile = !liveMessages.isEmpty && !oracleChatStillExists(session)
 
         // NEW ▶︎ catch changes to the session‑level preferred model
         // Handle optional vs non-optional comparison properly
@@ -3233,10 +3221,10 @@ class OracleViewModel: ObservableObject {
 
         let shouldSkipChangeCheck = sessionID != currentSessionID || session.isListStub || staleAutosaveBaselines.contains(sessionID)
         let nothingChanged =
-            session.messages.count == liveMessages.count &&
+            messagesUnchanged &&
+            !lacksFile &&
             !filePathsChanged &&
             !promptIDsChanged &&
-            lastMessageUnchanged &&
             !modelChanged && // ← NEW guard
             !presetChanged // ← NEW guard for preset
 
@@ -3259,24 +3247,6 @@ class OracleViewModel: ObservableObject {
         if !force && !shouldSkipChangeCheck && nothingChanged {
             oracleViewModelDebugLog("autosaveChatHistory -> skipped (no meaningful changes)")
             return
-        }
-
-        // ------------------------------------------------------------------
-        // 2️⃣  Build StoredMessage array from live messages
-        // ------------------------------------------------------------------
-        let storedMessages: [StoredMessage] = liveMessages.map { msg in
-            StoredMessage(
-                id: msg.id,
-                isUser: msg.isUser,
-                rawText: msg.content,
-                timestamp: Date(),
-                sequenceIndex: msg.sequenceIndex,
-                allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
-                promptTokens: msg.promptTokens,
-                completionTokens: msg.completionTokens,
-                cost: msg.cost,
-                modelName: msg.modelName
-            )
         }
 
         // ------------------------------------------------------------------
@@ -4266,7 +4236,8 @@ class OracleViewModel: ObservableObject {
             isFinalized: true,
             sequenceIndex: stored.sequenceIndex,
             allowedFilePaths: stored.allowedFilePaths ?? [],
-            modelName: stored.modelName
+            modelName: stored.modelName,
+            timestamp: stored.timestamp
         )
 
         let tokenInfo = ChatTokenInfo(
