@@ -265,7 +265,7 @@ enum AppSettingsCardPresentationBuilder {
 
 struct AppSettingsResultCard: View {
     let item: AgentChatItem
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure private var isExpanded = false
 
     private var presentation: AppSettingsCardPresentation {
         AppSettingsCardPresentationBuilder.build(

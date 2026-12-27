@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 
 /// The transcript pane's content: the chat's rows, or a state that explains their absence.
 enum AgentTranscriptPanePresentation: Equatable {
@@ -65,9 +66,88 @@ struct AgentTranscriptUISnapshot: Equatable {
     }
 }
 
+/// Where a row's card reads and records the user's choice.
+struct AgentTranscriptDisclosureScope {
+    let store: AgentTranscriptUIStore
+    let tabID: UUID
+    let itemID: UUID
+
+    @MainActor
+    var choice: Bool? {
+        store.disclosureChoice(tabID: tabID, itemID: itemID)
+    }
+
+    @MainActor
+    func record(_ isExpanded: Bool) {
+        store.setDisclosureChoice(isExpanded, tabID: tabID, itemID: itemID)
+    }
+}
+
+extension EnvironmentValues {
+    @Entry var agentTranscriptDisclosureScope: AgentTranscriptDisclosureScope?
+}
+
+/// A card's open or closed state. A write through `$isExpanded` records the user's choice. Assign
+/// `isExpanded` for the card's own change, which applies only while no choice is stored. Use this for
+/// at most one control per row: the choice is stored per item, so two controls would share it.
+@MainActor
+@propertyWrapper
+struct AgentTranscriptDisclosure: DynamicProperty {
+    @Environment(\.agentTranscriptDisclosureScope) private var scope
+    @State private var initialValue: Bool
+    /// Nil until this mounted card changes. A card rebuilt with a stored choice can be set to its own
+    /// default, and only a change from nil makes SwiftUI redraw it then.
+    @State private var localChange: Bool?
+
+    init(wrappedValue: Bool) {
+        _initialValue = State(initialValue: wrappedValue)
+    }
+
+    private var current: Bool {
+        // Read before the stored choice: a `localChange` write redraws only the views whose body
+        // read it, and the store isn't observed.
+        let local = localChange ?? initialValue
+        return scope?.choice ?? local
+    }
+
+    var wrappedValue: Bool {
+        get { current }
+        nonmutating set {
+            guard scope?.choice == nil else { return }
+            localChange = newValue
+        }
+    }
+
+    var projectedValue: Binding<Bool> {
+        Binding(
+            get: { current },
+            set: { isExpanded in
+                scope?.record(isExpanded)
+                localChange = isExpanded
+            }
+        )
+    }
+}
+
 @MainActor
 final class AgentTranscriptUIStore: ObservableObject {
     @Published private(set) var snapshot: AgentTranscriptUISnapshot = .empty
+
+    /// Cards the user opened or closed, by tab and transcript item. Not published, so a choice
+    /// redraws only its own card.
+    private var disclosureChoices: [UUID: [UUID: Bool]] = [:]
+
+    func disclosureChoice(tabID: UUID, itemID: UUID) -> Bool? {
+        disclosureChoices[tabID]?[itemID]
+    }
+
+    func setDisclosureChoice(_ isExpanded: Bool, tabID: UUID, itemID: UUID) {
+        disclosureChoices[tabID, default: [:]][itemID] = isExpanded
+    }
+
+    func clearDisclosureChoices(for tabID: UUID) {
+        disclosureChoices.removeValue(forKey: tabID)
+    }
 
     func update(_ snapshot: AgentTranscriptUISnapshot) {
         guard self.snapshot != snapshot else {

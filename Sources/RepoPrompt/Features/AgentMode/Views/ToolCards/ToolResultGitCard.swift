@@ -259,7 +259,7 @@ enum GitCardPresentationBuilder {
 
 struct GitResultCard: View {
     let item: AgentChatItem
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure private var isExpanded = false
 
     private var dto: ToolResultDTOs.GitToolReplyDTO? {
         ToolJSON.decode(ToolResultDTOs.GitToolReplyDTO.self, from: item.toolResultJSON)

@@ -121,7 +121,7 @@ enum WorktreeMergeCardPresentationBuilder {
 
 struct ToolResultWorktreeMergeCard: View {
     let item: AgentChatItem
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure private var isExpanded = false
 
     private var reply: ToolResultDTOs.ManageWorktreeReplyDTO? {
         ToolJSON.decode(ToolResultDTOs.ManageWorktreeReplyDTO.self, from: item.toolResultJSON)

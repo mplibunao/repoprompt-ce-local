@@ -306,6 +306,148 @@
             XCTAssertGreaterThan(fixture.transcriptDistanceToBottom(), Self.pinnedBottomTolerance)
         }
 
+        // MARK: - Tool card choices
+
+        /// A tool card keeps the open or closed choice made in its tab when its result is replaced, and
+        /// another tab showing the same items starts from the defaults.
+        func testToolCardKeepsItsTabsChoiceWhenItsResultIsReplaced() async throws {
+            let fixture = try await makeFixture(hosted: false)
+            let host = makeCardHost()
+            func row(_ item: AgentChatItem, revision: Int, tabID: UUID? = nil) -> some View {
+                fixture.row(for: item, tabID: tabID, isMostRecentEdit: true, payloadRevision: revision)
+                    .equatable()
+                    .id(item.id)
+            }
+
+            // A Bash card starts closed. This one was opened while its command ran.
+            var bash = fixture.item(Row.bashResult)
+            fixture.store.setDisclosureChoice(true, tabID: fixture.tabID, itemID: bash.id)
+            bash.toolResultJSON = Fixture.bashResult(statusWord: "running", exitCode: nil)
+            host.show(row(bash, revision: 1))
+            try await host.waitUntil("the running Bash card reports its state") {
+                host.cards.states[bash.id]?.bashPhase == .live
+            }
+            XCTAssertEqual(host.isOpen(bash.id), true, "an opened Bash card must be open while its command runs")
+            bash.toolResultJSON = Fixture.bashResult(statusWord: "completed", exitCode: 0)
+            host.show(row(bash, revision: 2))
+            try await host.waitUntil("the Bash card reports its completed result") {
+                host.cards.states[bash.id]?.bashPhase == .completed
+            }
+            XCTAssertEqual(host.isOpen(bash.id), true, "an opened Bash card must stay open when its command finishes")
+
+            // The newest edit card decides in its `init` to open for a diff, so opening here shows that a
+            // replaced result builds the card again. Then it was closed.
+            var edit = AgentChatItem.toolResult(name: "apply_edits", resultJSON: Fixture.editResult(diffLine: nil))
+            host.show(row(edit, revision: 1))
+            try await host.waitUntil("an edit card without a diff is closed") { host.isOpen(edit.id) == false }
+            edit.toolResultJSON = Fixture.editResult(diffLine: "first")
+            host.show(row(edit, revision: 2))
+            try await host.waitUntil("the newest edit card opens itself for a diff") { host.isOpen(edit.id) == true }
+            fixture.store.setDisclosureChoice(false, tabID: fixture.tabID, itemID: edit.id)
+            edit.toolResultJSON = Fixture.editResult(diffLine: "second")
+            host.show(row(edit, revision: 3))
+            try await host.waitUntil("the choice closes the edit card whose diff changed") {
+                host.isOpen(edit.id) == false
+            }
+
+            let otherTabID = UUID()
+            host.show(VStack {
+                row(bash, revision: 2, tabID: otherTabID)
+                row(edit, revision: 3, tabID: otherTabID)
+            })
+            try await host.waitUntil("both cards report their state in the other tab") { host.cards.states.count == 2 }
+            XCTAssertEqual(host.isOpen(bash.id), false, "another tab's Bash card must start closed")
+            XCTAssertEqual(host.isOpen(edit.id), true, "another tab's newest edit card must start open")
+        }
+
+        /// The first press on a rebuilt card redraws it even when it returns the card to its default. A
+        /// press redraws no other card and doesn't publish the store, and a publication redraws no card.
+        func testPressAfterRebuildRedrawsOnlyItsCard() async throws {
+            let store = AgentTranscriptUIStore()
+            let tabID = UUID()
+            let pressed = ProbeLog(store: store, tabID: tabID)
+            let neighbor = ProbeLog(store: store, tabID: tabID)
+            let host = makeCardHost()
+            func show(mount: Int) {
+                host.show(VStack {
+                    probeCard(pressed, mount: mount)
+                    probeCard(neighbor)
+                })
+            }
+
+            show(mount: 0)
+            try await host.waitUntil("both cards appear") { pressed.appearances == 1 && neighbor.appearances == 1 }
+            try await host.press(pressed, open: true, until: "a press opens the card")
+            XCTAssertNil(neighbor.scope.choice, "a press must not choose for another card in its tab")
+            show(mount: 1)
+            try await host.waitUntil("the card is built again") { pressed.appearances == 2 }
+            try await host.settle(pressed, neighbor)
+            XCTAssertEqual(host.isOpen(pressed.scope.itemID), true, "the rebuilt card must keep the choice")
+            let neighborBodies = neighbor.bodies
+            XCTAssertGreaterThan(neighborBodies, 0, "the neighbor's counter must work")
+            let publications = PublicationCounter(store)
+
+            try await host.press(pressed, open: false, until: "the first press after the rebuild closes the card")
+            try await host.press(pressed, open: true, until: "the second press opens the card")
+            try await host.settle(pressed, neighbor)
+            XCTAssertEqual(neighbor.bodies, neighborBodies, "a press must not redraw another card")
+            XCTAssertEqual(publications.count, 0, "a press must not publish the store")
+
+            var snapshot = store.snapshot
+            snapshot.presentationRevision += 1
+            store.update(snapshot)
+            try await host.settle(pressed, neighbor)
+            XCTAssertEqual(publications.count, 1, "the changed snapshot must be published")
+            XCTAssertEqual(neighbor.bodies, neighborBodies, "a card must not observe the store")
+        }
+
+        /// A card that opens itself when its result changes stays closed once the user has closed it, in
+        /// the same mount and after it's built again. Opening itself records no choice.
+        func testAutomaticChangeDoesNotReplaceAChoice() async throws {
+            let card = ProbeLog(store: AgentTranscriptUIStore(), tabID: UUID())
+            let host = makeCardHost()
+
+            host.show(probeCard(card, opensItselfFor: 1))
+            try await host.waitUntil("the card opens itself") { host.isOpen(card.scope.itemID) == true }
+            XCTAssertNil(card.scope.choice, "a card that opened itself must store no choice")
+            try await host.press(card, open: false, until: "a press closes the card")
+
+            host.show(probeCard(card, opensItselfFor: 2))
+            try await host.waitUntil("the card tries to open itself for a changed input") { card.inputChanged }
+            try await host.settle(card)
+            XCTAssertEqual(card.appearances, 1, "a changed input must not build the card again")
+            XCTAssertEqual(host.isOpen(card.scope.itemID), false, "a changed input must not open the card")
+            XCTAssertEqual(card.scope.choice, false, "a changed input must not replace the choice")
+
+            host.show(probeCard(card, mount: 1, opensItselfFor: 2))
+            try await host.waitUntil("the card is built again") { card.appearances == 2 }
+            try await host.settle(card)
+            XCTAssertEqual(host.isOpen(card.scope.itemID), false, "the rebuilt card must stay closed")
+            XCTAssertEqual(card.scope.choice, false, "the rebuilt card must not replace the choice")
+            try await host.press(card, open: true, until: "a press opens the card after the ignored changes")
+        }
+
+        /// Removing one tab's session forgets the choices made in that tab and keeps another tab's.
+        func testRemovingATabForgetsOnlyItsChoices() async throws {
+            let fixture = try await makeFixture(hosted: false)
+            let itemID = UUID()
+            // Not one of the workspace's compose tabs, as a tab is once it has been stashed.
+            let removedTabID = UUID()
+            _ = fixture.vm.session(for: removedTabID)
+            fixture.store.setDisclosureChoice(true, tabID: fixture.tabID, itemID: itemID)
+            fixture.store.setDisclosureChoice(true, tabID: removedTabID, itemID: itemID)
+
+            _ = try await fixture.vm.handleComposeTabsDidRemove(
+                [removedTabID],
+                reason: .stash,
+                workspaceID: XCTUnwrap(fixture.state.workspaceManager.activeWorkspaceID)
+            )
+
+            XCTAssertNil(fixture.vm.sessions[removedTabID], "the tab's session must be removed")
+            XCTAssertNil(fixture.store.disclosureChoice(tabID: removedTabID, itemID: itemID))
+            XCTAssertEqual(fixture.store.disclosureChoice(tabID: fixture.tabID, itemID: itemID), true)
+        }
+
         // MARK: - Row actions
 
         /// The header cancel action stops the run captured when its row was built, even after a later
@@ -474,6 +616,21 @@
             return made
         }
 
+        /// A card host that closes after the test. If its views go away while a failed wait's error leaves
+        /// the test, SwiftUI throws an error of its own, and XCTest reports that one instead.
+        private func makeCardHost() -> CardHost {
+            let host = CardHost()
+            addTeardownBlock { @MainActor in host.close() }
+            return host
+        }
+
+        /// A probe card in the scope its row would set. A new `mount` builds it again.
+        private func probeCard(_ log: ProbeLog, mount: Int = 0, opensItselfFor input: Int? = nil) -> some View {
+            DisclosureProbe(log: log, input: input)
+                .environment(\.agentTranscriptDisclosureScope, log.scope)
+                .id(mount)
+        }
+
         private func waitUntilFollowingLiveBottom(_ fixture: TranscriptFixture) async throws {
             try await fixture.waitUntil("the transcript scrolls and follows its live bottom") {
                 fixture.transcriptScrollsPastViewport()
@@ -588,14 +745,7 @@
         static var items: [AgentChatItem] {
             let longAnswer = "Older conclusion\n\n" + (1 ... 14).map { "Line \($0) of the older answer." }
                 .joined(separator: "\n") + "\nCOLLAPSEMARK"
-            let completedBash = BashToolResultParser.resultJSON(
-                statusWord: "completed",
-                command: "swift test",
-                processID: nil,
-                output: "initial output",
-                exitCode: 0,
-                summaryOnly: false
-            )
+            let completedBash = bashResult(statusWord: "completed", exitCode: 0)
             let rows: [(UUID, AgentChatItemKind, String)] = [
                 (Row.user0, .user, "Review https://example.com/spec before changing the parser."),
                 (Row.opener0, .assistant, "Reading the parser."),
@@ -632,6 +782,23 @@
                     )
                 }
             }
+        }
+
+        static func bashResult(statusWord: String, exitCode: Int?) -> String {
+            BashToolResultParser.resultJSON(
+                statusWord: statusWord,
+                command: "swift test",
+                processID: nil,
+                output: "initial output",
+                exitCode: exitCode,
+                summaryOnly: false
+            )
+        }
+
+        /// An `apply_edits` result with a one-line diff, or a summary with nothing to open.
+        static func editResult(diffLine: String?) -> String {
+            let content = diffLine.map { #""card_unified_diff":"@@ -1 +1 @@\n-old\n+\#($0)""# } ?? #""summary_only":true"#
+            return #"{"status":"success","edits_requested":1,"edits_applied":1,\#(content)}"#
         }
 
         static var liveBashExecution: AgentModeViewModel.BashLiveExecutionState {
@@ -821,6 +988,9 @@
 
         func row(
             for item: AgentChatItem,
+            tabID: UUID? = nil,
+            isMostRecentEdit: Bool = false,
+            payloadRevision: Int = 0,
             cancelRunID: UUID? = nil,
             runInteraction: AgentRunInteractionUISnapshot = .empty,
             login: CodexManagedLoginAction? = nil,
@@ -829,15 +999,15 @@
             AgentTranscriptRow(
                 inputs: AgentTranscriptRowInputs(
                     item: item,
-                    isMostRecentEditBubble: false,
+                    isMostRecentEditBubble: isMostRecentEdit,
                     windowID: state.windowID,
                     workspaceID: state.workspaceManager.activeWorkspaceID,
-                    tabID: tabID,
+                    tabID: tabID ?? self.tabID,
                     suppressAskUserTranscriptUI: false,
                     activeContextBuilderCallID: nil,
                     activeContextBuilderResultID: nil,
                     rawToolResultPayload: nil,
-                    rawToolResultPayloadRenderRevision: 0,
+                    rawToolResultPayloadRenderRevision: payloadRevision,
                     cancelRunID: cancelRunID,
                     handoffDefaults: AgentRowHandoffDefaults(from: runInteraction),
                     runtimeFooter: nil,
@@ -973,35 +1143,13 @@
 
         // MARK: Waiting
 
-        func waitUntil(_ gate: String, seconds: Double = 10, _ ready: () -> Bool) async throws {
-            let deadline = ProcessInfo.processInfo.systemUptime + seconds
-            while ProcessInfo.processInfo.systemUptime < deadline {
-                host?.layoutSubtreeIfNeeded()
-                if ready() {
-                    return
-                }
-                // Services the run loop between readiness checks; only a passing check ends the wait.
-                try await Task.sleep(for: .milliseconds(20))
-            }
-            throw FixtureFailure("timed out waiting until \(gate)")
+        func waitUntil(_ gate: String, _ ready: () -> Bool) async throws {
+            try await waitForRendering(in: host, until: gate, ready)
         }
 
         /// Waits until the probe has been silent for two turns and 0.22 seconds.
         func waitForQuiet() async throws {
-            var serial = recorder.serial
-            var lastChange = ProcessInfo.processInfo.systemUptime
-            var quietTurns = 0
-            try await waitUntil("render quiet window") {
-                let now = ProcessInfo.processInfo.systemUptime
-                if recorder.serial != serial {
-                    serial = recorder.serial
-                    lastChange = now
-                    quietTurns = 0
-                    return false
-                }
-                quietTurns += 1
-                return quietTurns >= 2 && now - lastChange >= 0.22
-            }
+            try await waitForQuietRendering(in: host) { recorder.serial }
         }
 
         /// Checks that the given rows have rendered since the counts were last reset. Without it, a later
@@ -1052,6 +1200,138 @@
         }
     }
 
+    @MainActor
+    private func waitForRendering(in host: NSView?, until gate: String, _ ready: () -> Bool) async throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            host?.layoutSubtreeIfNeeded()
+            if ready() {
+                return
+            }
+            // Services the run loop between readiness checks; only a passing check ends the wait.
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw FixtureFailure("timed out waiting until \(gate)")
+    }
+
+    /// Waits until the count of render events hasn't changed for two turns and 0.22 seconds.
+    @MainActor
+    private func waitForQuietRendering(in host: NSView?, events: () -> Int) async throws {
+        var count = events()
+        var lastChange = ProcessInfo.processInfo.systemUptime
+        var quietTurns = 0
+        try await waitForRendering(in: host, until: "render quiet window") {
+            let now = ProcessInfo.processInfo.systemUptime
+            if events() != count {
+                count = events()
+                lastChange = now
+                quietTurns = 0
+                return false
+            }
+            quietTurns += 1
+            return quietTurns >= 2 && now - lastChange >= 0.22
+        }
+    }
+
+    /// Shows one view in an unordered window and records the states its tool cards report.
+    @MainActor
+    private final class CardHost {
+        let cards = ToolCardStates()
+        private let host = NSHostingView(rootView: AnyView(EmptyView()))
+        private let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 800, height: 600),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+
+        init() {
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+        }
+
+        func close() {
+            window.contentView = nil
+            window.close()
+        }
+
+        func show(_ view: some View) {
+            let cards = cards
+            host.rootView = AnyView(view.onPreferenceChange(AgentToolCardRenderStatePreferenceKey.self) { states in
+                MainActor.assumeIsolated { cards.states = states }
+            })
+        }
+
+        /// Whether the item's card is open, or nil if it hasn't reported.
+        func isOpen(_ itemID: UUID) -> Bool? {
+            cards.states[itemID]?.isExpanded
+        }
+
+        func waitUntil(_ gate: String, _ ready: () -> Bool) async throws {
+            try await waitForRendering(in: host, until: gate, ready)
+        }
+
+        /// Writes the choice through the probe's binding and waits until its card reports it.
+        func press(_ probe: ProbeLog, open: Bool, until gate: String) async throws {
+            try XCTUnwrap(probe.binding).wrappedValue = open
+            try await waitUntil(gate) { isOpen(probe.scope.itemID) == open }
+        }
+
+        /// Waits until the cards' states and the given probes' bodies stop changing.
+        func settle(_ probes: ProbeLog...) async throws {
+            try await waitForQuietRendering(in: host) {
+                cards.changes + probes.reduce(0) { $0 + $1.bodies }
+            }
+        }
+    }
+
+    /// A card on the production container that, like the production cards, only passes `$isExpanded` on.
+    /// With an input, it opens itself when it appears and when the input changes.
+    private struct DisclosureProbe: View {
+        let log: ProbeLog
+        let input: Int?
+        @AgentTranscriptDisclosure private var isExpanded = false
+
+        var body: some View {
+            let _ = log.bodies += 1
+            ToolCardContainer(
+                iconName: "hammer",
+                title: "Probe",
+                debugItemID: log.scope.itemID,
+                debugToolName: "probe",
+                isExpanded: $isExpanded
+            ) {
+                SwiftUI.Text("Content")
+            }
+            .onAppear {
+                log.appearances += 1
+                log.binding = $isExpanded
+                if input != nil {
+                    isExpanded = true
+                }
+            }
+            .onChange(of: input) {
+                log.inputChanged = true
+                isExpanded = true
+            }
+        }
+    }
+
+    /// One probe card's scope, and what the card did.
+    @MainActor
+    private final class ProbeLog {
+        let scope: AgentTranscriptDisclosureScope
+        var bodies = 0
+        var appearances = 0
+        var inputChanged = false
+        /// The binding of the latest mount. Writing it stands in for a press on the card's header.
+        var binding: Binding<Bool>?
+
+        init(store: AgentTranscriptUIStore, tabID: UUID) {
+            scope = AgentTranscriptDisclosureScope(store: store, tabID: tabID, itemID: UUID())
+        }
+    }
+
     private struct FixtureFailure: Error, CustomStringConvertible {
         let description: String
 
@@ -1087,7 +1367,10 @@
 
     @MainActor
     private final class ToolCardStates {
-        var states: [UUID: AgentToolCardRenderState] = [:]
+        private(set) var changes = 0
+        var states: [UUID: AgentToolCardRenderState] = [:] {
+            didSet { changes += 1 }
+        }
     }
 
     @MainActor
@@ -1105,7 +1388,7 @@
         private var cancellable: AnyCancellable?
 
         init(_ store: AgentTranscriptUIStore) {
-            cancellable = store.$snapshot.dropFirst().sink { [weak self] _ in
+            cancellable = store.objectWillChange.sink { [weak self] _ in
                 MainActor.assumeIsolated { self?.count += 1 }
             }
         }
