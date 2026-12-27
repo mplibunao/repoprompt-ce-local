@@ -21,8 +21,8 @@ IDENTITY_ARCHIVE_NAME="local-signing-identity-v1.json"
 resolve_release_tag "$(basename "$0")" "${1:-}"
 MANIFEST_PATH="$ARCHIVE_DIR/manifest.json"
 
-[[ ! -L "$ARCHIVE_DIR" && ! -L "${ARCHIVE_DIR%/*}" ]] ||
-    fail "Refusing to archive through a symbolic link: $ARCHIVE_DIR."
+# A link to an older build would let pruning delete the archive we just wrote through it.
+[[ ! -L "$ARCHIVE_DIR" ]] || fail "Archive destination is a symbolic link: $ARCHIVE_DIR."
 [[ -d "$LOCAL_PRODUCTION_APP" ]] || fail "No installed app bundle at $LOCAL_PRODUCTION_APP."
 [[ -d "$LOCAL_APP_SUPPORT_DIR" ]] || fail "No application support directory at $LOCAL_APP_SUPPORT_DIR."
 require_no_running_repoprompt_processes "archiving"
@@ -258,10 +258,14 @@ def prune_local_archives() -> None:
     with os.scandir(archive_dir.parent) as entries:
         for entry in entries:
             match = pattern.fullmatch(entry.name)
-            if match and entry.is_dir(follow_symlinks=False):
-                version, build = match.groups()
-                version_parts = tuple(int(part) for part in version.split("."))
-                order[entry.name] = (entry.name == archive_dir.name, int(build), version_parts)
+            if not match or not entry.is_dir(follow_symlinks=False):
+                continue
+            if not (Path(entry.path) / "manifest.json").is_file():
+                continue
+
+            version, build = match.groups()
+            version_parts = tuple(int(part) for part in version.split("."))
+            order[entry.name] = (entry.name == archive_dir.name, int(build), version_parts)
 
     names = sorted(order, key=order.get, reverse=True)
     print("Keeping archives:", *names[:2])

@@ -637,15 +637,22 @@ class LocalReleaseRollbackUnitTests(unittest.TestCase):
         self.write_defaults({"UpdateChannel": "stable"})
         local = self.archive_root / "local"
         for build in (9, 10, 99):
-            (local / f"v1.4.0-b{build}").mkdir(parents=True)
+            archive = local / f"v1.4.0-b{build}"
+            archive.mkdir(parents=True)
+            (archive / "manifest.json").touch()
+        incomplete = local / "v1.4.0-b101"
+        incomplete.mkdir()
         rescue = local / "v1.4.0-b9.rescue-backup"
         rescue.mkdir()
+        (rescue / "manifest.json").touch()
         link = local / "v1.4.0-b8"
         link.symlink_to(rescue)
 
         self.archive(tag="local/v1.4.0-b100")
 
-        self.assertEqual(set(local.iterdir()), {local / "v1.4.0-b99", local / "v1.4.0-b100", rescue, link})
+        self.assertEqual(
+            set(local.iterdir()), {local / "v1.4.0-b99", local / "v1.4.0-b100", incomplete, rescue, link}
+        )
         self.assertTrue(link.is_symlink())
 
     def test_archive_refuses_to_overwrite_a_completed_archive_without_opt_in(self) -> None:
