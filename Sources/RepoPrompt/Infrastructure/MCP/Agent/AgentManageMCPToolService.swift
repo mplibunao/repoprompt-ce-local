@@ -1008,6 +1008,42 @@ struct AgentManageMCPToolService {
         return window.agentModeViewModel
     }
 
+    /// Whether the chat has a run in this view model's window, or one that is about to start.
+    private func isEffectivelyActive(
+        _ session: AgentModeViewModel.TabSession,
+        in viewModel: AgentModeViewModel
+    ) -> Bool {
+        if let status = viewModel.mcpSnapshot(for: session)?.status {
+            return !status.isTerminal
+        }
+        return session.runState.isActive
+            || session.mcpFollowUpRunPending
+            || session.pendingSupersedingTurnCompletions > 0
+    }
+
+    /// Why a cleanup must leave a chat alone, judged from the chats that every window has loaded, or
+    /// nil. Deleting a chat's file refuses every later save, so the window that has the chat would
+    /// lose what is written there next.
+    ///
+    /// A closing window counts only while it still runs the chat. Nobody can continue an idle chat
+    /// there, and the window keeps its chats until it's released.
+    private func cleanupSkipReasonFromWindows(sessionID: UUID, targetWindow: WindowState) -> String? {
+        func loadedSessions(in window: WindowState) -> [AgentModeViewModel.TabSession] {
+            window.agentModeViewModel.sessions.values.filter { $0.activeAgentSessionID == sessionID }
+        }
+        let windows = WindowStatesManager.shared
+        let isRunning = (windows.allWindows + windows.closingWindows).contains { window in
+            loadedSessions(in: window).contains { isEffectivelyActive($0, in: window.agentModeViewModel) }
+        }
+        if isRunning {
+            return "skipped_active"
+        }
+        let isOpenElsewhere = windows.allWindows.contains { window in
+            window !== targetWindow && !loadedSessions(in: window).isEmpty
+        }
+        return isOpenElsewhere ? "open_in_another_window" : nil
+    }
+
     private func executeCleanupSessions(args: [String: Value]) async throws -> Value {
         let targetWindow = try requireTargetWindow()
         guard let workspace = targetWindow.workspaceManager.activeWorkspace else {
@@ -1078,13 +1114,6 @@ struct AgentManageMCPToolService {
             let candidate: CleanupSessionCandidate?
             do {
                 if let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID) {
-                    let snapshotStatus = agentModeVM.mcpSnapshot(for: liveSession)?.status
-                    let isEffectivelyActive = snapshotStatus.map { !$0.isTerminal }
-                        ?? (
-                            liveSession.runState.isActive
-                                || liveSession.mcpFollowUpRunPending
-                                || liveSession.pendingSupersedingTurnCompletions > 0
-                        )
                     candidate = CleanupSessionCandidate(
                         sessionID: sessionID,
                         name: targetWindow.workspaceManager.composeTab(with: liveSession.tabID)?.name ?? "Agent Session",
@@ -1092,7 +1121,7 @@ struct AgentManageMCPToolService {
                         isLive: true,
                         isMCPOriginated: liveSession.isMCPOriginated,
                         runStateRaw: liveSession.runState.rawValue,
-                        isEffectivelyActive: isEffectivelyActive
+                        isEffectivelyActive: isEffectivelyActive(liveSession, in: agentModeVM)
                     )
                 } else {
                     #if DEBUG
@@ -1180,11 +1209,16 @@ struct AgentManageMCPToolService {
                 continue
             }
 
-            if candidate.isEffectivelyActive {
+            // Nothing waits between this check and the deletion of a chat that has a tab here. The other
+            // path reads the file first and then asks again.
+            let skipReason = candidate.isEffectivelyActive
+                ? "skipped_active"
+                : cleanupSkipReasonFromWindows(sessionID: sessionID, targetWindow: targetWindow)
+            if let skipReason {
                 skippedSessions.append([
                     "session_id": .string(sessionID.uuidString),
                     "name": .string(candidate.name),
-                    "reason": .string("skipped_active")
+                    "reason": .string(skipReason)
                 ])
                 continue
             }
@@ -1236,6 +1270,15 @@ struct AgentManageMCPToolService {
                 } else {
                     let persistedSession = try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
                     try cleanupDependencies.checkCancellation()
+                    // A window can have opened the chat while its file was read.
+                    if let skipReason = cleanupSkipReasonFromWindows(sessionID: sessionID, targetWindow: targetWindow) {
+                        skippedSessions.append([
+                            "session_id": .string(sessionID.uuidString),
+                            "name": .string(candidate.name),
+                            "reason": .string(skipReason)
+                        ])
+                        continue
+                    }
                     #if DEBUG
                         let deletePersistedStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
                     #endif
