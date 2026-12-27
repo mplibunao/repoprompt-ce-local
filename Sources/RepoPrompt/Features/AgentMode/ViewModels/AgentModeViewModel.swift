@@ -9214,12 +9214,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard createIfNeeded else {
                 throw MCPError.invalidParams("The requested agent session is not currently available.")
             }
+            // The chat's next save writes the tab's name over the saved one, so the tab starts with
+            // the saved name. It's read from the file, because the sidebar index can list the chat
+            // under the name of a tab that isn't linked to it. If the file can't be read, the load
+            // below refuses the resume.
+            var tabName = sessionName
+            if tabName == nil, let workspace = workspaceManager?.activeWorkspace {
+                tabName = try? await dataService.metadataRecordForSessionID(sessionID, for: workspace)?.name
+            }
             let effectiveParentSessionID = indexedParentSessionID ?? parentSessionID
             let parentWasLocallyRepresentedAtAdmissionStart = effectiveParentSessionID.map {
                 sessionTreeNodes()[$0] != nil
             } ?? false
             let creation = try await mcpCreateBackgroundSessionTab(
-                name: sessionName,
+                name: tabName,
                 sessionID: sessionID,
                 parentSessionID: effectiveParentSessionID,
                 expectedWorkspaceID: expectedWorkspaceID

@@ -10,7 +10,8 @@
     /// saved rows, which state the pane shows, and Retry after a load that failed. Several start the
     /// load from a workspace switch while the prompt doesn't show a tab, then select the tab. They also
     /// cover the saved Auto Edit setting, which the session and the approval store share. The last group
-    /// covers what MCP callers and archiving do with a chat that isn't loaded.
+    /// covers how MCP callers resume saved chats, and what they and archiving do with a chat that isn't
+    /// loaded.
     @MainActor
     final class AgentTranscriptRestorationBindingTests: XCTestCase {
         private static let waitTimeout: TimeInterval = 5
@@ -987,19 +988,7 @@
             try await withSavedTabFixture(selectsTab: true, linksTab: false) { fixture in
                 let viewModel = fixture.viewModel
                 let tabID = fixture.tabID
-                viewModel.upsertSessionIndex(
-                    sessionID: fixture.sessionID,
-                    tabID: tabID,
-                    name: "Saved session",
-                    lastUserMessageAt: nil,
-                    savedAt: Date(),
-                    lastRunStateRaw: nil,
-                    itemCount: 1,
-                    agentKindRaw: nil,
-                    agentModelRaw: nil,
-                    agentReasoningEffortRaw: nil,
-                    autoEditEnabled: false
-                )
+                indexSavedChat(fixture.sessionID, tabID: tabID, name: "Saved session", in: viewModel)
                 XCTAssertEqual(viewModel.boundSessionID(for: tabID), fixture.sessionID, "Precondition: the sidebar index names the chat.")
                 let session = viewModel.session(for: tabID)
                 XCTAssertNil(session.activeAgentSessionID, "Precondition: the tab has no link.")
@@ -1099,6 +1088,32 @@
         }
 
         // MARK: - MCP and archiving
+
+        /// A saved chat that an MCP caller resumes in a new tab keeps its name in the reply, in the
+        /// tab, and in the file after the next save. The name comes from the file: the sidebar index
+        /// can list the chat under the name of a tab that isn't linked to it.
+        func testMCPResumeOfASavedChatInANewTabKeepsItsName() async throws {
+            try await withSavedTabFixture(linksTab: false) { fixture in
+                let viewModel = fixture.viewModel
+                fixture.gate.open()
+                indexSavedChat(fixture.sessionID, tabID: fixture.tabID, name: "Saved", in: viewModel)
+
+                let reply = try await makeAgentManageService(fixture.window).execute(args: [
+                    "op": .string("resume_session"),
+                    "session_id": .string(fixture.sessionID.uuidString)
+                ])
+
+                XCTAssertEqual(reply.objectValue?["name"], .string("Saved session"))
+                let resumed = try XCTUnwrap(viewModel.mcpControlledSession(sessionID: fixture.sessionID))
+                XCTAssertNotEqual(resumed.tabID, fixture.tabID, "Precondition: the resume made a tab.")
+                XCTAssertEqual(fixture.window.workspaceManager.composeTab(with: resumed.tabID)?.name, "Saved session")
+                resumed.isDirty = true
+                await viewModel.flushSave(for: resumed.tabID)
+                XCTAssertFalse(resumed.isDirty, "Precondition: the save reached the file.")
+                try await assertFileHoldsSavedRow(fixture, named: "Saved session")
+                await viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
+            }
+        }
 
         /// An MCP caller that resumes a chat whose file can't be read gets the reason, not a tab
         /// that holds none of the chat. The tab made for the resume goes away again and the file
@@ -1268,22 +1283,7 @@
         func testMCPTranscriptReadsOfAChatThatCouldNotBeLoadedRefuse() async throws {
             try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
                 let held = try await activateSelectedTabAndFailLoad(fixture)
-                let window = fixture.window
-                let service = AgentManageMCPToolService(
-                    toolName: MCPWindowToolName.agentManage,
-                    captureRequestMetadata: {
-                        MCPServerViewModel.RequestMetadata(
-                            connectionID: UUID(),
-                            clientName: "agent-transcript-restoration-tests",
-                            windowID: window.windowID
-                        )
-                    },
-                    requireTargetWindow: { window },
-                    resolveSpawnSourceTabID: { _ in nil },
-                    resolveSpawnParentSessionID: { _, _ in nil },
-                    bindCurrentRequestToTab: { _, _ in },
-                    restrictDiscoveryToRoleLabels: { _ in false }
-                )
+                let service = makeAgentManageService(fixture.window)
 
                 for op in ["get_log", "extract_handoff"] {
                     await assertRefused(AgentModeViewModel.TabSession.savedChatLoadFailedMessage, op) {
@@ -1959,6 +1959,47 @@
                 forceAutoEditEnabled: false,
                 autoEditEnabledBeforeOverride: session.autoEditEnabled,
                 taskLabelKind: nil
+            )
+        }
+
+        private func makeAgentManageService(_ window: WindowState) -> AgentManageMCPToolService {
+            AgentManageMCPToolService(
+                toolName: MCPWindowToolName.agentManage,
+                captureRequestMetadata: {
+                    MCPServerViewModel.RequestMetadata(
+                        connectionID: UUID(),
+                        clientName: "agent-transcript-restoration-tests",
+                        windowID: window.windowID
+                    )
+                },
+                requireTargetWindow: { window },
+                resolveSpawnSourceTabID: { _ in nil },
+                resolveSpawnParentSessionID: { _, _ in nil },
+                bindCurrentRequestToTab: { _, _ in },
+                restrictDiscoveryToRoleLabels: { _ in false }
+            )
+        }
+
+        /// Lists a chat in the window's sidebar index under `name`, for `tabID`.
+        private func indexSavedChat(
+            _ sessionID: UUID,
+            tabID: UUID,
+            name: String,
+            lastRunState: AgentSessionRunState? = nil,
+            in viewModel: AgentModeViewModel
+        ) {
+            viewModel.upsertSessionIndex(
+                sessionID: sessionID,
+                tabID: tabID,
+                name: name,
+                lastUserMessageAt: nil,
+                savedAt: Date(),
+                lastRunStateRaw: lastRunState?.rawValue,
+                itemCount: 1,
+                agentKindRaw: nil,
+                agentModelRaw: nil,
+                agentReasoningEffortRaw: nil,
+                autoEditEnabled: false
             )
         }
 
