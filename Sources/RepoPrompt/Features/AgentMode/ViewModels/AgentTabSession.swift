@@ -1189,6 +1189,8 @@ final class AgentTabSession: ObservableObject {
     }
 
     // Persistence
+    /// The workspace that the tab's chat is read from and saved to, whichever workspace is active.
+    var workspaceID: UUID?
     var persistedSourceFileURL: URL?
     private(set) var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
     var activeAgentSessionID: UUID? {

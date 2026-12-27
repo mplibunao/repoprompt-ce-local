@@ -8203,13 +8203,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         func test_enqueueAssistantDelta(_ delta: String, session: AgentTabSession) {
             enqueueAssistantDelta(delta, session: session)
         }
-
-        func test_flushPendingAssistantDelta(_ session: AgentTabSession) {
-            flushPendingAssistantDelta(session)
-        }
     #endif
 
-    private func flushPendingAssistantDelta(_ session: AgentTabSession) {
+    func flushPendingAssistantDelta(_ session: AgentTabSession) {
         guard !session.pendingAssistantDelta.isEmpty || session.assistantDeltaFlushTask != nil else { return }
         guard Self.flushPendingAssistantDeltaState(session) else {
             Self.clearPendingAssistantDeltaState(session)

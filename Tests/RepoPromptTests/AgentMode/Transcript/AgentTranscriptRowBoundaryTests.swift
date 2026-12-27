@@ -1089,7 +1089,7 @@
             let existing = session.items.last?.text ?? ""
             let coordinator = vm.test_codexCoordinator
             coordinator.test_enqueueAssistantDelta(delta, session: session)
-            coordinator.test_flushPendingAssistantDelta(session)
+            coordinator.flushPendingAssistantDelta(session)
             return existing + CodexProviderHelpers.normalizedAssistantDeltaForAppend(existingText: existing, delta: delta)
         }
 

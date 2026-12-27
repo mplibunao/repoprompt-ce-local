@@ -1373,7 +1373,252 @@
             }
         }
 
+        // MARK: - Leaving a chat that isn't saved yet
+
+        /// A message sent just before a workspace switch is still waiting for its delayed save when
+        /// the switch drops the session. The chat's file must hold it once, with the run cancelled,
+        /// and the chat must not turn up in the workspace that is opened. That one can have a tab
+        /// with the same ID, like a copy of a workspace, and the tab shows its own chat there.
+        /// Reply text that was still buffered is in the file, too. Codex has its own buffer handling.
+        func testSwitchingWorkspacesSavesAMessageSentJustBefore() async throws {
+            for targetHasSameTabID in [false, true] {
+                let label = targetHasSameTabID ? "both workspaces have the tab ID" : "different tabs"
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let messageID = try await sendMessageThatIsNotSaved(fixture)
+                    let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
+                    session.selectedAgent = targetHasSameTabID ? .codexExec : .claudeCode
+                    session.pendingAssistantDelta = "Still buffered"
+
+                    let target = try await switchToAnotherWorkspace(fixture, withSameTabID: targetHasSameTabID)
+
+                    try await waitForUserMessages([fixture.savedRowID, messageID], inFileOf: fixture, label)
+                    let onDisk = try savedChat(fixture)
+                    XCTAssertEqual(onDisk.lastRunState, AgentSessionRunState.cancelled.rawValue, label)
+                    XCTAssertEqual(try replies(in: onDisk), ["Still buffered"], label)
+                    XCTAssertEqual(onDisk.workspaceID, fixture.workspace.id, label)
+                    XCTAssertEqual(onDisk.name, "Saved", "The name comes from the tab in the workspace that was left: \(label).")
+                    XCTAssertNil(fixture.viewModel.ownerValidatedSessionIndex[fixture.sessionID], "The new workspace lists the chat: \(label).")
+                    if targetHasSameTabID {
+                        let shown = await fixture.viewModel.ensureSessionReady(tabID: fixture.tabID)
+                        XCTAssertEqual(shown.items.map(\.text), [Self.otherChatText])
+                    }
+                    let inTarget = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: target)
+                    XCTAssertNil(inTarget, label)
+                }
+            }
+        }
+
+        /// The switch doesn't wait for the write. Coming back does, or the chat would load without
+        /// the message and a later save would write that over it.
+        func testComingBackAfterASwitchWaitsForTheChatsWrite() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let writes = PreparationGate()
+                defer { writes.open() }
+                let messageID = try await sendMessageThatIsNotSaved(fixture)
+                holdSaves(of: viewModel, at: writes)
+
+                _ = try await switchToAnotherWorkspace(fixture)
+                try await waitUntil("the write starts") { writes.entryCount == 1 }
+                XCTAssertNil(viewModel.sessions[tabID], "The switch didn't finish while the write was held.")
+
+                try await switchWorkspace(of: fixture, to: fixture.workspace.id)
+                let reopening = Task { await viewModel.ensureSessionReady(tabID: tabID) }
+                defer { reopening.cancel() }
+                for _ in 0 ..< 200 {
+                    await Task.yield()
+                }
+                XCTAssertEqual(viewModel.sessions[tabID]?.isSavedChatLoaded, false, "The load didn't wait for the write.")
+
+                writes.open()
+                try await waitUntil("the chat loads") { viewModel.sessions[tabID]?.isSavedChatLoaded == true }
+                XCTAssertEqual(userMessages(in: viewModel.sessions[tabID]?.items ?? []), [fixture.savedRowID, messageID])
+            }
+        }
+
+        /// A save that started before the message must not end up as the last one.
+        func testSwitchingDuringASaveWritesTheNewerMessageLast() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let writes = PreparationGate()
+                defer { writes.open() }
+                let held = try await loadSavedChat(fixture)
+                holdSaves(of: viewModel, at: writes)
+                viewModel.renameSession(tabID: fixture.tabID, to: "Renamed before the message")
+                let firstSave = Task { await viewModel.flushSave(for: fixture.tabID) }
+                defer { firstSave.cancel() }
+                try await waitUntil("the first save is writing") { writes.entryCount == 1 }
+                let messageID = send("Sent during the save", in: held.session)
+
+                _ = try await switchToAnotherWorkspace(fixture)
+                XCTAssertEqual(writes.entryCount, 1, "The copy didn't wait for the save in flight.")
+                writes.open()
+
+                try await waitForUserMessages([fixture.savedRowID, messageID], inFileOf: fixture)
+                XCTAssertEqual(writes.entryCount, 2)
+            }
+        }
+
+        /// The editor stores its text for the old tab after a switch, which creates a new session for
+        /// a chat of the other workspace. Looking for that chat in the active workspace finds nothing,
+        /// and a save would replace the chat with an empty one.
+        func testChatOfTheWorkspaceThatWasLeftIsLoadedFromThere() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                _ = try await loadSavedChat(fixture)
+                let target = try await switchToAnotherWorkspace(fixture)
+
+                viewModel.storeEditorDraftText(for: fixture.tabID, "Stored after the switch")
+                viewModel.addPendingTaggedFile(tabID: fixture.tabID, relativePath: "Sources/Tagged.swift")
+                let reopened = await viewModel.ensureSessionReady(tabID: fixture.tabID)
+                XCTAssertEqual(reopened.items.map(\.id), [fixture.savedRowID])
+                await viewModel.flushSave(for: fixture.tabID)
+                // The approval store can still send the session its starting Auto Edit value. That
+                // counts as a change, and the next save takes it.
+                try await waitUntil("an ordinary save goes to the chat's own workspace, too") { !reopened.isDirty }
+                XCTAssertNil(viewModel.ownerValidatedSessionIndex[fixture.sessionID], "The active workspace lists the chat.")
+                try await closeWindow(fixture)
+
+                XCTAssertEqual(try userMessages(in: savedChat(fixture)), [fixture.savedRowID])
+                let inTarget = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: target)
+                XCTAssertNil(inTarget)
+            }
+        }
+
+        /// Closing a window drops its sessions too. It returns once the chat is written, because the
+        /// app can quit right after. A session created before any workspace was active doesn't
+        /// remember one, and its chat is saved to the workspace with its tab.
+        func testClosingTheWindowSavesAMessageSentJustBefore() async throws {
+            for remembersWorkspace in [true, false] {
+                let label = remembersWorkspace ? "remembers its workspace" : "doesn't remember a workspace"
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let messageID = try await sendMessageThatIsNotSaved(fixture)
+                    let session = try XCTUnwrap(fixture.viewModel.sessions[fixture.tabID])
+                    session.pendingAssistantDelta = "Still buffered"
+                    if !remembersWorkspace {
+                        session.workspaceID = nil
+                    }
+
+                    try await closeWindow(fixture)
+
+                    let onDisk = try savedChat(fixture)
+                    XCTAssertEqual(try userMessages(in: onDisk), [fixture.savedRowID, messageID], label)
+                    XCTAssertEqual(try replies(in: onDisk), ["Still buffered"], label)
+                    XCTAssertEqual(onDisk.lastRunState, AgentSessionRunState.cancelled.rawValue, label)
+                }
+            }
+        }
+
         // MARK: - Scenario steps
+
+        private func loadSavedChat(_ fixture: SavedTabFixture) async throws -> HeldActivation {
+            let held = try await activateSelectedTabAndHoldPreparation(fixture)
+            fixture.gate.open()
+            await waitForActivations(1, in: fixture, description: "the chat loads")
+            return held
+        }
+
+        /// Loads the saved chat and adds a user message with a run in progress. The message's save
+        /// is still waiting when this returns.
+        private func sendMessageThatIsNotSaved(_ fixture: SavedTabFixture) async throws -> UUID {
+            let held = try await loadSavedChat(fixture)
+            let messageID = send("Sent just before", in: held.session)
+            XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), fixture.savedFileBytes, "Precondition: the file is untouched.")
+            return messageID
+        }
+
+        private func send(_ text: String, in session: AgentModeViewModel.TabSession) -> UUID {
+            session.runState = .running
+            let message = AgentChatItem.user(text, sequenceIndex: session.nextSequenceIndex)
+            session.appendItem(message)
+            XCTAssertTrue(session.isDirty, "Precondition: the message isn't saved.")
+            return message.id
+        }
+
+        /// Makes every save wait at `gate` before it writes.
+        private func holdSaves(of viewModel: AgentModeViewModel, at gate: PreparationGate) {
+            viewModel.test_setAgentSessionSaver { chat, workspace, itemCount in
+                await gate.enterAndWait()
+                return try await AgentSessionDataService.shared.saveAgentSession(
+                    chat,
+                    for: workspace,
+                    preparation: .alreadyCanonicalTranscript,
+                    trustedCanonicalItemCount: itemCount
+                )
+            }
+        }
+
+        private static let otherChatText = "Message of the other workspace's chat"
+
+        /// With `withSameTabID`, the other workspace has a tab with the fixture's tab ID and a saved
+        /// chat of its own.
+        private func switchToAnotherWorkspace(
+            _ fixture: SavedTabFixture,
+            withSameTabID: Bool = false
+        ) async throws -> WorkspaceModel {
+            let manager = fixture.window.workspaceManager
+            let target = manager.createWorkspace(name: "Switch target", repoPaths: fixture.workspace.repoPaths, ephemeral: true)
+            if withSameTabID {
+                let chat = AgentSession(workspaceID: target.id, composeTabID: fixture.tabID, name: "Other tab")
+                    .withItems([.user(Self.otherChatText)])
+                _ = try await AgentSessionDataService.shared.saveAgentSession(chat, for: target)
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == target.id })
+                manager.workspaces[index].composeTabs = [ComposeTabState(id: fixture.tabID, name: "Other tab", activeAgentSessionID: chat.id)]
+                manager.workspaces[index].activeComposeTabID = fixture.tabID
+            }
+            try await switchWorkspace(of: fixture, to: target.id)
+            return target
+        }
+
+        /// Switches the fixture's window and waits until Agent Mode has dropped the sessions of the
+        /// workspace that was left.
+        private func switchWorkspace(of fixture: SavedTabFixture, to workspaceID: UUID) async throws {
+            let manager = fixture.window.workspaceManager
+            let workspace = try XCTUnwrap(manager.workspaces.first { $0.id == workspaceID })
+            await manager.switchWorkspace(to: workspace, saveState: false, reason: "agentTranscriptRestorationBindingTests")
+            XCTAssertEqual(manager.activeWorkspaceID, workspaceID, "Precondition: the window switched.")
+            try await waitUntil("Agent Mode handles the switch") {
+                !fixture.viewModel.hasPendingWorkspaceSwitchDiscard
+            }
+        }
+
+        private func closeWindow(_ fixture: SavedTabFixture) async throws {
+            var hasClosed = false
+            let close = Task {
+                await fixture.viewModel.prepareForWindowClose()
+                hasClosed = true
+            }
+            defer { close.cancel() }
+            try await waitUntil("Agent Mode closes") { hasClosed }
+        }
+
+        private func savedChat(_ fixture: SavedTabFixture) throws -> AgentSession {
+            try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: fixture.savedFileURL))
+        }
+
+        private func userMessages(in items: [AgentChatItem]) -> [UUID] {
+            items.filter { $0.kind == .user }.map(\.id)
+        }
+
+        private func userMessages(in chat: AgentSession) throws -> [UUID] {
+            try userMessages(in: AgentTranscriptIO.workingSourceItems(from: XCTUnwrap(chat.transcript)))
+        }
+
+        private func replies(in chat: AgentSession) throws -> [String] {
+            try AgentTranscriptIO.workingSourceItems(from: XCTUnwrap(chat.transcript))
+                .filter { $0.kind == .assistant }.map(\.text)
+        }
+
+        private func waitForUserMessages(
+            _ expected: [UUID],
+            inFileOf fixture: SavedTabFixture,
+            _ label: String = ""
+        ) async throws {
+            try await waitUntil("the chat's file holds the messages \(label)") {
+                (try? self.userMessages(in: self.savedChat(fixture))) == expected
+            }
+        }
 
         private struct HeldActivation {
             let session: AgentModeViewModel.TabSession
