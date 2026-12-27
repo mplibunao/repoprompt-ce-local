@@ -154,7 +154,7 @@ struct ContextBuilderResultCard: View {
     }
 
     private var dto: ToolResultDTOs.ContextBuilderDTO? {
-        ToolJSON.decode(ToolResultDTOs.ContextBuilderDTO.self, from: item.toolResultJSON)
+        contextBuilderResultDTO(for: item)
     }
 
     private var isActiveResultCard: Bool {
@@ -188,7 +188,10 @@ struct ContextBuilderResultCard: View {
     }
 
     private var detailLine: String? {
-        contextBuilderCardDetailLine(contextBuilderAgentVM: contextBuilderAgentVM)
+        if phase == .completed, let answers = contextBuilderAnswerCount(for: dto) {
+            return answers
+        }
+        return contextBuilderCardDetailLine(contextBuilderAgentVM: contextBuilderAgentVM)
     }
 
     private var resultStatus: String? {
@@ -565,16 +568,39 @@ func contextBuilderOraclePopoverUserInfo(
     )
 }
 
-func contextBuilderFollowUpChatID(for dto: ToolResultDTOs.ContextBuilderDTO?) -> String? {
-    guard let dto,
-          let branch = ContextBuilderFollowUpBranch.select(responseType: dto.responseType)
-    else { return nil }
-    switch branch {
-    case .review:
-        return nonEmptyContextBuilderValue(dto.review?.chatID)
-    case .plan:
-        return nonEmptyContextBuilderValue(dto.plan?.chatID)
+func contextBuilderResultDTO(for item: AgentChatItem) -> ToolResultDTOs.ContextBuilderDTO? {
+    struct Envelope: Decodable {
+        let rawOutput: ToolResultDTOs.ContextBuilderDTO
     }
+
+    if ToolResultStatusResolver.oracleGroupStatus(for: item) != nil,
+       ToolJSON.rawObject(from: item.toolResultJSON)?["rawOutput"] != nil,
+       let envelope = ToolJSON.decodeResult(Envelope.self, from: item.toolResultJSON)
+    {
+        return envelope.rawOutput
+    }
+    return ToolJSON.decodeResult(ToolResultDTOs.ContextBuilderDTO.self, from: item.toolResultJSON)
+}
+
+private func contextBuilderFollowUp(for dto: ToolResultDTOs.ContextBuilderDTO?) -> ToolResultDTOs.ChatSendDTO? {
+    switch ContextBuilderFollowUpBranch.select(responseType: dto?.responseType) {
+    case .review: dto?.review
+    case .plan: dto?.plan
+    case nil: nil
+    }
+}
+
+func contextBuilderAnswerCount(for dto: ToolResultDTOs.ContextBuilderDTO?) -> String? {
+    guard let reply = contextBuilderFollowUp(for: dto), let total = reply.oracleCount, total > 1,
+          let completed = reply.oracleResults?.count(where: { $0.status == "completed" }) ?? reply.oracleCompletedCount
+    else { return nil }
+    return "\(completed) of \(total) Oracles answered"
+}
+
+func contextBuilderFollowUpChatID(for dto: ToolResultDTOs.ContextBuilderDTO?) -> String? {
+    guard let reply = contextBuilderFollowUp(for: dto) else { return nil }
+    let answered = reply.oracleResults?.first { $0.status == "completed" }
+    return nonEmptyContextBuilderValue(answered?.chatID) ?? nonEmptyContextBuilderValue(reply.chatID)
 }
 
 @MainActor

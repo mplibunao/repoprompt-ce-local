@@ -334,22 +334,33 @@ extension OracleViewModel {
     @MainActor
     func resolveMCPFollowUpModel(
         mode: String,
-        modelParam: String? = nil,
-        workspaceID: UUID? = nil,
-        planningModelRawOverride: String? = nil
-    ) async throws -> (model: AIModel, chatPresetID: UUID?, mcpControlInfo: String?) {
-        let presetsManager = ModelPresetsManager.shared
-        let allPresets = presetsManager.allPresets()
-        let selection = try await selectModel(
-            modelParam: modelParam,
+        primary: String,
+        additional: [String]
+    ) async throws -> ModelSelectionResult {
+        try await selectModel(
+            modelParam: nil,
             mode: mode,
-            allPresets: allPresets,
+            allPresets: ModelPresetsManager.shared.allPresets(),
             promptVM: promptViewModel,
-            planningModelRawOverride: planningModelRawOverride ?? workspaceID.flatMap {
-                GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: $0).planningModelRaw
-            }
-        ).singleModel()
-        return (selection.model, selection.chatPresetID, selection.mcpControlInfo)
+            planningModelRawOverride: primary,
+            additionalOracleModels: additional
+        )
+    }
+
+    func headlessFollowUpModel(
+        _ selection: ModelSelectionResult, mode: String
+    ) async throws -> (model: AIModel, reduced: Bool) {
+        switch selection {
+        case let .single(selected):
+            return (selected.model, false)
+        case let .group(models):
+            // A group has already ruled out presets. Validate its captured primary as a single send.
+            let selected = try await selectModel(
+                modelParam: nil, mode: mode, allPresets: [], promptVM: promptViewModel,
+                planningModelRawOverride: models[0]
+            ).singleModel()
+            return (selected.model, true)
+        }
     }
 
     /// Finds a built-in chat preset for the given mode
@@ -694,7 +705,8 @@ extension OracleViewModel {
         activateInUI: Bool = true,
         setActiveForTab: Bool = true,
         agentModeSessionID: UUID? = nil,
-        agentModeRunID: UUID? = nil
+        agentModeRunID: UUID? = nil,
+        requireLiveBlank: Bool = false
     ) async throws -> ChatSession {
         let safeName = ChatSession.validatedName(name ?? "")
         let createdID = await startNewChatSession(
@@ -703,7 +715,8 @@ extension OracleViewModel {
             agentModeSessionID: agentModeSessionID,
             agentModeRunID: agentModeRunID,
             activateInUI: activateInUI,
-            setActiveForTab: setActiveForTab
+            setActiveForTab: setActiveForTab,
+            requireLiveBlank: requireLiveBlank
         )
 
         guard let id = createdID ?? currentSessionID,
@@ -1671,7 +1684,6 @@ extension OracleViewModel {
         // 3) Build AIMessage from snapshot
         let aiMessage = try await promptViewModel.buildHeadlessAIMessage(
             from: snapshot,
-            model: model,
             mode: mode,
             gitScopeOverride: gitScopeOverride
         )

@@ -274,6 +274,16 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         _ = await runtime.shutdown()
     }
 
+    func testCanonicalContextBuilderPublishesTheAppWorkflowAndExportPolicy() throws {
+        let tool = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: "context_builder"))
+        let properties = try XCTUnwrap(tool.inputSchema.objectValue?["properties"]?.objectValue)
+        let description = try XCTUnwrap(properties["export_response"]?.objectValue?["description"]?.stringValue)
+        XCTAssertTrue(tool.description.contains(MCPContextBuilderDescriptions.workflow))
+        XCTAssertEqual(description, MCPContextBuilderDescriptions.exportResponse)
+        XCTAssertTrue(tool.description.contains("App-backed: when the user has configured several Oracles, `question`, `plan` and `review` return each one's answer separately. For a workspace that isn't open in the window, only the first one answers."))
+        XCTAssertTrue(description.hasSuffix("Omit it, and a reply from several Oracles that is too long for one reply is still written to a file. False prevents that."))
+    }
+
     func testCanonicalAgentSchemasAdvertiseCursorModelParameterInputs() throws {
         for toolName in ["agent_run", "agent_manage"] {
             let definition = try XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: toolName))

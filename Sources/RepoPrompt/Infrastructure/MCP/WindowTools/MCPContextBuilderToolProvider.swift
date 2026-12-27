@@ -61,8 +61,8 @@ struct ContextBuilderToolResult: Codable {
     let plan: ChatSendReply?
     let review: ChatSendReply?
     let followUpHint: String?
-    let oracleExportPath: String?
-    let oracleExportInstruction: String?
+    var oracleExportPath: String?
+    var oracleExportInstruction: String?
 
     enum CodingKeys: String, CodingKey {
         case tabID = "context_id"
@@ -82,6 +82,56 @@ struct ContextBuilderToolResult: Codable {
         case followUpHint = "follow_up_hint"
         case oracleExportPath = "oracle_export_path"
         case oracleExportInstruction = "oracle_export_instruction"
+    }
+
+    static func continuationHint(for reply: ChatSendReply, mode: String, managed: Bool) -> String {
+        let tool = managed ? "ask_oracle" : "oracle_send"
+        let arguments = "{\"chat_id\":\"\(reply.shortId)\",\"message\":\"<message>\"}"
+        if let count = reply.oracleGroup?.oracleCount, count > 1 {
+            let scope = managed ? ", from this same run" : ""
+            return "Continue this \(mode) conversation with all \(count) Oracles using \(tool)\(scope): \(arguments)"
+        }
+        let hint = "Continue this \(mode) conversation with \(tool): \(arguments)"
+        guard reply.reducedToPrimaryForInactiveWorkspace else { return hint }
+        return "Only the primary Oracle answered, because the target workspace isn't the one open in this window. \(hint)"
+    }
+
+    func deliveredValue(
+        exportResponse: Bool?,
+        requireOwnership: () async throws -> Void,
+        write: (_ mode: String, _ chatID: String, _ markdown: String) async throws -> String
+    ) async throws -> Value {
+        let full = toMCPValue()
+        let tool = MCPWindowToolName.contextBuilder
+        guard let reply = plan ?? review, exportResponse != false,
+              exportResponse == true || ToolOutputFormatter.oracleGroupExceedsReplyLimit(toolName: tool, value: full)
+        else { return full }
+
+        let count = reply.oracleGroup?.oracleCount
+        let path: String?
+        do {
+            let markdown = ToolOutputFormatter.oracleReplyText(toolName: tool, value: full)
+            path = try await write(responseType ?? reply.mode, reply.shortId, markdown)
+        } catch {
+            guard (count ?? 0) > 1, !(error is CancellationError) else { throw error }
+            path = nil
+        }
+        // A replaced run can lose ownership without receiving a cancellation signal.
+        if (count ?? 0) > 1 {
+            try await requireOwnership()
+            try Task.checkCancellation()
+        }
+
+        guard let path else { return full }
+        let instruction = AgentOracleExport.instruction(path: path, oracleLaneCount: count)
+        var exported = self
+        exported.oracleExportPath = path
+        exported.oracleExportInstruction = instruction
+        let value = exported.toMCPValue()
+        if exportResponse == nil || ToolOutputFormatter.oracleGroupExceedsReplyLimit(toolName: tool, value: value) {
+            return ToolOutputFormatter.shortenedOracleGroup(value: full, export: OracleExportFile(path: path, instruction: instruction))
+        }
+        return value
     }
 
     func toMCPValue() -> Value {
@@ -342,18 +392,17 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                 properties: [
                     "instructions": .string(description: "Your request, ideally structured with XML tags: <task> for the main goal, <context> for background/constraints/file references, <discovery_agent-guidelines> for optional starting hints. Describe what you need — the agent finds the right files."),
                     "response_type": .string(description: MCPContextBuilderDescriptions.responseType, enum: ["plan", "question", "review", "clarify"]),
-                    "export_response": .boolean(description: "When true, export the generated response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Requires a response_type that generates a response. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt.")
+                    "export_response": .boolean(description: MCPContextBuilderDescriptions.exportResponse)
                 ],
                 required: []
             )
         ) { [dependencies] _, args in
             let connectionID = ServerNetworkManager.currentConnectionID
-            let result = try await Self.executeContextBuilder(
+            return try await Self.executeContextBuilder(
                 args: args,
                 connectionID: connectionID,
                 dependencies: dependencies
             )
-            return result.toMCPValue()
         }
     }
 
@@ -361,11 +410,11 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
         args: [String: Value],
         connectionID: UUID?,
         dependencies: Dependencies
-    ) async throws -> ContextBuilderToolResult {
+    ) async throws -> Value {
         let instructions = args["instructions"]?.stringValue ?? ""
         let metadata = await dependencies.context.captureRequestMetadata()
         let responseType = try ContextBuilderResponseType.parse(from: args["response_type"])
-        let exportResponse: Bool
+        let exportResponse: Bool?
         if let value = args["export_response"] {
             guard let boolValue = value.boolValue else {
                 throw MCPError.invalidParams("export_response must be a boolean")
@@ -375,7 +424,7 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
             }
             exportResponse = boolValue
         } else {
-            exportResponse = false
+            exportResponse = nil
         }
 
         let targetWindow = try dependencies.execution.requireTargetWindow()
@@ -424,7 +473,7 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
         // callers and does not respond to this call's cancellation, and a stage-progress send has
         // no cancellation-responsive delivery, so a call cancelled in either unwinds when that
         // step returns.
-        let admittedCall: @MainActor () async throws -> ContextBuilderToolResult = {
+        let admittedCall: @MainActor () async throws -> Value = {
             // The tab can close, or the window can start closing, during any suspension, including
             // the one between the claim and this work. Each step that changes state first confirms
             // this call still owns the tab. The check is synchronous on the main actor, so nothing
@@ -494,21 +543,24 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
 
             // swiftformat:disable conditionalAssignment
             let capturedOracleExportDestination: OracleExportDestination?
-            if exportResponse {
-                // Export into the exact root scope selected by Context Builder's final tab resolution.
-                // Ambient request metadata may still describe a different active tab.
-                capturedOracleExportDestination = try dependencies.execution.makeOracleExportDestination(
-                    workspace,
-                    targetWindow.windowID,
-                    finalTabID,
-                    lookupContext
-                )
+            let wantsResponse = responseType?.wantsResponse ?? false
+            if exportResponse == true || (exportResponse == nil && wantsResponse && !runAuthority.configuration.additionalOracleModels.isEmpty) {
+                // Freeze the final tab's root before discovery, even for a possible automatic export.
+                do {
+                    capturedOracleExportDestination = try dependencies.execution.makeOracleExportDestination(
+                        workspace, targetWindow.windowID, finalTabID, lookupContext
+                    )
+                } catch {
+                    if exportResponse == true || error is CancellationError {
+                        throw error
+                    }
+                    capturedOracleExportDestination = nil
+                }
             } else {
                 capturedOracleExportDestination = nil
             }
             // swiftformat:enable conditionalAssignment
 
-            let wantsResponse = responseType?.wantsResponse ?? false
             let contextBuilderTokenBudget = runAuthority.configuration.effectiveTokenBudget
             let promptManager = targetWindow.promptManager
 
@@ -558,7 +610,7 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                 await progressTimeline.reportActivity(phase: phase, message: message)
             }
 
-            func runContextBuilderAndPlan() async throws -> ContextBuilderToolResult {
+            func runContextBuilderAndPlan() async throws -> Value {
                 await dependencies.execution.sendStageProgress(
                     connectionID,
                     MCPWindowToolName.contextBuilder,
@@ -722,7 +774,6 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                 var planReply: ChatSendReply? = nil
                 var reviewReply: ChatSendReply? = nil
                 var followUpHint: String? = nil
-                var oracleExportFile: OracleExportFile? = nil
 
                 let responseDisposition = Self.responseDisposition(
                     responseType: responseType,
@@ -872,8 +923,9 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                     } else {
                         planReply = reply
                     }
-                    let followUpTool = tabResolution.agentModeRunID == nil ? "oracle_send" : "ask_oracle"
-                    followUpHint = "Continue this \(modeLabel) conversation with \(followUpTool): {\"chat_id\":\"\(reply.shortId)\",\"message\":\"<message>\"}"
+                    followUpHint = ContextBuilderToolResult.continuationHint(
+                        for: reply, mode: modeLabel, managed: tabResolution.agentModeRunID != nil
+                    )
                 }
 
                 await dependencies.execution.sendStageProgress(
@@ -896,43 +948,27 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                     tokenNote = nil
                 }
 
-                func makeResult(oracleExportPath: String?, oracleExportInstruction: String? = nil) -> ContextBuilderToolResult {
-                    ContextBuilderToolResult(
-                        tabID: resultTab.id.uuidString,
-                        status: status,
-                        prompt: resultPrompt,
-                        fileCount: fileCount,
-                        totalTokens: normalizedTokens,
-                        userTotalTokens: userTotalTokens,
-                        tokenNote: tokenNote,
-                        tokenBudget: contextBuilderTokenBudget,
-                        promptMode: "rewrite",
-                        agent: snapshot.agentKind?.rawValue ?? runAuthority.agentKind.rawValue,
-                        model: snapshot.modelRaw ?? runAuthority.modelRaw,
-                        planningModel: planModelName,
-                        selection: formattedSelection,
-                        responseType: responseType?.rawValue,
-                        plan: planReply,
-                        review: reviewReply,
-                        followUpHint: followUpHint,
-                        oracleExportPath: oracleExportPath,
-                        oracleExportInstruction: oracleExportInstruction
-                    )
-                }
-
-                if exportResponse,
-                   planReply != nil || reviewReply != nil
-                {
-                    let resultForExport = makeResult(oracleExportPath: nil)
-                    let markdown = ToolOutputFormatter.oracleReplyText(
-                        toolName: MCPWindowToolName.contextBuilder,
-                        value: resultForExport.toMCPValue()
-                    )
-                    let exportMode = responseType?.rawValue ?? planReply?.mode ?? reviewReply?.mode ?? "response"
-                    let chatID = planReply?.shortId ?? reviewReply?.shortId
-                    guard let capturedOracleExportDestination else {
-                        throw MCPError.internalError("Missing captured Oracle export destination for context_builder export.")
-                    }
+                let result = ContextBuilderToolResult(
+                    tabID: resultTab.id.uuidString,
+                    status: status,
+                    prompt: resultPrompt,
+                    fileCount: fileCount,
+                    totalTokens: normalizedTokens,
+                    userTotalTokens: userTotalTokens,
+                    tokenNote: tokenNote,
+                    tokenBudget: contextBuilderTokenBudget,
+                    promptMode: "rewrite",
+                    agent: snapshot.agentKind?.rawValue ?? runAuthority.agentKind.rawValue,
+                    model: snapshot.modelRaw ?? runAuthority.modelRaw,
+                    planningModel: planModelName,
+                    selection: formattedSelection,
+                    responseType: responseType?.rawValue,
+                    plan: planReply,
+                    review: reviewReply,
+                    followUpHint: followUpHint
+                )
+                guard let capturedOracleExportDestination else { return result.toMCPValue() }
+                return try await result.deliveredValue(exportResponse: exportResponse, requireOwnership: requireControlOwnership) { exportMode, chatID, markdown in
                     try await requireControlOwnership()
                     let exportPath = try await dependencies.execution.resolveDefaultOracleExportPath(
                         exportMode,
@@ -940,24 +976,12 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                         capturedOracleExportDestination
                     )
                     try await requireControlOwnership()
-                    let resolvedPath = try await dependencies.execution.writeGeneratedOracleExportFile(
+                    return try await dependencies.execution.writeGeneratedOracleExportFile(
                         exportPath,
                         markdown,
                         capturedOracleExportDestination
                     )
-                    oracleExportFile = OracleExportFile(
-                        path: resolvedPath,
-                        instruction: AgentOracleExport.instruction(
-                            path: resolvedPath,
-                            oracleLaneCount: (planReply ?? reviewReply)?.oracleGroup?.oracleCount
-                        )
-                    )
                 }
-
-                return makeResult(
-                    oracleExportPath: oracleExportFile?.path,
-                    oracleExportInstruction: oracleExportFile?.instruction
-                )
             }
             return try await runContextBuilderAndPlan()
         }

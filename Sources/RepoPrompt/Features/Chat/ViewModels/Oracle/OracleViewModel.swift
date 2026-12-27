@@ -2345,7 +2345,8 @@ class OracleViewModel: ObservableObject {
         activateInUI: Bool = true,
         setActiveForTab: Bool = true,
         oracleGroup: OracleGroupMembership? = nil,
-        reuseBlankSession: Bool = true
+        reuseBlankSession: Bool = true,
+        requireLiveBlank: Bool = false
     ) async -> UUID? {
         let resolvedTabID = tabID ?? promptViewModel.activeComposeTabID
 
@@ -2357,7 +2358,8 @@ class OracleViewModel: ObservableObject {
                 $0.effectiveMessageCount == 0 &&
                 $0.composeTabID == resolvedTabID &&
                 $0.agentModeSessionID == agentModeSessionID &&
-                $0.agentModeRunID == agentModeRunID
+                $0.agentModeRunID == agentModeRunID &&
+                (!requireLiveBlank || (!isSessionStreaming($0.id) && liveMessageCount(for: $0.id) == 0))
         }) {
             let existingID = sessions[existingIndex].id
             if setActiveForTab, let resolvedTabID {

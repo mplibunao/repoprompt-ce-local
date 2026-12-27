@@ -6,7 +6,7 @@ import XCTest
 final class OracleGroupReplyTests: XCTestCase {
     private let path = "/tmp/three oracles.md"
 
-    func testSingleOracleKeepsItsReplyAndExport() throws {
+    func testSingleOracleKeepsItsReplyAndExport() async throws {
         let reply = ChatSendReply(chatId: UUID(), shortId: "one", mode: "plan", response: "Answer", errors: nil)
         let value = reply.toMCPValue()
         let request = OracleExportRequest(sourceTool: "oracle_send", mode: "plan", message: "Ask", chatID: "one", response: reply.response)
@@ -17,6 +17,12 @@ final class OracleGroupReplyTests: XCTestCase {
         Read the Oracle export with `read_file` using `{"path": \(literal)}`. Use this exact absolute `path` value verbatim without shortening or rewriting it, and use the file as planning context for this task.
         """)
         XCTAssertNil(ToolOutputFormatter.formatOracleGroup(value: .object(["oracle_results": .array([value])]), heading: nil))
+
+        let result = contextPayload(reply, prompt: "Task", type: "plan")
+        do {
+            _ = try await result.deliveredValue(exportResponse: true, requireOwnership: {}) { _, _, _ in throw CocoaError(.fileWriteUnknown) }
+            XCTFail("Single-Oracle export failure was ignored")
+        } catch CocoaError.fileWriteUnknown {}
     }
 
     func testDirectRepliesAndExportKeepEveryLaneInOrder() throws {
@@ -49,6 +55,85 @@ final class OracleGroupReplyTests: XCTestCase {
         )
     }
 
+    func testContextBuilderContinuesFromTheFailedPrimaryAndExportsEveryLane() async throws {
+        let reply = try makeReply(makeGroup(answers: [nil, "Other answer", "Last answer"]))
+        let arguments = #"{"chat_id":"a","message":"<message>"}"#
+        for (mode, tool) in [("plan", "oracle_send"), ("review", "ask_oracle, from this same run")] {
+            let result = contextPayload(reply, prompt: "Task", type: mode, managed: mode == "review")
+            let hint = "Continue this \(mode) conversation with all 3 Oracles using \(tool): \(arguments)"
+            let value = try await result.deliveredValue(exportResponse: true, requireOwnership: {}) { exportMode, id, file in
+                XCTAssertEqual(exportMode, mode)
+                XCTAssertEqual(id, "a")
+                assertOnceInOrder(["Unfinished", "Other answer", "Last answer", hint, "End of Oracle group:"], in: file)
+                return path
+            }
+            let fields = try XCTUnwrap(value.objectValue)
+            let group = try XCTUnwrap(fields[mode]?.objectValue)
+            XCTAssertEqual(group["status"], .string("failed"))
+            XCTAssertNil(group["response"])
+            XCTAssertEqual(group["chat_id"], .string("a"))
+            XCTAssertEqual(fields["follow_up_hint"], .string(hint))
+            XCTAssertEqual(fields["oracle_export_path"], .string(path))
+            XCTAssertTrue(text("context_builder", value).contains("Last answer"))
+        }
+    }
+
+    func testContextBuilderShortensOnlyAfterOneSuccessfulExportOfTheWholeReply() async throws {
+        let reply = try makeReply(makeGroup())
+        let large = contextPayload(reply, prompt: String(repeating: "x", count: 99048), type: "question")
+        let full = large.toMCPValue()
+        for flag in [nil, true] as [Bool?] {
+            var files: [String] = []
+            let value = try await large.deliveredValue(exportResponse: flag, requireOwnership: {}) { _, _, file in
+                files.append(file)
+                return path
+            }
+            XCTAssertEqual(files, [text("context_builder", full)])
+            XCTAssertTrue(text("context_builder", value).hasPrefix("The answers from 3 Oracles are too long for one reply, so they are in `\(path)`."))
+            XCTAssertFalse(ToolOutputFormatter.rawJSONString(value).contains("Last answer"))
+            let fallback = try await large.deliveredValue(exportResponse: flag, requireOwnership: {}) { _, _, _ in throw CocoaError(.fileWriteUnknown) }
+            XCTAssertEqual(fallback, full)
+        }
+        let small = contextPayload(reply, prompt: "Task", type: "review")
+        for (result, flag) in [(large, false), (small, nil)] as [(ContextBuilderToolResult, Bool?)] {
+            let value = try await result.deliveredValue(exportResponse: flag, requireOwnership: {}) { _, _, _ in
+                XCTFail("Unexpected export")
+                return path
+            }
+            XCTAssertEqual(value, result.toMCPValue())
+        }
+    }
+
+    func testGroupExportRequiresAnActiveCallThatStillOwnsTheTab() async throws {
+        let result = try contextPayload(makeReply(makeGroup()), prompt: "Task", type: "plan")
+        let replaced = NSError(domain: "DiscoverAgent", code: 4)
+        do {
+            _ = try await result.deliveredValue(exportResponse: true, requireOwnership: { throw replaced }) { _, _, _ in
+                throw CocoaError(.fileWriteUnknown)
+            }
+            XCTFail("Returned answers for a replaced call")
+        } catch let error as NSError where error == replaced {}
+
+        for write in [Result<String, CocoaError>.success(path), .failure(CocoaError(.fileWriteUnknown))] {
+            let outcome = await Task {
+                try await result.deliveredValue(exportResponse: true, requireOwnership: {}) { _, _, _ in
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return try write.get()
+                }
+            }.result
+            XCTAssertThrowsError(try outcome.get()) { XCTAssertTrue($0 is CancellationError) }
+        }
+    }
+
+    func testOnlyAReducedRosterChangesTheSingleOracleHint() {
+        var reply = ChatSendReply(chatId: UUID(), shortId: "one", mode: "chat", response: "Answer", errors: nil)
+        let hint = #"Continue this question conversation with ask_oracle: {"chat_id":"one","message":"<message>"}"#
+        XCTAssertEqual(ContextBuilderToolResult.continuationHint(for: reply, mode: "question", managed: true), hint)
+        reply.reducedToPrimaryForInactiveWorkspace = true
+        let note = "Only the primary Oracle answered, because the target workspace isn't the one open in this window."
+        XCTAssertEqual(ContextBuilderToolResult.continuationHint(for: reply, mode: "question", managed: true), note + " " + hint)
+    }
+
     func testShortReplyPutsThePathFirstAndLeavesAllAnswersInTheFile() throws {
         let reply = try makeReply(makeGroup())
         let instruction = AgentOracleExport.instruction(path: path, oracleLaneCount: 3)
@@ -72,6 +157,32 @@ final class OracleGroupReplyTests: XCTestCase {
                 XCTAssertTrue(output.hasSuffix("Continue here."))
                 let dto = try XCTUnwrap(short.decode(ToolResultDTOs.ContextBuilderDTO.self))
                 XCTAssertEqual(dto.plan?.oracleResults?.map(\.status), ["completed", "failed", "completed"])
+                XCTAssertEqual(contextBuilderAnswerCount(for: dto), "2 of 3 Oracles answered")
+            }
+        }
+    }
+
+    func testContextBuilderCardKeepsThisCallsAnswersAfterAnotherTurnAndReload() throws {
+        let groupID = UUID()
+        let first = try makeReply(makeGroup(answers: [nil, "Second", "Third"], groupID: groupID))
+        let next = try makeReply(makeGroup(answers: ["Primary", nil, nil], groupID: groupID))
+        let none = try makeReply(makeGroup(answers: [nil, nil, nil]))
+        for type in ["plan", "question", "review"] {
+            let result = contextResult(first, prompt: "Task", type: type)
+            let wrapped = Value.object(["status": .string("completed"), "rawOutput": result])
+            for (value, chat, count, status) in [
+                (result, "b", 2, "failed"), (contextResult(next, prompt: "More", type: type), "a", 1, "warning"),
+                (contextResult(none, prompt: "Retry", type: type), "a", 0, "failed"), (wrapped, "b", 2, "failed")
+            ] {
+                let item = toolResult("context_builder", value)
+                let saved = try XCTUnwrap(AgentToolResultPersistencePolicy.persistedToolResultSummary(for: item))
+                let restored = AgentChatItem(kind: .toolResult, text: "", toolName: item.toolName, toolResultJSON: saved.resultJSON)
+                for card in [item, restored] {
+                    let dto = contextBuilderResultDTO(for: card)
+                    XCTAssertEqual(contextBuilderFollowUpChatID(for: dto), chat, type)
+                    XCTAssertEqual(contextBuilderAnswerCount(for: dto), "\(count) of 3 Oracles answered", type)
+                    XCTAssertEqual(ToolResultStatusResolver.oracleGroupStatus(for: card) ?? dto?.status, status, type)
+                }
             }
         }
     }
@@ -173,7 +284,7 @@ final class OracleGroupReplyTests: XCTestCase {
         AgentChatItem(kind: .toolResult, text: "", toolName: name, toolResultJSON: ToolOutputFormatter.rawJSONString(value))
     }
 
-    private func makeGroup(answers: [String?] = ["First answer", nil, "Last answer"]) throws -> OracleGroupResult {
+    private func makeGroup(answers: [String?] = ["First answer", nil, "Last answer"], groupID: UUID = UUID()) throws -> OracleGroupResult {
         let results = try answers.enumerated().map { index, answer in
             let lane = OracleLane(laneIndex: index, chatID: ["a", "b", "c", "d", "e"][index], modelID: "model")
             if let answer {
@@ -181,7 +292,7 @@ final class OracleGroupReplyTests: XCTestCase {
             }
             return OracleLaneResult(lane: lane, error: .init(code: .timeout, message: "Timed out.", partialResponse: "Unfinished"))
         }
-        return try OracleGroupResult(groupID: UUID(), oracleResults: results, warnings: [.init(code: "note", message: "Saved late.")])
+        return try OracleGroupResult(groupID: groupID, oracleResults: results, warnings: [.init(code: "note", message: "Saved late.")])
     }
 
     private func makeReply(_ group: OracleGroupResult) -> ChatSendReply {
@@ -189,13 +300,17 @@ final class OracleGroupReplyTests: XCTestCase {
     }
 
     private func contextResult(_ reply: ChatSendReply, prompt: String, type: String = "review") -> Value {
+        contextPayload(reply, prompt: prompt, type: type).toMCPValue()
+    }
+
+    private func contextPayload(_ reply: ChatSendReply, prompt: String, type: String, managed: Bool? = nil) -> ContextBuilderToolResult {
         ContextBuilderToolResult(
             tabID: "context", status: "completed", prompt: prompt, fileCount: 1, totalTokens: 100,
             userTotalTokens: nil, tokenNote: nil, tokenBudget: nil, promptMode: nil, agent: nil, model: nil,
             planningModel: nil, selection: "File.swift", responseType: type,
             plan: type == "review" ? nil : reply, review: type == "review" ? reply : nil,
-            followUpHint: "Continue here.", oracleExportPath: nil, oracleExportInstruction: nil
-        ).toMCPValue()
+            followUpHint: managed.map { ContextBuilderToolResult.continuationHint(for: reply, mode: type, managed: $0) } ?? "Continue here."
+        )
     }
 
     private func text(_ tool: String, _ value: Value) -> String {

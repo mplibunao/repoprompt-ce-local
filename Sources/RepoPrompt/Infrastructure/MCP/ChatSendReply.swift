@@ -9,6 +9,11 @@ struct ChatSendReply: Codable {
     let response: String?
     let errors: [String]?
     var oracleGroup: OracleGroupResult?
+    var reducedToPrimaryForInactiveWorkspace = false
+
+    private enum CodingKeys: String, CodingKey {
+        case chatId, shortId, mode, response, errors, oracleGroup
+    }
 
     func toMCPValue() -> Value {
         var obj: [String: Value] = [

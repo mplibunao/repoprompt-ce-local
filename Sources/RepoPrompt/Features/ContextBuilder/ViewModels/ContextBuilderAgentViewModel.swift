@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import RepoPromptDomainRuntime
 import SwiftUI
 
 // AgentLogEntry and AgentLogEntryType are defined in Models/Agent/AgentLogModels.swift
@@ -291,8 +292,14 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         var preparationCancellation: PreparationCancellation?
 
-        /// Frozen workspace-scoped planning model for MCP follow-up generation.
-        var mcpPlanningModelRaw: String?
+        /// An empty primary means discovery captured a missing model. Only nil allows a fresh lookup.
+        var mcpRoster: (primary: String, additional: [String])?
+
+        func captureMCPFollowUp(_ configuration: ContextBuilderMCPRunConfiguration, planModelName: String?) {
+            mcpRoster = (configuration.planningModelRaw ?? "", configuration.additionalOracleModels)
+            mcpResponseType = configuration.responseType
+            mcpPlanModel = planModelName
+        }
 
         /// MCP response_type requested (plan/question/review/clarify) - only set during MCP runs
         var mcpResponseType: String?
@@ -365,8 +372,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             followUpID == nil || currentFollowUpID == followUpID
         }
 
-        /// Live Oracle chat session used by MCP follow-up streaming.
-        var followUpOracleSessionID: UUID?
+        /// A finished chat can already be answering a later question when its siblings stop.
+        var followUpQueries: [UUID: UUID] = [:]
 
         /// Per-tab selected follow-up type for automatic analysis
         var selectedFollowUpType: ContextBuilderFollowUpType = .plan
@@ -442,8 +449,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             backgroundPlanResponsePreviewText = nil
             backgroundPlanReasoningPreviewText = nil
             operationToken = nil
-            mcpPlanningModelRaw = nil
-            followUpOracleSessionID = nil
+            mcpRoster = nil
+            followUpQueries.removeAll()
             pendingAskUser = nil
             askUserContinuation = nil
             pendingAskUserRunID = nil
@@ -1374,12 +1381,19 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         session.backgroundPlanTask?.cancel()
         session.backgroundPlanTask = nil
         session.isBackgroundPlanGenerating = false
-        if let oracleViewModel, let followUpSessionID = session.followUpOracleSessionID {
-            Task { @MainActor in
-                await oracleViewModel.cancelStreaming(in: followUpSessionID)
+        stopFollowUpQueries(in: session)
+    }
+
+    @discardableResult
+    private func stopFollowUpQueries(in session: TabSession) -> Task<Void, Never>? {
+        let queries = session.followUpQueries
+        session.followUpQueries.removeAll()
+        guard let oracleViewModel, !queries.isEmpty else { return nil }
+        return Task { @MainActor in
+            for (chat, query) in queries {
+                await oracleViewModel.cancelStreaming(in: chat, ifActiveQueryIs: query)
             }
         }
-        session.followUpOracleSessionID = nil
     }
 
     /// Waits for the teardown of `records`, whose cancellation has been requested.
@@ -1891,14 +1905,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             cancelPendingQuestion(for: session)
             session.backgroundPlanTask?.cancel()
             session.backgroundPlanTask = nil
-            if let oracleVM = oracleViewModel,
-               let followUpSessionID = session.followUpOracleSessionID
-            {
-                Task { @MainActor in
-                    await oracleVM.cancelStreaming(in: followUpSessionID)
-                }
-            }
-            session.followUpOracleSessionID = nil
+            stopFollowUpQueries(in: session)
         }
         var sessionsAfterSwitch = sessions.filter(\.value.isMCPControlledRun)
         // A cancelled UI run still has its tail to run, and that tail is what clears its routing
@@ -2229,6 +2236,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             runBehavior: runBehavior,
             responseType: responseType,
             planningModelRaw: profile.planningModelRaw,
+            additionalOracleModels: profile.additionalOracleModelRaws ?? [],
             isSystemWorkspace: workspace.isSystemWorkspace
         )
         return ContextBuilderResolvedRunAuthority(
@@ -2302,9 +2310,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         try requireMCPControlOwnership(forTabID: tabID, controlToken: mcpControlToken)
         session.operationToken?.workspaceID = identity.workspaceID
-        session.mcpPlanningModelRaw = configuration.planningModelRaw
-        session.mcpResponseType = configuration.responseType
-        session.mcpPlanModel = planModelName
+        session.captureMCPFollowUp(configuration, planModelName: planModelName)
         updateRuntimeBindings(from: session)
 
         guard runRegistry.activeRecord(tabID: tabID) == nil,
@@ -2464,6 +2470,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 runBehavior: runBehavior,
                 responseType: responseType,
                 planningModelRaw: base.planningModelRaw,
+                additionalOracleModels: base.additionalOracleModels,
                 isSystemWorkspace: base.isSystemWorkspace
             )
             // An explicit agent/model override changes the pin eligibility target, so only a run
@@ -3656,11 +3663,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 session.backgroundPlanTask?.cancel()
                 session.backgroundPlanTask = nil
                 session.isBackgroundPlanGenerating = false
-                if let followUpSessionID = session.followUpOracleSessionID {
-                    await oracleViewModel?.cancelStreaming(in: followUpSessionID)
-                }
-                session.followUpOracleSessionID = nil
                 updateRuntimeBindings(from: session)
+                await stopFollowUpQueries(in: session)?.value
             }
 
             if let record = runRegistry.activeRecord(tabID: tabID) {
@@ -4660,6 +4664,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     private func backgroundPlanErrorMessage(from error: Error) -> String {
         (error as? ContextBuilderGenerationError)?.errorDescription
             ?? (error as? OracleContextBuilderCompletionError)?.errorDescription
+            ?? (error as? ChatToolError)?.errorDescription
             ?? error.asFriendlyString()
     }
 
@@ -4986,7 +4991,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         // handle, and the operation token alone.
         let followUpID = UUID()
         session.currentFollowUpID = followUpID
-        session.followUpOracleSessionID = nil
+        stopFollowUpQueries(in: session)
         let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: originWorkspaceID)
 
         session.generatedAnswerRoute = nil
@@ -5011,17 +5016,18 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     mode: mode,
                     followUpID: followUpID
                 )
-                guard session.currentFollowUpID == followUpID else { return }
-                // generatedAnswerRoute is set inside generatePlanFromDiscovery
-                session.isBackgroundPlanGenerating = false
-                if let response = reply.response, !response.isEmpty {
-                    session.backgroundPlanResponseText = response
+                guard isPresentSession(session), session.currentFollowUpID == followUpID else { return }
+                if reply.oracleGroup == nil {
+                    session.isBackgroundPlanGenerating = false
+                    if let response = reply.response, !response.isEmpty {
+                        session.backgroundPlanResponseText = response
+                    }
+                    clearPendingBackgroundPlanUIRefresh(for: tabID)
+                    applyPlanPreview(to: session)
+                    updateRuntimeBindings(from: session)
                 }
-                clearPendingBackgroundPlanUIRefresh(for: tabID)
-                applyPlanPreview(to: session)
-                updateRuntimeBindings(from: session)
             } catch {
-                guard session.currentFollowUpID == followUpID else { return }
+                guard isPresentSession(session), session.currentFollowUpID == followUpID else { return }
                 // Treat both outer Task cancellation and stream CancellationError as "user cancelled".
                 if Task.isCancelled || (error is CancellationError) {
                     session.backgroundPlanResponseText = nil
@@ -5077,11 +5083,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard let targetTabID, let session = sessions[targetTabID] else { return }
 
         // 1) Cancel the underlying follow-up stream in OracleViewModel
-        if let oracleVM = oracleViewModel, let followUpSessionID = session.followUpOracleSessionID {
-            Task { @MainActor in
-                await oracleVM.cancelStreaming(in: followUpSessionID)
-            }
-        }
+        stopFollowUpQueries(in: session)
 
         // 2) Cancel the wrapper task (so outer await stack unwinds)
         session.backgroundPlanTask?.cancel()
@@ -5093,7 +5095,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         session.backgroundPlanResponseText = nil
         session.backgroundPlanReasoningText = nil
         session.generatedAnswerRoute = nil
-        session.followUpOracleSessionID = nil
         clearPendingBackgroundPlanUIRefresh(for: targetTabID)
         applyPlanPreview(to: session)
         updateRuntimeBindings(from: session)
@@ -5131,7 +5132,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             throw Self.tabBusyError
         }
         let session = session(for: tabID)
-        session.mcpPlanningModelRaw = nil
+        session.mcpRoster = nil
         session.mcpResponseType = responseType
         session.mcpPlanModel = planModelName
         updateRuntimeBindings(from: session)
@@ -5228,7 +5229,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             await record.awaitExecutionSettlement()
         }
         guard let session = sessions[tabID], releaseOperationToken(controlToken, from: session) else { return }
-        session.mcpPlanningModelRaw = nil
+        session.mcpRoster = nil
         session.mcpResponseType = nil
         session.mcpPlanModel = nil
         updateRuntimeBindings(from: session)
@@ -5314,11 +5315,16 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
     }
 
+    #if DEBUG
+        var followUpTimingForTesting: ((UUID) async -> ContextBuilderFollowUpFinalizationConfiguration)?
+    #endif
+
     private func waitForFollowUpFinalization(
         in oracleViewModel: OracleViewModel,
         queryID: UUID,
         sessionID: UUID,
-        session: TabSession,
+        isOracleLane: Bool = false,
+        partialResponse: @escaping ContextBuilderFollowUpFinalizationMonitor.PartialResponse,
         progressReporter: ContextBuilderMCPProgressReporter?,
         activityReporter: ContextBuilderMCPActivityReporter?
     ) async throws -> ContextBuilderFollowUpFinalizationResult {
@@ -5333,8 +5339,14 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             activityContinuation.finish()
         }
 
+        var configuration = ContextBuilderFollowUpFinalizationConfiguration.production
+        #if DEBUG
+            configuration = await followUpTimingForTesting?(queryID) ?? configuration
+        #endif
         return try await ContextBuilderFollowUpFinalizationMonitor.wait(
             activityEvents: activityEvents,
+            configuration: configuration,
+            isOracleLane: isOracleLane,
             waitForFinalization: {
                 try await oracleViewModel.waitForContextBuilderCompletion(queryID)
             },
@@ -5342,7 +5354,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 // Cancellation has already finalized and processed the message by the time this
                 // runs, so its content (control tags stripped) beats the raw progress buffer.
                 oracleViewModel.finalizedAssistantContent(for: queryID, in: sessionID)
-                    ?? session.backgroundPlanResponseText
+                    ?? partialResponse()
             },
             cancelStreaming: {
                 // A replacement turn can become the session's active query between the monitor
@@ -5353,7 +5365,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 await progressReporter?(phase)
             },
             reportActivity: { phase, message in
-                await activityReporter?(phase, message)
+                if !isOracleLane || phase != .messageFinalization {
+                    await activityReporter?(phase, message)
+                }
             }
         )
     }
@@ -5387,7 +5401,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             )
             try Task.checkCancellation()
             guard session.isBackgroundPlanGenerating,
-                  session.followUpOracleSessionID == oracleSession.id,
+                  session.followUpQueries[oracleSession.id] == queryID,
                   ownerStillOwns()
             else {
                 throw CancellationError()
@@ -5403,7 +5417,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         )
 
         session.isBackgroundPlanGenerating = false
-        session.followUpOracleSessionID = nil
+        session.followUpQueries.removeAll()
         session.generatedAnswerRoute = ContextBuilderGeneratedAnswerRoute(
             workspaceID: originWorkspaceID,
             tabID: session.tabID,
@@ -5418,6 +5432,37 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         workspaceManager?.setActiveChatSessionID(reply.chatId, forTabID: session.tabID)
 
         return reply
+    }
+
+    private func publishGroup(
+        _ result: OracleGroupResult, membership: OracleGroupMembership,
+        session: TabSession, workspaceID: UUID, mode: String
+    ) -> ChatSendReply {
+        let visible = result.oracleResults.first { $0.status == .completed } ?? result.primary
+        session.followUpQueries.removeAll()
+        session.isBackgroundPlanGenerating = false
+        session.generatedAnswerRoute = .init(workspaceID: workspaceID, tabID: session.tabID, chatID: visible.chatID)
+        session.backgroundPlanResponseText = visible.response
+        session.backgroundPlanError = visible.error?.message
+        if result.primary.status != .completed {
+            session.backgroundPlanReasoningText = nil
+        }
+        clearPendingBackgroundPlanUIRefresh(for: session.tabID)
+        applyPlanPreview(to: session)
+        if visible.role == .additional, let preview = session.backgroundPlanResponsePreviewText {
+            let name = AIModel.fromModelName(visible.modelID)?.displayName ?? visible.modelID
+            session.backgroundPlanResponsePreviewText = "\(OracleRosterContract.displayLabel(laneIndex: visible.laneIndex)) (\(name))\n\(preview)"
+        }
+        updateRuntimeBindings(from: session)
+        workspaceManager?.setActiveChatSessionID(
+            membership.members[visible.laneIndex].chatID,
+            for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: session.tabID)
+        )
+
+        return ChatSendReply(
+            chatId: membership.members[0].chatID, shortId: result.primary.chatID, mode: mode,
+            response: result.primary.response, errors: nil, oracleGroup: result
+        )
     }
 
     /// Unified follow-up generator that always streams in a real chat session.
@@ -5440,27 +5485,34 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         agentModeSessionID: UUID? = nil,
         agentModeRunID: UUID? = nil,
         chatName: String,
-        model: AIModel,
-        chatPresetID: UUID?,
+        modelSelection: OracleViewModel.ModelSelectionResult,
         followUpID: UUID? = nil,
         owner: (session: TabSession, stillOwns: @MainActor () -> Bool)? = nil,
-        mcpSessionUIState: OracleViewModel.MCPSessionUIState? = nil,
         gitScopeOverride: GitInclusion? = nil,
         onProgress: ((_ text: String, _ reasoning: String?) -> Void)? = nil,
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
         activityReporter: ContextBuilderMCPActivityReporter? = nil
     ) async throws -> ChatSendReply {
-        let session = owner?.session ?? session(for: tabID)
-        let ownerStillOwns: @MainActor () -> Bool = { owner?.stillOwns() ?? true }
+        guard let session = owner?.session ?? sessions[tabID] else { throw CancellationError() }
+        let ownerStillOwns: @MainActor () -> Bool = { [weak self] in
+            self?.isPresentSession(session) == true && (owner?.stillOwns() ?? true)
+        }
         // Every write below is to state a replacement follow-up owns once it has launched, so a
         // replaced follow-up stops at its next step instead of resetting or publishing over it.
         // An MCP follow-up stops the same way once its owner has lost the session.
         func ownsFollowUpState() -> Bool {
             session.ownsFollowUpState(followUpID) && ownerStillOwns()
         }
-        guard ownsFollowUpState() else {
-            throw CancellationError()
+        func checkFollowUpOwnership() throws {
+            try Task.checkCancellation()
+            guard ownsFollowUpState(), session.isBackgroundPlanGenerating else { throw CancellationError() }
         }
+        func checkActive() throws {
+            try checkFollowUpOwnership()
+            guard workspaceManager?.activeWorkspaceID == originWorkspaceID else { throw CancellationError() }
+        }
+        try Task.checkCancellation()
+        guard ownsFollowUpState() else { throw CancellationError() }
 
         // Set initial UI state
         session.generatedAnswerRoute = nil
@@ -5468,7 +5520,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         session.backgroundPlanError = nil
         session.backgroundPlanResponseText = nil
         session.backgroundPlanReasoningText = nil
-        session.followUpOracleSessionID = nil
+        session.followUpQueries.removeAll()
         updateRuntimeBindings(from: session)
 
         let modeName = mode.mcpModeName
@@ -5479,16 +5531,15 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         let isUserStreaming = oracleViewModel.isSessionStreaming(activeSessionID)
         let shouldActivate = isFocusedTab && !isUserStreaming
 
-        var createdSessionID: UUID?
-
-        var startedQueryID: UUID?
+        let oracleCount: Int = switch modelSelection {
+        case .single: 1
+        case let .group(models): models.count
+        }
+        let prompt = ContextBuilderGroupedPrompt.prepare(mode: mode, prompt: prompt, oracleCount: oracleCount)
+        var singleQuery: (chat: UUID, query: UUID)?
         do {
-            try Task.checkCancellation()
-            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else {
-                throw CancellationError()
-            }
-
             await progressReporter?(.payloadPackaging)
+            try checkActive()
             let aiMessage = try await promptManager.buildHeadlessAIMessage(
                 from: HeadlessContextSnapshot(
                     tabID: tabID,
@@ -5498,36 +5549,169 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     reviewGitContext: reviewGitContext,
                     finalReviewAuthorization: finalReviewAuthorization
                 ),
-                model: model,
                 mode: mode,
                 gitScopeOverride: mode == .review ? gitScopeOverride : nil
             )
 
-            try Task.checkCancellation()
-            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else {
-                throw CancellationError()
+            try checkActive()
+            await progressReporter?(.sessionCreationAndPersist)
+            try checkActive()
+
+            func send(
+                _ chat: UUID, selected: OracleViewModel.SelectedModel, primary: Bool,
+                started: OracleViewModel.OracleQueryStarted? = nil
+            ) async throws -> (UUID, ContextBuilderFollowUpFinalizationResult) {
+                try checkActive()
+                // The user can start a turn while the message-send stage is being reported.
+                guard oracleViewModel.sessions.contains(where: { $0.id == chat }),
+                      !oracleViewModel.isSessionStreaming(chat),
+                      oracleViewModel.messagesSnapshot(for: chat).isEmpty else { throw CancellationError() }
+                if let info = selected.mcpControlInfo {
+                    oracleViewModel.setMCPSessionUIState(.init(
+                        modelInfo: info, overrideModelName: selected.model.displayName,
+                        overrideChatPresetName: selected.chatPresetID.flatMap { ChatPresetManager.shared.preset(with: $0)?.name }
+                    ), for: chat)
+                } else {
+                    oracleViewModel.clearMCPSessionUIState(for: chat)
+                }
+
+                var partial: String?
+                guard let query = await oracleViewModel.sendMessage(
+                    prompt,
+                    sessionID: chat,
+                    overrideModel: selected.model,
+                    overrideChatPresetID: selected.chatPresetID,
+                    overrideMode: promptMode,
+                    gitInclusionOverride: mode == .review ? gitScopeOverride : nil,
+                    selectionOverride: selection,
+                    lookupContextOverride: lookupContext,
+                    overrideAIMessage: aiMessage,
+                    completionPolicy: .contextBuilderStrict,
+                    isOracleLane: started != nil,
+                    onProgress: { [weak self] text, reasoning in
+                        partial = text.isEmpty ? nil : text
+                        guard let self, primary, ownsFollowUpState(), session.isBackgroundPlanGenerating else { return }
+                        session.backgroundPlanResponseText = text
+                        session.backgroundPlanReasoningText = reasoning
+                        applyPlanPreview(to: session)
+                        requestBackgroundPlanUIRefresh(for: tabID)
+                        onProgress?(text, reasoning)
+                    }
+                ) else {
+                    throw ChatToolError.internalError("Failed to start follow-up stream")
+                }
+
+                if let started {
+                    await started(query)
+                } else {
+                    singleQuery = (chat, query)
+                }
+                do {
+                    try checkActive()
+                    session.followUpQueries[chat] = query
+                    if primary {
+                        await progressReporter?(.activeQueryAcquisition)
+                        try checkActive()
+                        await progressReporter?(.streaming)
+                        try checkActive()
+                    }
+                    let result = try await waitForFollowUpFinalization(
+                        in: oracleViewModel, queryID: query, sessionID: chat,
+                        isOracleLane: started != nil, partialResponse: { partial },
+                        progressReporter: started == nil ? progressReporter : nil,
+                        activityReporter: primary ? activityReporter : nil
+                    )
+                    return (query, result)
+                } catch {
+                    guard started != nil else { throw error }
+                    if !Task.isCancelled {
+                        await oracleViewModel.cancelStreaming(in: chat, ifActiveQueryIs: query)
+                    }
+                    if error is OracleLaneFailure || error as? OracleContextBuilderCompletionError == .emptyProcessedContent {
+                        throw error
+                    }
+                    throw OracleLaneFailure(
+                        code: error is CancellationError ? .cancelled : .providerFailed,
+                        message: error.localizedDescription, partialResponse: partial
+                    )
+                }
             }
 
-            await progressReporter?(.sessionCreationAndPersist)
-            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else {
-                throw CancellationError()
+            let selected: OracleViewModel.SelectedModel
+            switch modelSelection {
+            case let .single(model):
+                selected = model
+            case let .group(models):
+                let group = await oracleViewModel.createOracleGroupChats(
+                    modelRaws: models, name: chatName, tabID: tabID,
+                    agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID,
+                    activateInUI: shouldActivate
+                )
+                let primaryID = group.members[0].chatID
+                if ownsFollowUpState(), session.isBackgroundPlanGenerating, !Task.isCancelled {
+                    session.generatedAnswerRoute = oracleViewModel.sessions.first { $0.id == primaryID }.map {
+                        .init(workspaceID: originWorkspaceID, tabID: tabID, chatID: $0.shortID)
+                    }
+                    updateRuntimeBindings(from: session)
+                    await progressReporter?(.messageSend)
+                }
+                let turn = try await oracleViewModel.runOracleGroup(membership: group, turnID: UUID()) { [self] member, started in
+                    try checkActive()
+                    let chat = member.chatID
+                    guard oracleViewModel.sessions.contains(where: { $0.id == chat && $0.oracleGroup == group }),
+                          oracleViewModel.messagesSnapshot(for: chat).isEmpty else { throw CancellationError() }
+                    let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
+                        rawValue: member.modelRaw, isModelAvailable: promptManager.mcpOracleIsProviderConfigured
+                    )
+                    guard case let .configured(model) = resolution else {
+                        let message = PromptViewModel.mcpOraclePlanningModelErrorMessage(for: resolution) ?? "Oracle lane model is not configured."
+                        let id = await oracleViewModel.recordFailedTurn(in: chat, question: prompt, error: message, isOracleLane: true)
+                        await started(id)
+                        throw OracleLaneFailure(code: .modelUnavailable, message: message)
+                    }
+                    let preset = owner == nil ? nil : oracleViewModel.resolveChatPreset(for: modeName, from: nil)
+                    let lane = OracleViewModel.SelectedModel(model: model, mcpControlInfo: preset?.name, chatPresetID: preset?.id)
+                    do {
+                        let (query, result) = try await send(chat, selected: lane, primary: chat == primaryID, started: started)
+                        switch result {
+                        case let .completed(answer):
+                            return answer
+                        case let .timedOut(timeout):
+                            var message = timeout.errorMessage
+                            do {
+                                try await oracleViewModel.persistContextBuilderTimeoutResponse(
+                                    timeout.responseText, queryID: query, sessionID: chat
+                                )
+                            } catch {
+                                message += " \(error.localizedDescription)"
+                            }
+                            throw OracleLaneFailure(code: .timeout, message: message, partialResponse: timeout.partialText)
+                        }
+                    } catch OracleContextBuilderCompletionError.emptyProcessedContent {
+                        return nil
+                    }
+                }
+                let result = await oracleViewModel.settleOracleGroup(turn)
+                // A workspace switch can prevent a save after streaming ends, but the caller still owns the answers.
+                try checkFollowUpOwnership()
+                guard !result.oracleResults.allSatisfy({ $0.status == .cancelled }) else { throw CancellationError() }
+                await progressReporter?(.messageFinalization)
+                try checkFollowUpOwnership()
+                return publishGroup(result, membership: group, session: session, workspaceID: originWorkspaceID, mode: modeName)
             }
+
             let createdSession = try await oracleViewModel.createSession(
                 named: chatName,
                 tabID: tabID,
                 activateInUI: shouldActivate,
                 setActiveForTab: true,
                 agentModeSessionID: agentModeSessionID,
-                agentModeRunID: agentModeRunID
+                agentModeRunID: agentModeRunID,
+                requireLiveBlank: true
             )
-            createdSessionID = createdSession.id
-            guard ownerStillOwns() else { throw CancellationError() }
+            try checkActive()
             oracleViewModel.pinSession(createdSession.id)
             defer { oracleViewModel.unpinSession(createdSession.id) }
-            guard ownsFollowUpState() else {
-                throw CancellationError()
-            }
-            session.followUpOracleSessionID = createdSession.id
             session.generatedAnswerRoute = ContextBuilderGeneratedAnswerRoute(
                 workspaceID: originWorkspaceID,
                 tabID: tabID,
@@ -5535,70 +5719,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             )
             updateRuntimeBindings(from: session)
 
-            try Task.checkCancellation()
-            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else {
-                throw CancellationError()
-            }
-
-            if let mcpSessionUIState {
-                oracleViewModel.setMCPSessionUIState(mcpSessionUIState, for: createdSession.id)
-            } else {
-                oracleViewModel.clearMCPSessionUIState(for: createdSession.id)
-            }
-
-            try Task.checkCancellation()
-            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else {
-                throw CancellationError()
-            }
-
             await progressReporter?(.messageSend)
-            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else {
-                throw CancellationError()
-            }
-            guard let queryId = await oracleViewModel.sendMessage(
-                prompt,
-                sessionID: createdSession.id,
-                overrideModel: model,
-                overrideChatPresetID: chatPresetID,
-                overrideMode: promptMode,
-                gitInclusionOverride: mode == .review ? gitScopeOverride : nil,
-                selectionOverride: selection,
-                lookupContextOverride: lookupContext,
-                overrideAIMessage: aiMessage,
-                completionPolicy: .contextBuilderStrict,
-                onProgress: { [weak self] text, reasoning in
-                    guard let self,
-                          ownerStillOwns(),
-                          let session = sessions[tabID],
-                          session.isBackgroundPlanGenerating,
-                          session.ownsFollowUpState(followUpID) else { return }
-                    session.backgroundPlanResponseText = text
-                    session.backgroundPlanReasoningText = reasoning
-                    applyPlanPreview(to: session)
-                    requestBackgroundPlanUIRefresh(for: tabID)
-                    onProgress?(text, reasoning)
-                }
-            ) else {
-                throw ChatToolError.internalError("Failed to start follow-up stream")
-            }
-
-            startedQueryID = queryId
-            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else {
-                throw CancellationError()
-            }
-            await progressReporter?(.activeQueryAcquisition)
-            await progressReporter?(.streaming)
-            let finalizationResult = try await waitForFollowUpFinalization(
-                in: oracleViewModel,
-                queryID: queryId,
-                sessionID: createdSession.id,
-                session: session,
-                progressReporter: progressReporter,
-                activityReporter: activityReporter
-            )
-            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else {
-                throw CancellationError()
-            }
+            let (queryId, finalizationResult) = try await send(createdSession.id, selected: selected, primary: true)
+            try Task.checkCancellation()
+            guard session.isBackgroundPlanGenerating, ownsFollowUpState() else { throw CancellationError() }
 
             return try await settleFollowUpFinalization(
                 finalizationResult,
@@ -5611,14 +5735,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 ownerStillOwns: ownerStillOwns
             )
         } catch {
-            if let createdSessionID {
-                // Settlement can fail after the original turn already stopped and the user resent
-                // it; cancelling the whole session then would kill that replacement turn.
-                if let startedQueryID {
-                    await oracleViewModel.cancelStreaming(in: createdSessionID, ifActiveQueryIs: startedQueryID)
-                } else {
-                    await oracleViewModel.cancelStreaming(in: createdSessionID)
-                }
+            if let singleQuery {
+                await oracleViewModel.cancelStreaming(in: singleQuery.chat, ifActiveQueryIs: singleQuery.query)
             }
 
             // An MCP follow-up that has lost its session ends as cancelled, whatever it failed with.
@@ -5637,7 +5755,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 session.backgroundPlanError = backgroundPlanErrorMessage(from: error)
             }
             session.isBackgroundPlanGenerating = false
-            session.followUpOracleSessionID = nil
+            session.followUpQueries.removeAll()
             clearPendingBackgroundPlanUIRefresh(for: tabID)
             applyPlanPreview(to: session)
             updateRuntimeBindings(from: session)
@@ -5695,7 +5813,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             throw CancellationError()
         }
         let claimID = session.operationToken?.id
-        let planningModelRawOverride = session.mcpPlanningModelRaw
+        let roster = session.mcpRoster ?? {
+            let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: identity.workspaceID)
+            return (primary: profile.planningModelRaw ?? "", additional: profile.additionalOracleModelRaws ?? [])
+        }()
         let ownsSession: @MainActor () -> Bool = { [weak self] in
             guard let self else { return false }
             return isPresentSession(session) && session.operationToken?.id == claimID
@@ -5703,41 +5824,25 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         let modeName = mode.mcpModeName
         await progressReporter?(.modelResolution)
-        let modelSelection: (
-            model: AIModel,
-            chatPresetID: UUID?,
-            mcpControlInfo: String?
-        )
-        #if DEBUG
-            if let resolver = runTestHooks?.resolveMCPFollowUpModel {
-                modelSelection = try await resolver(modeName)
-            } else {
-                modelSelection = try await oracleViewModel.resolveMCPFollowUpModel(
-                    mode: modeName,
-                    workspaceID: identity.workspaceID,
-                    planningModelRawOverride: planningModelRawOverride
-                )
-            }
-        #else
-            modelSelection = try await oracleViewModel.resolveMCPFollowUpModel(
-                mode: modeName,
-                workspaceID: identity.workspaceID,
-                planningModelRawOverride: planningModelRawOverride
+        func resolve() async throws -> OracleViewModel.ModelSelectionResult {
+            #if DEBUG
+                if let resolver = runTestHooks?.resolveMCPFollowUpModel {
+                    let model = try await resolver(modeName)
+                    return .single(.init(model: model.model, mcpControlInfo: model.mcpControlInfo, chatPresetID: model.chatPresetID))
+                }
+            #endif
+            return try await oracleViewModel.resolveMCPFollowUpModel(
+                mode: modeName, primary: roster.primary, additional: roster.additional
             )
-        #endif
+        }
+        let modelSelection = try await resolve()
+        try Task.checkCancellation()
         guard ownsSession() else { throw CancellationError() }
-        let mcpSessionUIState: OracleViewModel.MCPSessionUIState? = {
-            guard let mcpModelInfo = modelSelection.mcpControlInfo else { return nil }
-            let overrideChatPresetName = modelSelection.chatPresetID
-                .flatMap { ChatPresetManager.shared.preset(with: $0)?.name }
-            return OracleViewModel.MCPSessionUIState(
-                modelInfo: mcpModelInfo,
-                overrideModelName: modelSelection.model.displayName,
-                overrideChatPresetName: overrideChatPresetName
-            )
-        }()
 
         if workspaceManager?.activeWorkspaceID != identity.workspaceID {
+            let (primary, reduced) = try await oracleViewModel.headlessFollowUpModel(modelSelection, mode: modeName)
+            try Task.checkCancellation()
+            guard ownsSession() else { throw CancellationError() }
             session.generatedAnswerRoute = nil
             session.isBackgroundPlanGenerating = true
             session.backgroundPlanError = nil
@@ -5745,7 +5850,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             session.backgroundPlanReasoningText = nil
             updateRuntimeBindings(from: session)
             do {
-                let reply = try await oracleViewModel.runHeadless(
+                var reply = try await oracleViewModel.runHeadless(
                     prompt: prompt,
                     modelParam: nil,
                     chatName: chatNameForTab(tabID),
@@ -5756,7 +5861,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     reviewGitContext: reviewGitContext,
                     workspaceID: identity.workspaceID,
                     lookupContext: lookupContext,
-                    resolvedModel: modelSelection.model,
+                    resolvedModel: primary,
                     finalReviewAuthorization: finalReviewAuthorization,
                     agentModeSessionID: agentModeSessionID,
                     agentModeRunID: agentModeRunID,
@@ -5767,6 +5872,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                         session.backgroundPlanReasoningText = reasoning
                     }
                 )
+                try Task.checkCancellation()
                 guard ownsSession() else { throw CancellationError() }
                 session.isBackgroundPlanGenerating = false
                 session.generatedAnswerRoute = ContextBuilderGeneratedAnswerRoute(
@@ -5774,6 +5880,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     tabID: tabID,
                     chatID: reply.shortId
                 )
+                reply.reducedToPrimaryForInactiveWorkspace = reduced
                 session.backgroundPlanResponseText = reply.response
                 workspaceManager?.setActiveChatSessionID(reply.chatId, for: identity)
                 updateRuntimeBindings(from: session)
@@ -5803,10 +5910,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             agentModeSessionID: agentModeSessionID,
             agentModeRunID: agentModeRunID,
             chatName: chatNameForTab(tabID),
-            model: modelSelection.model,
-            chatPresetID: modelSelection.chatPresetID,
+            modelSelection: modelSelection,
             owner: (session, ownsSession),
-            mcpSessionUIState: mcpSessionUIState,
             gitScopeOverride: gitScopeOverride,
             progressReporter: progressReporter,
             activityReporter: activityReporter
@@ -5915,27 +6020,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             throw ContextBuilderGenerationError.emptyPrompt
         }
 
-        let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
-            rawValue: profile.planningModelRaw ?? "",
-            isModelAvailable: promptManager.mcpOracleIsProviderConfigured(for:)
-        )
-        let model: AIModel
-        switch resolution {
-        case let .configured(configured):
-            model = configured
-        case .unconfigured:
-            throw ContextBuilderGenerationError.oracleModelUnavailable("Choose an Oracle for this follow-up.")
-        case .invalid:
-            throw ContextBuilderGenerationError.oracleModelUnavailable("Choose a valid Oracle for this follow-up.")
-        case let .unavailable(unavailable):
-            throw ContextBuilderGenerationError.oracleModelUnavailable(
-                "\(unavailable.displayName) is unavailable. Check its connection or choose another Oracle."
-            )
-        }
-
+        let modelSelection = try await uiFollowUpSelection(profile, mode: mode, oracle: oracleViewModel)
+        try Task.checkCancellation()
+        guard sessions[tabID]?.currentFollowUpID == followUpID, !hasPreparedForWindowClose else { throw CancellationError() }
         let selection = tab.selection
 
-        // Determine default chat name based on mode
         let defaultChatName = switch mode {
         case .plan: "Plan"
         case .review: "Review"
@@ -5954,11 +6043,40 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             selection: selection,
             reviewGitContext: reviewGitContext,
             chatName: chatName ?? defaultChatName,
-            model: model,
-            chatPresetID: nil,
+            modelSelection: modelSelection,
             followUpID: followUpID,
             onProgress: onProgress
         )
+    }
+
+    private func uiFollowUpSelection(
+        _ profile: AgentModelsSettingsProfile, mode: HeadlessMode, oracle: OracleViewModel
+    ) async throws -> OracleViewModel.ModelSelectionResult {
+        let primary = profile.planningModelRaw ?? ""
+        if let extra = profile.additionalOracleModelRaws, !extra.isEmpty,
+           !primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return try await oracle.selectModel(
+                modelParam: nil, mode: mode.mcpModeName, allPresets: [], promptVM: promptManager,
+                planningModelRawOverride: primary, additionalOracleModels: extra
+            )
+        }
+        let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
+            rawValue: primary,
+            isModelAvailable: promptManager.mcpOracleIsProviderConfigured(for:)
+        )
+        switch resolution {
+        case let .configured(model):
+            return .single(.init(model: model, mcpControlInfo: nil, chatPresetID: nil))
+        case .unconfigured:
+            throw ContextBuilderGenerationError.oracleModelUnavailable("Choose an Oracle for this follow-up.")
+        case .invalid:
+            throw ContextBuilderGenerationError.oracleModelUnavailable("Choose a valid Oracle for this follow-up.")
+        case let .unavailable(unavailable):
+            throw ContextBuilderGenerationError.oracleModelUnavailable(
+                "\(unavailable.displayName) is unavailable. Check its connection or choose another Oracle."
+            )
+        }
     }
 
     // MARK: - Clarifying Questions

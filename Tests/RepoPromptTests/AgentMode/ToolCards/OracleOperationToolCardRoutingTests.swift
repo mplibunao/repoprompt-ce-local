@@ -2,6 +2,14 @@
 import XCTest
 
 final class OracleOperationToolCardRoutingTests: XCTestCase {
+    func testMinimalContextBuilderSummaryHasNoChatOrAnswerCount() throws {
+        let json = AgentToolResultPersistencePolicy.minimalResultJSON(statusWord: "failed", normalizedToolName: "context_builder")
+        let dto = try XCTUnwrap(contextBuilderResultDTO(for: AgentChatItem(kind: .toolResult, text: "", toolResultJSON: json)))
+        XCTAssertEqual(dto.status, "failed")
+        XCTAssertNil(contextBuilderFollowUpChatID(for: dto))
+        XCTAssertNil(contextBuilderAnswerCount(for: dto))
+    }
+
     func testContextBuilderSelectsExactPlanOrReviewChatID() throws {
         let planDTO = try contextBuilderDTO(responseType: "plan")
         let questionDTO = try contextBuilderDTO(responseType: "question")
@@ -10,6 +18,7 @@ final class OracleOperationToolCardRoutingTests: XCTestCase {
         let normalizedQuestionDTO = try contextBuilderDTO(responseType: "\tQuEsTiOn ")
         let normalizedReviewDTO = try contextBuilderDTO(responseType: " ReViEw ")
 
+        XCTAssertNil(contextBuilderAnswerCount(for: planDTO))
         XCTAssertEqual(contextBuilderFollowUpChatID(for: planDTO), "plan-chat")
         XCTAssertEqual(contextBuilderFollowUpChatID(for: questionDTO), "plan-chat")
         XCTAssertEqual(contextBuilderFollowUpChatID(for: reviewDTO), "review-chat")

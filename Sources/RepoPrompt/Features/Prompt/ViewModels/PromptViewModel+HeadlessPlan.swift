@@ -69,7 +69,6 @@ extension PromptViewModel {
     /// - System prompt depends on mode (plan uses architect, chat uses default chat, review uses stored review prompt)
     func buildHeadlessAIMessage(
         from snapshot: HeadlessContextSnapshot,
-        model: AIModel,
         mode: HeadlessMode = .plan,
         gitScopeOverride: GitInclusion? = nil
     ) async throws -> AIMessage {
