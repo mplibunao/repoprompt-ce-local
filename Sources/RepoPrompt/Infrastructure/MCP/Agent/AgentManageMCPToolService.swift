@@ -359,6 +359,8 @@ struct AgentManageMCPToolService {
         for session in agentModeVM.sessions.values {
             guard let activeSessionID = session.activeAgentSessionID else { continue }
             let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name
+            // A chat that's idle in this window can be running in another one.
+            let runState = session.runState.isActive ? session.runState : activeRunStates[activeSessionID] ?? session.runState
             entriesByID[activeSessionID] = sessionSummaryObject(
                 sessionID: activeSessionID,
                 name: tabName ?? "Agent Session",
@@ -366,7 +368,7 @@ struct AgentManageMCPToolService {
                 itemCount: session.transcriptProjectionCounts.canonicalVisibleRowCount,
                 agentRaw: session.selectedAgent.rawValue,
                 modelRaw: session.selectedModelRaw,
-                stateRaw: session.runState.rawValue,
+                stateRaw: runState.rawValue,
                 isLive: true,
                 runtimeAttached: session.hasAttachedProviderRuntime,
                 parentSessionID: session.parentSessionID,

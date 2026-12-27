@@ -5,7 +5,7 @@ Fixes #508 and #481
 | Item | Outcome | Commit |
 | --- | --- | --- |
 | 1. A saved chat that MCP opens in a new tab keeps its name | done | `fix(agent-mode): keep a saved chat's name when MCP opens it in a new tab` |
-| 2. `list_sessions` reports a saved run as active only while a window runs the chat | done | `fix(mcp): list a chat as running only while a window runs it` |
+| 2. `list_sessions` reports a saved run as active only while a window runs the chat | done | `fix(mcp): list a chat as running only while a window runs it`, `fix(mcp): list a chat as running when another window runs it` |
 
 ## 1. Keep the name
 
@@ -21,6 +21,10 @@ free number, and the chat's next save wrote that over its name.
   `set_status` can still replace it, because it's a default name.
 - Decision: ignore a file that can't be read at this point. The load that follows refuses the resume
   and removes the tab, as before.
+- Known limit: if something else renames the chat's file while the resume is still running, the new tab
+  keeps the name it read before, and its next save undoes the rename. Reading the name later doesn't
+  close the gap, because creating the tab, loading the chat and saving it are separate steps. Source:
+  review finding.
 - Evidence: `testMCPResumeOfASavedChatInANewTabKeepsItsName` resumes a saved chat that isn't linked
   to a tab. Without the change, the reply, the new tab and the saved file all had `T1` instead of
   `Saved session`. With it, all three keep the saved name. The test calls `resume_session`; `steer`
@@ -35,11 +39,15 @@ A chat's file and its index entry have the state from the last save. After a qui
   three waiting states) is listed as `idle`, the state the chat gets when it's opened.
 - Decision: when a window runs the chat, that run's state is listed. This includes a closing window
   that the app still tracks, because it leaves the list of open windows before its runs have stopped.
+- Decision: this also applies when the chat is open but idle in the window that was asked. If both
+  windows are running it, the state in the asked window is listed. Source: review finding.
 - `is_live` and `runtime_attached` still describe only the window that was asked.
 - Evidence: `testMCPListShowsASavedRunAsActiveOnlyWhileAWindowRunsIt` saves two chats as `running` and
   puts one of them in the sidebar index. Without the change, both were listed as `running` with
   nothing running them. When a second window then ran both, one was missing from `state=running`. With
-  the change, both are `idle` at first and `running` while the second window runs them.
+  the change, both are `idle` at first and `running` while the second window runs them. They stay
+  `running` when the asked window has one of them open but idle. Before that case was handled, the chat
+  was missing from `state=running`.
 
 The eight related suites pass with both changes, 170 tests in all. They cover resume, steer, stop,
 admission and tab naming. I haven't checked either change in the running app.
@@ -48,10 +56,7 @@ admission and tab naming. I haven't checked either change in the running app.
 
 I read these in the code and haven't reproduced them.
 
-- When a chat is open but idle in the window that was asked, `list_sessions` reports `idle` even while
-  a second window runs the chat.
-- `cleanup_sessions` looks for a running chat only in its own window. Its other source is the chat's
-  file, and that lookup turns a saved `running` into `idle`. It could delete the file of an MCP chat that
-  another window is running.
+- `cleanup_sessions` looks for a running chat only in its own window, so it can delete the file of a
+  chat that another window is running (#615).
 - The sidebar's archive suggestions skip a chat whose saved state is active, so after a relaunch they
   can skip a chat whose run ended with the app.

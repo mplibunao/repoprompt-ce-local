@@ -1118,7 +1118,7 @@
 
         /// No agent process outlives the app, so after a relaunch `list_sessions` reports a chat that
         /// was saved during a run as idle, before anyone opens it. While another window runs the
-        /// chat, it's listed with that run's state.
+        /// chat, it's listed with that run's state, even when the asked window has it open but idle.
         func testMCPListShowsASavedRunAsActiveOnlyWhileAWindowRunsIt() async throws {
             try await withSavedTabFixture { fixture in
                 let savedOnly = UUID()
@@ -1163,11 +1163,14 @@
                         session.testInstallPersistentSessionBinding(sessionID: sessionID)
                         session.runState = .running
                     }
+                    let bothRunning = [savedOnly.uuidString: "running", savedAndIndexed.uuidString: "running"]
                     let runningElsewhere = try await listedStates(filter: "running")
-                    XCTAssertEqual(runningElsewhere, [
-                        savedOnly.uuidString: "running",
-                        savedAndIndexed.uuidString: "running"
-                    ])
+                    XCTAssertEqual(runningElsewhere, bothRunning)
+
+                    let idleHere = fixture.viewModel.session(for: UUID())
+                    idleHere.testInstallPersistentSessionBinding(sessionID: savedOnly)
+                    let runningElsewhereAndOpenHere = try await listedStates(filter: "running")
+                    XCTAssertEqual(runningElsewhereAndOpenHere, bothRunning)
                 }
             }
         }
