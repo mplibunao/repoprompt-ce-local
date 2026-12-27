@@ -992,7 +992,7 @@ final class AgentModeRunService {
     /// Tells the user and the log that steers went back unsent because their delivery wasn't known
     /// in time. The run goes on with the message it was answering and ends on that outcome.
     private func reportClaudeSteeringDeliveryTimeout(
-        returned: [AgentTabSession.ClaudeSteeringInstruction],
+        returned: [AgentQueuedInstruction.Message],
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
@@ -1018,7 +1018,7 @@ final class AgentModeRunService {
     private func appendClaudeSteeringError(
         _ composerMessage: String,
         reason: ClaudeUnsentSteerReason,
-        returned: [AgentTabSession.ClaudeSteeringInstruction],
+        returned: [AgentQueuedInstruction.Message],
         session: AgentTabSession,
         endsAttempt: Bool = false
     ) {
@@ -1072,23 +1072,23 @@ final class AgentModeRunService {
         let returned = returnQueuedClaudeSteers(session: session, reason: .runEnded)
         if let beingSent {
             session.claudeSteersBeingSent[beingSent.steering.id]?
-                .typedSteersReturnedFirst = returned.filter { !$0.isFromAgentRun }
+                .typedMessagesReturnedFirst = returned.filter { !$0.isFromAgentRun }
         }
         if let beingSent, beingSent.inputWasAttempted {
-            addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [beingSent.steering], session: session)
+            addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [beingSent.steering.message], session: session)
         }
     }
 
-    /// Adds `note` for the callers of the `agent_run` steers among `steers`, unless a newer attempt
-    /// has begun or the session shows another conversation. The session doesn't have to be live: the
-    /// run of a removed tab still publishes a result.
+    /// Adds `note` for the callers of the `agent_run` messages among `messages`, unless a newer
+    /// attempt has begun or the session shows another conversation. The session doesn't have to be
+    /// live: the run of a removed tab still publishes a result.
     private func addAgentRunNote(
         _ note: String,
-        about steers: [AgentTabSession.ClaudeSteeringInstruction],
+        about messages: [AgentQueuedInstruction.Message],
         session: AgentTabSession
     ) {
         let latestAttemptID = session.activeRunAttemptID ?? session.lastTerminalCommitRevision?.ownership.attemptID
-        guard steers.contains(where: {
+        guard messages.contains(where: {
             $0.isFromAgentRun
                 && $0.targetRunAttemptID == latestAttemptID
                 && $0.binding == session.persistentSessionBindingIdentity
@@ -1156,7 +1156,7 @@ final class AgentModeRunService {
             @MainActor @discardableResult
             func returnAttemptSteers(
                 _ reason: ClaudeUnsentSteerReason
-            ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+            ) -> [AgentQueuedInstruction.Message] {
                 returnQueuedClaudeSteers(session: session, reason: reason, matching: matchesAttempt)
             }
             defer {
@@ -1333,16 +1333,16 @@ final class AgentModeRunService {
                     // isn't known, so its caller gets no second note. When the tab was removed, the
                     // send returns before the end of the run has settled the steer, and the note is
                     // still missing.
-                    let isSettled = sent.typedSteersReturnedFirst != nil
+                    let isSettled = sent.typedMessagesReturnedFirst != nil
                     if !inputWasAttempted {
-                        returnUnsentClaudeSteers(
-                            [steering],
+                        returnUnsentMessages(
+                            [steering.message],
                             session: session,
                             reason: isSettled ? nil : .runEnded,
-                            afterTypedSteers: sent.typedSteersReturnedFirst ?? []
+                            afterTyped: sent.typedMessagesReturnedFirst ?? []
                         )
                     } else if !isSettled {
-                        addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [steering], session: session)
+                        addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [steering.message], session: session)
                     }
                     return
                 }
@@ -1448,17 +1448,17 @@ final class AgentModeRunService {
     }
 
     /// Takes the queued steers `shouldReturn` picks out of the queue, hands the turns they protected
-    /// back to the attempt, and returns them unsent. Returns the steers that went back.
+    /// back to the attempt, and returns them unsent. Returns the messages that went back.
     @discardableResult
     private func returnQueuedClaudeSteers(
         session: AgentTabSession,
         reason: ClaudeUnsentSteerReason?,
         matching shouldReturn: (AgentTabSession.ClaudeSteeringInstruction) -> Bool = { _ in true }
-    ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+    ) -> [AgentQueuedInstruction.Message] {
         let steers = session.pendingClaudeSteeringInstructions.filter(shouldReturn)
         releaseUnconsumedClaudeSupersedingProtection(for: steers, session: session)
         session.pendingClaudeSteeringInstructions.removeAll(where: shouldReturn)
-        return returnUnsentClaudeSteers(steers, session: session, reason: reason)
+        return returnUnsentMessages(steers.map(\.message), session: session, reason: reason)
     }
 
     /// Returns only the leading steers of earlier attempts, so newer queued steers stay for a new
@@ -1471,36 +1471,36 @@ final class AgentModeRunService {
         guard !steers.isEmpty else { return }
         session.pendingClaudeSteeringInstructions.removeFirst(steers.count)
         releaseUnconsumedClaudeSupersedingProtection(for: steers, session: session)
-        returnUnsentClaudeSteers(steers, session: session, reason: .runEnded)
+        returnUnsentMessages(steers.map(\.message), session: session, reason: .runEnded)
     }
 
-    /// Returns Claude steers that weren't sent, given in the order they were sent. The caller leaves
-    /// out a steer whose write was attempted, because Claude Code may have read it, and releases
+    /// Returns messages that weren't sent, given in the order they were sent. The caller leaves out
+    /// a Claude steer whose write was attempted, because Claude Code may have read it, and releases
     /// protection itself.
     ///
-    /// A steer goes back only while `session` is its tab's live session and shows the conversation
-    /// the steer was sent in; otherwise the message box and the chat get nothing. A steer typed in
-    /// the app returns its text above anything typed since, with its images and tagged files, in one
+    /// A message goes back only while `session` is its tab's live session and shows the conversation
+    /// it was sent in; otherwise the message box and the chat get nothing. A message typed in the app
+    /// returns its text above anything typed since, with its images and tagged files, in one
     /// restoration for all of them. One that returns alone also brings back the workflow it was sent
     /// with. Several bring back none, because a workflow wraps the whole message. That counts the
-    /// typed steers in `returnedFirst` too, which the same end of the run returned earlier. The
-    /// message box isn't saved with the chat, so the chat keeps a copy of a typed steer, marked as
+    /// typed messages in `returnedFirst` too, which the same end of the run returned earlier. The
+    /// message box isn't saved with the chat, so the chat keeps a copy of a typed message, marked as
     /// not sent.
     ///
     /// One sent through `agent_run` stays out of the message box, and `reason` becomes the note its
     /// caller reads, unless a newer attempt has begun. Either way its transcript row and token
-    /// estimate go, so sending it again shows one row. Returns the steers that went back.
+    /// estimate go, so sending it again shows one row. Returns the messages that went back.
     @discardableResult
-    private func returnUnsentClaudeSteers(
-        _ steers: [AgentTabSession.ClaudeSteeringInstruction],
+    private func returnUnsentMessages(
+        _ messages: [AgentQueuedInstruction.Message],
         session: AgentTabSession,
         reason: ClaudeUnsentSteerReason?,
-        afterTypedSteers returnedFirst: [AgentTabSession.ClaudeSteeringInstruction] = []
-    ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+        afterTyped returnedFirst: [AgentQueuedInstruction.Message] = []
+    ) -> [AgentQueuedInstruction.Message] {
         if let reason {
-            addAgentRunNote(reason.agentRunNote, about: steers, session: session)
+            addAgentRunNote(reason.agentRunNote, about: messages, session: session)
         }
-        let returned = steers.filter { hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0.binding) }
+        let returned = messages.filter { hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0.binding) }
         guard !returned.isEmpty else { return [] }
 
         let typed = returned.filter { !$0.isFromAgentRun }
@@ -1511,11 +1511,11 @@ final class AgentModeRunService {
             .joined(separator: "\n")
         var images: [AgentImageAttachment] = []
         var taggedFiles: [AgentTaggedFileAttachment] = []
-        for steer in typed {
-            for image in steer.attachments where !images.contains(where: { $0.id == image.id }) {
+        for message in typed {
+            for image in message.attachments where !images.contains(where: { $0.id == image.id }) {
                 images.append(image)
             }
-            for file in steer.taggedFileAttachments
+            for file in message.taggedFileAttachments
                 where !taggedFiles.contains(where: { $0.relativePath == file.relativePath })
             {
                 taggedFiles.append(file)
@@ -1541,16 +1541,16 @@ final class AgentModeRunService {
         let itemIDs = returned.compactMap(\.optimisticUserItemID)
         session.removeQueuedUserInputTokenEstimates(forSubmissions: itemIDs)
         for itemID in itemIDs {
-            // A transcript rebuild keeps a turn that no row belongs to any more, so the steer's
-            // request goes first. Only this caller may do that, because Claude Code never got the
-            // steer. Codex can have accepted a message whose row it removes.
+            // A transcript rebuild keeps a turn that no row belongs to any more, so the message's
+            // request goes first. Only this caller may do that, because no agent got the message.
+            // Codex can have accepted a message whose row it removes.
             hooks.queuedWorkRecovery.removeUnsentRequest(session, itemID)
             hooks.queuedWorkRecovery.removeUnsentUserItem(session, itemID)
         }
-        for steer in typed {
+        for message in typed {
             session.appendItem(.unsentMessageNote(
-                text: steer.draftText,
-                fileNames: steer.attachments.map(\.displayName) + steer.taggedFileAttachments.map(\.relativePath),
+                text: message.draftText,
+                fileNames: message.attachments.map(\.displayName) + message.taggedFileAttachments.map(\.relativePath),
                 sequenceIndex: session.nextSequenceIndex
             ))
         }

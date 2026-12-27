@@ -259,6 +259,19 @@ final class AgentTabSession: ObservableObject {
         var workflowSelection: SentWorkflowSelection?
         /// Claude turn completions protected by this accepted steering instruction.
         var supersedingProtectedTurnIDs: Set<UUID> = []
+
+        var message: AgentQueuedInstruction.Message {
+            .init(
+                optimisticUserItemID: optimisticUserItemID,
+                draftText: draftText,
+                attachments: attachments,
+                taggedFileAttachments: taggedFileAttachments,
+                isFromAgentRun: isFromAgentRun,
+                binding: binding,
+                workflowSelection: workflowSelection,
+                targetRunAttemptID: targetRunAttemptID
+            )
+        }
     }
 
     /// The workflow a typed message was sent with, and `userWorkflowSelectionMutationGeneration` at
@@ -290,9 +303,9 @@ final class AgentTabSession: ObservableObject {
         /// Set right before the write, and cleared again when the send reports that it wrote
         /// nothing. While it's set, Claude Code may have the steer.
         var inputWasAttempted = false
-        /// The typed steers behind this one that the end of the run already returned. Nil until the
+        /// The typed messages that the end of the run already returned before this one. Nil until the
         /// end of the run has settled this steer.
-        var typedSteersReturnedFirst: [ClaudeSteeringInstruction]?
+        var typedMessagesReturnedFirst: [AgentQueuedInstruction.Message]?
     }
 
     /// The Claude steers being sent, by steer ID. The end of a run takes a steer whose write hasn't
