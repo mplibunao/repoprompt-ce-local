@@ -19,7 +19,22 @@ With the revised `testHistoryLimitKeepsOrDropsWholeOracleGroups` and the source 
 
 When I find one workspace document, I use its folder as the primary folder for new chats. For duplicate IDs I follow #571. I open a copy outside the primary folder first, preferring the current name and then sorting by path. If that copy fails to load, I leave the other one alone. Edits go to the file I opened.
 
-Before each write I rebuild the location and check the folder's owner, the folder and file types, the path within the profile and the filename. I never reuse a location or URL from before a wait.
+Before each write I rebuild the location. I check the folder's workspace document when present, the folder and file types, the path within the profile and the filename.
+
+### Check which Oracle file I open and save after another rename
+
+I temporarily broke the lookup, save and display rules in a disposable test profile. I saw 18 failed checks in six tests. In a separate run I skipped the read before saving. The corrupt file changed and two checks failed. I then put the original code back. With two new tests, all 156 passed across nine suites.
+
+| Rule I changed for the test | What failed |
+|---|---|
+| Accept another chat's readable file when renaming a chat before loading its messages | The rename changed that file's contents. |
+| Skip a corrupt first choice in favor of its twin | The list and exact lookup returned the twin. A save changed its contents. |
+| Choose the file again on save | After the second rename, I saved another edit to the wrong copy. |
+| Change the destination for new chats | All three rows failed. I expected the current name with several documents, the first folder by path when neither a document nor the current folder existed, and the configured folder with custom storage. |
+| Lift the limit only for duplicate IDs | I saw only 50 of 52 distinct chats in the two folders. |
+| Keep only bound groups past the limit | The bound single chat disappeared. |
+
+### Switching chats
 
 I load the transcript before switching chats or saving a new title. If two requests open the same chat, the second can use the first one's result and keep any live edits. If the chat changes during a save, I save it again on the next request even if the messages now match the row in memory. Otherwise I could mistake a later edit for the text I wrote.
 

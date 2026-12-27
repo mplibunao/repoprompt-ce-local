@@ -54,10 +54,7 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         try JSONEncoder().encode(workspace).write(to: primary.deletingLastPathComponent().appendingPathComponent("workspace.json"))
 
         workspace.name = "Renamed"
-        let sibling = try WorkspaceSessionSidecarMigration.sessionFolder(
-            named: "Chats", for: workspace, root: ChatDataService.defaultWorkspaceRootURL()
-        )
-        try FileManager.default.createDirectory(at: sibling, withIntermediateDirectories: true)
+        let sibling = try createChatsFolder(for: workspace)
         let winner = sibling.appendingPathComponent(originals[0].url.lastPathComponent)
         chat.fileURL = originals[0].url
         chat.messages = [StoredMessage(isUser: false, rawText: "Sibling answer", sequenceIndex: 0)]
@@ -72,14 +69,88 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
             let saved = try await service.saveChatSession(fresh, for: workspace)
             XCTAssertEqual(saved.deletingLastPathComponent(), primary)
         }
+        opened.name = "First edit"
+        let firstSave = try await service.saveChatSession(opened, for: workspace)
+        XCTAssertEqual(firstSave, winner)
+
+        var competing = workspace
+        competing.name = "Another"
+        let twin = try createChatsFolder(for: competing).appendingPathComponent(winner.lastPathComponent)
+        try originals[0].bytes.write(to: twin)
         workspace.name = "Earlier"
+        let selected = try await service.loadChatSession(id: chat.id, for: workspace)
+        XCTAssertEqual(selected.fileURL, twin)
         opened.name = "Edited"
         let saved = try await service.saveChatSession(opened, for: workspace)
         XCTAssertEqual(saved, winner)
-        let reopened = try await ChatDataService().loadChatSession(id: chat.id, for: workspace)
+        let reopened = try await ChatDataService().loadChatSession(from: winner, for: workspace)
         XCTAssertEqual(reopened.name, "Edited")
         XCTAssertEqual(reopened.messages.first?.rawText, "Sibling answer")
-        assertUnchanged(originals)
+        assertUnchanged(originals + [(twin, originals[0].bytes)])
+    }
+
+    func testCorruptSelectedChatDoesNotFallBackToItsReadableTwin() async throws {
+        let service = ChatDataService()
+        var workspace = WorkspaceModel(name: "Earlier", repoPaths: [])
+        let chat = ChatSession(name: "Original")
+        let originals = try await saveHistory([chat], in: workspace, unreadable: [chat])
+        workspace.name = "Current"
+        let twin = try createChatsFolder(for: workspace).appendingPathComponent(originals[0].url.lastPathComponent)
+        let bytes = try JSONEncoder().encode(chat)
+        try bytes.write(to: twin)
+
+        let listed = try await service.listChatSessions(for: workspace)
+        XCTAssertEqual(listed, [originals[0].url])
+        let batch = await service.loadChatSessionStubs(from: listed, for: workspace, maxConcurrent: 1)
+        XCTAssertTrue(batch.sessions.isEmpty)
+        XCTAssertEqual(batch.failures.map(\.index), [0])
+        do {
+            _ = try await service.loadChatSession(id: chat.id, for: workspace)
+            XCTFail("Loaded the readable twin")
+        } catch ChatDataError.loadFailed {}
+        do {
+            _ = try await service.findSession(for: workspace, id: chat.id.uuidString)
+            XCTFail("Exact lookup did not report the corrupt chat")
+        } catch ChatDataError.loadFailed {}
+        do {
+            _ = try await service.saveChatSession(chat, for: workspace)
+            XCTFail("Saved over the readable twin")
+        } catch CocoaError.fileWriteFileExists {}
+        var opened = chat
+        opened.fileURL = originals[0].url
+        do {
+            _ = try await service.saveChatSession(opened, for: workspace)
+            XCTFail("Saved over the corrupt chat")
+        } catch ChatDataError.loadFailed {}
+        assertUnchanged(originals + [(twin, bytes)])
+    }
+
+    func testNewChatPlacementWithMultipleOrNoWorkspaceDocuments() async throws {
+        let root = ChatDataService.defaultWorkspaceRootURL()
+        let cases = [
+            (documents: true, custom: false, expected: "Current"),
+            (documents: false, custom: false, expected: "Alpha"),
+            (documents: true, custom: true, expected: "Custom")
+        ]
+        for (documents, custom, expected) in cases {
+            var workspace = WorkspaceModel(name: "Current", repoPaths: [])
+            func directory(_ name: String) -> URL {
+                root.appendingPathComponent(WorkspaceDirectoryName.directoryName(name: name, id: workspace.id), isDirectory: true)
+            }
+            for name in ["Beta", "Alpha"] {
+                let folder = directory(name)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                if documents {
+                    try JSONEncoder().encode(workspace).write(to: folder.appendingPathComponent("workspace.json"))
+                }
+            }
+            if custom {
+                workspace.customStoragePath = directory("Custom")
+            }
+            let saved = try await ChatDataService().saveChatSession(ChatSession(), for: workspace)
+            let chats = directory(expected).appendingPathComponent("Chats", isDirectory: true)
+            XCTAssertEqual(saved.deletingLastPathComponent(), chats, expected)
+        }
     }
 
     func testShortIDLookupCountsMatchesAcrossFoldersWithinTheRequestedTab() async throws {
@@ -89,10 +160,7 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         let unreadable = ChatSession()
         let files = try await saveHistory([earlier, unreadable], in: workspace, unreadable: [unreadable])
         workspace.name = "Current"
-        let folder = try WorkspaceSessionSidecarMigration.sessionFolder(
-            named: "Chats", for: workspace, root: ChatDataService.defaultWorkspaceRootURL()
-        )
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = try createChatsFolder(for: workspace)
         let current = ChatSession(composeTabID: UUID(), shortID: "shared")
         let url = try await service.saveChatSession(current, for: workspace)
         XCTAssertEqual(url.deletingLastPathComponent(), folder)
@@ -275,9 +343,10 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         var workspace = WorkspaceModel(name: "Bindings", repoPaths: [])
         let open = makeGroup(laneCount: 2)
         let stashed = makeGroup(laneCount: 2)
-        let chats = makeOrdinaryChats(50) + open + stashed
+        let ordinary = ChatSession(name: "Bound")
+        let chats = makeOrdinaryChats(50) + open + stashed + [ordinary]
         let originals = try await saveHistory(chats, in: workspace)
-        workspace.composeTabs = [ComposeTabState(activeChatSessionID: open[1].id)]
+        workspace.composeTabs = [ComposeTabState(activeChatSessionID: open[1].id), ComposeTabState(activeChatSessionID: ordinary.id)]
         workspace.stashedTabs = [StashedTab(tab: ComposeTabState(activeChatSessionID: stashed[0].id))]
 
         let bound = try await service.listChatSessions(for: workspace)
@@ -285,6 +354,7 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         assertUnchanged(originals)
 
         workspace.composeTabs[0].activeChatSessionID = nil
+        workspace.composeTabs[1].activeChatSessionID = nil
         workspace.stashedTabs[0].tab.activeChatSessionID = nil
         let unbound = try await service.listChatSessions(for: workspace)
         XCTAssertEqual(unbound, originals.prefix(50).map(\.url))
@@ -300,10 +370,7 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         var workspace = WorkspaceModel(name: "Earlier", repoPaths: [])
         let originals = try await saveHistory(makeOrdinaryChats(51), in: workspace)
         workspace.name = "Renamed"
-        let folder = try WorkspaceSessionSidecarMigration.sessionFolder(
-            named: "Chats", for: workspace, root: ChatDataService.defaultWorkspaceRootURL()
-        )
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let folder = try createChatsFolder(for: workspace)
         let earlier = try await service.listChatSessions(for: workspace)
         XCTAssertEqual(earlier, originals.prefix(50).map(\.url))
         assertUnchanged(originals)
@@ -315,6 +382,13 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         let split = try await service.listChatSessions(for: workspace)
         XCTAssertEqual(split, originals.map(\.url))
         assertUnchanged(originals + [(duplicate, bytes)])
+
+        try FileManager.default.removeItem(at: duplicate)
+        let current = try await service.saveChatSession(ChatSession(name: "Current only"), for: workspace)
+        XCTAssertEqual(current.deletingLastPathComponent(), folder)
+        let distinct = try await service.listChatSessions(for: workspace)
+        XCTAssertEqual(distinct, [current] + originals.map(\.url))
+        assertUnchanged(originals)
     }
 
     func testListingAnEmptyWorkspaceDoesNotCreateChats() async throws {
@@ -419,6 +493,14 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         let encodedString = String(data: encoded, encoding: .utf8) ?? ""
         XCTAssertFalse(encodedString.contains("changedFilesByMessage"), encodedString)
         XCTAssertFalse(encodedString.contains("delegateEditItemsByMessage"), encodedString)
+    }
+
+    private func createChatsFolder(for workspace: WorkspaceModel) throws -> URL {
+        let folder = try WorkspaceSessionSidecarMigration.sessionFolder(
+            named: "Chats", for: workspace, root: ChatDataService.defaultWorkspaceRootURL()
+        )
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        return folder
     }
 
     private func makeOrdinaryChats(_ count: Int) -> [ChatSession] {

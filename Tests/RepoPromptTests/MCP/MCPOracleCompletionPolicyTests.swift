@@ -502,13 +502,17 @@ import XCTest
             let url = try await oracle.autosaveSession(chat)
             var stub = chat.listStub()
             stub.name = "Edited"
-            for source in [nil, url.deletingLastPathComponent().appendingPathComponent("ChatSession-\(UUID()).json")] {
+            let other = ChatSession(workspaceID: fixture.workspaceID, name: "Other", messages: [answer])
+            let otherURL = try await oracle.autosaveSession(other)
+            let original = try Data(contentsOf: otherURL)
+            for source in [nil, otherURL] {
                 stub.fileURL = source
                 do {
                     _ = try await oracle.autosaveSession(stub)
                     XCTFail("A stub without its source must not save")
                 } catch {}
             }
+            XCTAssertEqual(try Data(contentsOf: otherURL), original)
             stub.fileURL = url
             _ = try await oracle.autosaveSession(stub)
             let saved = try await oracle.chatData.loadChatSession(from: url)
