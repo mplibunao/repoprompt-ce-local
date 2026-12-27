@@ -13,7 +13,7 @@ Confirm these before starting:
 
 - the exact pushed `main` commit to promote
 - the intended version, build number, and `local/v<version>-b<build>` tag
-- the archive tag for the installed build
+- the archive tag for the installed build (see [how to keep an older archive](../../../docs/releasing.md#promotion-procedure))
 - the GitHub Release receipt path
 
 A promotion request first lands the batch through `$rpce-merge-pr-batch`, and the `main` tip it lands is the commit to promote. `docs/releasing.md` says how to choose the build number. Ask MP for any other missing or ambiguous input instead of inferring it.
