@@ -63,8 +63,8 @@ struct ChatSession: Codable, Identifiable, Equatable {
     var savedAt: Date
     var fileURL: URL?
     var messages: [StoredMessage]
-    /// Optional lightweight message count for sessions where `messages` is unloaded.
-    /// When nil, callers should use `messages.count`.
+    /// Set only on a chat listed without its messages, and kept when a new message is added to it.
+    /// A save uses it to tell such a chat from a loaded one, so a full decode leaves it nil.
     var messageCount: Int?
     var selectedFilePaths: [String]
     var selectedPromptIDs: [UUID]
@@ -159,7 +159,6 @@ struct ChatSession: Codable, Identifiable, Equatable {
         savedAt = try container.decode(Date.self, forKey: .savedAt)
         fileURL = try container.decodeIfPresent(URL.self, forKey: .fileURL)
         messages = try container.decode([StoredMessage].self, forKey: .messages)
-        messageCount = try container.decodeIfPresent(Int.self, forKey: .messageCount)
         selectedFilePaths = try container.decodeIfPresent([String].self, forKey: .selectedFilePaths) ?? []
         selectedPromptIDs = try container.decodeIfPresent([UUID].self, forKey: .selectedPromptIDs) ?? []
         preferredAIModel = try container.decodeIfPresent(String.self, forKey: .preferredAIModel)
@@ -192,7 +191,7 @@ struct ChatSession: Codable, Identifiable, Equatable {
 extension ChatSession {
     /// Message count for UI and sorting when `messages` may be unloaded.
     var effectiveMessageCount: Int {
-        messageCount ?? messages.count
+        messages.isEmpty ? messageCount ?? 0 : messages.count
     }
 
     var hasMessages: Bool {

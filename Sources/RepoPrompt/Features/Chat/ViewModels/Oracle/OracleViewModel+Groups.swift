@@ -168,7 +168,7 @@ extension OracleViewModel {
         "These Oracles are still answering. Wait for that reply before sending a follow-up."
     )
     static let oracleGroupUnavailable = ChatToolError.invalidParams(
-        "One of this conversation's Oracle chats is missing or can't be used here, so it can't continue. Set new_chat: true to start again."
+        "One of this conversation's Oracle chats is missing or can't be used here, so it can't continue. Its saved chats have not been changed. Set new_chat: true to start again."
     )
 
     @discardableResult

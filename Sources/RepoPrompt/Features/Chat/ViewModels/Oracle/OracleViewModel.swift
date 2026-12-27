@@ -965,6 +965,12 @@ class OracleViewModel: ObservableObject {
         return storedMessages.isEmpty && session.effectiveMessageCount > 0
     }
 
+    /// Whether the chat is only listed. A turn started now would lose the messages in its file.
+    /// A count of 0 can be out of date, so it doesn't make the chat a loaded one.
+    func lacksSavedMessages(_ sessionID: UUID) -> Bool {
+        messageStore[sessionID]?.isEmpty ?? true && sessions.first { $0.id == sessionID }?.isListStub == true
+    }
+
     @MainActor
     private func setDisplayedSession(_ sessionID: UUID) {
         messages = messageStore[sessionID] ?? []
@@ -2436,6 +2442,7 @@ class OracleViewModel: ObservableObject {
             $0.oracleGroup == nil &&
                 $0.name == name &&
                 !deletingSessionIDs.contains($0.id) &&
+                ($0.fileURL == nil || oracleChatStillExists($0)) &&
                 $0.effectiveMessageCount == 0 &&
                 $0.composeTabID == resolvedTabID &&
                 $0.agentModeSessionID == agentModeSessionID &&
@@ -3301,7 +3308,13 @@ class OracleViewModel: ObservableObject {
                 // Change detection compares live messages to the last saved transcript.
                 if sessions[idx] == session {
                     staleAutosaveBaselines.remove(sessionID)
-                    var updated = sessionCopy.id != currentSessionID && !isSessionPinned(sessionCopy.id) ? sessionCopy.listStub() : sessionCopy
+                    var updated = sessionCopy
+                    if !updated.messages.isEmpty {
+                        updated.messageCount = nil // The file now holds exactly these messages.
+                    }
+                    if sessionCopy.id != currentSessionID, !isSessionPinned(sessionCopy.id) {
+                        updated = updated.listStub()
+                    }
                     updated.fileURL = fileURL
                     sessions[idx] = updated
                     unloadNonCurrentSessions()
@@ -3506,9 +3519,14 @@ class OracleViewModel: ObservableObject {
             clearMCPSessionUIState(for: targetSessionID)
         }
 
-        // Another send can take over the chat while this one waits for the active turn to stop.
-        while isSessionStreaming(targetSessionID) {
-            await cancelAIResponse(in: targetSessionID, skipPartialParseAndSave: false)
+        // Another send can take over the chat while this one waits for the active turn to stop, and a
+        // background chat can be unloaded meanwhile. Nothing may suspend between this loop and the append.
+        while isSessionStreaming(targetSessionID) || lacksSavedMessages(targetSessionID) {
+            if isSessionStreaming(targetSessionID) {
+                await cancelAIResponse(in: targetSessionID, skipPartialParseAndSave: false)
+            } else if await !ensureSessionMessagesLoaded(targetSessionID) {
+                return nil
+            }
             guard isOracleLane ? !Task.isCancelled : !MCPToolCallStop.isRequested else { return nil }
         }
         guard !isOracleLane || !Task.isCancelled, sessions.contains(where: { $0.id == targetSessionID }) else { return nil }

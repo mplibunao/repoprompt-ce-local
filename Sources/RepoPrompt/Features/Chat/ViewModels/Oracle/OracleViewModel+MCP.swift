@@ -562,6 +562,12 @@ extension OracleViewModel {
         return sessions.first { $0.shortID == raw }
     }
 
+    static func oracleChatNotLoaded(_ id: String) -> ChatToolError {
+        .internalError(
+            "The saved Oracle chat '\(id)' could not be loaded. Its saved file has not been changed. Try again, or set new_chat: true to start a new chat."
+        )
+    }
+
     enum ExplicitContinuationLookup {
         case precheck
         case log
@@ -589,7 +595,13 @@ extension OracleViewModel {
 
         let generation = workspaceChatSessionLoadGeneration
         let binding = workspaceManager.activeChatSessionID(forTabID: tabID)
-        let persisted = try await chatData.findSession(for: workspace, id: rawID, composeTabID: tabID)
+        let persisted: ChatSession?
+        do {
+            persisted = try await chatData.findSession(for: workspace, id: rawID, composeTabID: tabID)
+        } catch {
+            print("Warning: Failed to load the requested Oracle chat: \(error)")
+            throw Self.oracleChatNotLoaded(rawID)
+        }
         try Task.checkCancellation()
         guard generation == workspaceChatSessionLoadGeneration, workspaceManager.activeWorkspaceID == shownWorkspaceID,
               workspaceManager.storedBindingCandidate(forContextID: tabID)?.workspaceID == workspace.id,
@@ -1038,12 +1050,14 @@ extension OracleViewModel {
             if candidate.isListStub {
                 let activeTab = promptViewModel.activeComposeTabID
                 let binding = resolvedTabID.flatMap { workspaceManager.activeChatSessionID(forTabID: $0) }
-                let loaded = await ensureSessionLoadedForBackground(candidate)
+                guard await ensureSessionLoadedForBackground(candidate) != nil else {
+                    throw Self.oracleChatNotLoaded(candidate.shortID)
+                }
                 let tab = resolvedTabID.flatMap { workspaceManager.composeTab(with: $0) }
-                guard loaded != nil, !activateInUI || promptViewModel.activeComposeTabID == activeTab,
+                guard !activateInUI || promptViewModel.activeComposeTabID == activeTab,
                       resolvedTabID == nil || (tab != nil && tab?.activeChatSessionID == binding)
                 else {
-                    throw ChatToolError.internalError("Failed to load chat session '\(candidate.shortID)'")
+                    throw ChatToolError.internalError("Chat context changed while loading '\(candidate.shortID)'")
                 }
             } else if !sessions.contains(where: { $0.id == candidate.id }) {
                 refreshOracleChat(candidate)
@@ -1248,6 +1262,9 @@ extension OracleViewModel {
                 try Task.checkCancellation()
             } else if MCPToolCallStop.isRequested {
                 throw CancellationError()
+            }
+            guard !lacksSavedMessages(chatID) else {
+                throw Self.oracleChatNotLoaded(sessions.first { $0.id == chatID }?.shortID ?? chatID.uuidString)
             }
             throw OracleContextBuilderCompletionError.missingExactQuery
         }
