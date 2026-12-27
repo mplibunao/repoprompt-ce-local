@@ -32,8 +32,9 @@ Before you start:
   ([`CONTRIBUTING.md`](../CONTRIBUTING.md), "Landing").
 - [zstd](#zstd-setup) is on `PATH`. The archive and the restore both need it.
 - Before step 2, copy any older archive you want to keep outside
-  `~/Archives/repoprompt-ce/local/`. Once the archive script verifies the new archive,
-  it keeps only the two newest completed archives by build number.
+  `~/Archives/repoprompt-ce/local/`. After verification, the script keeps the archive
+  it just wrote and the newest other completed archive by build number, with the
+  marketing version breaking ties.
 - The signing registry already records the Apple Development team the build will use.
   Preparation refuses a first install, a move from self-signed signing, and a rotation. A
   first install has nothing to archive: use the

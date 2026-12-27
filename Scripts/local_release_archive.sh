@@ -21,8 +21,9 @@ IDENTITY_ARCHIVE_NAME="local-signing-identity-v1.json"
 resolve_release_tag "$(basename "$0")" "${1:-}"
 MANIFEST_PATH="$ARCHIVE_DIR/manifest.json"
 
-# A link to an older build would let pruning delete the archive we just wrote through it.
-[[ ! -L "$ARCHIVE_DIR" ]] || fail "Archive destination is a symbolic link: $ARCHIVE_DIR."
+# A link to an older build would overwrite that build's files with a different tag.
+[[ ! -L "$ARCHIVE_DIR" ]] ||
+    fail "$ARCHIVE_DIR is a symbolic link. Nothing was archived. Move the link aside and retry."
 [[ -d "$LOCAL_PRODUCTION_APP" ]] || fail "No installed app bundle at $LOCAL_PRODUCTION_APP."
 [[ -d "$LOCAL_APP_SUPPORT_DIR" ]] || fail "No application support directory at $LOCAL_APP_SUPPORT_DIR."
 require_no_running_repoprompt_processes "archiving"
@@ -132,8 +133,10 @@ import os
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 from uuid import UUID
 
@@ -248,6 +251,17 @@ def observed_working_journal_versions() -> tuple[list[int], list[str]]:
     return sorted(versions), sorted(unreadable)
 
 
+def has_matching_manifest(directory: Path) -> bool:
+    path = directory / "manifest.json"
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and record.get("tag") == f"local/{directory.name}"
+
+
 def prune_local_archives() -> None:
     pattern = re.compile(r"v([0-9]+\.[0-9]+\.[0-9]+)-b([0-9]+)")
     if os.environ["ARCHIVE_TAG"] != f"local/{archive_dir.name}" or not pattern.fullmatch(archive_dir.name):
@@ -260,7 +274,8 @@ def prune_local_archives() -> None:
             match = pattern.fullmatch(entry.name)
             if not match or not entry.is_dir(follow_symlinks=False):
                 continue
-            if not (Path(entry.path) / "manifest.json").is_file():
+            if not has_matching_manifest(Path(entry.path)):
+                print(f"WARNING: skipping {entry.name} because manifest.json is missing or invalid.", file=sys.stderr)
                 continue
 
             version, build = match.groups()
@@ -315,8 +330,17 @@ manifest = {
     },
     "files": {name: {"sha256": checksum(name), "bytes": (archive_dir / name).stat().st_size} for name in files},
 }
-(archive_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-print(f"Manifest: {archive_dir / 'manifest.json'}")
+manifest_path = archive_dir / "manifest.json"
+descriptor, temporary = tempfile.mkstemp(dir=archive_dir, prefix=".manifest.")
+try:
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(temporary, manifest_path)
+finally:
+    Path(temporary).unlink(missing_ok=True)
+
+print(f"Manifest: {manifest_path}")
 print(f"  build {manifest['app']['build']}  commit {manifest['app']['commit']}")
 
 try:
