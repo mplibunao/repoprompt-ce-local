@@ -902,8 +902,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var pendingPromptEdit: String?
     /// Passes text to the runs bound to a tab at the moment it is stored there.
     var storedPromptEditHandler: ((_ text: String, _ tab: WorkspaceSelectionIdentity) -> Void)?
-    /// What this window has sent to the runtime, by operation, until it has handled the write's event.
-    private var writesUnderWay: [UUID: WorkspaceModel] = [:]
+    /// What this window has sent to the runtime, by digest. `revision` is the one the document was meant
+    /// to get. It lands at a later one when another write overlaps with it and lands first.
+    private(set) var sentDocuments: [(workspaceID: UUID, revision: UInt64, digest: String)] = []
     private var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingDefaultWorkspaceCreationTask: Task<Void, Never>?
     private var awaitInitialDomainWorkspaceProjection: (@MainActor () async -> Void)?
@@ -5236,22 +5237,18 @@ class WorkspaceManagerViewModel: ObservableObject {
                       domainWorkingCommitGeneration[workspaceID] == generation,
                       self.workspace(withID: workspaceID)?.isEphemeral == false
                 else { return }
-                writesUnderWay[operationID] = workspace
                 let outcome = try await domainWorkspaceAuthorityClient.replaceWorking(
                     workspace,
                     fileURL: fileURL,
                     expectedWorkspaceRevision: expectedWorkspaceRevision,
-                    operationID: operationID
+                    operationID: operationID,
+                    willSend: { self.sentDocuments.append((workspaceID, $0, $1)) }
                 )
                 #if DEBUG
                     let abandonAfterOutcome = cancelWorkingCommitAfterOutcomeWorkspaceIDsForTesting.remove(workspaceID) != nil
                 #else
                     let abandonAfterOutcome = false
                 #endif
-                // Only an applied write has an event.
-                if outcome.disposition != .applied {
-                    forgetWrite(operationID)
-                }
                 applyDomainAuthorityOutcome(outcome, workspaceID: workspaceID)
                 guard !abandonAfterOutcome, !Task.isCancelled, outcome.errorCode != .cancelled else { return }
                 if !Self.isSuccessfulDomainOutcome(outcome) {
@@ -5837,7 +5834,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     ) {
         guard publicationSequence >= lastDomainProjectionSequence else { return }
         lastDomainProjectionSequence = publicationSequence
-        let persistedProjection = keepingNewerPrompts(in: projectedWorkspaces.filter { !$0.isEphemeral })
+        let persistedProjection = projectedWorkspaces.filter { !$0.isEphemeral }.map {
+            keepingNewerPrompts(in: $0, digest: digestsByWorkspaceID[$0.id])
+        }
         let persistedWorkspaceIDs = Set(persistedProjection.map(\.id))
         let localProjection = Self.preservingLocalEphemeralWorkspaces(
             in: persistedProjection,
@@ -5858,6 +5857,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             domainWorkspaceDigestsByID = digestsByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceHealthByID = healthByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceCatalogRevision = catalogRevision
+            forgetOlderDocuments()
         } else {
             let trackedWorkspaceIDs = Set(confirmedDomainReadRegistrationsByWorkspaceID.keys)
                 .union(pendingDomainReadRegistrationsByWorkspaceID.keys)
@@ -5921,25 +5921,26 @@ class WorkspaceManagerViewModel: ObservableObject {
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
     }
 
-    /// A change of another workspace can bring a write of this window before the window has handled
-    /// the write's own event. The stored prompt then stays, because it can have been edited since.
-    /// Any other text comes from outside and is taken.
-    private func keepingNewerPrompts(in projectedWorkspaces: [WorkspaceModel]) -> [WorkspaceModel] {
-        projectedWorkspaces.map { projected in
-            let sentTabs = writesUnderWay.values.filter { $0.id == projected.id }.flatMap(\.composeTabs)
-            var result = projected
-            for (index, tab) in projected.composeTabs.enumerated()
-                where sentTabs.contains(where: { $0.id == tab.id && $0.promptText == tab.promptText })
-            {
-                let identity = WorkspaceSelectionIdentity(workspaceID: projected.id, tabID: tab.id)
-                result.composeTabs[index].promptText = composeTab(for: identity)?.promptText ?? tab.promptText
-            }
-            return result
+    /// A change of another workspace can bring a document that this window has sent, before the window
+    /// has handled that write's event. The stored prompts then stay, because they can have been edited
+    /// since. Any other document comes from outside and is taken as it is.
+    private func keepingNewerPrompts(in projected: WorkspaceModel, digest: String?) -> WorkspaceModel {
+        guard sentDocuments.contains(where: { $0.workspaceID == projected.id && $0.digest == digest }) else { return projected }
+        var result = projected
+        for (index, tab) in projected.composeTabs.enumerated() {
+            let identity = WorkspaceSelectionIdentity(workspaceID: projected.id, tabID: tab.id)
+            result.composeTabs[index].promptText = composeTab(for: identity)?.promptText ?? tab.promptText
         }
+        return result
     }
 
-    func forgetWrite(_ operationID: UUID) {
-        writesUnderWay[operationID] = nil
+    /// Forgets the documents that were meant for a revision before the one the window has handled. The
+    /// handled document stays, because the bridge and the list reload can each bring it.
+    func forgetOlderDocuments() {
+        sentDocuments.removeAll {
+            $0.revision < domainWorkspaceRevisionsByID[$0.workspaceID]?.workingRevision ?? 0
+                && $0.digest != domainWorkspaceDigestsByID[$0.workspaceID]
+        }
     }
 
     /// Canonical projections intentionally exclude ephemeral records. Preserve locally owned
@@ -12436,7 +12437,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func scheduleSave(workspaceID: UUID, source: WorkspaceSaveSource) {
-        guard workspace(withID: workspaceID)?.isEphemeral != true,
+        guard !WindowStatesManager.shared.isTerminating,
+              workspace(withID: workspaceID)?.isEphemeral != true,
               !agentAdmissionRecoveryOwnsWorkspace(workspaceID)
         else { return }
         abandonAgentAdmissionRecoveryWorkingCommits(workspaceID: workspaceID)
@@ -12709,8 +12711,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             let exists = snapshot.workspaces.contains {
                 $0.document.workspaceID == workspaceToSave.id
             }
-            let operationID = UUID()
-            writesUnderWay[operationID] = workspaceToSave
             outcome = if exists {
                 try await domainWorkspaceAuthorityClient.save(
                     workspaceToSave,
@@ -12719,17 +12719,14 @@ class WorkspaceManagerViewModel: ObservableObject {
                         workspaceToSave.id
                     ]?.workingRevision,
                     expectedContentDigest: domainWorkspaceDigestsByID[workspaceToSave.id],
-                    operationIDs: .init(saved: operationID)
+                    willSend: { self.sentDocuments.append((workspaceToSave.id, $0, $1)) }
                 )
             } else {
                 try await domainWorkspaceAuthorityClient.create(
                     workspaceToSave,
                     fileURL: targetURL,
-                    operationID: operationID
+                    willSend: { self.sentDocuments.append((workspaceToSave.id, $0, $1)) }
                 )
-            }
-            if outcome.disposition != .applied {
-                forgetWrite(operationID)
             }
         }
         if !requiresExactSnapshotAttempt {

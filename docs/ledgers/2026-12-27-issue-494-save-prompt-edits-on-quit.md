@@ -2,13 +2,14 @@
 
 Request: issue #494 · Plan: `494-save-prompt-edits-on-quit-2026-12-26.md`, section B
 
-Text typed right before a quit was lost, because no quit step saved a workspace. The run makes the quit save the open workspaces, for at most 3 seconds. It builds on the change for #524, which `docs/ledgers/2026-12-26-issue-524-ordinary-save-keeps-typed-prompt.md` records, and uses its terms. Where item 3 changed something, the text under item 1 is the current state.
+Text typed right before a quit was lost, because no quit step saved a workspace. The run makes the quit save the open workspaces, for at most 3 seconds. It builds on the change for #524, which `docs/ledgers/2026-12-26-issue-524-ordinary-save-keeps-typed-prompt.md` records, and uses its terms. The text under each item is the current state, also where a later item changed it.
 
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. Quit saves the open workspaces within the limit | done | pair (Claude Opus 5.6) | `fix(workspaces): save the last prompt edit at quit` |
 | 2. Ledger and checks | done | orchestrator | the same commit |
 | 3. Fixes from the review of the finished change | done | pair (Claude Opus 5.6) | `fix(workspaces): keep the last edit when another window saves` |
+| 4. A window recognizes its own writes by the document | done | pair (Claude Opus 5.6), orchestrator | `fix(workspaces): recognize a window's own writes by their digest` |
 
 ## Guarantee
 
@@ -83,29 +84,24 @@ The three parts come from the approved plan:
 ## 2. Ledger and checks
 
 - Evidence: the commit preflight passes. The result of the full `pr-ready` check is in the pull request description.
-- Size of the whole change: 169 added and 53 removed lines of source, where the plan expected about 92 added. Item 1 has 111 of them. The difference to the plan is the repeat and the log line for a failed save. Item 3 added 65. The tests have 523 added lines, where the plan expected about 250.
+- Size of the whole change: 180 added and 58 removed lines of source, where the plan expected about 92 added. Item 1 alone has 111. The difference to the plan is the repeat and the log line for a failed save. Items 3 and 4 came from reviews. The tests have 637 added lines, where the plan expected about 250.
 - Not run: the live checks. They are in the pull request description. No test covers the call in `applicationShouldTerminate`, so only they do.
 - Refactor pass: three suggestions, none taken. Merging the timer's save handle into the list of queued saves would remove about three lines, but it needs a new structure for the entries and touches the recovery code. The other two, a rename and a shared helper for stopping the timer, don't remove any lines.
 
 ## 3. Fixes from the review of the finished change
 
-- Decision: when a change in another workspace brings back a prompt that this window itself sent, the stored prompt stays. Each window reads all workspaces again when another one is saved. That snapshot can hold this window's own write before the window has handled the write's event. The window then replaced a newer edit with its own older text, and the next save wrote the older text. A write is remembered under its operation ID until its event has been handled, or until the runtime didn't apply it. Any other text comes from outside and is taken. The reload of the workspace list uses the same check, but has no test of its own. Source: review finding.
+- Decision: when a change in another workspace brings back a prompt that this window itself sent, the stored prompt stays. Each window reads all workspaces again when another one is saved. That snapshot can hold this window's own write before the window has handled the write's event. The window then replaced a newer edit with its own older text, and the next save wrote the older text. Any other text comes from outside and is taken. Item 4 describes how the window tells them apart. The reload of the workspace list uses the same check. Source: review finding.
 - Evidence: this loss doesn't need a quit. In a throwaway test on `7645ac2d8`, the state after #524, an ordinary save put the older text into the editor and the file. From reading the code, the state before #524 (`de3ef6e12`) loses the text the same way in a tab with a Context Builder session, which every tab has once it has changed.
 - Decision: remembering only the last write isn't enough. In a throwaway test with a busy runtime, a second write began before the first one's event was handled, and the tab went back to the older text in 10 of 20 rounds with a queued save and in 14 of 20 with a refresh's working commit. With all writes under way it was none. Remembering sent texts without an end would ignore a real change back to an earlier text. Source: review finding.
 - Decision: a recovery after a failed agent start leaves the saves it cancels in the list until they have ended, so a closing window and a quit still wait for one that is already writing. Source: review finding.
-- Decision: no ordinary save starts once the app terminates. The check is in `pollAndSaveState`, before the capture. A second check in `scheduleSave` was removed, because the app reaches it only through `pollAndSaveState`. Source: review finding.
+- Decision: no ordinary save starts once the app terminates. One check is in `pollAndSaveState`, before the capture. The other is in `scheduleSave`, because `updatePromptText` and `updateSelectedMetaPromptIDs` call that directly. Nothing in the app calls those two today. Source: review finding.
 - Decision: the quit has one deadline on a monotonic clock, set as its first statement. No waiting save and no repeat starts after it, also when the quit is late to cancel them. No test shows that it is the first statement. Source: review finding.
-- Decision: the check for a canceled save after its wait was removed. The deadline and the save's own checks cover it, and no test failed without it. Source: orchestrator judgment.
+- Decision: a canceled save has no check of its own, neither after its wait nor before the repeat. After the wait, the deadline and the save's own checks cover it. Before the repeat, nothing can cancel the save, because nothing is awaited between giving up and the repeat. Source: orchestrator judgment.
 - Decision: the test helpers count the version's moves from before an edit, so they can't miss one on a busy machine. The tests for the order of saves check the state of the queue, where they waited 600 ms for a write before. Source: review finding.
-- Evidence: each protection was switched off once. The older ones in the table under item 1 were run again with this version.
+- Evidence: each protection of this item was switched off once, and at least one test failed each time. The older ones in the table under item 1 were run again with this version.
 
   | Switched off | What failed | What it showed |
   | --- | --- | --- |
-  | The stored prompt stays | `testASaveInAnotherWindowKeepsTheLastEdit`, all three rows | the tab has `held`, not `newest` |
-  | A save is remembered | its rows "during a save" and "the next write has begun" | the same |
-  | A working commit is remembered | its row "during a working commit" | the same |
-  | All writes under way are remembered, not only the last | its row "the next write has begun" | the same |
-  | A write is forgotten after its event, or when it wasn't applied (three places) | row "another window brings back saved text" of `testTypedTextReachesItsOwnTab` | the tab never gets the text from outside |
   | A recovery leaves the saves in the list | `testAClosingWindowWaitsForASaveThatARecoveryCanceled` | the teardown doesn't wait |
   | The deadline after the wait | `testAWaitingSaveDoesNotStartAfterTheQuitsDeadline` | a save started |
   | The deadline before the repeat | `testASaveThatGaveUpIsNotRepeated`, row "the quit's deadline has passed" | the save was repeated |
@@ -113,9 +109,35 @@ The three parts come from the approved plan:
   | The timer skips a tick while a save runs | `testSavesOfOneWorkspaceRunInOrder`, row "command S, then the timer" | a second save ran |
   | The limit cancels a queued working commit | `testTheEndOfTheQuitsWaitCancelsAQueuedWorkingCommit` | the journal changed |
   | No repeat during a switch, and none during a refresh | `testASaveThatGaveUpIsNotRepeated`, one row each | the save was repeated |
-  | A canceled save isn't repeated | its row "the save is canceled" | the same |
   | No repeat while the timer runs | its row "the window's timer runs" | the same |
 
-- Declined: a save whose working document was applied but whose file write failed is forgotten at once. Newer text can then still be replaced, if another window saves within the same few milliseconds. Remembering a failed write longer would make the window ignore a real change from outside, for example after a conflict.
 - Declined: the writes of a recovery aren't remembered. What a recovery keeps and drops is #566.
 - Not remembered: the saves that clean up duplicate workspaces or restore a merged one.
+
+## 4. A window recognizes its own writes by the document
+
+- Decision: a window recognizes its own write by the digest of the document it sent. Only in such a document does it keep its stored prompts. Before, it compared the text of each tab, and that could ignore a real change: while a save with `Second` is held, another window writes `newer` and then a different document in which the tab has `Second` again. The window took that for its own write and kept `newer`. The digest is taken from the bytes that are sent, because encoding the same workspace again can give different bytes. Source: review finding.
+- Decision: the revision isn't part of the comparison. When two writes of a window overlap in the runtime, both are meant for the same revision, and the second one lands at a later one. In a test, comparing the revision too lost the newest text there. Without it, a document from outside could match only if it were byte for byte what the window sent, and nothing outside can read those bytes before they are published. Source: orchestrator judgment.
+- Decision: the revision decides how long a digest is remembered. The window forgets the digests that were meant for a revision before the one it has handled, both when it reads all workspaces and at its own events, so a missed event leaves nothing behind for long. The document it has just handled stays, because the event and the reload of the workspace list can each bring it. Source: review finding.
+- Decision: a write that throws leaves nothing to remember. Encoding is the only step that can throw, and the digest is recorded after it. A write that fails later keeps its entry, because the runtime can have taken the document. Source: review finding.
+- Effect: a save whose file write fails after its document reached the runtime no longer brings its older text back. Before this item it could, when another window saved at that moment.
+- What can stay: the last digests of a deleted workspace, and one digest for each attempt while the runtime refuses every write. A digest needs about a hundred bytes and has no effect without the document that belongs to it.
+- Evidence: each protection of this item was switched off once, and at least one test failed each time.
+
+  | Switched off | What failed | What it showed |
+  | --- | --- | --- |
+  | A save is reported | `testASaveInAnotherWindowKeepsTheLastEdit`, rows "during a save" and "the next write has begun", `testAFailedSaveDoesNotBringItsTextBack`, and `testAWindowForgetsItsOlderWrites` | `held`, not `newest`, and in the last test no digest |
+  | A working commit is reported | `testASaveInAnotherWindowKeepsTheLastEdit`, rows "during a working commit" and "the next write has landed after it" | the text before the last edit |
+  | A new workspace is reported | `testANewWorkspaceKeepsTextTypedBeforeItIsCreated` | an empty prompt, not `typed` |
+  | The digest is compared | `testTypedTextReachesItsOwnTab`, both rows "another window brings back …" | the tab never gets the text from outside |
+  | The revision isn't compared | `testASaveInAnotherWindowKeepsTheLastEdit`, row "the next write has landed after it" | the text before the last edit |
+  | Older digests are forgotten, when the window reads all workspaces and at its own events | `testAWindowForgetsItsOlderWrites`, for each of the two | the older digests stay |
+  | The handled document stays | `testASaveInAnotherWindowKeepsTheLastEdit`, row "the next write has landed after it" | the text before the last edit |
+  | A digest that was meant for the handled revision stays | `testASaveInAnotherWindowKeepsTheLastEdit`, row "the next write has landed after it" | the text before the last edit |
+  | The digest is recorded after the encoding | `testAWindowForgetsItsOlderWrites` | a digest stays after a write that can't be encoded |
+  | The check in `scheduleSave` | `testNoSaveStartsAfterTheQuitsWaitHasEndedEarly`, row "a changed prompt selection" | the file and the journal changed |
+
+- Evidence: on the version before this item, `testAFailedSaveDoesNotBringItsTextBack` and the row "another window brings back a saving window's text" fail too.
+- Decision: the tests for the limit, the deadline and the queued working commit were rewritten to wait for a signal, where one counted on a single turn of the main queue. I switched off what they cover again, and each one failed. Source: review finding.
+- Evidence: `PromptEditSaveTests` (17), `AgentAdmissionRecoveryTests` (40) and `WorkspaceDuplicateCleanupTests` (8) pass. The last independent review pass has no open finding in the source.
+- Decision: the helper that opens a test window also unloads its folders after the teardown. A closing window leaves them loaded, and each one holds a file watcher. `PromptEditSaveTests` left 80 watchers running, and the full check then failed in later suites, because the test process couldn't start any more. Now it leaves 4, from the rows where the window itself is gone before the test ends. Source: failed full check.
