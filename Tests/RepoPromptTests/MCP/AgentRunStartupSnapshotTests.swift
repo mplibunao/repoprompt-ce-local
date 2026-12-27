@@ -1447,6 +1447,12 @@ import XCTest
                 try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
                 XCTAssertEqual(session.draftText, "queued follow-up")
                 XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, hasReply ? ["first", "queued follow-up"] : ["first"])
+                if hasReply {
+                    XCTAssertTrue(zip(session.items, session.items.dropFirst()).contains { request, notice in
+                        request.kind == .user && request.text == "queued follow-up"
+                            && notice.kind == .error && notice.text.contains("Unsent input was kept in the chat")
+                    })
+                }
             }
         }
 
@@ -1646,6 +1652,10 @@ import XCTest
             await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
             XCTAssertEqual(session.draftText, "refused")
             XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, ["first", "uncertain"])
+            XCTAssertTrue(zip(session.items, session.items.dropFirst()).contains { request, notice in
+                request.kind == .user && request.text == "uncertain"
+                    && notice.kind == .error && notice.text.contains("Codex may have received this message")
+            })
         }
 
         private func holdRefusedSteer(on fixture: Fixture) -> StartupTestHeldGate {
