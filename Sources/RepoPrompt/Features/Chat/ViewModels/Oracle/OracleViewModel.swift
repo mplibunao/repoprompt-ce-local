@@ -2962,13 +2962,13 @@ class OracleViewModel: ObservableObject {
 
     @discardableResult
     private func installMessages(_ newSortedMessages: [AIChatMessage], for session: ChatSession, replacing expected: [AIChatMessage]? = nil) -> Bool {
-        let existing = messageStore[session.id] ?? []
-        // An empty transcript may have been unloaded during the read.
+        let live = messageStore[session.id]
+        // Unloading removes the entry. Resending the only turn can leave it empty.
         // Rebuilding an answer can reset its revision count without changing its ID.
-        if let expected, !existing.isEmpty, !existing.elementsEqual(expected, by: { $0 == $1 && $0.content == $1.content }) {
+        if let expected, let live, !live.elementsEqual(expected, by: { $0 == $1 && $0.content == $1.content }) {
             if let index = sessions.firstIndex(where: { $0.id == session.id }) {
                 var updated = sessions[index]
-                updated.messages = Self.storedMessages(from: existing)
+                updated.messages = Self.storedMessages(from: live)
                 updated.messageCount = nil
                 // The row now matches the live answer even if the file still has the old one.
                 staleAutosaveBaselines.insert(session.id)
@@ -2978,7 +2978,7 @@ class OracleViewModel: ObservableObject {
         }
 
         nextSequenceIndexBySession[session.id] = (newSortedMessages.last?.sequenceIndex ?? -1) + 1
-        for message in existing {
+        for message in live ?? [] {
             sessionIDByMessageId.removeValue(forKey: message.id)
         }
         objectWillChange.send()
