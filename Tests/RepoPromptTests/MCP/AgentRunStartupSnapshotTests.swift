@@ -1165,9 +1165,13 @@ import XCTest
             )
         }
 
-        private func steeringFixture(gatedReadinessCalls: Set<Int> = []) async throws -> Fixture {
+        private func steeringFixture(gatedReadinessCalls: Set<Int> = [], mcpControlled: Bool = true) async throws -> Fixture {
             let fixture = makeFixture(gatedReadinessCalls: gatedReadinessCalls)
-            try await fixture.activateMCPControl(startPending: false)
+            if mcpControlled {
+                try await fixture.activateMCPControl(startPending: false)
+            } else {
+                fixture.session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+            }
             let first = try fixture.submit("first")
             try await startupTestJoin(first.task)
             await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
@@ -1384,8 +1388,8 @@ import XCTest
             return workspace
         }
 
-        private func holdSteerAtReadiness() async throws -> Fixture {
-            let fixture = try await steeringFixture(gatedReadinessCalls: [2])
+        private func holdSteerAtReadiness(mcpControlled: Bool = true) async throws -> Fixture {
+            let fixture = try await steeringFixture(gatedReadinessCalls: [2], mcpControlled: mcpControlled)
             showTab(of: fixture)
             XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "held", tabID: fixture.tabID), .submitted)
             try await eventually { fixture.readiness.isWaiting(2) }
@@ -1433,6 +1437,110 @@ import XCTest
             XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
             XCTAssertEqual(fixture.controller.steerUserTurnTexts, [])
             XCTAssertEqual(fixture.session.runState, .cancelled)
+        }
+
+        /// A chat whose turn is running, where the message "held" stays in its preparation until `hold` opens.
+        private func steeringFixture(preparing hold: StartupTestHeldGate) async throws -> Fixture {
+            let fixture = try await steeringFixture()
+            showTab(of: fixture)
+            fixture.cleanup.heldGates.append(hold)
+            fixture.viewModel.test_beforeStartMessageAugmentation = { text in
+                if text == "held" {
+                    await hold.wait()
+                }
+            }
+            return fixture
+        }
+
+        func testCodexStopReturnsAMessageStillBeingPrepared() async throws {
+            let hold = StartupTestHeldGate()
+            let fixture = try await steeringFixture(preparing: hold)
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let target = try XCTUnwrap(viewModel.makeComposerProps().cancelTarget)
+            let upload = try stagedImage()
+            let file = AgentTaggedFileAttachment(relativePath: "kept.swift", displayName: "kept.swift")
+            session.pendingImageAttachments = [upload.attachment]
+            session.pendingTaggedFileAttachments = [file]
+            XCTAssertEqual(viewModel.submitUserTurn(text: "held", tabID: fixture.tabID), .submitted)
+            try await eventually { hold.isWaiting }
+            XCTAssertEqual(viewModel.submitUserTurn(text: "waiting", tabID: fixture.tabID), .submitted)
+            viewModel.storeDraftText(for: fixture.tabID, "new typing")
+
+            await viewModel.cancelAgentRun(target: target)
+            hold.release()
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+            XCTAssertEqual(fixture.controller.steerUserTurnTexts, [])
+            XCTAssertEqual(session.runState, .cancelled)
+            XCTAssertEqual(session.draftText, "held\nwaiting\nnew typing")
+            XCTAssertEqual(session.pendingImageAttachments, [upload.attachment])
+            XCTAssertEqual(session.pendingTaggedFileAttachments, [file])
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first"])
+        }
+
+        func testCodexStopReportsAnAutomatedSteerStillBeingPrepared() async throws {
+            let hold = StartupTestHeldGate()
+            let fixture = try await steeringFixture(preparing: hold)
+            let session = fixture.session
+            let tracker = session.codexSteerAckTracker
+            let attempt = tracker.beginAttempt()
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "held", tabID: fixture.tabID, codexAttemptID: attempt), .submitted)
+            tracker.authorizeDispatch(attemptID: attempt)
+            try await eventually { hold.isWaiting }
+
+            await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+            hold.release()
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+            XCTAssertEqual(session.draftText, "")
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first"])
+            XCTAssertEqual(fixture.errorTexts, ["This message wasn't sent:\nheld"])
+        }
+
+        func testCodexMessageBeingPreparedIsSentWhenItsRunEndsWithoutAStop() async throws {
+            let hold = StartupTestHeldGate()
+            let fixture = try await steeringFixture(preparing: hold)
+            let session = fixture.session
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "held", tabID: fixture.tabID), .submitted)
+            try await eventually { hold.isWaiting }
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: fixture.controller
+            )
+            XCTAssertEqual(session.runState, .completed)
+
+            hold.release()
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first", "held"])
+            XCTAssertEqual(session.draftText, "")
+        }
+
+        func testConfirmedCheckoutChangeReturnsAWaitingCodexMessage() async throws {
+            // A chat under MCP control can't change its checkout.
+            let fixture = try await holdSteerAtReadiness(mcpControlled: false)
+            let session = fixture.session
+            let worktree = storageRoot.appendingPathComponent("worktree", isDirectory: true)
+            try FileManager.default.createDirectory(at: worktree, withIntermediateDirectories: true)
+            session.worktreeBindings = [AgentSessionWorktreeBinding(
+                id: "binding",
+                repositoryID: "repo",
+                repoKey: "repo",
+                logicalRootPath: storageRoot.path,
+                worktreeID: "worktree",
+                worktreeRootPath: worktree.path,
+                source: "test"
+            )]
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "waiting", tabID: fixture.tabID), .submitted)
+            try await eventually { session.codexDispatchSerialGate.test_hasWaiter(for: 2) }
+
+            let result = await fixture.viewModel.selectExecutionLocation(.local, for: fixture.tabID, confirmedChange: .activeRunStop)
+            fixture.readiness.release(2, ready: true)
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(result, .applied)
+            XCTAssertEqual(session.worktreeBindings, [])
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+            XCTAssertEqual(session.runState, .cancelled)
+            XCTAssertEqual(session.draftText, "held\nwaiting")
         }
 
         private func waitingSteer(_ text: String, ticket: UInt64, on fixture: Fixture) async throws -> WaitOutcome {
