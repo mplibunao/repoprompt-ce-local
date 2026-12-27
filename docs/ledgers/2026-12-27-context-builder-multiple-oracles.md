@@ -10,7 +10,7 @@ I ported the Context Builder changes from upstream PR 884 and its follow-ups so 
 | 4. Show the result on the card | done | `feat(agent-mode): show how many Oracles answered Context Builder` |
 | 5. Switch workspaces during a follow-up | done | `test(context-builder): check workspace switches before and during a send` |
 | 6. Ask the primary in an inactive workspace | done | `test(context-builder): exercise follow-ups in an inactive workspace` |
-| 7. Show the limit on additional Oracles | pending | |
+| 7. Show the limit on additional Oracles | done | `fix(context-builder): show the limit on additional Oracles` |
 
 ## 1. Prepare the prompt
 
@@ -63,3 +63,9 @@ On the first rerun `testReviewRefusesMissingOracleAndUsesWorkspaceChoiceAtRetryL
 I changed `testInactiveWorkspaceReducesOnlyAGroupToItsPrimary` to start a follow-up for a tab in the first workspace while the window shows a second workspace with the same root. I used the tab’s original workspace ID and replaced the provider transport so I could count sends and check the model. Only the primary answered for a group. The reply explained why. I got one answer and no note with one Oracle or a compatible Model Preset.
 
 I removed `reply.reducedToPrimaryForInactiveWorkspace = reduced` from `runMCPPlanOrQuestion` and reran the test. The group failed both checks. The flag was false and the continuation hint lost the workspace note. I restored the line and all 21 tests passed. I exercised the follow-up and hint in the test. The live workspace switch cancelled discovery before I could check this reply.
+
+## 7. Show the limit on additional Oracles
+
+With five additional Oracles, the window showed “Unknown error” and a description of the Swift error. I now use the message from `ChatToolError`. In `testReviewRefusesMissingOracleAndUsesWorkspaceChoiceAtRetryLaunch` I checked that the window shows the limit and doesn’t send the request. The new check failed before the fix. All 21 tests passed with it.
+
+I checked how `uiFollowUpSelection` and `selectModel` handle a blank primary. Without a Model Preset, both the window and MCP refuse that follow-up even when other Oracles are configured. An unavailable primary with a configured model ID can fail its own lane while the others answer.

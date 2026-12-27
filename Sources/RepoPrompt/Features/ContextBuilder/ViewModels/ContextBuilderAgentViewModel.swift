@@ -4654,6 +4654,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     private func backgroundPlanErrorMessage(from error: Error) -> String {
         (error as? ContextBuilderGenerationError)?.errorDescription
             ?? (error as? OracleContextBuilderCompletionError)?.errorDescription
+            ?? (error as? ChatToolError)?.errorDescription
             ?? error.asFriendlyString()
     }
 

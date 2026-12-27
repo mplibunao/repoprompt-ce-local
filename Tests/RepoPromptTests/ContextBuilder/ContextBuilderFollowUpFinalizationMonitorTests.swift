@@ -908,10 +908,19 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             XCTAssertEqual(oracle.sessions.map(\.id), chatIDs)
             XCTAssertTrue(submissions.isEmpty)
 
+            profile.planningModelRaw = AIModel.gpt61SolHigh.rawValue
+            profile.additionalOracleModelRaws = Array(repeating: AIModel.gpt5.rawValue, count: 5)
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: profile)
+            builder.startBackgroundPlanGeneration(tabID: tabID, oracleViewModel: oracle, mode: .review)
+            let overLimit = try XCTUnwrap(session.backgroundPlanTask)
+            await overLimit.value
+            XCTAssertEqual(session.backgroundPlanError, "Choose at most four additional Oracles.")
+            XCTAssertTrue(submissions.isEmpty)
+
             let occupied = try await oracle.createSession(named: "Plan", tabID: tabID, activateInUI: false, setActiveForTab: false)
             let query = await oracle.sendMessage("Still answering", sessionID: occupied.id, overrideModel: .gpt5)
             XCTAssertEqual(oracle.sessions.first { $0.id == occupied.id }?.effectiveMessageCount, 0)
-            profile.planningModelRaw = AIModel.gpt61SolHigh.rawValue
+            profile.additionalOracleModelRaws = nil
             store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: profile)
             builder.startBackgroundPlanGeneration(tabID: tabID, oracleViewModel: oracle, mode: .review)
             let retry = try XCTUnwrap(session.backgroundPlanTask)
