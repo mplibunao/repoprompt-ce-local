@@ -2250,6 +2250,11 @@ extension MCPServerViewModel {
         } catch is FileToolAuthorityFailure {
             return false
         }
+        guard prospectiveFileToolLookupSourceIsCurrent(
+            tabID: tabID,
+            workspaceID: workspaceID,
+            expectedSourceIdentity: authority.sourceIdentity
+        ) else { return false }
         return try authority.performIfCurrent(
             workspaceManager: workspaceManager,
             operation: operation
@@ -2275,31 +2280,23 @@ extension MCPServerViewModel {
         )
         if let frozenAuthority = routed.snapshot.frozenFileToolAuthority {
             let liveSourceSnapshot = liveFileToolSourceSnapshot(for: routed.snapshot)
-            if frozenAuthority.sourceIdentity != liveSourceSnapshot.fileToolAuthoritySourceIdentity {
-                if let connectionID = metadata.connectionID,
-                   var bound = tabContextByConnectionID[connectionID],
-                   fileToolLookupRouteMatches(bound, routed.snapshot)
-                {
-                    replaceFileToolBindingSource(
-                        connectionID: connectionID,
-                        context: &bound,
-                        source: liveSourceSnapshot.fileToolLookupSource
-                    )
-                    tabContextByConnectionID[connectionID] = bound
-                }
+            if frozenAuthority.sourceIdentity != liveSourceSnapshot?.fileToolAuthoritySourceIdentity {
+                refreshStoredFileToolSource(for: routed.snapshot)
                 throw FileToolAuthorityFailure.superseded
             }
             MCPToolExecutionHandlerPhaseContext.report(.fileToolAuthorityValidation)
             do {
                 try await validateStoredFileToolAuthority(frozenAuthority, for: routed.snapshot)
             } catch let failure as FileToolAuthorityFailure {
-                // Validation suspends, so the connection's route can be replaced meanwhile; that
-                // reports `.superseded`, not the old session's worktree.
+                // Validation suspends, so the tab's session or the connection's route can be
+                // replaced meanwhile; that reports `.superseded`, not the old session's worktree.
                 if case .unavailableWorktree = failure {
+                    let sourceReplaced = frozenAuthority.sourceIdentity
+                        != liveFileToolSourceSnapshot(for: routed.snapshot)?.fileToolAuthoritySourceIdentity
                     let routeReplaced = metadata.connectionID
                         .flatMap { tabContextByConnectionID[$0] }
                         .map { !fileToolLookupRouteMatches($0, routed.snapshot) } ?? false
-                    if routeReplaced {
+                    if sourceReplaced || routeReplaced {
                         throw FileToolAuthorityFailure.superseded
                     }
                 }
@@ -2379,6 +2376,9 @@ extension MCPServerViewModel {
                 workspaceManager: workspaceManager,
                 store: promptVM.workspaceFileContextStore
             )
+            guard fileToolLookupSnapshotIsCurrent(authoritySnapshot, connectionID: bindingConnectionID),
+                  fileToolBindingSourceIsCurrent(authoritySource, for: authoritySnapshot)
+            else { throw FileToolAuthorityFailure.superseded }
             MCPToolExecutionHandlerPhaseContext.report(.fileToolAuthorityValidation, transition: .completed)
             return frozenAuthority
         } catch is CancellationError {
@@ -2405,9 +2405,9 @@ extension MCPServerViewModel {
     }
 
     /// The routed snapshot with the live tab's lookup source, which is what a frozen authority's
-    /// source identity must still match.
+    /// source identity must still match. Nil once the tab is gone, except for a run, which keeps its own.
     @MainActor
-    private func liveFileToolSourceSnapshot(for snapshot: TabContextSnapshot) -> TabContextSnapshot {
+    private func liveFileToolSourceSnapshot(for snapshot: TabContextSnapshot) -> TabContextSnapshot? {
         var liveSourceSnapshot = snapshot
         if snapshot.runID == nil,
            let workspaceID = snapshot.workspaceID,
@@ -2422,12 +2422,33 @@ extension MCPServerViewModel {
            )
         {
             liveSourceSnapshot.applyFileToolLookupSource(current.fileToolLookupSource)
+        } else if snapshot.runID == nil {
+            return nil
         }
         return liveSourceSnapshot
     }
 
-    /// Validates the authority stored with a bound context, and refuses it once the tab reads another checkout.
-    /// The comparison follows the validation, the only step that suspends, whether it passed or failed.
+    /// The context with the source its live tab uses now, after loading the Agent session's bindings if needed.
+    @MainActor
+    func followingLiveSource(_ context: TabContextSnapshot) async -> TabContextSnapshot {
+        guard var live = liveFileToolSourceSnapshot(for: context) else { return context }
+        _ = await hydrateFileToolLookupSnapshotIfNeeded(&live, connectionID: nil)
+        return live
+    }
+
+    /// Moves the connection bound through `snapshot` to its tab's current source, without a stored authority.
+    @MainActor
+    private func refreshStoredFileToolSource(for snapshot: TabContextSnapshot) {
+        guard let live = liveFileToolSourceSnapshot(for: snapshot) else { return }
+        for (connectionID, var bound) in tabContextByConnectionID where fileToolLookupRouteMatches(bound, snapshot) {
+            replaceFileToolBindingSource(connectionID: connectionID, context: &bound, source: live.fileToolLookupSource)
+            bound.frozenFileToolAuthority = nil
+            tabContextByConnectionID[connectionID] = bound
+        }
+    }
+
+    /// Validates the authority stored with a bound context. Once the tab reads another checkout, this call is
+    /// refused and the connection refreshed. The comparison follows the validation, the only step that suspends.
     @MainActor
     func validateStoredFileToolAuthority(
         _ authority: FrozenFileToolAuthority,
@@ -2436,25 +2457,24 @@ extension MCPServerViewModel {
         guard let workspaceManager else { throw FileToolAuthorityFailure.unavailable }
         do {
             try await authority.validate(workspaceManager: workspaceManager, store: promptVM.workspaceFileContextStore)
-        } catch where !liveTab(of: snapshot, readsCheckoutOf: authority) {
+        } catch where !liveTab(of: snapshot, readsCheckoutOf: authority) {}
+        guard liveTab(of: snapshot, readsCheckoutOf: authority) else {
+            refreshStoredFileToolSource(for: snapshot)
             throw FileToolAuthorityFailure.superseded
         }
-        guard liveTab(of: snapshot, readsCheckoutOf: authority) else { throw FileToolAuthorityFailure.superseded }
     }
 
     /// Whether the live tab replaces the same logical roots with the same worktrees as the authority, whichever
-    /// Agent session it runs. Bindings that aren't known yet don't match.
+    /// Agent session it runs. A tab that is gone, or has unknown or unclear bindings, doesn't match.
     @MainActor
     private func liveTab(of snapshot: TabContextSnapshot, readsCheckoutOf authority: FrozenFileToolAuthority) -> Bool {
-        let liveSource = liveFileToolSourceSnapshot(for: snapshot).fileToolLookupSource
-        guard let liveBindings = try? liveSource.validatedWorktreeBindings() else { return false }
+        let live = liveFileToolSourceSnapshot(for: snapshot)
+        guard let liveBindings = try? live?.fileToolLookupSource.validatedWorktreeBindings() else { return false }
         let standardized = { (path: String) in StandardizedPath.absolute((path as NSString).expandingTildeInPath) }
-        let liveRoots = Dictionary(
-            liveBindings.map { (standardized($0.logicalRootPath), standardized($0.worktreeRootPath)) },
-            uniquingKeysWith: { $1 }
-        )
-        let storedRoots = authority.lookupContext.bindingProjection?.replacementsByLogicalRootPath ?? [:]
-        return liveRoots == storedRoots.mapValues(\.physicalRoot.standardizedFullPath)
+        let liveRoots = liveBindings.map { [standardized($0.logicalRootPath), standardized($0.worktreeRootPath)] }
+        let storedRoots = (authority.lookupContext.bindingProjection?.replacementsByLogicalRootPath ?? [:])
+            .map { [$0.key, $0.value.physicalRoot.standardizedFullPath] }
+        return Set(liveRoots) == Set(storedRoots)
     }
 
     /// Maps a lookup error to the failure a file tool reports. Only the resolver's typed
@@ -2558,6 +2578,7 @@ extension MCPServerViewModel {
             return WorkspaceLookupContext(rootScope: baseScope, bindingProjection: nil)
         }
         if let frozenAuthority = resolved.snapshot.frozenFileToolAuthority {
+            try await validateStoredFileToolAuthority(frozenAuthority, for: resolved.snapshot)
             return frozenAuthority.lookupContext
         }
 

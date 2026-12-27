@@ -193,6 +193,9 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         var resolvedContext = try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageSelection)
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
         try Task.checkCancellation()
+        guard lookupContext != AgentWorkspaceLookupContextResolver.failClosedLookupContext else {
+            throw MCPServerViewModel.FileToolAuthorityFailure.worktreeScopeUnavailable
+        }
         let lookupRootScope = lookupContext.rootScope
         if op != "get" {
             MCPToolExecutionHandlerPhaseContext.report(.manageSelectionIngressWait)
@@ -601,7 +604,7 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         artifactFence: MCPManageSelectionArtifactAuthorizationFence? = nil,
         reviewGitContext: FrozenPromptGitReviewContext? = nil
     ) async throws -> ToolResultDTOs.SelectionReply {
-        resolvedContext.snapshot.selection = selection
+        resolvedContext.snapshot.selection = lookupContext.logicalizeSelection(selection)
         try await MCPSelectionConstruction.completeOperationSpecificConstruction()
         try Task.checkCancellation()
         MCPToolExecutionHandlerPhaseContext.report(.manageSelectionPersistence)

@@ -107,6 +107,7 @@ extension MCPServerViewModel {
 
     @MainActor
     func lookupContext(for context: TabContextSnapshot) async -> WorkspaceLookupContext {
+        let context = await followingLiveSource(context)
         if let authority = context.frozenFileToolAuthority, workspaceManager != nil {
             do {
                 try await validateStoredFileToolAuthority(authority, for: context)

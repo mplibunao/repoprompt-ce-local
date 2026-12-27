@@ -902,7 +902,7 @@ final class MCPServerViewModel: ObservableObject {
             },
             requireCurrentTabContext: { [self] toolName in try await requireCurrentTabContext(toolName: toolName) },
             stabilizedVirtualContext: { [self] context in
-                await stabilizedVirtualContext(for: context)
+                await followingLiveSource(stabilizedVirtualContext(for: context))
             },
             resolveDelegatedReviewPackaging: { [self] tabID, workspaceID, sessionID, runID in
                 let agentModeViewModel = try requireTargetWindow().agentModeViewModel
@@ -7457,7 +7457,7 @@ final class MCPServerViewModel: ObservableObject {
             )
             let requestedSelection = addResult.selection
             if requestedSelection != baseSelection {
-                resolvedContext.snapshot.selection = requestedSelection
+                resolvedContext.snapshot.selection = lookupContext.logicalizeSelection(requestedSelection)
                 let verification = await persistResolvedTabContextSnapshot(resolvedContext, metadata: metadata, mutated: true)
                 do {
                     _ = try MCPSelectionToolProvider.requireCanonicalSelection(

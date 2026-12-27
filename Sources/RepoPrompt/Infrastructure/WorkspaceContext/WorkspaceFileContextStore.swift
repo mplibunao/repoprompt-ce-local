@@ -121,11 +121,10 @@ struct WorkspaceDisplayRootRefsSnapshot: Equatable {
     let allRoots: [WorkspaceRootRef]
 }
 
-/// Counts how often each session worktree root has been loaded or unloaded in one store.
 private final class WorkspaceSessionRootLifetimeClock: @unchecked Sendable {
     private let lock = NSLock()
-    /// Keyed by standardized root path. An entry is never removed, because a path that starts over
-    /// at zero could make an old snapshot current again.
+    /// Loads and unloads per standardized root path. An entry is never removed, because a path that
+    /// starts over at zero could make an old snapshot current again.
     private var generationsByPath: [String: UInt64] = [:]
 
     func advance(physicalRootPaths: [String]) {
