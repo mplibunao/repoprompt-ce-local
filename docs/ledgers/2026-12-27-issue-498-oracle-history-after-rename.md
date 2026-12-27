@@ -8,6 +8,7 @@ I want to reopen and continue Oracle chats saved under either workspace name. Th
 | 2. Save each chat in its original folder | done | Save Oracle chats in the folder I opened them from |
 | 3. Restore and open the requested conversation | done | Restore the requested Oracle chat even when the list omits it |
 | 4. Continue the original group | done | Continue a saved Oracle group only after checking every chat |
+| 5. Recheck queued saves and deletes | done | Recheck the workspace before saving or deleting an Oracle chat |
 
 ## 1. List chats without deleting files
 
@@ -63,6 +64,12 @@ I check the file for each chat before refreshing any of them. I keep local edits
 After item 3, `testGroupChecksAllChatsBeforeContinuingAndRefreshesCleanCopies` caught two extra submissions and changes to both files. `testOracleSendKeepsTheDraftAndContinuesTheOriginalRoster` caught two extra submissions after a binding change. My first fix refused a valid retry when the primary was already on screen. The retry now works with a different binding and the next implicit send works after I clear the binding.
 
 I also reproduced a send after a secondary switched files during the first read and a send that restored a row removed during loading. I now read from the original files and check the registered chats again before updating the list. The background test caught a refusal when the tab briefly gained focus during lookup. I keep the request's original choice about switching tabs. All 65 tests in `MCPOracleCompletionPolicyTests` passed.
+
+## 5. Recheck queued saves and deletes
+
+A delete rebuilds and rechecks its location, as a write does. I use the workspace's current name and storage setting when the queued write starts.
+
+On `6f78da706`, `testQueuedSaveUsesCurrentWorkspaceStorage` failed its destination check and `testDeleteRequiresTheSelectedChat` failed its file contents check. I paused the file queue to change storage while a save waited. With the fix I read the chat from the new location. In the delete test I confirmed the file matched byte for byte after a refused delete. All 168 tests passed across nine suites.
 
 ## Limits
 

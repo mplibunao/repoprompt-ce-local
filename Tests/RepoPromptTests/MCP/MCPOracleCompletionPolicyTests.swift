@@ -725,6 +725,44 @@ import XCTest
             XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), fixture.sessionID)
         }
 
+        func testQueuedSaveUsesCurrentWorkspaceStorage() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the save synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "queued-save")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
+            let chat = ChatSession(workspaceID: fixture.workspaceID, name: "Queued answer")
+            let custom = fixture.storageRoot.appendingPathComponent("Custom", isDirectory: true)
+
+            let save = ChatDataService.test_withFileSavesPaused {
+                let task = Task.immediate { @MainActor in try await oracle.autosaveSession(chat) }
+                manager.workspaces[index].customStoragePath = custom
+                return task
+            }
+            let url = try await save.value
+            XCTAssertEqual(url.deletingLastPathComponent(), custom.appendingPathComponent("Chats", isDirectory: true))
+            let saved = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(saved.id, chat.id)
+        }
+
+        func testDeleteRequiresTheSelectedChat() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "selected-chat")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            var chat = ChatSession(workspaceID: fixture.workspaceID, name: "Saved answer")
+            let url = try await oracle.autosaveSession(chat)
+            let original = try Data(contentsOf: url)
+            var other = ChatSession(workspaceID: fixture.workspaceID)
+            other.fileURL = url
+            await oracle.deleteSession(other)
+            XCTAssertEqual(try Data(contentsOf: url), original)
+
+            chat.fileURL = url
+            await oracle.deleteSession(chat)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+
         func testStubRenameRequiresItsOwnReadableTranscript() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "stub-rename")
             addTeardownBlock { await fixture.cleanup() }

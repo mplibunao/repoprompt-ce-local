@@ -118,11 +118,21 @@ actor ChatDataService {
         return defaultWorkspaceRootURL()
     }
 
-    private nonisolated static func removeItem(at url: URL) async throws {
+    func deleteChatSessionFile(_ session: ChatSession, currentWorkspace: @escaping @Sendable () throws -> WorkspaceModel) async throws {
         try await withCheckedThrowingContinuation {
             (continuation: CheckedContinuation<Void, Error>) in
-            fileSaveQueue.async {
+            Self.fileSaveQueue.async {
                 do {
+                    let workspace = try currentWorkspace()
+                    let location = try Self.location(for: workspace)
+                    if let error = location.lookupError {
+                        throw error
+                    }
+                    let root = workspace.customStoragePath ?? Self.workspaceRootURL()
+                    guard session.workspaceID == workspace.id, let url = session.fileURL,
+                          MCPFilesystemPathContainment.resolvesStrictlyInside(url, root: root),
+                          try Self.read(url, in: location, stub: true).id == session.id
+                    else { throw CocoaError(.fileWriteUnknown) }
                     try FileManager.default.removeItem(at: url)
                     continuation.resume(returning: ())
                 } catch {
@@ -239,6 +249,12 @@ actor ChatDataService {
     }
 
     #if DEBUG
+        nonisolated static func test_withFileSavesPaused<T>(_ body: () -> T) -> T {
+            fileSaveQueue.suspend()
+            defer { fileSaveQueue.resume() }
+            return body()
+        }
+
         nonisolated static func test_setWorkspaceRootOverride(_ root: URL?) async {
             await withCheckedContinuation { continuation in
                 fileSaveQueue.async {
@@ -342,14 +358,17 @@ actor ChatDataService {
     /// Save a ChatSession for a given workspace, returning the file URL on success.
     func saveChatSession(
         _ session: ChatSession,
-        for workspace: WorkspaceModel
+        for original: WorkspaceModel,
+        currentWorkspace: (@Sendable () throws -> WorkspaceModel)? = nil
     ) async throws -> URL {
-        guard !session.isListStub, session.workspaceID == nil || session.workspaceID == workspace.id else {
+        guard !session.isListStub, session.workspaceID == nil || session.workspaceID == original.id else {
             throw CocoaError(.fileWriteUnknown)
         }
         return try await withCheckedThrowingContinuation { continuation in
             Self.fileSaveQueue.async {
                 continuation.resume(with: Result {
+                    let workspace = try currentWorkspace?() ?? original
+                    guard workspace.id == original.id else { throw CocoaError(.fileWriteUnknown) }
                     let location = try Self.location(for: workspace)
                     if let error = location.lookupError {
                         throw error
@@ -664,11 +683,5 @@ actor ChatDataService {
         }
 
         return nil
-    }
-
-    /// Delete a particular chat session file.
-    func deleteChatSessionFile(_ fileURL: URL) async throws {
-        try WorkspaceStoragePaths.requireProfileLocation(fileURL, within: Self.workspaceRootURL())
-        try await Self.removeItem(at: fileURL)
     }
 }

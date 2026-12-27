@@ -1,4 +1,5 @@
 import Combine
+import os
 import SwiftUI
 
 #if DEBUG
@@ -1931,10 +1932,11 @@ class OracleViewModel: ObservableObject {
         }
         clearMCPSessionUIState(for: session.id)
         // 1) Attempt to delete file from disk (if it exists).
-        if let fileURL = session.fileURL {
+        if session.fileURL != nil {
             do {
-                // Ensure we do it on background or in an actor
-                try await chatData.deleteChatSessionFile(fileURL)
+                let (subscription, currentWorkspace) = observeWorkspace(session.workspaceID)
+                defer { subscription.cancel() }
+                try await chatData.deleteChatSessionFile(session, currentWorkspace: currentWorkspace)
             } catch {
                 print("Error deleting chat session file: \(error)")
             }
@@ -3013,7 +3015,20 @@ class OracleViewModel: ObservableObject {
             guard !deletingSessionIDs.contains(session.id) else { throw CancellationError() }
         }
 
-        return try await chatData.saveChatSession(sessionToSave, for: ws)
+        let (subscription, currentWorkspace) = observeWorkspace(wsId)
+        defer { subscription.cancel() }
+        return try await chatData.saveChatSession(sessionToSave, for: ws, currentWorkspace: currentWorkspace)
+    }
+
+    private func observeWorkspace(_ id: UUID?) -> (AnyCancellable, @Sendable () throws -> WorkspaceModel) {
+        let current = OSAllocatedUnfairLock<WorkspaceModel?>(initialState: nil)
+        let subscription = workspaceManager.$workspaces.sink { workspaces in
+            current.withLock { $0 = workspaces.first { $0.id == id } }
+        }
+        return (subscription, {
+            guard let workspace = current.withLock({ $0 }) else { throw CocoaError(.fileNoSuchFile) }
+            return workspace
+        })
     }
 
     // MARK: - Loading All Sessions
