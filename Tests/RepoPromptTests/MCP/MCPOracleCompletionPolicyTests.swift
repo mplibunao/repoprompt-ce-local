@@ -792,15 +792,13 @@ import XCTest
             oracle.storeDraftText(for: fixture.sessionID, "Draft")
             await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
 
-            func checkRefusal(_ reason: String = "can't continue") async throws {
+            func checkRefusal(_ reason: ChatToolError = OracleViewModel.oracleGroupUnavailable) async throws {
                 let before = urls.map { try? Data(contentsOf: $0) }
-                do {
-                    try await oracle.prepareOracleGroup(group, tabContext: nil)
-                    oracle.releaseOracleGroup(group)
-                    XCTFail("Expected a refusal")
-                } catch let error as ChatToolError {
-                    XCTAssertTrue(error.message.contains(reason))
-                }
+                let messages = ids.map { oracle.messagesSnapshot(for: $0).map(\.content) }
+                let call = try turns.call("Again", in: ids[1], through: MCPWindowToolName.oracleSend)
+                let result = try await turns.outcome(of: call)
+                XCTAssertThrowsError(try result.get()) { XCTAssertEqual(($0 as? ChatToolError)?.message, reason.message) }
+                XCTAssertEqual(ids.map { oracle.messagesSnapshot(for: $0).map(\.content) }, messages)
                 XCTAssertEqual(urls.map { try? Data(contentsOf: $0) }, before)
                 XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
                 XCTAssertEqual(oracle.retrieveDraftText(for: fixture.sessionID), "Draft")
@@ -817,6 +815,7 @@ import XCTest
             _ = try await oracle.chatData.loadChatSessionStub(from: urls[1])
             try await checkRefusal()
             let changes: [(inout ChatSession) -> Void] = [
+                { $0.oracleGroup = .init(groupID: group.groupID, members: group.members.reversed()) },
                 { $0.oracleGroup = nil }, { $0.workspaceID = UUID() }, { $0.composeTabID = UUID() },
                 { $0.agentModeRunID = UUID() }, { $0.agentModeSessionID = UUID() }
             ]
@@ -835,19 +834,101 @@ import XCTest
             oracle.updateMessage(withId: message.id) { $0.updateContent("Local") }
             secondary.messages[1] = StoredMessage(isUser: false, rawText: "New", sequenceIndex: 1)
             try JSONEncoder().encode(secondary).write(to: urls[1])
-            try await oracle.prepareOracleGroup(group, tabContext: nil)
+
+            turns.rejectSubmissions()
+            let observer = oracle.oracleTurnObserverForTesting
+            let sibling = try fixture.copyToEarlierFolder(urls[1])
+            let untouched = try Data(contentsOf: sibling)
+            for (lane, replacement) in [(0, nil), (1, Optional(sibling))] {
+                let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == ids[lane] })
+                oracle.setOracleTurnObserverForTesting { [weak oracle] id, checkpoint in
+                    if case .groupMemberLoaded = checkpoint, id == ids[1 - lane] {
+                        oracle?.sessions[index].fileURL = replacement
+                    }
+                }
+                try await checkRefusal()
+                XCTAssertEqual(oracle.sessions[index].fileURL, replacement)
+                XCTAssertEqual(try Data(contentsOf: sibling), untouched)
+                oracle.sessions[index].fileURL = urls[lane]
+            }
+
+            let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == ids[0] })
+            let primary = oracle.sessions[index]
+            oracle.setOracleTurnObserverForTesting { [weak oracle] id, checkpoint in
+                if case .groupMemberLoaded = checkpoint, id == primary.id {
+                    oracle?.sessions.remove(at: index)
+                }
+            }
+            try await checkRefusal()
+            guard !oracle.sessions.contains(where: { $0.id == primary.id }) else {
+                return XCTFail("The follow-up restored the removed primary")
+            }
+            oracle.sessions.insert(primary, at: index)
+            oracle.setOracleTurnObserverForTesting(observer)
+            try await oracle.prepareOracleGroup(group, tabContext: nil, activateInUI: true)
             XCTAssertEqual(ids.map { oracle.messagesSnapshot(for: $0).last?.content }, ["Local", "New"])
             oracle.releaseOracleGroup(group)
 
             oracle.sessions.removeAll { $0.id == ids[1] }
-            try await oracle.prepareOracleGroup(group, tabContext: nil)
+            try await oracle.prepareOracleGroup(group, tabContext: nil, activateInUI: true)
             XCTAssertEqual(oracle.sessions.first { $0.id == ids[1] }?.messages.last?.rawText, "New")
             oracle.releaseOracleGroup(group)
 
             _ = await oracle.sendMessage("Busy", sessionID: ids[0], overrideModel: fixture.model)
             _ = try await turns.packaged(ids[0])
-            try await checkRefusal("still answering")
+            try await checkRefusal(OracleViewModel.oracleGroupBusy)
             await oracle.cancelStreaming(in: ids[0])
+        }
+
+        func testBackgroundGroupContinuesAfterItsTabGainsAndLosesFocusDuringLookup() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-background")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let prompts = fixture.window.promptManager
+            let server = fixture.window.mcpServer
+            let turns = makeTurnDriver(for: fixture)
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            for id in ids {
+                oracle.autosaveChatHistory(for: id, force: true)
+            }
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            oracle.releaseOracleGroup(group)
+            let other = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Other")
+            let otherID = try XCTUnwrap(other).id
+            await prompts.switchComposeTab(otherID)
+            let displayed = oracle.currentSessionID
+            let background = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            oracle.sessions.removeAll { ids.contains($0.id) }
+
+            server.setOracleChatSendOverrideForTesting { args, promptVM, context, policy in
+                let send = Task.immediate { @MainActor in
+                    try await oracle.tool_oracleSend(args: args, promptVM: promptVM, completionPolicy: policy, tabContext: context)
+                }
+                var focused = background
+                focused.activeComposeTabID = fixture.tabID
+                prompts.loadComposeTabsFromWorkspace(focused)
+                return try await send.value
+            }
+            defer { server.setOracleChatSendOverrideForTesting(nil) }
+            oracle.setOracleTurnObserverForTesting { id, checkpoint in
+                if case .groupMemberLoaded = checkpoint, id == ids[0] {
+                    XCTAssertEqual(prompts.activeComposeTabID, fixture.tabID)
+                    prompts.loadComposeTabsFromWorkspace(background)
+                }
+            }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                (UUID(), AsyncThrowingStream { output in
+                    output.yield(ChatStreamOutput(text: "Answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                    output.finish()
+                })
+            }
+            let call = turns.call(["message": .string("Again"), "chat_id": .string(ids[1].uuidString)])
+            let reply = try await turns.outcome(of: call).get()
+            XCTAssertEqual(reply.decode(OracleGroupResult.self)?.oracleResults.map(\.response), ["Answer", "Answer"])
+            XCTAssertEqual(prompts.activeComposeTabID, otherID)
+            XCTAssertEqual(oracle.currentSessionID, displayed)
         }
 
         func testDeletingALaneDuringPreparationRefusesTheFollowUp() async throws {
@@ -900,12 +981,8 @@ import XCTest
             XCTAssertEqual(oracle.retrieveDraftText(for: fixture.sessionID), "Draft")
             fixture.configureRoster([])
 
-            for step in 1 ... 3 {
-                let call = switch step {
-                case 1: first
-                case 2: try turns.call("Explicit", in: ids[1], through: MCPWindowToolName.oracleSend)
-                default: turns.call(["message": .string("Implicit"), "chat_id": .null, "mode": .null, "model": .null])
-                }
+            let manager = fixture.window.workspaceManager
+            func finish(_ call: Task<Value, Error>, step: Int) async throws {
                 try await turns.answer(ids[1], "Fast \(step)")
                 try await turns.answer(ids[0], "Slow \(step)")
                 let reply = try await turns.outcome(of: call).get()
@@ -916,6 +993,45 @@ import XCTest
                 XCTAssertEqual(result.oracleResults.map(\.response), ["Slow \(step)", "Fast \(step)"])
                 XCTAssertEqual(oracle.currentSessionID, ids[0])
             }
+            try await finish(first, step: 1)
+
+            await oracle.switchToSession(fixture.sessionID)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let files = try ids.map { id in try XCTUnwrap(oracle.sessions.first { $0.id == id }?.fileURL) }
+            let original = try Data(contentsOf: files[1])
+            let sibling = try fixture.copyToEarlierFolder(files[1])
+            oracle.sessions.removeAll { ids.contains($0.id) }
+
+            let explicit: [String: Value] = ["message": .string("Explicit"), "chat_id": .string(ids[1].uuidString)]
+            let observer = oracle.oracleTurnObserverForTesting
+            turns.rejectSubmissions()
+            oracle.setOracleTurnObserverForTesting(nil)
+            let changed = oracle.$currentSessionID.first { $0 == ids[0] }.sink { _ in
+                manager.setActiveChatSessionID(fixture.sessionID, forTabID: fixture.tabID)
+            }
+            let result = try await turns.outcome(of: turns.call(explicit))
+            changed.cancel()
+            XCTAssertThrowsError(try result.get()) {
+                XCTAssertEqual(($0 as? ChatToolError)?.message, OracleViewModel.oracleGroupUnavailable.message)
+            }
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), fixture.sessionID)
+            XCTAssertEqual(oracle.currentSessionID, ids[0])
+            XCTAssertFalse(ids.contains { oracle.isSessionPinnedForTesting($0) })
+            XCTAssertFalse(OracleViewModel.runningOracleGroupIDs.contains(group.groupID))
+            XCTAssertEqual(turns.submissions.messages.count, 2)
+            oracle.setOracleTurnObserverForTesting(observer)
+
+            try await finish(turns.call(explicit), step: 2)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), ids[0])
+            manager.setActiveChatSessionID(nil, forTabID: fixture.tabID)
+            try await finish(turns.call(["message": .string("Implicit"), "chat_id": .null, "mode": .null, "model": .null]), step: 3)
+            XCTAssertEqual(try Data(contentsOf: files[1]), original)
+            for (index, file) in [files[0], sibling].enumerated() {
+                let saved = try await oracle.chatData.loadChatSession(from: file)
+                let answer = index == 0 ? "Slow" : "Fast"
+                XCTAssertEqual(saved.messages.map(\.rawText), ["First", "\(answer) 1", "Explicit", "\(answer) 2", "Implicit", "\(answer) 3"])
+            }
+            XCTAssertEqual(oracle.retrieveDraftText(for: fixture.sessionID), "Draft")
             let override = turns.call(["message": .string("Change"), "model": .string("current_chat_model")])
             let refusal = try await turns.outcome(of: override)
             XCTAssertThrowsError(try refusal.get()) { XCTAssertTrue("\($0)".contains("Omit model")) }
@@ -2503,10 +2619,7 @@ import XCTest
 
         init(fixture: MCPOracleCompletionPolicyFixture) {
             self.fixture = fixture
-            oracle.setOraclePostPackagingTransportOverrideForTesting { [submissions] message, _ in
-                submissions.messages.append(message)
-                throw UnexpectedTransportSubmission()
-            }
+            rejectSubmissions()
             oracle.setOracleTurnObserverForTesting { [weak self] id, checkpoint in
                 switch checkpoint {
                 case .groupMemberLoaded:
@@ -2524,6 +2637,13 @@ import XCTest
                 case .completionHandlerReturned:
                     self?.handledQueryIDs.insert(id)
                 }
+            }
+        }
+
+        func rejectSubmissions() {
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [submissions] message, _ in
+                submissions.messages.append(message)
+                throw UnexpectedTransportSubmission()
             }
         }
 
@@ -2775,6 +2895,15 @@ import XCTest
         let model: AIModel
         let stream: OracleControlledStream
         let previousShowModelPresets: Bool
+
+        func copyToEarlierFolder(_ file: URL) throws -> URL {
+            let earlier = WorkspaceDirectoryName.directoryName(name: "Earlier", id: workspaceID)
+            let folder = storageRoot.appendingPathComponent(earlier).appendingPathComponent("Chats")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let sibling = folder.appendingPathComponent(file.lastPathComponent)
+            try FileManager.default.copyItem(at: file, to: sibling)
+            return sibling
+        }
 
         func configureRoster(_ extra: [String], primary: String? = nil) {
             var profile = GlobalSettingsStore.shared.globalAgentModelsProfile()

@@ -34,9 +34,20 @@ extension OracleViewModel {
                 )
             }
             guard saved.members.contains(where: { $0.chatID == candidate.id }) else { throw Self.oracleGroupUnavailable }
-            let primary = try await prepareOracleGroup(saved, tabContext: tabContext)
+            let primary = try await prepareOracleGroup(saved, tabContext: tabContext, activateInUI: activate)
             group = saved
-            await activateResolvedChatSession(primary, resolvedTabID: tabID, activateInUI: activate)
+            if activate, currentSessionID == primary.id, let tabID {
+                workspaceManager.setActiveChatSessionID(primary.id, forTabID: tabID)
+            } else {
+                await activateResolvedChatSession(primary, resolvedTabID: tabID, activateInUI: activate)
+            }
+            guard workspaceManager.activeWorkspaceID == primary.workspaceID,
+                  !activate || (currentSessionID == primary.id && promptViewModel.activeComposeTabID == tabID),
+                  tabID.map({ workspaceManager.activeChatSessionID(forTabID: $0) == primary.id }) ?? true
+            else {
+                releaseOracleGroup(group, unload: false)
+                throw Self.oracleGroupUnavailable
+            }
         } else {
             let start = candidate == nil || (chatID == nil && liveMessageCount(for: candidate?.id) == 0)
             let profile = start ? oracleGroupProfile(workspaceID: tabContext?.workspaceID ?? workspaceManager.activeWorkspaceID) : nil
@@ -153,7 +164,7 @@ extension OracleViewModel {
     )
 
     @discardableResult
-    func prepareOracleGroup(_ group: OracleGroupMembership, tabContext: OracleSendTabContext?) async throws -> ChatSession {
+    func prepareOracleGroup(_ group: OracleGroupMembership, tabContext: OracleSendTabContext?, activateInUI: Bool) async throws -> ChatSession {
         let tabID = tabContext?.tabID ?? promptViewModel.activeComposeTabID
         let ids = Set(group.members.map(\.chatID))
         guard let workspace = workspaceManager.activeWorkspace,
@@ -163,12 +174,14 @@ extension OracleViewModel {
         else { throw Self.oracleGroupUnavailable }
         guard !Self.runningOracleGroupIDs.contains(group.groupID) else { throw Self.oracleGroupBusy }
 
+        let binding = tabID.flatMap { workspaceManager.activeChatSessionID(forTabID: $0) }
+        let registered = sessions.filter { ids.contains($0.id) }
         pinOracleGroup(group)
         do {
             await drainTrackedAutosaves(for: workspace.id)
             var chats: [ChatSession] = []
             for member in group.members {
-                let source = sessions.first { $0.id == member.chatID }?.fileURL
+                let source = registered.first { $0.id == member.chatID }?.fileURL
                 guard let chat = try? await chatData.loadChatSession(id: member.chatID, for: workspace, source: source),
                       chat.id == member.chatID else { throw Self.oracleGroupUnavailable }
                 chats.append(chat)
@@ -184,9 +197,16 @@ extension OracleViewModel {
                         chat, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID
                     )
             }
+            let tab = tabID.flatMap { workspaceManager.composeTab(with: $0) }
+            let current = sessions.filter { ids.contains($0.id) }
             guard workspaceManager.activeWorkspaceID == workspace.id,
+                  !activateInUI || promptViewModel.activeComposeTabID == tabID,
+                  tabID == nil || (tab != nil && tab?.activeChatSessionID == binding),
                   chats.allSatisfy({ matches($0) && oracleChatStillExists($0) }),
-                  sessions.filter({ ids.contains($0.id) }).allSatisfy(matches)
+                  registered.allSatisfy({ row in current.contains { $0.id == row.id } }),
+                  current.allSatisfy({ row in
+                      matches(row) && chats.contains { $0.id == row.id && $0.fileURL == row.fileURL }
+                  })
             else { throw Self.oracleGroupUnavailable }
             guard !chats.contains(where: { isSessionStreaming($0.id) }) else { throw Self.oracleGroupBusy }
             for chat in chats {

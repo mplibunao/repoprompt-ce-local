@@ -7,7 +7,7 @@ I want to reopen and continue Oracle chats saved under either workspace name. Th
 | 1. List chats without deleting files | done | Keep older Oracle chats on disk when listing workspace history |
 | 2. Save each chat in its original folder | done | Save Oracle chats in the folder I opened them from |
 | 3. Restore and open the requested conversation | done | Restore the requested Oracle chat even when the list omits it |
-| 4. Continue the original group | parked | #498 |
+| 4. Continue the original group | done | Continue a saved Oracle group only after checking every chat |
 
 ## 1. List chats without deleting files
 
@@ -56,6 +56,14 @@ If the list misses the chat bound to the tab, I look up its UUID before choosing
 
 With the source from `0e8caad57`, four tests failed nine checks. Restore skipped the chat beyond the first 50, a late result changed the binding, the generated answer was blank and the log missed the chat. Separate runs caught a cancelled popover lookup registering the chat and a follow-up that refused an unlisted chat. In the race tests I reproduced a send after an owner change, a stale selection replacing a newer one and a background read failing on a tab switch. All 162 tests passed across nine suites after the fixes.
 
-## Remaining work
+## 4. Continue the original group
 
-I still need to recheck every lane together before a follow-up. #556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.
+I check the file for each chat before refreshing any of them. I keep local edits. A follow-up by a secondary ID still activates the primary and uses the original models in order. If the primary is already on screen, I bind it to the tab. If the binding changes during the switch, I stop before sending and release the group for a retry.
+
+After item 3, `testGroupChecksAllChatsBeforeContinuingAndRefreshesCleanCopies` caught two extra submissions and changes to both files. `testOracleSendKeepsTheDraftAndContinuesTheOriginalRoster` caught two extra submissions after a binding change. My first fix refused a valid retry when the primary was already on screen. The retry now works with a different binding and the next implicit send works after I clear the binding.
+
+I also reproduced a send after a secondary switched files during the first read and a send that restored a row removed during loading. I now read from the original files and check the registered chats again before updating the list. The background test caught a refusal when the tab briefly gained focus during lookup. I keep the request's original choice about switching tabs. All 65 tests in `MCPOracleCompletionPolicyTests` passed.
+
+## Limits
+
+#556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.
