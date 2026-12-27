@@ -15772,6 +15772,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             {
                 sessions.removeValue(forKey: tabID)
             }
+            ui.transcript.clearDisclosureChoices(for: tabID) // Deleting a chat removes its session before its tab closes.
         }
         // Drop any sidebar attention / observed run-state for tabs that are
         // going away so we don't leave dangling entries referring to dead IDs.

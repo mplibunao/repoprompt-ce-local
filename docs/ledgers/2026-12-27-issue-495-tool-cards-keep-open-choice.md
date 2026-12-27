@@ -1,6 +1,6 @@
 # Keep a tool card open or closed the way I left it
 
-I'm porting the disclosure part of upstream PR 1762 (`f43fd5946` and `12ae8391f`) for #495. A tool card I opened closes when its command finishes, because the new result makes SwiftUI build the card again.
+I'm porting the disclosure part of upstream PR 1762 (`f43fd5946` and `12ae8391f`) for #495. A tool card doesn't stay the way I left it, for two reasons. A Bash card I opened closes when its command finishes, because the new result makes SwiftUI build the card again. And some cards open or close themselves when their result changes: a prompt export card I closed can reopen without being built again.
 
 | Item | Outcome | Commit |
 | --- | --- | --- |
@@ -9,7 +9,7 @@ I'm porting the disclosure part of upstream PR 1762 (`f43fd5946` and `12ae8391f`
 
 ## 1. Remember the choice
 
-The transcript store now keeps each choice in memory, by tab and transcript item. A press on the header records it. A card that opens or closes itself doesn't record anything, and it can't change a choice I made. Closing a tab, switching workspaces, Clear Chat, and opening another saved chat in the tab each forget that tab's choices.
+The transcript store now keeps each choice in memory, by tab and transcript item. A press on the header records it. A card that opens or closes itself doesn't record anything, and it can't change a choice I made. Closing a tab, switching workspaces, Clear Chat, and opening another saved chat in the tab each forget that tab's choices. Deleting a chat removes its session before its tab closes, and a press in between would leave a choice behind, so I clear the choices again when the tab is gone.
 
 I left two parts of upstream's key out. The workspace ID can be wrong for a moment during a workspace switch, and a card would lose its choice then. The control name would separate Context Builder's running card from its finished card, so a running card I opened would close at the end.
 
@@ -21,8 +21,8 @@ On `41d56e8e8`, a debug build closed an opened Bash card after a chat switch, af
 
 `AgentTranscriptRowBoundaryTests` has four new tests. Each one failed when I broke what it protects:
 
-- `testToolCardKeepsItsTabsChoiceWhenItsResultIsReplaced` reported "an opened Bash card must stay open when its command finishes" with the Bash card back on `@State`. Without the render revision as the card's identity, it timed out waiting until "the newest edit card opens itself for a diff", which shows that the test covers a rebuilt card. With a key that ignores the tab, another tab's cards started with this tab's choices.
-- `testPressAfterRebuildRedrawsOnlyItsCard` timed out waiting until "the first press after the rebuild closes the card", both with a plain Boolean as the local state and with upstream's read order. A wrapper that observed the store redrew an unchanged neighbor card. A record marked `@Published` published the store on each press. A key that ignores the item opened the neighbor too.
+- `testToolCardKeepsItsTabsChoiceWhenItsResultIsReplaced` failed with the Bash card back on `@State`: the card ignored the remembered choice, both while its command ran and after it finished. Without the render revision as the card's identity, it timed out waiting until "the newest edit card opens itself for a diff", which shows that the test covers a rebuilt card. With a key that ignores the tab, another tab's cards started with this tab's choices.
+- `testPressAfterRebuildRedrawsOnlyItsCard` timed out waiting until "the first press after the rebuild closes the card", both with a plain Boolean as the local state and with upstream's read order. A wrapper that observed the store redrew an unchanged neighbor card. A record marked `@Published` published the store on each press. With a key that ignores the item, the press stored its choice for the neighbor too.
 - `testAutomaticChangeDoesNotReplaceAChoice` reported "a changed input must not replace the choice" when a card's own change was recorded like a press, which is how `f43fd5946` behaves.
 - `testRemovingATabForgetsOnlyItsChoices` lost the other tab's choice when removing one tab cleared the whole record.
 

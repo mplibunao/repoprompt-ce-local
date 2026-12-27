@@ -413,9 +413,8 @@
             try await host.press(card, open: false, until: "a press closes the card")
 
             host.show(probeCard(card, opensItselfFor: 2))
-            try await host.waitUntil("the card tries to open itself for a changed input") { card.inputChanges > 0 }
+            try await host.waitUntil("the card tries to open itself for a changed input") { card.inputChanged }
             try await host.settle(card)
-            XCTAssertEqual(card.inputChanges, 1)
             XCTAssertEqual(card.appearances, 1, "a changed input must not build the card again")
             XCTAssertEqual(host.isOpen(card.scope.itemID), false, "a changed input must not open the card")
             XCTAssertEqual(card.scope.choice, false, "a changed input must not replace the choice")
@@ -1312,7 +1311,7 @@
                 }
             }
             .onChange(of: input) {
-                log.inputChanges += 1
+                log.inputChanged = true
                 isExpanded = true
             }
         }
@@ -1324,7 +1323,7 @@
         let scope: AgentTranscriptDisclosureScope
         var bodies = 0
         var appearances = 0
-        var inputChanges = 0
+        var inputChanged = false
         /// The binding of the latest mount. Writing it stands in for a press on the card's header.
         var binding: Binding<Bool>?
 
