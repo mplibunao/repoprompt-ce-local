@@ -1084,15 +1084,7 @@ import XCTest
                 trustedCanonicalItemCount: 0
             )
             _ = try await service.listAgentSessionsMeta(for: workspace)
-            let folder = sessionURL.deletingLastPathComponent()
-            let deadline = Date().addingTimeInterval(10)
-            while await service.test_isMetadataIndexReconciliationScheduled(forAgentSessionsFolder: folder) {
-                guard Date() < deadline else {
-                    XCTFail("The index reconciliation for \(folder.path) did not finish")
-                    break
-                }
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
+            await service.test_finishMetadataIndexJobs()
             return sessionURL
         }
 
