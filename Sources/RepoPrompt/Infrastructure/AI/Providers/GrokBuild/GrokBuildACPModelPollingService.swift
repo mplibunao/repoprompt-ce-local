@@ -60,16 +60,12 @@ actor GrokBuildACPControllerModelDiscoveryClient: GrokBuildACPModelDiscoveryClie
         }
 
         let controller = try controllerFactory(provider, request)
-        do {
+        let (identity, snapshot) = try await controller.runThenShutDown { controller in
             _ = try await controller.bootstrap()
-            await retainVerifiedIdentity(controller.currentProviderSessionIdentity(), workspaceKey: workspaceKey)
-            let snapshot = AgentACPModelRegistry.shared.currentSnapshot(for: .grokBuild)
-            await controller.shutdown()
-            return snapshot
-        } catch {
-            await controller.shutdown()
-            throw error
+            return await (controller.currentProviderSessionIdentity(), AgentACPModelRegistry.shared.currentSnapshot(for: .grokBuild))
         }
+        retainVerifiedIdentity(identity, workspaceKey: workspaceKey)
+        return snapshot
     }
 
     private func retainVerifiedIdentity(_ identity: ACPProviderSessionIdentity, workspaceKey: String) {
@@ -123,6 +119,7 @@ actor GrokBuildACPModelPollingService {
 
     private var pollingTask: Task<Void, Never>?
     private var inFlightRefresh: Task<Bool, Never>?
+    private let checks = ACPModelCheckRunner()
     private var continuations: [UUID: AsyncStream<Snapshot>.Continuation] = [:]
     #if DEBUG
         private var testRefreshNowInFlightJoinObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -161,7 +158,8 @@ actor GrokBuildACPModelPollingService {
     func discoverOnce(workspacePath: String?) async throws -> Snapshot? {
         guard !isShutdown else { return nil }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
-        guard let discovered = try await client.discoverModels(workspacePath: preferredWorkspacePath) else {
+        let path = preferredWorkspacePath
+        guard let discovered = try await checks.run({ [client] in try await client.discoverModels(workspacePath: path) }) else {
             return nil
         }
         applyRefreshResult(discovered)
@@ -234,6 +232,7 @@ actor GrokBuildACPModelPollingService {
                 continuation.finish()
             }
         }
+        await checks.shutdown()
     }
 
     private func startPollingIfNeeded() {
@@ -284,7 +283,7 @@ actor GrokBuildACPModelPollingService {
         let task = Task<Bool, Never> { [weak self, workspacePath] in
             guard let self else { return false }
             do {
-                let discovered = try await client.discoverModels(workspacePath: workspacePath)
+                let discovered = try await checks.run { [client] in try await client.discoverModels(workspacePath: workspacePath) }
                 guard !Task.isCancelled else { return false }
                 if let discovered {
                     await applyRefreshResult(discovered)

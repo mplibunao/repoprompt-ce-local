@@ -270,7 +270,8 @@ final class OpenCodeACPModelPollingLifecycleTests: XCTestCase {
         }
         await yieldTimes(50) // let the queued waiter register
 
-        await service.shutdown()
+        // The shutdown itself waits for the running job, so it returns only after the release below.
+        let shutdown = Task { await service.shutdown() }
         let activeOutcome = await awaitOutcome(active)
         XCTAssertEqual(activeOutcome, .cancelled)
         let queuedOutcome = await awaitOutcome(queued)
@@ -280,6 +281,7 @@ final class OpenCodeACPModelPollingLifecycleTests: XCTestCase {
         // resume either settled waiter a second time (that would trap).
         await client.release()
         _ = await client.waitFor { $0.completions == 1 }
+        await shutdown.value
         XCTAssertNil(AgentACPModelRegistry.shared.currentSnapshot(for: .openCode))
     }
 
