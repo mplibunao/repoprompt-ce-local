@@ -5,7 +5,7 @@ I'm porting the disclosure part of upstream PR 1762 (`f43fd5946` and `12ae8391f`
 | Item | Outcome | Commit |
 | --- | --- | --- |
 | 1. Remember the choice, with the Bash and `apply_edits` cards | done | Keep a tool card open or closed when its result changes |
-| 2. The other 25 cards and the long assistant reply | pending | |
+| 2. The other 25 cards and the long assistant reply | done | Keep every tool card and long reply open or closed the way I left it |
 
 ## 1. Remember the choice
 
@@ -27,3 +27,15 @@ On `41d56e8e8`, a debug build closed an opened Bash card after a chat switch, af
 - `testRemovingATabForgetsOnlyItsChoices` lost the other tab's choice when removing one tab cleared the whole record.
 
 The tests can't press a real header, because SwiftUI doesn't deliver mouse events to a window that's never shown. They record a choice through the store or the card's binding. No test covers the separate line that rebuilds Context Builder's finished card.
+
+## 2. The other cards and the long reply
+
+I moved the remaining 25 cards and the long assistant reply from `@State` to the same wrapper. Only their declarations changed, three `init` lines, and the two writes behind "Show more lines" and "Show less". Those two come from a press, so they go through the binding and are remembered.
+
+I read each card for three things. No other direct write comes from a press. No row shows two controls that share a choice. The Context Builder, prompt, and edit cards still open and close themselves until I press them.
+
+A Context Builder card I close while it runs now stays closed when the run goes on to write a plan or asks a question. I accept that, as upstream does. One press brings back its content.
+
+I added no test here, because the four tests cover the wrapper and the other cards add no rule of their own. All 14 tests in `AgentTranscriptRowBoundaryTests` passed, and the app built.
+
+`ToolResultContentView` and `DiffContentView` stay on `@State`. Nothing shows them.

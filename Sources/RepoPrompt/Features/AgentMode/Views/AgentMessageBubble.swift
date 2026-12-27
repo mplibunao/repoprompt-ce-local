@@ -1761,7 +1761,7 @@ private struct CollapsibleAssistantTranscriptContent: View {
         fontScale.preset
     }
 
-    @State private var isExpanded = false
+    @AgentTranscriptDisclosure private var isExpanded = false
     private let previewLineCount = 10
 
     private var collapsedPreviewMaxHeight: CGFloat {
@@ -1827,10 +1827,10 @@ private struct CollapsibleAssistantTranscriptContent: View {
                 Button {
                     if isExpanded {
                         withAnimation(.easeInOut(duration: 0.2)) {
-                            isExpanded = false
+                            $isExpanded.wrappedValue = false
                         }
                     } else {
-                        isExpanded = true
+                        $isExpanded.wrappedValue = true
                     }
                 } label: {
                     HStack(spacing: 4) {
