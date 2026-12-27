@@ -30,6 +30,10 @@ struct DomainWorkspaceAuthorityClient {
     let store: DomainWorkspaceStore
     let windowID: Int
 
+    /// Called just before a working document goes to the runtime, with the revision it is meant to get and
+    /// the digest of the bytes sent. Encoding the same model again can give different bytes.
+    typealias WillSend = @MainActor @Sendable (_ revision: UInt64, _ digest: String) -> Void
+
     func snapshot() async -> DomainWorkspaceCatalogSnapshot {
         await store.snapshot()
     }
@@ -75,9 +79,11 @@ struct DomainWorkspaceAuthorityClient {
     func create(
         _ workspace: WorkspaceModel,
         fileURL: URL,
-        operationID: UUID = UUID()
+        operationID: UUID = UUID(),
+        willSend: WillSend = { _, _ in }
     ) async throws -> DomainCommandOutcome {
         let document = try document(for: workspace, fileURL: fileURL)
+        await willSend(1, document.contentDigest)
         let envelope = DomainWorkspaceCommandEnvelope(
             operationID: operationID,
             expectedCatalogRevision: nil,
@@ -101,9 +107,11 @@ struct DomainWorkspaceAuthorityClient {
         _ workspace: WorkspaceModel,
         fileURL: URL,
         expectedWorkspaceRevision: UInt64?,
-        operationID: UUID = UUID()
+        operationID: UUID = UUID(),
+        willSend: WillSend = { _, _ in }
     ) async throws -> DomainCommandOutcome {
         let document = try document(for: workspace, fileURL: fileURL)
+        await willSend((expectedWorkspaceRevision ?? 0) &+ 1, document.contentDigest)
         return await executeStable(.init(
             operationID: operationID,
             expectedWorkspaceRevision: expectedWorkspaceRevision,
@@ -117,11 +125,13 @@ struct DomainWorkspaceAuthorityClient {
         fileURL: URL,
         expectedWorkspaceRevision: UInt64?,
         expectedContentDigest: String?,
-        operationIDs: DomainWorkspaceSaveOperationIDs = .init()
+        operationIDs: DomainWorkspaceSaveOperationIDs = .init(),
+        willSend: WillSend = { _, _ in }
     ) async throws -> DomainCommandOutcome {
         let document = try document(for: workspace, fileURL: fileURL)
         var saveRevision = expectedWorkspaceRevision
         if document.contentDigest != expectedContentDigest {
+            await willSend((expectedWorkspaceRevision ?? 0) &+ 1, document.contentDigest)
             let working = await executeStable(.init(
                 operationID: operationIDs.working,
                 expectedWorkspaceRevision: expectedWorkspaceRevision,
@@ -409,6 +419,7 @@ final class DomainWorkspacePresentationBridge {
             health: workspace.health,
             catalogRevision: event.catalogRevision
         )
+        workspaceManager?.forgetOlderDocuments()
         lastPublicationSequence = event.sequence
         return true
     }
@@ -460,6 +471,7 @@ final class DomainWorkspacePresentationBridge {
         }
         for workspaceID in removedIDs {
             nextModels.removeValue(forKey: workspaceID)
+            workspaceManager?.forgetDocuments(of: workspaceID)
         }
         do {
             for workspace in snapshot.workspaces where changedIDs.contains(workspace.document.workspaceID) {
