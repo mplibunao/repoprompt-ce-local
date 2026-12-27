@@ -1,3 +1,4 @@
+import RepoPromptDomainRuntime
 import SwiftUI
 
 // MARK: - Oracle Pill
@@ -62,6 +63,16 @@ enum AgentOraclePillLogic {
         return session.hasMessages
     }
 
+    static func isGroupAnchor(_ session: ChatSession, agentID: UUID?, runID: UUID?) -> Bool {
+        guard let group = session.oracleGroup, OracleRosterContract.groupLaneCounts.contains(group.members.count) else { return false }
+        let ids = Set(group.members.map(\.chatID))
+        guard ids.count == group.members.count, ids.contains(session.id) else { return false }
+        if session.agentModeSessionID == nil, session.agentModeRunID == nil {
+            return true
+        }
+        return session.agentModeSessionID == agentID && (agentID != nil || session.agentModeRunID == runID)
+    }
+
     static func eligibleSessions(
         sessions: [ChatSession],
         streamingSessionIDs: Set<UUID>,
@@ -70,7 +81,10 @@ enum AgentOraclePillLogic {
         activeRunID: UUID? = nil
     ) -> [ChatSession] {
         let renderable = sessions.filter { session in
-            hasRenderableMessages(session: session, liveMessageCount: liveMessageCount(session.id))
+            if session.oracleGroup != nil, !isGroupAnchor(session, agentID: activeAgentSessionID, runID: activeRunID) {
+                return false
+            }
+            return hasRenderableMessages(session: session, liveMessageCount: liveMessageCount(session.id))
                 || streamingSessionIDs.contains(session.id)
         }
         guard activeAgentSessionID != nil || activeRunID != nil else { return renderable }
@@ -125,7 +139,9 @@ enum AgentOraclePillLogic {
 
     private static func primaryChat(for chat: ChatSession?, in sessions: [ChatSession]) -> ChatSession? {
         guard let group = chat?.oracleGroup, let id = group.members.first?.chatID else { return chat }
-        return sessions.first { $0.id == id && $0.oracleGroup == group } ?? chat
+        return sessions.first {
+            $0.id == id && $0.oracleGroup == group && $0.agentModeRunID == chat?.agentModeRunID
+        } ?? chat
     }
 
     static func reconciledPresentedSessionID(
@@ -198,7 +214,9 @@ struct AgentOraclePill: View {
     private var eligibleTabSessions: [ChatSession] {
         guard let tabID = currentTabID else { return [] }
         return AgentOraclePillLogic.eligibleSessions(
-            sessions: oracleViewModel.sessions(forTabID: tabID),
+            sessions: oracleViewModel.sessions(forTabID: tabID).filter {
+                $0.oracleGroup == nil || $0.workspaceID == oracleViewModel.workspaceManager.activeWorkspaceID
+            },
             streamingSessionIDs: oracleViewModel.streamingSessions,
             liveMessageCount: { oracleViewModel.liveMessageCount(for: $0) },
             activeAgentSessionID: activeAgentSessionID,
@@ -234,8 +252,9 @@ struct AgentOraclePill: View {
         return session.name
     }
 
-    private var hasAnySessions: Bool {
-        latestTabSession != nil
+    var pillLabel: String {
+        guard let group = latestTabSession?.oracleGroup else { return "Oracle" }
+        return "Oracles · \(group.members.count)"
     }
 
     var body: some View {
@@ -243,7 +262,7 @@ struct AgentOraclePill: View {
             let _ = AgentModePerfDiagnostics.increment("ui.body.statusPills.oracle")
         #endif
         Group {
-            if hasAnySessions {
+            if latestTabSession != nil {
                 let cornerRadius = AgentPillMetrics.cornerRadius()
                 Button {
                     openPopover(chatID: nil)
@@ -258,7 +277,7 @@ struct AgentOraclePill: View {
                                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                                 .foregroundStyle(.secondary)
                         }
-                        Text("Oracle")
+                        Text(pillLabel)
                             .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: isStreaming ? .semibold : .medium))
                             .foregroundStyle(isStreaming ? .primary : .secondary)
                     }
@@ -343,6 +362,10 @@ struct AgentOraclePill: View {
                     .lineLimit(1)
             }
 
+            if presentedSession(for: presentation)?.oracleGroup != nil {
+                laneButtons(for: presentation.sessionID)
+            }
+
             ChatMessagesView(
                 viewModel: oracleViewModel,
                 autoScrollEnabled: $autoScrollEnabled,
@@ -350,7 +373,8 @@ struct AgentOraclePill: View {
                 showsScrollControls: true,
                 autoScrollOnAppear: true,
                 sessionIDOverride: presentation.sessionID,
-                actionPolicy: presentation.actionPolicy
+                actionPolicy: presentedSession(for: presentation)?.oracleGroup != nil && presentation.sessionID != oracleViewModel.currentSessionID
+                    ? .nonMutating : presentation.actionPolicy
             )
             .id(presentation.sessionID)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -358,6 +382,80 @@ struct AgentOraclePill: View {
         }
         .padding(14)
         .frame(width: popoverWidth, height: popoverHeight)
+    }
+
+    func laneButtons(for sessionID: UUID) -> LaneButtons {
+        LaneButtons(oracle: oracleViewModel, anchorID: sessionID, tabID: currentTabID, agentID: activeAgentSessionID, runID: activeRunID) { id in
+            openPopover(
+                chatID: id.uuidString, workspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
+                presentation: .generatedAnswerReadOnly
+            )
+        }
+    }
+
+    struct LaneButtons: View {
+        @ObservedObject var oracle: OracleViewModel
+        let anchorID: UUID
+        let tabID: UUID?
+        let agentID: UUID?
+        let runID: UUID?
+        let select: (UUID) -> Void
+
+        struct Lane: Identifiable {
+            let id: UUID
+            let name: String
+            let model: String
+            let status: String
+        }
+
+        var lanes: [Lane] {
+            guard let tabID, let anchor = oracle.sessions.first(where: { $0.id == anchorID }),
+                  OracleViewModel.sessionBelongsToResolvedTab(anchor, tabID: tabID),
+                  AgentOraclePillLogic.isGroupAnchor(anchor, agentID: agentID, runID: runID),
+                  let group = anchor.oracleGroup,
+                  let workspaceID = oracle.workspaceManager.activeWorkspaceID, anchor.workspaceID == workspaceID else { return [] }
+            // History can belong to an earlier run. Every sibling must match that run exactly.
+            return group.members.enumerated().compactMap { index, member in
+                guard let chat = oracle.sessions.first(where: { $0.id == member.chatID }),
+                      chat.oracleGroup == group, chat.workspaceID == workspaceID,
+                      OracleViewModel.sessionBelongsToResolvedTab(chat, tabID: tabID),
+                      chat.agentModeSessionID == anchor.agentModeSessionID,
+                      chat.agentModeRunID == anchor.agentModeRunID else { return nil }
+                let outcome = oracle.latestOracleLaneOutcome(for: chat)
+                let model = outcome?.answerMessageID.flatMap { oracle.oracleAnswerModel($0, in: chat) }
+                let status: String = if let answering = oracle.answeringOracleLanes[group.groupID] {
+                    answering.contains(chat.id) ? "answering" : "Settled · awaiting group"
+                } else if let outcome {
+                    outcome.status == .failed ? "failed" + (outcome.message.map { ": \($0)" } ?? "") : outcome.status.rawValue
+                } else {
+                    "No result saved"
+                }
+                return Lane(id: chat.id, name: OracleRosterContract.displayLabel(laneIndex: index), model: model ?? member.modelRaw, status: status)
+            }
+        }
+
+        var body: some View {
+            VStack(spacing: 3) {
+                ForEach(lanes) { lane in
+                    let description = "\(lane.name) · \(lane.model) · \(lane.status)"
+                    Button {
+                        select(lane.id)
+                    } label: {
+                        HStack {
+                            Text(lane.name).fixedSize()
+                            Text(lane.model).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+                            Text(lane.status).frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(lane.id == anchorID ? Color.accentColor : Color.secondary)
+                    .hoverTooltip(description, .top)
+                    .accessibilityLabel(description)
+                }
+            }
+        }
     }
 
     private func reconcilePresentedSession() {

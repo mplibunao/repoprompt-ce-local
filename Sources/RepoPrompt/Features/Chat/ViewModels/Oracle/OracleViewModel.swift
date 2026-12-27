@@ -518,6 +518,8 @@ class OracleViewModel: ObservableObject {
 
     static var runningOracleGroupIDs: Set<UUID> = []
     var latestOracleTurnIDs: [UUID: UUID] = [:]
+    /// An empty set means all lanes finished but the group is still saving.
+    @Published var answeringOracleLanes: [UUID: Set<UUID>] = [:]
     private var oracleLaneQueryIDs: Set<UUID> = []
 
     // Sessions pinned in memory (e.g. MCP tool calls building a reply).
@@ -838,6 +840,13 @@ class OracleViewModel: ObservableObject {
 
     func transcriptChanges(for sessionID: UUID?) -> AnyPublisher<UUID, Never> {
         transcriptUpdates.filter { $0 == sessionID }.eraseToAnyPublisher()
+    }
+
+    func oracleAnswerModel(_ messageID: UUID, in chat: ChatSession) -> String? {
+        if let live = messageStore[chat.id] {
+            return live.first { $0.id == messageID }?.modelName
+        }
+        return chat.messages.first { $0.id == messageID }?.modelName
     }
 
     @MainActor

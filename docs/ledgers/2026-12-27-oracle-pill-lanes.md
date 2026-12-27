@@ -5,7 +5,7 @@ I want to read each Oracle’s answer and stop one Oracle while the others keep 
 | Item | Outcome | Commit |
 | --- | --- | --- |
 | 1. Limit stream updates to the open transcript | done | `perf(oracle): limit streaming updates to the displayed chat` |
-| 2. Show the latest group and each lane’s status | pending | |
+| 2. Show the latest group and each lane’s status | done | `feat(agent-mode): show each Oracle and its latest status` |
 | 3. Open the selected transcript and guard its actions | pending | |
 | 4. Stop the selected lane | pending | |
 
@@ -18,3 +18,11 @@ At `76b9db885`, one word in the current chat made SwiftUI evaluate all three bod
 I removed the temporary view counters. `testStreamDeltasNotifyOnlyTheAddressedTranscript` checks that only the addressed chat gets a notification for each word or reasoning update. I keep broad notifications for changes to the message list. On macOS 15 and later I use the distance from the bottom to show the scroll button. I fixed the popover height to prevent resizing as lines wrap. I kept the visibility check on macOS 14 because the scroll geometry API is unavailable there.
 
 I fixed two problems I found on review. The input estimate now updates when a stream ends, and changing chats schedules a fresh scroll in the destination. All 14 tests in `AgentOraclePillRoutingTests` passed, along with `testGroupLaneStopAndProviderFailurePreserveTheOtherAnswer`.
+
+## 2. Show the latest group and each lane’s status
+
+I count the Oracles on the latest request, even if I change the settings later. I use the model on the answer the outcome points to. When the messages haven’t loaded or the answer is gone, I show the model from that lane’s original configuration. I didn’t add anything to the chat file.
+
+I reproduced two routing problems. A tab without an active Agent Mode session offered another session’s group. Then an answer from the Context Builder window lost its lane buttons when an agent started a newer run. I check the group and the selected chat’s workspace, tab, session and run. I keep the original lane numbers when a chat fails that check.
+
+I track which Oracles are still answering in the window that sent the request. A lane that finishes early reads “Settled · awaiting group” until the last save. I cancelled a request before any lane started and saw “answering” on all three during the save. I now clear that status for every lane before saving a cancelled request. After a restart I show “No result saved” if request IDs are missing or disagree. All 19 tests in `AgentOraclePillRoutingTests` passed.
