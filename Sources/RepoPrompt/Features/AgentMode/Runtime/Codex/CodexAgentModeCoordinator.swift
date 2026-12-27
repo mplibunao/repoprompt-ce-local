@@ -7584,7 +7584,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         )
         let installedAuthRetryTurn = session.codexPendingAuthRetryTurn
         func clearInstalledRetry() {
-            if ownsAttempt(), session.codexPendingAuthRetryTurn == installedAuthRetryTurn {
+            if session.codexPendingAuthRetryTurn == installedAuthRetryTurn {
                 session.codexPendingAuthRetryTurn = nil
             }
         }
@@ -7860,6 +7860,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             )
         } catch {
             guard current() else {
+                if let delivery, delivery.state == .unsent, delivery.matches(session) {
+                    return .preDispatchRejected(message: "Codex send was cancelled before provider dispatch.")
+                }
                 return .stale(reason: "The Codex run changed during dispatch.")
             }
             if error is CancellationError {

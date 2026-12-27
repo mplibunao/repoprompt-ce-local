@@ -177,8 +177,19 @@ import XCTest
             XCTAssertEqual(fixture.session.runState, .running)
             XCTAssertEqual(fixture.session.activeRunOwnership, activeOwnership)
             XCTAssertNil(fixture.session.lastTerminalCommitRevision)
-            XCTAssertEqual(fixture.errorTexts.count, 1)
             XCTAssertEqual(fixture.controller.startUserTurnTexts, ["head"])
+
+            let expected = [
+                "Codex startup failed during MCP window catalog readiness: "
+                    + "RepoPrompt MCP readiness is unavailable because its window no longer exists.",
+                "Unsent input was kept in the chat to preserve its history."
+            ]
+            XCTAssertEqual(fixture.errorTexts.sorted(), expected)
+
+            fixture.viewModel.refreshDerivedTranscriptState(for: fixture.session)
+            let turns = fixture.session.transcript.turns
+            XCTAssertEqual(turns.map { $0.request?.text }, ["head", "follower"])
+            XCTAssertEqual(turns.map { $0.allActivities.map(\.text).sorted() }, [[], expected])
         }
 
         /// A submission into an active run waits at readiness while that run finishes and a
