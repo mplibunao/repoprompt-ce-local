@@ -202,12 +202,13 @@ private final class DomainBlockingCancellation: Sendable {
 
 private enum DomainBlockingIO {
     static func run<T: Sendable>(
+        qos: DispatchQoS.QoSClass = .utility,
         _ operation: @escaping @Sendable (DomainBlockingCancellation) throws -> T
     ) async throws -> T {
         let cancellation = DomainBlockingCancellation()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                DispatchQueue.global(qos: .utility).async {
+                DispatchQueue.global(qos: qos).async {
                     do {
                         try cancellation.check()
                         try continuation.resume(returning: operation(cancellation))
@@ -447,7 +448,8 @@ package struct DomainPersistenceCoordinator {
 
     func bootstrap() async -> DomainPersistenceBootstrap {
         do {
-            return try await DomainBlockingIO.run { cancellation in
+            // Launch waits for this work, and at utility priority a busy Mac can hold it back for 20 seconds.
+            return try await DomainBlockingIO.run(qos: .userInitiated) { cancellation in
                 try cancellation.check()
                 return blockingWorker(cancellation).bootstrapBlocking()
             }
