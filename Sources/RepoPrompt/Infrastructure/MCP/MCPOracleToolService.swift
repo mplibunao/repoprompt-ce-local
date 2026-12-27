@@ -118,17 +118,7 @@ struct MCPOracleToolService {
     // MARK: - ask_oracle (agent-mode only)
 
     func executeAskOracle(args: [String: Value]) async throws -> Value {
-        let allowedArgs: Set = ["message", "mode", "chat_id", "new_chat", "export_response"]
-        let unsupported = args.keys
-            .filter { !$0.hasPrefix("_") && !allowedArgs.contains($0) }
-            .sorted()
-        if !unsupported.isEmpty {
-            throw MCPError.invalidParams(
-                "ask_oracle only accepts: message, mode, chat_id, new_chat, export_response. Unsupported args: \(unsupported.joined(separator: ", "))"
-            )
-        }
-
-        try validateCommonOracleArgs(args)
+        try validateCommonOracleArgs(args, tool: askOracleToolName)
 
         guard let connectionID = ServerNetworkManager.currentConnectionID else {
             throw MCPError.invalidParams("ask_oracle requires an active MCP connection")
@@ -224,6 +214,7 @@ struct MCPOracleToolService {
             "mode": .string(modeRaw),
             "new_chat": .bool(newChat)
         ]
+        chatArgs["additional_oracles"] = args["additional_oracles"]
         if let normalizedChatID {
             chatArgs["chat_id"] = .string(normalizedChatID)
         }
@@ -251,17 +242,7 @@ struct MCPOracleToolService {
     // MARK: - oracle_send
 
     func executeOracleSend(args: [String: Value]) async throws -> Value {
-        let allowedArgs: Set = ["message", "mode", "chat_id", "new_chat", "model", "export_response"]
-        let unsupported = args.keys
-            .filter { !$0.hasPrefix("_") && !allowedArgs.contains($0) }
-            .sorted()
-        if !unsupported.isEmpty {
-            throw MCPError.invalidParams(
-                "oracle_send only accepts: message, mode, chat_id, new_chat, model, export_response. Unsupported args: \(unsupported.joined(separator: ", "))"
-            )
-        }
-
-        try validateCommonOracleArgs(args)
+        try validateCommonOracleArgs(args, tool: oracleSendToolName)
         let message = (args["message"]?.stringValue ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let modeRaw = args["mode"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "chat"
         let exportResponse = try parseExportResponseFlag(args)
@@ -391,7 +372,22 @@ struct MCPOracleToolService {
         return boolValue
     }
 
-    private func validateCommonOracleArgs(_ args: [String: Value]) throws {
+    private func validateCommonOracleArgs(_ args: [String: Value], tool: String) throws {
+        var allowedArgs = ["message", "mode", "chat_id", "new_chat"]
+        if tool == oracleSendToolName {
+            allowedArgs.append("model")
+        }
+        allowedArgs += ["export_response", "additional_oracles"]
+
+        let unsupported = args.keys
+            .filter { !$0.hasPrefix("_") && !allowedArgs.contains($0) }
+            .sorted()
+        if !unsupported.isEmpty {
+            throw MCPError.invalidParams(
+                "\(tool) only accepts: \(allowedArgs.joined(separator: ", ")). Unsupported args: \(unsupported.joined(separator: ", "))"
+            )
+        }
+
         for key in ["chat_id", "mode", "model"] {
             if let value = args[key], !value.isNull, value.stringValue == nil {
                 throw MCPError.invalidParams("\(key) must be a string")
@@ -418,6 +414,10 @@ struct MCPOracleToolService {
         if let newChatValue = args["new_chat"], newChatValue.boolValue == nil {
             throw MCPError.invalidParams("new_chat must be a boolean")
         }
+        // Reject explicit continuations before oracle_send rebinds the connection to the chat's tab.
+        if args["additional_oracles"] != nil, args["chat_id"]?.stringValue != nil, args["new_chat"]?.boolValue != true {
+            throw OracleViewModel.additionalOraclesOnContinuation
+        }
     }
 
     private func oracleModelAvailabilityGuidance(for model: AIModel) -> String {
@@ -438,6 +438,10 @@ struct MCPOracleToolService {
             return (store.mcpShowModelPresets(), store.mcpTemporarilyDisablePresets())
         }
 
+        let metadata = await captureRequestMetadata()
+        let workspaceID = (try? resolveTabContextSnapshot(metadata))?.snapshot.workspaceID ?? oracleVM.workspaceManager.activeWorkspaceID
+        let profile = oracleVM.oracleGroupProfile(workspaceID: workspaceID)
+        let additional = profile.additionalOracleModelRaws ?? []
         var models: [ToolResultDTOs.ModelInfo] = []
 
         if showModelPresets {
@@ -461,11 +465,13 @@ struct MCPOracleToolService {
                         supportedModes: supportedModes
                     ))
                 }
-            } else {
-                try models.append(defaultCurrentChatModelInfo())
             }
-        } else {
-            try models.append(defaultCurrentChatModelInfo())
+        }
+        let usingPresets = !models.isEmpty
+        let primary = profile.planningModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let missingPrimary = !usingPresets && !additional.isEmpty && primary.isEmpty
+        if !usingPresets, !missingPrimary {
+            try models.append(defaultCurrentChatModelInfo(groupPrimary: additional.isEmpty ? nil : primary))
         }
 
         func bracketedModes(_ supportedModes: ToolResultDTOs.SupportedModesInfo?) -> String {
@@ -483,30 +489,46 @@ struct MCPOracleToolService {
             return "[\(items.joined(separator: ", "))]"
         }
 
-        var lines = ["Available models:"]
+        var lines = [missingPrimary ? "The Oracle primary is not configured." : "Available models:"]
         for model in models {
             let modesText = bracketedModes(model.supportedModes)
             let descText = (model.description?.isEmpty == false) ? " — \(model.description!)" : ""
             lines.append("- \(model.id): \(model.name) — modes: \(modesText)\(descText)")
         }
+        if !additional.isEmpty {
+            lines.append(usingPresets ? "Additional Oracles (unavailable with Model Presets):" : "Additional Oracles (ID and count):")
+            for choice in OracleRosterContract.choices(in: additional) {
+                let available = !usingPresets && !missingPrimary && configuredOracleModel(choice.id) != nil
+                lines.append("- \(choice.label): \(available ? "available" : "unavailable")")
+            }
+        }
         return .string(lines.joined(separator: "\n"))
     }
 
-    private func defaultCurrentChatModelInfo() throws -> ToolResultDTOs.ModelInfo {
-        let resolution = promptVM.mcpOraclePlanningModelResolution()
-        guard case let .configured(effectiveModel) = resolution else {
-            let message = PromptViewModel.mcpOraclePlanningModelErrorMessage(
-                for: resolution,
-                availabilityGuidance: { model in oracleModelAvailabilityGuidance(for: model) }
-            ) ?? "MCP Oracle model is not configured."
-            throw MCPError.invalidParams(message)
-        }
-        return ToolResultDTOs.ModelInfo(
-            id: "current_chat_model",
-            name: effectiveModel.displayName,
-            description: "MCP Oracle Model",
-            supportedModes: ToolResultDTOs.SupportedModesInfo(chat: true, plan: true, review: true)
+    private func configuredOracleModel(_ raw: String) -> AIModel? {
+        let resolution = PromptViewModel.mcpOraclePlanningModelResolution(
+            rawValue: raw, isModelAvailable: promptVM.mcpOracleIsProviderConfigured
         )
+        guard case let .configured(model) = resolution else { return nil }
+        return model
+    }
+
+    private func defaultCurrentChatModelInfo(groupPrimary: String?) throws -> ToolResultDTOs.ModelInfo {
+        let name: String
+        if let groupPrimary {
+            name = configuredOracleModel(groupPrimary)?.displayName ?? "\(groupPrimary) (unavailable)"
+        } else {
+            let resolution = promptVM.mcpOraclePlanningModelResolution()
+            guard case let .configured(model) = resolution else {
+                let message = PromptViewModel.mcpOraclePlanningModelErrorMessage(
+                    for: resolution,
+                    availabilityGuidance: { model in oracleModelAvailabilityGuidance(for: model) }
+                ) ?? "MCP Oracle model is not configured."
+                throw MCPError.invalidParams(message)
+            }
+            name = model.displayName
+        }
+        return ToolResultDTOs.ModelInfo(id: "current_chat_model", name: name, description: "MCP Oracle Model", supportedModes: nil)
     }
 
     private func executeLiveOracleSessions(args: [String: Value]) async throws -> Value {

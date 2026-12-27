@@ -822,7 +822,7 @@
       "annotations" : {
 
       },
-      "description" : "Oracle helper utilities.\n\nUse this for read-only oracle-specific helpers:\n- `op=\"models\"`   → list model choices relevant to oracle sends\n- `op=\"sessions\"` → list oracle/chat sessions for the current workspace. Pass context_id to filter to a specific context's sessions.\n\nUse `ask_oracle` for all send/continue turns.",
+      "description" : "Oracle helper utilities.",
       "inputSchema" : {
         "properties" : {
           "context_id" : {
@@ -834,7 +834,7 @@
             "type" : "integer"
           },
           "op" : {
-            "description" : "Helper operation",
+            "description" : "`models` lists model choices and the configured additional Oracles; `sessions` lists chats.",
             "enum" : [
               "models",
               "sessions"
@@ -863,6 +863,14 @@
       "description" : "Agent-mode oracle send/continue tool.\n\nUse this to start or continue an oracle conversation in `chat`, `plan`, or `review` mode for the current agent tab.\n\nPass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\nUse `oracle_chat_log` after compaction to recover recent oracle messages.\n\nIn the app, the user can configure several Oracles. The reply gives each answer separately for comparison. The standalone headless backend asks one Oracle.",
       "inputSchema" : {
         "properties" : {
+          "additional_oracles" : {
+            "description" : "New conversations only: which of the configured additional Oracles also answer, as model IDs. Omit for all of them; `[]` asks only the primary. An ID configured twice selects both. An unknown ID returns the valid ones.",
+            "items" : {
+              "type" : "string"
+            },
+            "maxItems" : 4,
+            "type" : "array"
+          },
           "chat_id" : {
             "description" : "Continue a specific chat in the current agent tab. If several Oracles answered, any of their chat IDs continues the conversation with all of them.",
             "type" : "string"
@@ -887,7 +895,7 @@
             "type" : "string"
           },
           "new_chat" : {
-            "description" : "Start a new chat (default false, discouraged). Ask every configured Oracle, or one when a Model Preset chooses the model.",
+            "description" : "Start a new chat (default false, discouraged). A Model Preset chooses one Oracle.",
             "type" : "boolean"
           }
         },
@@ -908,6 +916,14 @@
       "description" : "Consult a second AI for planning, review, or questions.\n\nUse this to start or continue an oracle conversation in `chat`, `plan`, or `review` mode.\nUse `oracle_utils` for passive helpers like models and sessions.\n\nPass `export_response: true` to write the response to a shareable file and get back shareable `oracle_export_path` / `oracle_export_instruction` values. To hand the export to a child agent, include `oracle_export_path` inside the `message` (or `messages`) you send on your next delegation call; your system prompt names the specific delegation tool available to you.\n\nBuild context first with file reads, `manage_selection`, or `workspace_context`.\n\nIn the app, the user can configure several Oracles. The reply gives each answer separately for comparison. The standalone headless backend asks one Oracle.",
       "inputSchema" : {
         "properties" : {
+          "additional_oracles" : {
+            "description" : "New conversations only: which of the configured additional Oracles also answer, as model IDs. Omit for all of them; `[]` asks only the primary. An ID configured twice selects both. An unknown ID returns the valid ones.",
+            "items" : {
+              "type" : "string"
+            },
+            "maxItems" : 4,
+            "type" : "array"
+          },
           "chat_id" : {
             "description" : "Continue a specific chat. App-backed: the follow-up uses the chat's tab and binds this connection to it. If several Oracles answered, any of their chat IDs continues the conversation with all of them.",
             "type" : "string"
@@ -936,7 +952,7 @@
             "type" : "string"
           },
           "new_chat" : {
-            "description" : "Start a new chat (default false, discouraged). Ask every configured Oracle, or one when a Model Preset chooses the model.",
+            "description" : "Start a new chat (default false, discouraged). A Model Preset chooses one Oracle.",
             "type" : "boolean"
           }
         },

@@ -28,18 +28,10 @@ final class MCPOracleToolProvider: MCPAppToolProviding {
         runtime.tool(
             name: MCPWindowToolName.oracleUtils,
             freshnessPolicy: .none,
-            description: """
-            Oracle helper utilities.
-
-            Use this for read-only oracle-specific helpers:
-            - `op="models"`   → list model choices relevant to oracle sends
-            - `op="sessions"` → list oracle/chat sessions for the current workspace. Pass context_id to filter to a specific context's sessions.
-
-            Use `ask_oracle` for all send/continue turns.
-            """,
+            description: MCPOracleSendPropertyDescriptions.utilityDescription,
             inputSchema: .object(
                 properties: [
-                    "op": .string(description: "Helper operation", enum: ["models", "sessions"]),
+                    "op": .string(description: MCPOracleSendPropertyDescriptions.utilityOperation, enum: ["models", "sessions"]),
                     "limit": .integer(description: "Maximum sessions to return for the sessions operation"),
                     "scope": .string(description: "Filter scope: 'workspace' (default) or 'tab'. Auto-inferred when context_id is provided."),
                     "context_id": .string(description: "Context UUID to filter to a specific context's sessions. Use bind_context op=list to discover values.")
@@ -83,6 +75,10 @@ final class MCPOracleToolProvider: MCPAppToolProviding {
                     ),
                     "new_chat": .boolean(
                         description: MCPOracleSendPropertyDescriptions.newChat
+                    ),
+                    "additional_oracles": .array(
+                        description: MCPOracleSendPropertyDescriptions.additionalOracles,
+                        items: .string(), maxItems: OracleRosterContract.maximumAdditionalCount
                     ),
                     "export_response": .boolean(
                         description: MCPOracleSendPropertyDescriptions.exportResponse
@@ -131,6 +127,10 @@ final class MCPOracleToolProvider: MCPAppToolProviding {
                     ),
                     "model": .string(
                         description: "Model preset ID or name override"
+                    ),
+                    "additional_oracles": .array(
+                        description: MCPOracleSendPropertyDescriptions.additionalOracles,
+                        items: .string(), maxItems: OracleRosterContract.maximumAdditionalCount
                     ),
                     "export_response": .boolean(
                         description: MCPOracleSendPropertyDescriptions.exportResponse
