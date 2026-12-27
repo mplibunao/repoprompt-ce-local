@@ -55,6 +55,18 @@ final class ApplyEditsCoreRecoveryTests: XCTestCase {
         XCTAssertTrue(diff.contains("+new"))
     }
 
+    func testRewriteOfAnEmptyFileWritesTheTextAsGiven() async throws {
+        for text in ["A\r\n", "\n"] {
+            let request = ApplyEditsRequest(path: "file.txt", mode: .rewrite(newText: text, onMissing: .error), verbose: true)
+
+            let result = try await engine.apply(request: request, to: "")
+
+            XCTAssertEqual(result.updatedText, text, text.debugDescription)
+            XCTAssertEqual(result.status, .success, text.debugDescription)
+            XCTAssertEqual(result.stats?.linesChanged, 1, text.debugDescription)
+        }
+    }
+
     func testSingleReplaceSupportsEscapedSearchFallback() async throws {
         let request = ApplyEditsRequest(
             path: "file.swift",

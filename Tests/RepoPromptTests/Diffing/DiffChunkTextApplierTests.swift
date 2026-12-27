@@ -101,7 +101,13 @@ final class DiffChunkTextApplierTests: XCTestCase {
             ("a new first line ends like the line below", "a\r\nb\nc\n", chunk(["+new"], at: 0), "new\r\na\r\nb\nc\n"),
             ("joined lines end like the last of them", "a\r\nb\nc\r\n", chunk(["-a", "-b", "+ab"], at: 0), "ab\nc\r\n"),
             ("a line added after an unterminated one stays unterminated", "a\r\nb", chunk(["+c"], at: 2), "a\r\nb\r\nc"),
-            ("removing every line removes its newline", "a\n", chunk(["-a"], at: 0), "")
+            ("removing every line removes its newline", "a\n", chunk(["-a"], at: 0), ""),
+            (
+                "new lines keep the file's ending after its only line break is removed",
+                "a\r\nb",
+                chunk(["-a", " b", "+c", "+d"], at: 0),
+                "b\r\nc\r\nd"
+            )
         ]
 
         for scenario in scenarios {

@@ -53,7 +53,8 @@ package struct ApplyEditsEngine {
             }
             return buildResult(
                 originalText: originalText,
-                updatedText: single.updatedText,
+                // An empty file has no line endings to keep, so the text goes in as written.
+                updatedText: originalText.isEmpty ? newText : single.updatedText,
                 diffChunks: single.diffChunks,
                 note: nil,
                 editsRequested: 1,
