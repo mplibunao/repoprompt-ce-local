@@ -1,3 +1,4 @@
+import Combine
 @testable import RepoPromptApp
 @_spi(TestSupport) import RepoPromptShared
 import XCTest
@@ -363,6 +364,61 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
             let found = try await service.findSession(for: workspace, id: lane.id.uuidString)
             XCTAssertEqual(found?.id, lane.id)
         }
+    }
+
+    @MainActor
+    func testReopeningWorkspaceKeepsTheBoundOracleGroupVisiblePastTheHistoryLimit() async throws {
+        let window = WindowStateCompositionFactory.make(
+            windowID: -2100,
+            deferredInitialAgentSystemWorkspaceRefresh: true,
+            sharedMCPService: MCPService(),
+            loadStoredAPISettingsDataOnInit: false
+        )
+        let manager = window.workspaceManager
+        await manager.awaitInitialized()
+        let oracle = window.oracleViewModel
+        let tab = ComposeTabState()
+        let other = ComposeTabState()
+        var workspace = WorkspaceModel(name: "Bound group", repoPaths: [])
+        var lanes = makeGroup(laneCount: 2)
+        for index in lanes.indices {
+            lanes[index].composeTabID = tab.id
+            lanes[index].messages = [StoredMessage(isUser: false, rawText: "Answer \(index)", sequenceIndex: 0)]
+        }
+        let newer = (0 ..< 60).map { _ in ChatSession(composeTabID: other.id, name: "Newer") }
+        _ = try await saveHistory(newer + lanes, in: workspace)
+        workspace.composeTabs = [tab, other]
+        workspace.composeTabs[0].activeChatSessionID = lanes[0].id
+        workspace.activeComposeTabID = tab.id
+        _ = try manager.saveWorkspaceToFile(workspace)
+
+        var bindingAtSwitch: UUID?
+        let token = manager.addWorkspaceDidSwitchListener(label: "binding") { snapshot in
+            bindingAtSwitch = snapshot?.composeTabs.first { $0.id == tab.id }?.activeChatSessionID
+        }
+        defer { manager.removeWorkspaceDidSwitchListener(token) }
+        let restored = expectation(description: "The window selected a chat after listing the workspace")
+        let selection = oracle.$currentSessionID.first { id in
+            id != nil && !oracle.sessions(forTabID: other.id).isEmpty
+        }.sink { id in
+            XCTAssertEqual(id, lanes[0].id)
+            restored.fulfill()
+        }
+        defer { selection.cancel() }
+        await manager.switchWorkspace(to: workspace, saveState: false)
+        await fulfillment(of: [restored], timeout: 5)
+
+        XCTAssertEqual(window.promptManager.activeComposeTabID, tab.id)
+        XCTAssertEqual(bindingAtSwitch, lanes[0].id)
+        XCTAssertEqual(oracle.currentSessionID, lanes[0].id)
+        XCTAssertEqual(oracle.sessions(forTabID: other.id).count, 50)
+        let eligible = AgentOraclePillLogic.eligibleSessions(
+            sessions: oracle.sessions(forTabID: tab.id),
+            streamingSessionIDs: oracle.streamingSessions,
+            liveMessageCount: { oracle.liveMessageCount(for: $0) }
+        )
+        XCTAssertEqual(Set(eligible.map(\.id)), Set(lanes.map(\.id)))
+        XCTAssertEqual(AgentOraclePillLogic.latestSession(in: eligible, streamingSessionIDs: oracle.streamingSessions)?.id, lanes[0].id)
     }
 
     func testOnlyPopulatedFoldersLiftTheHistoryLimitAfterRename() async throws {

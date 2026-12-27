@@ -42,6 +42,14 @@ On `a0ee3785b`, `testRenamedWorkspaceSavesOpenedChatsInPlaceAndNewChatsBesideThe
 
 `testRepeatedStubLoadKeepsTheLiveEdit` caught a second open returning no chat. `testTabSwitchKeepsTheLoadedTranscriptUntilDisplay` caught a switch to the right chat with an empty message list. The same test caught a stale prompt selection. I keep the incoming chat loaded until the switch finishes and restore its latest controls. All 154 focused tests passed across nine suites.
 
+### Keep the bound Oracle group visible when I reopen a workspace
+
+Restoring the tabs posted a change before the workspace listener received its snapshot. The tab handler could create a blank chat and replace the saved ID. The history limit then hid both answers in the group. I let the workspace finish restoring its chats before I handle a tab change.
+
+On `679ebf268` I reopened a workspace with 60 newer chats on another tab. The listener received the wrong ID, the window picked the wrong chat and neither lane qualified for the Oracle button. With the fix I got both lanes, the original primary chat and 50 newer chats.
+
+Creating the blank chat also forced a save of the chat I was leaving. I ran a temporary test with a question and an answer on `0ad48fb53`. The text matched, but both message timestamps, the save time and the file bytes changed. I repeated the test after the tab fix and the file matched byte for byte.
+
 ## Remaining work
 
 I split #498 after listing and saving because those changes alone added 307 source lines. I still need to restore a bound chat missing from the list, open answers found only on disk and recheck every lane together before a follow-up. #556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.

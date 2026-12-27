@@ -1978,7 +1978,12 @@ class OracleViewModel: ObservableObject {
     @MainActor
     private func handleActiveComposeTabChanged(tabID: UUID?) async {
         refreshSessionLists()
-        guard !isSwitchingTabsForSession, tabID != nil else { return }
+        guard !isSwitchingTabsForSession, let tabID else { return }
+
+        // Restoring tabs posts this notification before the workspace listener lists chats.
+        // Creating a blank chat then would replace the binding that protects the saved group.
+        await waitForWorkspaceChatLoads()
+        guard !workspaceManager.isSwitchingWorkspace, promptViewModel.activeComposeTabID == tabID else { return }
         _ = await ensureActiveSessionForCurrentTab(createIfMissing: true)
     }
 
@@ -2981,6 +2986,12 @@ class OracleViewModel: ObservableObject {
     /// Refresh the active workspace's chats after scheduled switch restoration completes.
     @MainActor
     func loadSessionsFromWorkspace() async {
+        await waitForWorkspaceChatLoads()
+        await handleWorkspaceSwitched(to: workspaceManager.activeWorkspace)
+    }
+
+    @MainActor
+    private func waitForWorkspaceChatLoads() async {
         // An older switch task can enter after this call and supersede its load generation.
         // Join every scheduled restoration before starting the awaited refresh.
         while !workspaceChatSessionLoadTasks.isEmpty {
@@ -2988,7 +2999,6 @@ class OracleViewModel: ObservableObject {
                 await task.value
             }
         }
-        await handleWorkspaceSwitched(to: workspaceManager.activeWorkspace)
     }
 
     // MARK: - Autosave
