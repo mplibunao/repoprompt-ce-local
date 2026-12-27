@@ -18,6 +18,7 @@ A file watcher is the FSEvents stream that reports changes in a folder. macOS le
 - The stop comes after the window's agent runs, Context Builder runs and MCP server have ended, because they still read files. Source: my own judgment.
 - A seeded worktree root stops its watcher at the end of its commit when the window has closed. An agent start with `worktree_create` prepares such a root from the source folder's file list, and `preparePendingSeededRoot` starts its watcher without asking whether the store still wants one. The close can't stop it either, because the root isn't among the loaded folders yet. The review of item 1 found this case. Source: the review.
 - That stop can't come earlier. `finalizeSeededPublication` refuses a root whose watcher isn't running, and the agent start would fail. The watcher of such a root therefore runs from its preparation to its commit, also in a closed window. Source: my own judgment.
+- Known limit: when one agent start creates several worktrees, its window closes meanwhile, and a later worktree is refused, the start fails with an error and the earlier worktrees keep their watchers until the app quits. That is rare and costs one watcher per worktree, so I left it. Source: the review, and the coordinator's decision.
 - Quitting is unchanged. `tearDown` returns before this step when the app quits. Source: the request.
 
 ## Findings
