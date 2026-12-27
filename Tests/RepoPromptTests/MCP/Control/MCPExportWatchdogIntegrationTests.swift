@@ -574,7 +574,12 @@ import XCTest
                     XCTAssertTrue(result.rawJSON.contains("\"isError\":true"), result.rawJSON)
                     XCTAssertTrue(result.rawJSON.contains(expected), result.rawJSON)
                     XCTAssertEqual(provider.userMessages, [])
+                    XCTAssertEqual(fixture.contextA.window.mcpServer.tabContextByConnectionID[endpoint.connectionID]?.tabID, fixture.contextA.tabID)
                 }
+                let clarified = try await endpoint.callTool(name: MCPWindowToolName.contextBuilder, arguments: [
+                    "instructions": "Check this.", "response_type": "clarify", "additional_oracles": NSNull()
+                ])
+                XCTAssertTrue(clarified.rawJSON.contains("Discovery ran."), clarified.rawJSON)
             }
         }
 

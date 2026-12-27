@@ -66,7 +66,8 @@ final class DirectHeadlessCompositionTests: XCTestCase {
                         _ = try await call(request)
                         XCTFail("Accepted additional_oracles: \(value)")
                     } catch {
-                        XCTAssertTrue(error.localizedDescription.contains("additional_oracles"), "\(error)")
+                        let expected = value.isNull ? "requires" : "additional_oracles"
+                        XCTAssertTrue(error.localizedDescription.contains(expected), "\(error)")
                     }
                 }
             }

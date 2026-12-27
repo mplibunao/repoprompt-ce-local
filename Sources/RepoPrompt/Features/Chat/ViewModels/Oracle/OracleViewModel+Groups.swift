@@ -11,10 +11,6 @@ extension OracleViewModel {
         let onProgress: (String, String?) -> Void
     }
 
-    static let additionalOraclesOnContinuation = MCPError.invalidParams(
-        "Use additional_oracles only for a new conversation. Omit it or set new_chat: true."
-    )
-
     func tool_oracleSend(
         args: [String: Value],
         promptVM: PromptViewModel,
@@ -33,7 +29,7 @@ extension OracleViewModel {
         let requested = try OracleRosterContract.parseAdditionalOracles(args["additional_oracles"])
         let start = candidate == nil || (candidate?.oracleGroup == nil && chatID == nil && liveMessageCount(for: candidate?.id) == 0)
         guard requested == nil || start else {
-            throw Self.additionalOraclesOnContinuation
+            throw MCPError.invalidParams("Use additional_oracles only for a new conversation. Omit it or set new_chat: true.")
         }
         let group: OracleGroupMembership
         if let candidate, let saved = candidate.oracleGroup {

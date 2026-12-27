@@ -414,9 +414,9 @@ struct MCPOracleToolService {
         if let newChatValue = args["new_chat"], newChatValue.boolValue == nil {
             throw MCPError.invalidParams("new_chat must be a boolean")
         }
-        // Reject explicit continuations before oracle_send rebinds the connection to the chat's tab.
-        if args["additional_oracles"] != nil, args["chat_id"]?.stringValue != nil, args["new_chat"]?.boolValue != true {
-            throw OracleViewModel.additionalOraclesOnContinuation
+        // Even with new_chat, oracle_send can rebind the connection to the chat's tab.
+        if args["chat_id"]?.stringValue != nil, try OracleRosterContract.parseAdditionalOracles(args["additional_oracles"]) != nil {
+            throw MCPError.invalidParams("Use additional_oracles only for a new conversation. Omit chat_id.")
         }
     }
 

@@ -1201,6 +1201,15 @@ import XCTest
                     fixture.configureRoster([])
                     args = try ["message": .string("Again"), "chat_id": .string(XCTUnwrap(result.oracleResults.last?.chatID))]
                 }
+
+                args["additional_oracles"] = .null
+                let continued = try await turns.outcome(of: turns.call(args, through: tool))
+                XCTAssertEqual(try continued.get().decode(OracleGroupResult.self)?.oracleResults.map(\.modelID), expected)
+
+                fixture.configureRoster([first, last])
+                let call = turns.call(["message": .string("All"), "new_chat": .bool(true), "additional_oracles": .null], through: tool)
+                let all = try await turns.outcome(of: call)
+                XCTAssertEqual(try all.get().decode(OracleGroupResult.self)?.oracleResults.map(\.modelID), [fixture.model.rawValue, first, last])
             }
         }
 
@@ -1227,7 +1236,8 @@ import XCTest
             addTeardownBlock { await fixture.cleanup() }
             let turns = makeTurnDriver(for: fixture)
             fixture.window.oracleViewModel.setOracleTurnObserverForTesting(nil)
-            for value: Value in [.null, .string("one"), .array([.int(1)])] {
+            let fiveIDs = ["a", "b", "c", "d", "e"].map(Value.string)
+            for value: Value in [.string("one"), .array([.int(1)]), .array(fiveIDs)] {
                 let call = turns.call(["message": .string("Ask"), "additional_oracles": value])
                 let result = try await turns.outcome(of: call)
                 XCTAssertThrowsError(try result.get()) { XCTAssertTrue("\($0)".contains("array of model IDs"), "\($0)") }
@@ -1262,10 +1272,17 @@ import XCTest
             let turns = makeTurnDriver(for: fixture)
             let other = await fixture.window.promptManager.createBackgroundComposeTab(strategy: .blank, name: "Other")
             let chat = try await fixture.window.oracleViewModel.createSession(named: "Other", tabID: XCTUnwrap(other).id, activateInUI: false)
-            let call = turns.call(["message": .string("Again"), "chat_id": .string(chat.shortID), "additional_oracles": .array([])])
-            let result = try await turns.outcome(of: call)
-            XCTAssertThrowsError(try result.get()) { XCTAssertTrue("\($0)".contains("new conversation"), "\($0)") }
-            XCTAssertEqual(fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID]?.tabID, fixture.tabID)
+            for newChat in [false, true] {
+                let call = turns.call([
+                    "message": .string("Again"), "chat_id": .string(chat.shortID), "new_chat": .bool(newChat),
+                    "additional_oracles": .array(newChat ? [.string("unknown")] : [])
+                ])
+                let result = try await turns.outcome(of: call)
+                XCTAssertThrowsError(try result.get()) {
+                    XCTAssertTrue("\($0)".contains("Use additional_oracles only for a new conversation. Omit chat_id."), "\($0)")
+                }
+                XCTAssertEqual(fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID]?.tabID, fixture.tabID)
+            }
         }
 
         func testAdditionalOraclesRefusedWhenAPresetChoosesTheModel() async throws {

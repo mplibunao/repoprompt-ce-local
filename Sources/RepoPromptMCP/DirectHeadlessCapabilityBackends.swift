@@ -704,7 +704,7 @@ actor DirectHeadlessConversationBackend: DomainConversationCapabilityBackend {
 
     private func singleOracleArguments(_ request: DomainPhysicalToolRequest) throws -> [String: Value] {
         let args = try request.mcpArguments()
-        guard args["additional_oracles"] == nil else {
+        guard try OracleRosterContract.parseAdditionalOracles(args["additional_oracles"]) == nil else {
             throw MCPError.invalidParams("additional_oracles is unavailable with --backend headless. Omit it.")
         }
         return args

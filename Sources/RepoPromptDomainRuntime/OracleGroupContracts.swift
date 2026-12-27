@@ -24,7 +24,7 @@ package enum OracleRosterContract {
     package static let groupLaneCounts = 2 ... (1 + maximumAdditionalCount)
 
     package static func parseAdditionalOracles(_ value: Value?) throws -> [String]? {
-        guard let value else { return nil }
+        guard let value, !value.isNull else { return nil }
         guard case let .array(items) = value, items.count <= maximumAdditionalCount else {
             throw MCPError.invalidParams("additional_oracles must be an array of model IDs (at most four).")
         }
