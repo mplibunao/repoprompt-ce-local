@@ -227,7 +227,11 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             let fixture = try await makeSettlementFixture(partialText: timeout.partialText)
             let oracle = fixture.composition.oracleViewModel
             await oracle.loadSessionsFromWorkspace()
-            let stub = fixture.oracleSession.listStub()
+
+            // Save the restored settings so only the answer can trigger the next autosave.
+            oracle.autosaveChatHistory()
+            await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+            let stub = try XCTUnwrap(oracle.currentSession).listStub()
             if fromStub {
                 let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == stub.id })
                 oracle.sessions[index] = stub
@@ -236,16 +240,24 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             // Start the read now and keep the main actor until the edit is in place.
             let load = Task.immediate { @MainActor in
                 if fromStub {
-                    return await oracle.ensureSessionLoadedForBackground(stub)?.id
+                    return await oracle.ensureSessionLoadedForBackground(stub)
                 }
                 await oracle.loadChatSession(from: fixture.fileURL)
-                return oracle.currentSessionID
+                return oracle.currentSession
             }
             oracle.updateMessage(withId: fixture.queryID) { $0.updateContent(timeout.responseText) }
 
-            let loadedID = await load.value
-            XCTAssertEqual(loadedID, stub.id)
+            let loaded = await load.value
+            let row = oracle.sessions.first { $0.id == stub.id }
+            XCTAssertEqual(loaded?.id, stub.id)
             XCTAssertEqual(oracle.getChatMessage(withId: fixture.queryID)?.content, timeout.responseText, "fromStub: \(fromStub)")
+            XCTAssertEqual(loaded?.messages.last?.rawText, timeout.responseText, "fromStub: \(fromStub)")
+            XCTAssertEqual(row?.messages.last?.rawText, timeout.responseText, "fromStub: \(fromStub)")
+
+            oracle.autosaveChatHistory()
+            await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+            let saved = try await ChatDataService().loadChatSession(from: fixture.fileURL)
+            XCTAssertEqual(saved.messages.last?.rawText, timeout.responseText, "fromStub: \(fromStub)")
         }
     }
 

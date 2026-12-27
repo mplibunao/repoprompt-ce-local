@@ -2121,7 +2121,7 @@ class OracleViewModel: ObservableObject {
                 if currentSessionID == session.id {
                     setDisplayedSession(session.id)
                 }
-                return resolved
+                return sessions[index]
             } catch {
                 print("Warning: Failed to load full session for background use: \(error)")
                 return nil
@@ -2132,7 +2132,7 @@ class OracleViewModel: ObservableObject {
             sessions[idx] = session
         }
         await reloadSessionFromMemory(session)
-        return session
+        return sessions.first { $0.id == session.id }
     }
 
     @MainActor
@@ -2965,6 +2965,14 @@ class OracleViewModel: ObservableObject {
         let existing = messageStore[session.id] ?? []
         // Rebuilding an answer can reset its revision count without changing its ID.
         if let expected, !existing.elementsEqual(expected, by: { $0 == $1 && $0.content == $1.content }) {
+            if let index = sessions.firstIndex(where: { $0.id == session.id }) {
+                var updated = sessions[index]
+                updated.messages = Self.storedMessages(from: existing)
+                updated.messageCount = nil
+                // The row now matches the live answer even if the file still has the old one.
+                staleAutosaveBaselines.insert(session.id)
+                sessions[index] = updated
+            }
             return false
         }
 
