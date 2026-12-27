@@ -1086,7 +1086,7 @@ import XCTest
             session.pendingNonCodexUserInputTokenQueue[index].tokens = tokens
         }
 
-        func testCancellingPromotedHeadWithdrawsFollowerStillAwaitingDispatchAuthorization() async throws {
+        func testCancellingPromotedHeadKeepsTheStartupErrorOnTheUnauthorizedFollower() async throws {
             let fixture = makeFixture(gatedReadinessCalls: [1, 2])
             let first = try fixture.submit("rejected head")
             try await eventually { fixture.readiness.isWaiting(1) }
@@ -1119,7 +1119,10 @@ import XCTest
             }
             try await eventually { acknowledgement.value != nil }
             XCTAssertEqual(acknowledgement.value, .cancelled)
-            XCTAssertFalse(fixture.session.items.contains { $0.kind == .user && $0.text == "unauthorized" })
+            let turn = try XCTUnwrap(fixture.session.transcript.turns.first { $0.request?.text == "unauthorized" })
+            XCTAssertTrue(turn.allActivities.contains { $0.text.contains("Codex startup failed") })
+            XCTAssertTrue(fixture.session.items.contains { $0.id == turn.request?.id })
+            XCTAssertTrue(fixture.errorTexts.contains { $0.contains("kept in the chat") })
             XCTAssertEqual(fixture.readiness.callCount, 2, "the unauthorized follower reached the runner")
             XCTAssertEqual(fixture.controller.startUserTurnTexts, [])
         }

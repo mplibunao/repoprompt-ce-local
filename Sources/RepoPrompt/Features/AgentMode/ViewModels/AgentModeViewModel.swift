@@ -17656,6 +17656,39 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     #endif
 
+    func reportCodexDeliveryIssue(_ message: String, after id: UUID?, in session: TabSession, originalItems: [AgentChatItem]? = nil) {
+        guard let id, let row = (originalItems ?? session.items).first(where: { $0.id == id }) else { return }
+        // Timestamps break sequence ties. Renumbering a sibling would invalidate its saved anchor.
+        session.mutateItemsBatch { items in
+            let index = items.firstIndex { $0.sequenceIndex > row.sequenceIndex } ?? items.endIndex
+            items.insert(.error(message, sequenceIndex: row.sequenceIndex), at: index)
+        }
+        requestUIRefresh(tabID: session.tabID, urgent: true)
+        scheduleSave(for: session.tabID)
+    }
+
+    func withdrawUnsentCodexRequests(_ ids: Set<UUID>, from session: TabSession) {
+        guard !ids.isEmpty, canSynchronizeDerivedTranscript(for: session) else { return }
+        let result = AgentTranscriptIO.withdrawingRequests(
+            ids,
+            from: session.transcript,
+            workingItems: session.items,
+            policy: .liveSession(hidePendingQuestionToolCall: session.hasPendingQuestionUI)
+        )
+        applyTranscriptPresentation(result.transcript, to: session)
+        session.derivedTranscriptSyncState = nil
+        session.pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
+        let withdrawn = ids.subtracting(result.retainedIDs)
+        for index in session.items.indices.reversed() where withdrawn.contains(session.items[index].id) {
+            _ = session.removeItem(at: index)
+        }
+        for id in result.retainedIDs {
+            reportCodexDeliveryIssue("Unsent input was kept in the chat to preserve its history.", after: id, in: session)
+        }
+        requestUIRefresh(tabID: session.tabID, urgent: true)
+        scheduleSave(for: session.tabID)
+    }
+
     private func removeUnconfirmedOptimisticUserItem(
         session: TabSession,
         tabID: UUID,
@@ -17947,8 +17980,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let followerID = UUID()
             let dispatchTaskHandle = AgentRunStartupTicket.DispatchTaskHandle()
             followedStartupTicket?.registerFollower(dispatchGateTicket: dispatchTicket)
+            let delivery = TabSession.CodexDelivery(session, viewModel: self)
             let fallbackContext = TabSession.CodexFallbackSubmissionContext(
-                queueID: UUID(),
+                delivery: delivery,
                 providerText: wrappedText,
                 images: attachmentsToSend,
                 taggedFileAttachments: taggedFilesToSend,
@@ -17970,12 +18004,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         attemptID: codexAttemptID
                     ) else {
                         startupTicket?.resolve(.rejected)
-                        self.removeUnconfirmedOptimisticUserItem(
-                            session: session,
-                            tabID: tabID,
-                            itemID: userItem.id,
-                            reason: "dispatch authorization did not complete"
-                        )
+                        if delivery.matches(session) {
+                            self.withdrawUnsentCodexRequests([userItem.id], from: session)
+                        }
                         return
                     }
                 }
@@ -17999,9 +18030,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         followedStartupTicket: followedStartupTicket
                     )
                     : startupTicket
+                let originalAttempt = session.activeRunAttemptID
                 let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if !gateTurnGranted {
                     .cancelled
-                } else if self.sessions[tabID] !== session {
+                } else if !delivery.matches(session) {
                     .preDispatchRejected(
                         message: "Codex did not send because the tab session changed before provider dispatch."
                     )
@@ -18015,16 +18047,23 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         startupTicket: dispatchStartupTicket
                     )
                 }
-                // A send that never reached the provider from a session that has since been
-                // replaced has nothing left to restore, and the rollback below is tab-scoped, so
-                // it would land in the replacement. An MCP caller still learns its instruction
-                // went stale.
-                if sendOutcome?.didSend != true, self.sessions[tabID] !== session {
-                    dispatchStartupTicket?.resolve(.superseded)
+                if sendOutcome?.didSend != true {
                     self.clearPendingCodexComputerUseActivationIfMatched(
                         session: session,
                         activationID: stagedCodexComputerUseActivationID
                     )
+                }
+                if delivery.state == .uncertain, sendOutcome?.didSend != true {
+                    let message = "Codex may have received this message."
+                    if let codexAttemptID {
+                        session.codexSteerAckTracker.resolve(attemptID: codexAttemptID, state: .failed(message: message))
+                    }
+                    if delivery.matches(session) {
+                        self.reportCodexDeliveryIssue(message, after: userItem.id, in: session)
+                    }
+                }
+                guard delivery.matches(session) else {
+                    dispatchStartupTicket?.resolve(sendOutcome?.didSend == true ? .accepted : .superseded)
                     if let codexAttemptID {
                         session.codexSteerAckTracker.markStale(
                             attemptID: codexAttemptID,
@@ -18040,41 +18079,31 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         session: session
                     )
                 }
-                if sendOutcome?.didSend != true {
-                    self.clearPendingCodexComputerUseActivationIfMatched(
-                        session: session,
-                        activationID: stagedCodexComputerUseActivationID
-                    )
-                    if codexAttemptID != nil {
-                        self.removeUnconfirmedOptimisticUserItem(
-                            session: session,
-                            tabID: tabID,
-                            itemID: userItem.id,
-                            reason: "send outcome was not accepted or durably queued"
-                        )
-                    }
+                let sentAttempt = dispatchStartupTicket?.ownership?.attemptID ?? originalAttempt
+                let sameAttempt = session.activeRunAttemptID == nil || session.activeRunAttemptID == sentAttempt
+                if delivery.state == .unsent, sendOutcome?.didSend != true, codexAttemptID != nil {
+                    self.withdrawUnsentCodexRequests([userItem.id], from: session)
                 }
                 let rejectedManualSubmissionMessage: String? = switch sendOutcome {
-                case let .preDispatchRejected(message)?:
+                case let .preDispatchRejected(message)?, let .stale(message)?:
+                    message
+                case let .failed(message)? where dispatchStartupTicket == nil:
                     message
                 case .cancelled?:
                     "Codex send was cancelled before provider dispatch."
                 default:
                     nil
                 }
-                if let rejectedManualSubmissionMessage,
+                if let rejectedManualSubmissionMessage, delivery.state == .unsent,
                    codexAttemptID == nil
                 {
                     // The dispatch ticket remains held through this synchronous
                     // rollback/restore, so the next queued send cannot observe
                     // partially restored state.
-                    self.removeUnconfirmedOptimisticUserItem(
-                        session: session,
-                        tabID: tabID,
-                        itemID: userItem.id,
-                        reason: "manual send was rejected before provider dispatch"
-                    )
-                    self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
+                    self.withdrawUnsentCodexRequests([userItem.id], from: session)
+                    if sameAttempt {
+                        self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
+                    }
                     self.restoreRejectedManualSubmissionComposerState(
                         tabID: tabID,
                         session: session,
@@ -18085,9 +18114,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         selectedWorkflowMutationGeneration: restorationSelectedWorkflowMutationGeneration,
                         message: rejectedManualSubmissionMessage
                     )
-                } else {
-                    // Any retained or durably accepted optimistic submission is
-                    // the new timer baseline for later rollback.
+                } else if sameAttempt {
                     session.deferredActiveAgentRunTimerRollback = nil
                 }
                 guard let codexAttemptID else { return }
@@ -19564,6 +19591,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // The previous run's terminal commit still owns the session while its result publishes: an
         // epoch or attempt begun now would overtake that publication.
         await session.runLifecycle.waitForTerminalCommitCompletion()
+        guard codexFallbackContext?.delivery.matches(session) != false else { return .stale(reason: "The chat changed before dispatch.") }
         let mcpActivationGenerationAtEntry = session.mcpControlActivationGeneration
         // The pending-start flag is session-wide, so only the start it was raised for may clear
         // it: a cancelled or superseded start, a newer accepted start, or a newer MCP activation
@@ -19625,8 +19653,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             return .failed(message: message)
         }
-        if !hadPersistentBinding {
-            startupTicket?.adoptBindingInstalledByStartup(
+        if !hadPersistentBinding, let startupTicket {
+            codexFallbackContext?.delivery.chat = session.persistentBindingTransitionToken()
+            startupTicket.adoptBindingInstalledByStartup(
                 binding: session.persistentSessionBindingIdentity,
                 bindingTransitionGeneration: session.bindingTransitionGeneration
             )
@@ -19672,18 +19701,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             startupTicket.markDispatching()
         }
-        let preparedCodexFallbackContext = codexFallbackContext.map { context in
-            TabSession.CodexFallbackSubmissionContext(
-                queueID: context.queueID,
-                providerText: initialMessageForRun,
-                images: context.images,
-                taggedFileAttachments: context.taggedFileAttachments,
-                draftText: context.draftText,
-                optimisticUserItemID: context.optimisticUserItemID,
-                origin: context.origin,
-                dispatchTicket: context.dispatchTicket
-            )
-        }
+        guard codexFallbackContext?.delivery.matches(session) != false else { return .stale(reason: "The chat changed before dispatch.") }
+        var preparedCodexFallbackContext = codexFallbackContext
+        preparedCodexFallbackContext?.providerText = initialMessageForRun
         claudeEventsTransferred = true
         return await runService.startRun(
             tabID: tabID,

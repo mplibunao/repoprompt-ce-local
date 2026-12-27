@@ -9,6 +9,114 @@
             super.tearDown()
         }
 
+        func testWithdrawalKeepsRequestsWithStoredOrNonleadingLiveReplies() {
+            let first = Self.user("Run it", id: Self.fixtureID(1), sequenceIndex: 0)
+            let stored = Self.assistant("Done.", id: Self.fixtureID(2), sequenceIndex: 1)
+            let unsent = Self.user("Again", id: Self.fixtureID(3), sequenceIndex: 2)
+            let later = Self.user("Again", id: Self.fixtureID(4), sequenceIndex: 3)
+            let live = Self.assistant("Running", id: Self.fixtureID(5), sequenceIndex: 4)
+            let items = [first, stored, unsent, later]
+            let rebuilt = withdrawAndRebuild(
+                [first.id, unsent.id, later.id], from: AgentTranscriptIO.buildTranscript(from: items),
+                workingItems: items + [live], expectingRetained: [first.id, later.id]
+            )
+
+            XCTAssertEqual(rebuilt.turns.map(\.id), [first.id, later.id])
+            XCTAssertEqual(rebuilt.turns.map(\.request?.id), [first.id, later.id])
+            XCTAssertEqual(rebuilt.turns.map { $0.allActivities.map(\.id) }, [[stored.id], [live.id]])
+        }
+
+        func testWithdrawalKeepsLeadingLiveReplyBeforeIdenticalNeighbor() {
+            let prefix = Self.user("Earlier", id: Self.fixtureID(1), sequenceIndex: 0)
+            let unsent = Self.user("Again", id: Self.fixtureID(2), sequenceIndex: 1)
+            let hidden = Self.toolCall(id: Self.fixtureID(3), invocationID: Self.fixtureID(10), sequenceIndex: 2, toolName: "set_status")
+            let reply = Self.assistant("Still running", id: Self.fixtureID(4), sequenceIndex: 3)
+            let neighbor = Self.user("Again", id: Self.fixtureID(5), sequenceIndex: 5)
+            let question = Self.toolCall(id: Self.fixtureID(6), invocationID: Self.fixtureID(11), sequenceIndex: 0, toolName: "ask_user")
+            let end = Self.assistant("Done", id: Self.fixtureID(7), sequenceIndex: 4)
+            var compacted = AgentTranscriptIO.buildTranscript(from: [prefix]).turns[0]
+            compacted.retentionTier = .summary
+
+            for (stored, earlier) in [([unsent, neighbor], [question]), ([neighbor], []), ([end, neighbor], [])] {
+                var transcript = AgentTranscriptIO.buildTranscript(from: stored)
+                transcript.turns.insert(compacted, at: 0)
+                let rebuilt = withdrawAndRebuild(
+                    [prefix.id, unsent.id], from: transcript,
+                    workingItems: earlier + [unsent, hidden, end, neighbor, reply], expectingRetained: [prefix.id], hidingQuestion: true
+                )
+
+                XCTAssertEqual(rebuilt.turns.map(\.id), [prefix.id, reply.id, neighbor.id])
+                XCTAssertEqual(rebuilt.turns.map(\.request?.id), [prefix.id, nil, neighbor.id])
+                XCTAssertEqual(rebuilt.turns.map { $0.allActivities.map(\.id) }, [[], [reply.id, end.id], []])
+            }
+        }
+
+        func testWithdrawalRetainsTheRequestFillingAHiddenTurn() {
+            let question = Self.toolCall(id: Self.fixtureID(1), invocationID: Self.fixtureID(10), sequenceIndex: 0, toolName: "ask_user")
+            let first = Self.user("First", id: Self.fixtureID(2), sequenceIndex: 1)
+            let last = Self.user("Last", id: Self.fixtureID(3), sequenceIndex: 2)
+            let items = [question, first, last]
+            for (stored, pending) in [(first, last), (last, first)] {
+                let transcript = AgentTranscriptIO.buildTranscript(from: [question, stored])
+                let rebuilt = withdrawAndRebuild(
+                    [pending.id], from: transcript, workingItems: items, expectingRetained: [pending.id], hidingQuestion: true
+                )
+                XCTAssertEqual(rebuilt.turns.map(\.id), [first.id, last.id])
+            }
+        }
+
+        func testWithdrawalKeepsTheRequestWhenQuestionVisibilityChanges() {
+            let request = Self.user("Check", id: Self.fixtureID(1), sequenceIndex: 0)
+            let question = Self.toolCall(id: Self.fixtureID(2), invocationID: Self.fixtureID(10), sequenceIndex: 1, toolName: "ask_user")
+            let neighbor = Self.user("Next", id: Self.fixtureID(3), sequenceIndex: 2)
+            let items = [request, question, neighbor]
+            for hidden in [true, false] {
+                let rebuilt = withdrawAndRebuild(
+                    [request.id], from: AgentTranscriptIO.buildTranscript(from: [request, neighbor]),
+                    workingItems: items, expectingRetained: [request.id], hidingQuestion: hidden
+                )
+                XCTAssertEqual(rebuilt.turns.map(\.id), [request.id, neighbor.id])
+                XCTAssertEqual(rebuilt.turns.map { $0.allActivities.map(\.id) }, [hidden ? [] : [question.id], []])
+
+                let changed = AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                    existingTranscript: rebuilt, workingItems: items, policy: .liveSession(hidePendingQuestionToolCall: !hidden)
+                )
+                XCTAssertEqual(changed.turns.map(\.id), [request.id, neighbor.id])
+                XCTAssertEqual(changed.turns.map { $0.allActivities.map(\.id) }, [hidden ? [question.id] : [], []])
+            }
+        }
+
+        func testWithdrawalSkipsDisputedAnchorsButAllowsAnUnstoredRequest() {
+            let changed = Self.user("Original", id: Self.fixtureID(1), sequenceIndex: 0)
+            let duplicate = Self.user("Again", id: Self.fixtureID(2), sequenceIndex: 1)
+            let pending = Self.user("Pending", id: Self.fixtureID(3), sequenceIndex: 2)
+            let transcript = AgentTranscriptIO.buildTranscript(from: [changed, duplicate])
+            let result = AgentTranscriptIO.withdrawingRequests(
+                [changed.id, duplicate.id, pending.id], from: transcript,
+                workingItems: [Self.user("Edited", id: changed.id, sequenceIndex: 0), duplicate, duplicate, pending],
+                policy: .liveSession(hidePendingQuestionToolCall: false)
+            )
+
+            XCTAssertEqual(result.retainedIDs, [changed.id, duplicate.id])
+            XCTAssertEqual(result.transcript, transcript)
+        }
+
+        private func withdrawAndRebuild(
+            _ ids: Set<UUID>, from transcript: AgentTranscript, workingItems: [AgentChatItem],
+            expectingRetained retained: Set<UUID>, hidingQuestion: Bool = false,
+            file: StaticString = #filePath, line: UInt = #line
+        ) -> AgentTranscript {
+            let policy = AgentTranscriptImportPolicy.liveSession(hidePendingQuestionToolCall: hidingQuestion)
+            let result = AgentTranscriptIO.withdrawingRequests(ids, from: transcript, workingItems: workingItems, policy: policy)
+            XCTAssertEqual(result.retainedIDs, retained, file: file, line: line)
+            let removed = ids.subtracting(result.retainedIDs)
+            return AgentTranscriptIO.rebuiltTranscriptPreservingCompactedPrefix(
+                existingTranscript: result.transcript,
+                workingItems: workingItems.filter { !removed.contains($0.id) },
+                policy: policy
+            )
+        }
+
         func testConclusionRowKeepsSourceStreamingFlag() {
             struct State {
                 let label: String

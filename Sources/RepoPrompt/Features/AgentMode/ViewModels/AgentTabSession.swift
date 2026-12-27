@@ -527,9 +527,39 @@ final class AgentTabSession: ObservableObject {
         )
     }
 
+    /// Copies of a submission share the controller's evidence even if the runner returns cancellation.
+    @MainActor
+    final class CodexDelivery: Equatable {
+        nonisolated let queueID = UUID()
+        nonisolated static func == (lhs: CodexDelivery, rhs: CodexDelivery) -> Bool {
+            lhs.queueID == rhs.queueID
+        }
+
+        enum State { case unsent, uncertain, accepted, queued }
+        var state = State.unsent
+        var chat: AgentModeViewModel.PersistentBindingTransitionToken
+        private weak var viewModel: AgentModeViewModel?
+
+        init(_ session: AgentTabSession, viewModel: AgentModeViewModel?) {
+            chat = session.persistentBindingTransitionToken()
+            self.viewModel = viewModel
+        }
+
+        func matches(_ session: AgentTabSession) -> Bool {
+            viewModel?.sessions[chat.tabID] === session && ObjectIdentifier(session) == chat.sessionIdentity
+                && session.persistentSessionBindingIdentity == chat.binding
+                && session.bindingTransitionGeneration == chat.transitionGeneration
+                && !session.bindingTransitionInProgress && session.isSavedChatLoaded
+        }
+    }
+
     struct CodexFallbackSubmissionContext: Equatable {
-        let queueID: UUID
-        let providerText: String
+        let delivery: CodexDelivery
+        var queueID: UUID {
+            delivery.queueID
+        }
+
+        var providerText: String
         let images: [AgentImageAttachment]
         let taggedFileAttachments: [AgentTaggedFileAttachment]
         let draftText: String
@@ -547,6 +577,17 @@ final class AgentTabSession: ObservableObject {
         let runAttemptID: UUID
     }
 
+    /// A matching start event consumes the receipt without changing the destination of a waiting send.
+    var codexDispatchTargetTurnID: String? {
+        codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID ?? codexAuthoritativeActiveTurn?.turnID
+    }
+
+    func matchesCodexDispatchTarget(generation: UUID, threadID: String?, turnID: String?) -> Bool {
+        codexControllerGeneration == generation
+            && codexConversationID == threadID
+            && (turnID == nil || codexDispatchTargetTurnID == turnID)
+    }
+
     struct CodexPendingSteerLifecycleReconciliation: Equatable {
         let priorIdentity: CodexAuthoritativeTurnIdentity
         let acceptedDispatchTurnID: String
@@ -561,7 +602,11 @@ final class AgentTabSession: ObservableObject {
     }
 
     struct CodexFallbackQueueEntry: Equatable, Identifiable {
-        let id: UUID
+        let delivery: CodexDelivery
+        var id: UUID {
+            delivery.queueID
+        }
+
         let providerText: String
         let images: [AgentImageAttachment]
         let taggedFileAttachments: [AgentTaggedFileAttachment]
