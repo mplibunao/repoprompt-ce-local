@@ -8,6 +8,9 @@ I ported the Context Builder changes from upstream PR 884 and its follow-ups so 
 | 2. Run and stop the Oracles | done | `feat(context-builder): run and settle each Oracle separately` |
 | 3. Deliver the answers through MCP | done | `feat(mcp): return every Context Builder answer and export large replies` |
 | 4. Show the result on the card | done | `feat(agent-mode): show how many Oracles answered Context Builder` |
+| 5. Switch workspaces during a follow-up | done | `test(context-builder): check workspace switches before and during a send` |
+| 6. Ask the primary in an inactive workspace | pending | |
+| 7. Show the limit on additional Oracles | pending | |
 
 ## 1. Prepare the prompt
 
@@ -44,3 +47,13 @@ When I ask several Oracles, I show the number of answers on the completed card. 
 At `4039458b4`, `ContextBuilderToolCards.swift:195` already used the group status from #550. I found `contextBuilderFollowUpChatID` at line 568. I also read grouped results inside `rawOutput`, so the card can find the counts and chat ID inside that wrapper. The Settings view had no sentence about asking only the first Oracle, so I left it alone.
 
 All 24 tests in `OracleGroupReplyTests` and `OracleOperationToolCardRoutingTests` passed. I checked the count, status and chat ID for two turns of one group before and after saving each result. I also checked the case where nobody answered. I still need to check how the card looks and which chat it opens after restarting the app.
+
+## 5. Switch workspaces during a follow-up
+
+I checked what the MCP caller gets when I switch workspaces after model selection. At `4039458b4`, one Oracle returned an answer if I switched before the send. At `89b58acd1`, that switch cancels the follow-up before it creates a chat or sends a message. I kept the workspace check for both one and three Oracles.
+
+When I confirmed a switch while an answer was streaming, the caller got `CancellationError` on both revisions. The group at `89b58acd1` behaved the same way. I kept the existing cancellation checks.
+
+In `ContextBuilderFollowUpFinalizationMonitorTests`, the packaging test caught a send for one Oracle and three sends for the group when I temporarily removed the workspace check. The streaming test failed for both rosters when I replaced cancellation with a `missingWorkspace` error.
+
+On the first rerun `testReviewRefusesMissingOracleAndUsesWorkspaceChoiceAtRetryLaunch` lost a chat between two reads of the session list. The next run passed without a change. I now wait for workspace restoration before I set up the saved review. All 21 tests passed with the original app code and the updated fixture.

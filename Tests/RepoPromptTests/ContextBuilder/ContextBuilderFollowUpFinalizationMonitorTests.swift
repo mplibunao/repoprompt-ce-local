@@ -396,7 +396,9 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
 
     #if DEBUG
         private func makeGroup(
-            primary: String? = AIModel.gpt61SolHigh.rawValue
+            primary: String? = AIModel.gpt61SolHigh.rawValue,
+            additional: [AIModel] = [.gpt5, .gpt54],
+            claimMCP: Bool = false
         ) async throws -> (WindowStateComposition, ContextBuilderAgentViewModel.TabSession, GlobalSettingsStore) {
             let suite = UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -418,7 +420,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             window.apiSettingsViewModel.isCursorConnected = true
             window.apiSettingsViewModel.test_completeContextBuilderProviderValidation(verifiedProviders: [.cursor])
             store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: .init(
-                planningModelRaw: primary, additionalOracleModelRaws: [AIModel.gpt5.rawValue, AIModel.gpt54.rawValue],
+                planningModelRaw: primary, additionalOracleModelRaws: additional.map(\.rawValue),
                 contextBuilderAgentRaw: AgentProviderKind.cursor.rawValue,
                 contextBuilderModelsByAgent: [AgentProviderKind.cursor.rawValue: "grok-4.6"]
             ))
@@ -435,6 +437,12 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
                 identity: .init(workspaceID: workspace.id, tabID: tab), nestedTabContext: nested,
                 workspaceContext: nil, responseType: "plan"
             )
+            if claimMCP {
+                let token = try builder.beginMCPControlledRun(forTabID: tab, responseType: "plan", planModelName: nil)
+                addTeardownBlock { @MainActor in
+                    await builder.clearMCPControlledRun(forTabID: tab, controlToken: token)
+                }
+            }
             session.captureMCPFollowUp(authority.configuration, planModelName: nil)
             return (window, session, store)
         }
@@ -614,6 +622,97 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             XCTAssertEqual(silent.oracleLaneOutcome?.status, .failed)
         }
 
+        func testMCPSwitchAtPayloadPackagingCancelsBeforeCreatingChats() async throws {
+            try await assertSwitchCancelsFollowUp(at: .payloadPackaging)
+        }
+
+        func testMCPSwitchWhileStreamingCancelsTheCall() async throws {
+            try await assertSwitchCancelsFollowUp(at: .streaming)
+        }
+
+        private func assertSwitchCancelsFollowUp(at phase: ContextBuilderMCPProgressPhase) async throws {
+            for additional: [AIModel] in [[], [.gpt5, .gpt54]] {
+                let (window, session, _) = try await makeGroup(additional: additional, claimMCP: true)
+                let manager = window.workspaceManager
+                let oracle = window.oracleViewModel
+                let origin = try XCTUnwrap(manager.activeWorkspaceID)
+                let other = manager.createWorkspace(name: UUID().uuidString, repoPaths: [], ephemeral: true)
+                var streams: [AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = []
+                defer {
+                    streams.forEach { $0.finish() }
+                    oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
+                }
+                oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                    let (stream, continuation) = AsyncThrowingStream<ChatStreamOutput, Error>.makeStream()
+                    streams.append(continuation)
+                    if phase == .payloadPackaging {
+                        continuation.finish()
+                    }
+                    return (UUID(), stream)
+                }
+
+                let chatsBeforeSwitch = Set(oracle.sessions.map(\.id))
+                var reached = false
+                let task = Task {
+                    try await runMCP(window, session.tabID) { progress in
+                        if phase == .payloadPackaging {
+                            XCTAssertNotEqual(progress, .sessionCreationAndPersist)
+                        }
+                        guard progress == phase else { return }
+                        reached = true
+                        XCTAssertEqual(manager.activeWorkspaceID, origin)
+                        XCTAssertTrue(session.isMCPControlledRun)
+                        if phase == .payloadPackaging {
+                            XCTAssertEqual(Set(oracle.sessions.map(\.id)), chatsBeforeSwitch)
+                            let result = await manager.switchWorkspace(to: other, saveState: false)
+                            XCTAssertTrue(result.didSwitch)
+                        }
+                    }
+                }
+                defer { task.cancel() }
+                let oracleCount = 1 + additional.count
+                if phase == .streaming {
+                    guard await MCPWindowTestSupport.waitUntil({
+                        reached && manager.isChatBusy && streams.count == oracleCount && session.followUpQueries.count == oracleCount &&
+                            session.followUpQueries.allSatisfy { oracle.activeQueryId(for: $0.key) == $0.value && oracle.isSessionStreaming($0.key) }
+                    }) else {
+                        XCTFail("Expected \(oracleCount) active queries")
+                        continue
+                    }
+
+                    let request = Task { await manager.requestWorkspaceSwitch(to: other, saveState: false) }
+                    defer { request.cancel() }
+                    guard await MCPWindowTestSupport.waitUntil({ manager.pendingSwitchConfirmation != nil }),
+                          let confirmation = manager.pendingSwitchConfirmation
+                    else {
+                        XCTFail("No switch confirmation for \(oracleCount) Oracles")
+                        continue
+                    }
+                    manager.resolveSwitchConfirmation(id: confirmation.id, allow: true)
+                    let result = await request.value
+                    XCTAssertTrue(result.didSwitch)
+                    for stream in streams {
+                        stream.yield(ChatStreamOutput(text: "Answer", reasoning: nil, tokens: ChatTokenInfo()))
+                        stream.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                        stream.finish()
+                    }
+                }
+
+                do {
+                    _ = try await task.value
+                    XCTFail("The switched call returned a reply for \(oracleCount) Oracles")
+                } catch is CancellationError {} catch {
+                    XCTFail("Expected cancellation for \(oracleCount) Oracles, got \(error)")
+                }
+                XCTAssertTrue(reached)
+                XCTAssertEqual(manager.activeWorkspaceID, other.id)
+                XCTAssertEqual(streams.count, phase == .streaming ? oracleCount : 0)
+                await oracle.drainTrackedAutosaves(for: other.id)
+                let saved = try await oracle.chatData.listChatSessions(for: other)
+                XCTAssertTrue(saved.isEmpty, "Found chats in the destination for \(oracleCount) Oracles")
+            }
+        }
+
         func testCancellingMCPStopsEveryFollowUpStreamAndSavesDrafts() async throws {
             let (window, session, _) = try await makeGroup()
             let oracle = window.oracleViewModel
@@ -719,6 +818,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             window.apiSettingsViewModel.isOpenAIKeyValid = true
             var profile = AgentModelsSettingsProfile(preferredComposeModelRaw: AIModel.gpt54.rawValue)
             store.setWorkspaceAgentModelsProfile(workspaceID: workspace.id, profile: profile)
+            await oracle.loadSessionsFromWorkspace()
             let saved = ChatSession(
                 workspaceID: workspace.id, composeTabID: tabID, name: "Previous review",
                 messages: [StoredMessage(isUser: true, rawText: "Review the original.")],
