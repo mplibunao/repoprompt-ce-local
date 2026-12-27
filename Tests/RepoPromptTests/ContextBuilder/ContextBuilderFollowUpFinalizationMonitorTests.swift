@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
@@ -673,6 +674,48 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
 
         func testMCPSwitchWhileStreamingCancelsTheCall() async throws {
             try await assertSwitchCancelsFollowUp(at: .streaming)
+        }
+
+        func testMCPSwitchDuringGroupSettlementReturnsEveryAnswerAndUpdatesOnlyTheOriginalTab() async throws {
+            let (window, session, _) = try await makeGroup(claimMCP: true)
+            let manager = window.workspaceManager
+            let oracle = window.oracleViewModel
+            let origin = try WorkspaceSelectionIdentity(workspaceID: XCTUnwrap(manager.activeWorkspaceID), tabID: session.tabID)
+            let other = manager.createWorkspace(name: UUID().uuidString, repoPaths: [], ephemeral: true)
+            let destination = WorkspaceSelectionIdentity(workspaceID: other.id, tabID: session.tabID)
+            let otherIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == other.id })
+            manager.workspaces.swapAt(0, otherIndex)
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] _, model in
+                (UUID(), output(model.rawValue))
+            }
+            defer { oracle.setOraclePostPackagingTransportOverrideForTesting(nil) }
+
+            // Settlement drains tracked autosaves before confirming the first lane's outcome.
+            let observation = oracle.$sessions
+                .compactMap { $0.first { $0.oracleLaneOutcome != nil } }
+                .first()
+                .sink { chat in
+                    oracle.scheduleTrackedAutosave(for: chat) {
+                        XCTAssertFalse(manager.isChatBusy)
+                        let result = await manager.switchWorkspace(to: other, saveState: false)
+                        XCTAssertTrue(result.didSwitch)
+                        manager.setActiveChatSessionID(nil, for: origin)
+                        // A lookup by tab ID alone would now find the destination first.
+                        manager.workspaces[0].composeTabs.append(ComposeTabState(id: session.tabID, promptText: ""))
+                    }
+                }
+            defer { observation.cancel() }
+
+            let reply = try await runMCP(window, session.tabID)
+            let group = try XCTUnwrap(reply.oracleGroup)
+            XCTAssertEqual(group.status, .completed)
+            XCTAssertEqual(group.oracleResults.map(\.response), [AIModel.gpt61SolHigh, .gpt5, .gpt54].map(\.rawValue))
+            XCTAssertEqual(group.warnings, (1 ... 3).map {
+                OracleGroupWarning(code: "result_not_saved", message: "No result saved for Oracle \($0).")
+            })
+            XCTAssertEqual(manager.activeWorkspaceID, other.id)
+            XCTAssertEqual(manager.composeTab(for: origin)?.activeChatSessionID, reply.chatId)
+            XCTAssertNil(try XCTUnwrap(manager.composeTab(for: destination)).activeChatSessionID)
         }
 
         private func assertSwitchCancelsFollowUp(at phase: ContextBuilderMCPProgressPhase) async throws {

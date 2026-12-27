@@ -5444,7 +5444,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             session.backgroundPlanResponsePreviewText = "\(OracleRosterContract.displayLabel(laneIndex: visible.laneIndex)) (\(name))\n\(preview)"
         }
         updateRuntimeBindings(from: session)
-        workspaceManager?.setActiveChatSessionID(membership.members[visible.laneIndex].chatID, forTabID: session.tabID)
+        workspaceManager?.setActiveChatSessionID(
+            membership.members[visible.laneIndex].chatID,
+            for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: session.tabID)
+        )
 
         return ChatSendReply(
             chatId: membership.members[0].chatID, shortId: result.primary.chatID, mode: mode,
@@ -5490,10 +5493,13 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         func ownsFollowUpState() -> Bool {
             session.ownsFollowUpState(followUpID) && ownerStillOwns()
         }
-        func checkActive() throws {
+        func checkFollowUpOwnership() throws {
             try Task.checkCancellation()
-            guard ownsFollowUpState(), session.isBackgroundPlanGenerating,
-                  workspaceManager?.activeWorkspaceID == originWorkspaceID else { throw CancellationError() }
+            guard ownsFollowUpState(), session.isBackgroundPlanGenerating else { throw CancellationError() }
+        }
+        func checkActive() throws {
+            try checkFollowUpOwnership()
+            guard workspaceManager?.activeWorkspaceID == originWorkspaceID else { throw CancellationError() }
         }
         try Task.checkCancellation()
         guard ownsFollowUpState() else { throw CancellationError() }
@@ -5676,10 +5682,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     }
                 }
                 let result = await oracleViewModel.settleOracleGroup(turn)
-                try checkActive()
+                // A workspace switch can prevent a save after streaming ends, but the caller still owns the answers.
+                try checkFollowUpOwnership()
                 guard !result.oracleResults.allSatisfy({ $0.status == .cancelled }) else { throw CancellationError() }
                 await progressReporter?(.messageFinalization)
-                try checkActive()
+                try checkFollowUpOwnership()
                 return publishGroup(result, membership: group, session: session, workspaceID: originWorkspaceID, mode: modeName)
             }
 

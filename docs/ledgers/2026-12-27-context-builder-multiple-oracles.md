@@ -11,6 +11,7 @@ I ported the Context Builder changes from upstream PR 884 and its follow-ups so 
 | 5. Switch workspaces during a follow-up | done | `test(context-builder): check workspace switches before and during a send` |
 | 6. Ask the primary in an inactive workspace | done | `test(context-builder): exercise follow-ups in an inactive workspace` |
 | 7. Show the limit on additional Oracles | done | `fix(context-builder): show the limit on additional Oracles` |
+| 8. Switch while saving the answers | done | `fix(context-builder): return finished answers after a workspace switch` |
 
 ## 1. Prepare the prompt
 
@@ -69,3 +70,11 @@ I removed `reply.reducedToPrimaryForInactiveWorkspace = reduced` from `runMCPPla
 With five additional Oracles, the window showed “Unknown error” and a description of the Swift error. I now use the message from `ChatToolError`. In `testReviewRefusesMissingOracleAndUsesWorkspaceChoiceAtRetryLaunch` I checked that the window shows the limit and doesn’t send the request. The new check failed before the fix. All 21 tests passed with it.
 
 I checked how `uiFollowUpSelection` and `selectModel` handle a blank primary. Without a Model Preset, both the window and MCP refuse that follow-up even when other Oracles are configured. An unavailable primary with a configured model ID can fail its own lane while the others answer.
+
+## 8. Switch while saving the answers
+
+I switched workspaces directly after all three Oracles finished, while the first chat was saving its result. I used the same tab ID in both workspaces. I added `testMCPSwitchDuringGroupSettlementReturnsEveryAnswerAndUpdatesOnlyTheOriginalTab` to `76b9db885` and ran it before changing the app. It threw `CancellationError()`.
+
+I still check the workspace before I create a chat or send a question. After the group finishes I check cancellation and whether the same follow-up is still running. I record the active chat in the original workspace.
+
+The test now returns all three answers. I got three `result_not_saved` warnings, one for each Oracle. The destination tab has no active chat. All 22 tests in `ContextBuilderFollowUpFinalizationMonitorTests` and 51 in `MCPOracleCompletionPolicyTests` passed.
