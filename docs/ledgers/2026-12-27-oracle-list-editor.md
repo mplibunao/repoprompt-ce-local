@@ -5,7 +5,7 @@ I used the list editor in upstream PR 884 as the starting point. Each workspace 
 | Item | Outcome | Commit |
 | --- | --- | --- |
 | 1. Edit the selected profile | done | `feat(settings): edit additional Oracles in the selected profile` |
-| 2. Show the list in Agent Models | done | `feat(settings): show the Oracle list in Agent Models` |
+| 2. Show the list in Agent Models | done | `feat(settings): show the Oracle list in Agent Models`, `fix(settings): show offered model names for saved Oracle aliases` |
 
 ## 1. Edit the selected profile
 
@@ -15,7 +15,9 @@ All four new tests failed when I disabled Add and let open menus write to the cu
 
 ## 2. Show the list in Agent Models
 
-I reused the primary picker for each row. Its usual fallback could show a different model when the saved one disappeared. I show the saved identifier in full so I can tell which row to change or remove. An empty primary now prompts me to choose a model before I can add another. Both display tests failed before these changes.
+I reused the primary picker for each row. Its usual fallback could show a different model when the saved one disappeared. I show the saved identifier in full so I can tell which row to change or remove. An empty primary now prompts me to choose a model before I can add another.
+
+I combined the two label tests and added a saved alias. Both pickers showed `gemini-3-pro-preview` even when Gemini 3.1 Pro Preview was available. I now resolve aliases after an exact match fails and show the name only if the picker offers the resolved model. All 26 tests in `AIModelPreferenceRegressionTests` and `AgentModelsSettingsViewModelStaleEditTests` passed after the fix.
 
 I checked for a repeat of the freeze fixed in #472. I used an offscreen 760 × 850 window in a debug test with the same five saved Oracles and all nine Codex models (130 picker choices and 151 role options). I discarded one warmup and timed nine fresh layouts per version. The previous page showed only the primary, so I also measured five copies of the picker without controls.
 

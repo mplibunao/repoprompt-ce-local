@@ -350,9 +350,12 @@ struct AIModelDropdown: View {
         customOpenRouterModels: [String],
         compatibleClaudeBackendDisplayName: (AIModel) -> String? = { _ in nil }
     ) -> String {
-        let selectedModel = availableModels.first { $0.rawValue == currentModel }
+        var selectedModel = availableModels.first { $0.rawValue == currentModel }
         if isOracleRoster(destinationID), selectedModel == nil {
-            return currentModel.isEmpty ? "Select an Oracle model" : currentModel
+            guard !currentModel.isEmpty else { return "Select an Oracle model" }
+            guard let resolvedRaw = AIModel.fromModelName(currentModel)?.rawValue,
+                  let offered = availableModels.first(where: { $0.rawValue == resolvedRaw }) else { return currentModel }
+            selectedModel = offered
         }
 
         if availableModels.isEmpty {

@@ -25,31 +25,30 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
     }
 
     @MainActor
-    func testUnconfiguredPrimaryOracleDoesNotShowFirstAvailableModel() {
-        let name = AIModelDropdown.displayName(
-            forRawValue: "",
-            destinationID: "agentModels.oracle",
-            availableModels: [.codexCustom(name: "gpt-5.5-low")],
-            customOpenRouterModels: []
-        )
-        XCTAssertEqual(name, "Select an Oracle model")
-    }
-
-    @MainActor
-    func testOracleRosterShowsSavedIdentifierWhenModelIsMissing() {
+    func testOracleRosterLabelsResolveOnlyOfferedModels() {
         let available: [AIModel] = [.codexCustom(name: "gpt-5.5-low")]
         let missing = AIModel.codexCustom(name: "gpt-5.5-high").rawValue
         let unknown = "legacy-provider/retired-account/retired-model"
+        let alias = "gemini-3-pro-preview"
+        let gemini = AIModel.gemini3p1ProPreview
+        let rows: [(String, [AIModel], String)] = [
+            ("", available, "Select an Oracle model"),
+            (unknown, available, unknown),
+            (missing, available, missing),
+            (missing, [], missing),
+            (alias, available, alias),
+            (alias, available + [gemini], gemini.displayName)
+        ]
 
         for destination in ["agentModels.oracle", "agentModels.additionalOracle.0"] {
-            for (raw, models) in [(unknown, available), (missing, available), (missing, [])] {
+            for (raw, models, expected) in rows {
                 let name = AIModelDropdown.displayName(
                     forRawValue: raw,
                     destinationID: destination,
                     availableModels: models,
                     customOpenRouterModels: []
                 )
-                XCTAssertEqual(name, raw, destination)
+                XCTAssertEqual(name, expected, "\(destination): \(raw)")
             }
         }
     }
