@@ -3232,6 +3232,7 @@ import XCTest
             WindowStatesManager.shared.unregisterWindowState(window)
             GlobalSettingsStore.shared.setMCPShowModelPresets(previousShowModelPresets, commit: false)
             await window.oracleViewModel.drainTrackedAutosaves(for: workspaceID)
+            await window.workspaceFilesViewModel.stopFileWatchers()
             await ChatDataService.test_setWorkspaceRootOverride(nil)
             try? FileManager.default.removeItem(at: root)
             try? FileManager.default.removeItem(at: storageRoot)

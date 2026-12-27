@@ -892,7 +892,9 @@ final class BindContextRoutingAuthorityTests: XCTestCase {
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
         defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
-        return WindowState()
+        let window = WindowState()
+        addTeardownBlock { @MainActor in await window.workspaceFilesViewModel.stopFileWatchers() }
+        return window
     }
 
     @MainActor

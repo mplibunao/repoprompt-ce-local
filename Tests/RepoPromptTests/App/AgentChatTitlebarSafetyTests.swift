@@ -535,6 +535,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         } catch {
             window.beginClose()
             await window.tearDown()
+            await window.workspaceFilesViewModel.stopFileWatchers()
             WindowStatesManager.shared.unregisterWindowState(window)
             try? FileManager.default.removeItem(at: rootURL)
             throw error
@@ -546,6 +547,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         fixture.window.setAgentTitlebarAccessoryVisible(false)
         fixture.window.beginClose()
         await fixture.window.tearDown()
+        await fixture.window.workspaceFilesViewModel.stopFileWatchers()
         WindowStatesManager.shared.unregisterWindowState(fixture.window)
         try? FileManager.default.removeItem(at: fixture.rootURL)
     }

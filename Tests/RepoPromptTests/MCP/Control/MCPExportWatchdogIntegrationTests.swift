@@ -6622,8 +6622,8 @@ import XCTest
             await contextA.window.mcpServer.shutdownListener()
             await AppDomainRuntimeComposition.shared.unregister(contextB.catalogService)
             await AppDomainRuntimeComposition.shared.unregister(contextA.catalogService)
-            await contextB.window.workspaceFileContextStore.unloadRoot(id: contextB.rootID)
-            await contextA.window.workspaceFileContextStore.unloadRoot(id: contextA.rootID)
+            await contextB.window.workspaceFilesViewModel.stopFileWatchers()
+            await contextA.window.workspaceFilesViewModel.stopFileWatchers()
             contextB.window.workspaceManager.workspaces.removeAll { $0.id == contextB.workspaceID }
             contextA.window.workspaceManager.workspaces.removeAll { $0.id == contextA.workspaceID }
             WindowStatesManager.shared.unregisterWindowState(contextB.window)
@@ -6754,7 +6754,7 @@ import XCTest
 
         private static func cleanupContext(_ context: PersistentMCPTestContext) async {
             await AppDomainRuntimeComposition.shared.unregister(context.catalogService)
-            await context.window.workspaceFileContextStore.unloadRoot(id: context.rootID)
+            await context.window.workspaceFilesViewModel.stopFileWatchers()
             context.window.workspaceManager.workspaces.removeAll { $0.id == context.workspaceID }
             try? FileManager.default.removeItem(at: context.rootURL)
         }

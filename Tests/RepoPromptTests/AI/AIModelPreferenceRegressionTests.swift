@@ -216,6 +216,7 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
             await window.workspaceManager.awaitInitialized()
             addTeardownBlock { @MainActor in
                 window.beginClose()
+                await window.workspaceFilesViewModel.stopFileWatchers()
                 WindowStatesManager.shared.unregisterWindowState(window)
             }
             let workspace = window.workspaceManager.createWorkspace(

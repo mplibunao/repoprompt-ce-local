@@ -723,6 +723,7 @@
                 }
                 second.beginClose()
                 await second.tearDown()
+                await second.workspaceFilesViewModel.stopFileWatchers()
                 WindowStatesManager.shared.unregisterWindowState(second)
             }
         }
@@ -1730,6 +1731,7 @@
             } catch {
                 window.beginClose()
                 await window.tearDown()
+                await window.workspaceFilesViewModel.stopFileWatchers()
                 WindowStatesManager.shared.unregisterWindowState(window)
                 await dataService.test_setWorkspaceRootOverride(displacedWorkspaceRootOverride)
                 try? FileManager.default.removeItem(at: rootURL)
@@ -1774,6 +1776,7 @@
 
             fixture.window.beginClose()
             await fixture.window.tearDown()
+            await fixture.window.workspaceFilesViewModel.stopFileWatchers()
             WindowStatesManager.shared.unregisterWindowState(fixture.window)
             await dataService.test_clearMetadataIndexCache(
                 forAgentSessionsFolder: fixture.savedFileURL.deletingLastPathComponent()
