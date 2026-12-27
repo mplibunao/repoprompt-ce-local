@@ -2963,8 +2963,9 @@ class OracleViewModel: ObservableObject {
     @discardableResult
     private func installMessages(_ newSortedMessages: [AIChatMessage], for session: ChatSession, replacing expected: [AIChatMessage]? = nil) -> Bool {
         let existing = messageStore[session.id] ?? []
+        // An empty transcript may have been unloaded during the read.
         // Rebuilding an answer can reset its revision count without changing its ID.
-        if let expected, !existing.elementsEqual(expected, by: { $0 == $1 && $0.content == $1.content }) {
+        if let expected, !existing.isEmpty, !existing.elementsEqual(expected, by: { $0 == $1 && $0.content == $1.content }) {
             if let index = sessions.firstIndex(where: { $0.id == session.id }) {
                 var updated = sessions[index]
                 updated.messages = Self.storedMessages(from: existing)
