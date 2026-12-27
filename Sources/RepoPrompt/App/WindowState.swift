@@ -1898,6 +1898,8 @@ class WindowState: ObservableObject {
         // Cancel any ongoing AI query
         aiQueriesService.cancelQuery()
 
+        await workspaceFileContextStore.stopWatchingForWindowClose()
+
         // IMPORTANT:
         // During window close / app termination, avoid mutating UI-observed state
         // (file selections, prompt text, root folders, etc.). That churn can crash SwiftUI
