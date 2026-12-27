@@ -1165,8 +1165,8 @@ import XCTest
             )
         }
 
-        private func steeringFixture() async throws -> Fixture {
-            let fixture = makeFixture()
+        private func steeringFixture(gatedReadinessCalls: Set<Int> = []) async throws -> Fixture {
+            let fixture = makeFixture(gatedReadinessCalls: gatedReadinessCalls)
             try await fixture.activateMCPControl(startPending: false)
             let first = try fixture.submit("first")
             try await startupTestJoin(first.task)
@@ -1382,6 +1382,79 @@ import XCTest
             }
             await fixture.viewModel.flushSave(for: fixture.tabID)
             return workspace
+        }
+
+        private func holdSteerAtReadiness() async throws -> Fixture {
+            let fixture = try await steeringFixture(gatedReadinessCalls: [2])
+            showTab(of: fixture)
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "held", tabID: fixture.tabID), .submitted)
+            try await eventually { fixture.readiness.isWaiting(2) }
+            return fixture
+        }
+
+        func testCodexStopReturnsWaitingDraftsInOrderAndOnlyAFreshSendStarts() async throws {
+            let fixture = try await holdSteerAtReadiness()
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let target = try XCTUnwrap(viewModel.makeComposerProps().cancelTarget)
+            XCTAssertEqual(viewModel.submitUserTurn(text: "waiting", tabID: fixture.tabID), .submitted)
+            let workspace = await saveChat(fixture)
+            let requests = session.transcript.turns.compactMap(\.request)
+            XCTAssertEqual(requests.map(\.text), ["first", "held", "waiting"])
+            let original = try XCTUnwrap(requests.first).id
+
+            // Stop before the last submission's task can reach awaitTurn.
+            XCTAssertEqual(viewModel.submitUserTurn(text: "last", tabID: fixture.tabID), .submitted)
+            viewModel.storeDraftText(for: fixture.tabID, "new typing")
+            await viewModel.cancelAgentRun(target: target)
+            fixture.readiness.release(2, ready: true)
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(session.draftText, "held\nwaiting\nlast\nnew typing")
+            XCTAssertEqual(session.runState, .cancelled)
+            await viewModel.flushSave(for: fixture.tabID)
+            let reopened = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
+            let rows = try XCTUnwrap(reopened).workingSourceItems()
+            XCTAssertEqual(rows.filter { $0.kind == .user }.map(\.id), [original])
+
+            XCTAssertEqual(viewModel.submitUserTurn(text: "fresh", tabID: fixture.tabID), .submitted)
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first", "fresh"])
+            XCTAssertEqual(fixture.controller.steerUserTurnTexts, [])
+        }
+
+        func testCodexStopReportsAWaitingAutomatedSteerBeforeReadinessReturns() async throws {
+            let fixture = try await holdSteerAtReadiness()
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let target = try XCTUnwrap(viewModel.makeComposerProps().cancelTarget)
+            let caller = WaitOutcome()
+            fixture.cleanup.join(Task { @MainActor in
+                do {
+                    _ = try await viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "automated", allowStartingRun: false)
+                } catch {
+                    caller.error = error
+                }
+                caller.finished = true
+            })
+            try await eventually { session.codexDispatchSerialGate.test_hasWaiter(for: 2) }
+            let workspace = await saveChat(fixture)
+            let request = try XCTUnwrap(session.items.last { $0.kind == .user })
+            XCTAssertEqual(request.text, "automated")
+            await viewModel.cancelAgentRun(target: target)
+            try await eventually { caller.finished }
+            if let error = caller.error, case let MCPError.invalidParams(message) = error {
+                XCTAssertTrue(message?.contains("cancelled") == true)
+            } else {
+                XCTFail("Expected a cancelled steer, got \(String(describing: caller.error))")
+            }
+            fixture.readiness.release(2, ready: true)
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(session.draftText, "held")
+            await viewModel.flushSave(for: fixture.tabID)
+            let reopened = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
+            let rows = try XCTUnwrap(reopened).workingSourceItems()
+            XCTAssertEqual(rows.filter { $0.kind == .user }.map(\.text), ["first"])
+            XCTAssertEqual(rows.filter { $0.kind == .error && $0.text.contains("wasn't sent") && $0.text.contains("automated") }.map(\.sequenceIndex), [request.sequenceIndex])
         }
 
         func testCodexStopWithdrawsOnlyTheRefusedRequestsFromTheReopenedChat() async throws {

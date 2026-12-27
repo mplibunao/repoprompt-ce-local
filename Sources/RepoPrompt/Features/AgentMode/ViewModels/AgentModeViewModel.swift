@@ -17975,7 +17975,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         if session.selectedAgent == .codexExec {
-            let dispatchTicket = session.codexDispatchSerialGate.issueTicket()
+            let gate = session.codexDispatchSerialGate
+            let dispatchTicket = gate.issueTicket()
             let followedStartupTicket = startupTicket == nil ? session.unresolvedStartupTicket : nil
             let followerID = UUID()
             let dispatchTaskHandle = AgentRunStartupTicket.DispatchTaskHandle()
@@ -17991,34 +17992,37 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 origin: codexAttemptID.map(TabSession.CodexFallbackOrigin.mcp) ?? .manual,
                 dispatchTicket: dispatchTicket
             )
+            if startupTicket == nil {
+                gate.onStop(dispatchTicket) {
+                    settle(.cancelled, nil, session.activeRunAttemptID)
+                    if codexAttemptID != nil, delivery.matches(session) {
+                        gate.reportAfterCurrentSend {
+                            guard delivery.matches(session) else { return }
+                            let message = "This message wasn't sent:\n\(restorationDraftText)"
+                            self.reportCodexDeliveryIssue(message, after: userItem.id, in: session, originalItems: [userItem])
+                        }
+                    }
+                }
+            }
             let dispatchTask = Task {
                 defer { followedStartupTicket?.followerFinished(id: followerID) }
-                var handedOffToSerialDispatch = false
-                defer {
-                    if !handedOffToSerialDispatch {
-                        session.codexDispatchSerialGate.cancel(dispatchTicket)
-                    }
+                defer { gate.finish(dispatchTicket) }
+
+                let authorized = if let codexAttemptID {
+                    await session.codexSteerAckTracker.awaitDispatchAuthorization(attemptID: codexAttemptID)
+                } else {
+                    true
                 }
-                if let codexAttemptID {
-                    guard await session.codexSteerAckTracker.awaitDispatchAuthorization(
-                        attemptID: codexAttemptID
-                    ) else {
-                        startupTicket?.resolve(.rejected)
-                        if delivery.matches(session) {
-                            self.withdrawUnsentCodexRequests([userItem.id], from: session)
-                        }
-                        return
+                let gateTurnGranted = authorized ? await gate.awaitTurn(dispatchTicket) : false
+                guard startupTicket != nil || gate.claimSubmission(dispatchTicket) else { return }
+                guard authorized else {
+                    startupTicket?.resolve(.rejected)
+                    if delivery.matches(session) {
+                        self.withdrawUnsentCodexRequests([userItem.id], from: session)
                     }
+                    return
                 }
-                handedOffToSerialDispatch = true
-                // A cancelled gate ticket means the startup this submission belonged to was
-                // cancelled; it falls through to the cancelled-send cleanup below.
-                let gateTurnGranted = await session.codexDispatchSerialGate.awaitTurn(dispatchTicket)
-                defer {
-                    if gateTurnGranted {
-                        session.codexDispatchSerialGate.finish(dispatchTicket)
-                    }
-                }
+
                 let dispatchStartupTicket = gateTurnGranted
                     ? startupTicket ?? self.promoteQueuedCodexSubmissionToStartup(
                         session: session,
@@ -18047,8 +18051,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         startupTicket: dispatchStartupTicket
                     )
                 }
+                settle(sendOutcome, dispatchStartupTicket, originalAttempt)
+            }
+
+            func settle(
+                _ sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome?,
+                _ dispatchStartupTicket: AgentRunStartupTicket?,
+                _ originalAttempt: UUID?
+            ) {
                 if sendOutcome?.didSend != true {
-                    self.clearPendingCodexComputerUseActivationIfMatched(
+                    clearPendingCodexComputerUseActivationIfMatched(
                         session: session,
                         activationID: stagedCodexComputerUseActivationID
                     )
@@ -18059,7 +18071,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         session.codexSteerAckTracker.resolve(attemptID: codexAttemptID, state: .failed(message: message))
                     }
                     if delivery.matches(session) {
-                        self.reportCodexDeliveryIssue(message, after: userItem.id, in: session)
+                        reportCodexDeliveryIssue(message, after: userItem.id, in: session)
                     }
                 }
                 guard delivery.matches(session) else {
@@ -18073,7 +18085,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     return
                 }
                 if let dispatchStartupTicket {
-                    self.resolveStartupTicketAfterRunServiceReturn(
+                    resolveStartupTicketAfterRunServiceReturn(
                         dispatchStartupTicket,
                         outcome: sendOutcome,
                         session: session
@@ -18082,7 +18094,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 let sentAttempt = dispatchStartupTicket?.ownership?.attemptID ?? originalAttempt
                 let sameAttempt = session.activeRunAttemptID == nil || session.activeRunAttemptID == sentAttempt
                 if delivery.state == .unsent, sendOutcome?.didSend != true, codexAttemptID != nil {
-                    self.withdrawUnsentCodexRequests([userItem.id], from: session)
+                    withdrawUnsentCodexRequests([userItem.id], from: session)
                 }
                 let rejectedManualSubmissionMessage: String? = switch sendOutcome {
                 case let .preDispatchRejected(message)?, let .stale(message)?:
@@ -18100,11 +18112,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     // The dispatch ticket remains held through this synchronous
                     // rollback/restore, so the next queued send cannot observe
                     // partially restored state.
-                    self.withdrawUnsentCodexRequests([userItem.id], from: session)
+                    withdrawUnsentCodexRequests([userItem.id], from: session)
                     if sameAttempt {
-                        self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
+                        rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
                     }
-                    self.restoreRejectedManualSubmissionComposerState(
+                    restoreRejectedManualSubmissionComposerState(
                         tabID: tabID,
                         session: session,
                         draftText: fallbackContext.draftText,
@@ -20636,6 +20648,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             resyncAfterRejectedCancelTarget(target)
             return false
         }
+        session.codexDispatchSerialGate.stopWaitingSubmissions()
         cancelPendingInstruction(for: session)
         mcpServer?.markActiveToolsStopped(runID: session.runID)
         await runService.cancelRun(tabID: target.tabID, session: session, completion: completion)
