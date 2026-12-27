@@ -9220,6 +9220,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // below refuses the resume.
             var tabName = sessionName
             if tabName == nil, let workspace = workspaceManager?.activeWorkspace {
+                await waitForDroppedChat(sessionID)
                 tabName = try? await dataService.metadataRecordForSessionID(sessionID, for: workspace)?.name
             }
             let effectiveParentSessionID = indexedParentSessionID ?? parentSessionID

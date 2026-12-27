@@ -1116,6 +1116,46 @@
             }
         }
 
+        /// A link that opens another chat in the tab writes the replaced chat in the background. A
+        /// resume of that chat waits for the write before it takes the name, or the next save would
+        /// bring the old name back.
+        func testMCPResumeDuringTheChatsLastWriteTakesTheWrittenName() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let writes = PreparationGate()
+                defer { writes.open() }
+                _ = try await loadSavedChat(fixture)
+                let linkedChat = AgentSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Linked")
+                    .withItems([.user("Sent in the linked chat")])
+                _ = try await AgentSessionDataService.shared.saveAgentSession(linkedChat, for: fixture.workspace)
+                holdSaves(of: viewModel, at: writes)
+                viewModel.renameSession(tabID: fixture.tabID, to: "Renamed just before")
+                let linked = await viewModel.activateRoutedAgentSession(
+                    tabID: fixture.tabID,
+                    sessionID: linkedChat.id,
+                    workspace: fixture.workspace
+                )
+                XCTAssertEqual(linked, .ready, "Precondition: the link opened the other chat.")
+                try await waitUntil("the write starts") { writes.entryCount > 0 }
+
+                let service = makeAgentManageService(fixture.window)
+                let resuming = Task {
+                    try await service.execute(args: [
+                        "op": .string("resume_session"),
+                        "session_id": .string(fixture.sessionID.uuidString)
+                    ])
+                }
+                for _ in 0 ..< 200 {
+                    await Task.yield()
+                }
+                writes.open()
+
+                let reply = try await resuming.value
+                XCTAssertEqual(reply.objectValue?["name"], .string("Renamed just before"))
+                await viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
+            }
+        }
+
         /// No agent process outlives the app, so after a relaunch `list_sessions` reports a chat that
         /// was saved during a run as idle, before anyone opens it. While another window runs the
         /// chat, it's listed with that run's state, even when the asked window has it open but idle.

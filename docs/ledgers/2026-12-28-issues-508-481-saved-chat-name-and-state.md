@@ -4,7 +4,7 @@ Fixes #508 and #481
 
 | Item | Outcome | Commit |
 | --- | --- | --- |
-| 1. A saved chat that MCP opens in a new tab keeps its name | done | `fix(agent-mode): keep a saved chat's name when MCP opens it in a new tab` |
+| 1. A saved chat that MCP opens in a new tab keeps its name | done | `fix(agent-mode): keep a saved chat's name when MCP opens it in a new tab`, `fix(agent-mode): read a resumed chat's name after its last write` |
 | 2. `list_sessions` reports a saved run as active only while a window runs the chat | done | `fix(mcp): list a chat as running only while a window runs it`, `fix(mcp): list a chat as running when another window runs it` |
 
 ## 1. Keep the name
@@ -17,6 +17,12 @@ free number, and the chat's next save wrote that over its name.
   when the caller passes none, so one change covers both operations.
 - Decision: read the name from the chat's file. The sidebar index can list the chat under the name of
   a tab that isn't linked to it, and a chat whose tab is gone can have no entry at all.
+- Decision: wait for the chat's last write before reading the name. Since #603, a chat that loses its
+  session is written in the background, for example when a link opens another chat in its tab. A resume
+  could read the old name before that write ended, and the next save would bring it back.
+- Decision: read the file from the active workspace. The resume has just checked that it's the workspace
+  the tab will be made in. #603 gives each session its own workspace, and the new tab's session gets
+  this one.
 - Decision: keep a saved name such as `T5` too, even when another tab has the same name.
   `set_status` can still replace it, because it's a default name.
 - Decision: ignore a file that can't be read at this point. The load that follows refuses the resume
@@ -29,6 +35,9 @@ free number, and the chat's next save wrote that over its name.
   to a tab. Without the change, the reply, the new tab and the saved file all had `T1` instead of
   `Saved session`. With it, all three keep the saved name. The test calls `resume_session`; `steer`
   uses the same resolver and has no name test of its own.
+- Evidence: `testMCPResumeDuringTheChatsLastWriteTakesTheWrittenName` renames a chat, opens another one
+  in its tab through a link, and resumes the first while its write is held. Without the
+  wait, the resumed chat gets its old name back.
 
 ## 2. List the real state
 
