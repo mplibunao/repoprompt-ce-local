@@ -1325,17 +1325,295 @@ import XCTest
             fixture.controller.steer = nil
         }
 
+        private func saveChat(_ fixture: Fixture) async -> WorkspaceModel {
+            var workspace = WorkspaceModel(name: "Refused follow-ups", repoPaths: [])
+            workspace.customStoragePath = storageRoot
+            fixture.viewModel.test_setPersistenceWorkspace(workspace)
+            fixture.viewModel.test_setAgentSessionSaver { session, workspace, count in
+                try await AgentSessionDataService.shared.saveAgentSession(
+                    session, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: count
+                )
+            }
+            await fixture.viewModel.flushSave(for: fixture.tabID)
+            return workspace
+        }
+
+        func testCodexStopWithdrawsOnlyTheRefusedRequestsFromTheReopenedChat() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+            let result = try await fixture.viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "automated", allowStartingRun: false)
+            XCTAssertEqual(result, .queuedFollowUp)
+            let upload = try stagedImage()
+            session.pendingImageAttachments = [upload.attachment]
+            try await queueTypedFollowUp("first", on: fixture)
+            fixture.viewModel.storeDraftText(for: fixture.tabID, "new typing")
+            let workspace = await saveChat(fixture)
+            let requests = session.transcript.turns.compactMap(\.request)
+            XCTAssertEqual(requests.map(\.text), ["first", "queued follow-up", "automated", "first"])
+            let original = try XCTUnwrap(requests.first).id
+
+            await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+            await fixture.viewModel.flushSave(for: fixture.tabID)
+            let reopened = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
+            let rows = try XCTUnwrap(reopened).workingSourceItems()
+            XCTAssertEqual(session.draftText, "queued follow-up\nfirst\nnew typing")
+            XCTAssertEqual(session.pendingImageAttachments, [upload.attachment])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: upload.fileURL.path))
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.id), [original])
+            XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.id }, [original])
+            XCTAssertEqual(rows.filter { $0.kind == .user }.map(\.id), [original])
+            XCTAssertEqual(rows.filter { $0.kind == .error && $0.text.contains("automated") }.count, 1)
+        }
+
+        func testCodexStopReturnsTheDraftOnceButKeepsARequestWithAReply() async throws {
+            let fixture = makeFixture()
+            try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+            try await queueTypedFollowUp("disputed", on: fixture)
+            let session = fixture.session
+            session.appendItem(.assistant("reply", sequenceIndex: session.nextSequenceIndex))
+            _ = await saveChat(fixture)
+            let disputed = try XCTUnwrap(session.transcript.turns.last?.request?.id)
+
+            await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+            XCTAssertEqual(session.draftText, "queued follow-up\ndisputed")
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first", "disputed"])
+            XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, ["first", "disputed"])
+            XCTAssertFalse(session.pendingTurnRuntimeAnchors.contains { $0.userItemID == disputed })
+        }
+
+        func testCodexRetentionNoticeDoesNotKeepAnUnauthorizedFollower() async throws {
+            for hasReply in [true, false] {
+                let fixture = makeFixture()
+                try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+                let session = fixture.session
+                if hasReply {
+                    showTab(of: fixture)
+                    session.appendItem(.assistant("reply", sequenceIndex: session.nextSequenceIndex))
+                }
+                let tracker = session.codexSteerAckTracker
+                let attempt = tracker.beginAttempt()
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "follower", tabID: fixture.tabID, codexAttemptID: attempt), .submitted)
+                _ = await saveChat(fixture)
+                XCTAssertEqual(session.transcript.turns.last?.request?.text, "follower")
+                await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+                tracker.cancel(attemptID: attempt)
+                try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+                XCTAssertEqual(session.draftText, "queued follow-up")
+                XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, hasReply ? ["first", "queued follow-up"] : ["first"])
+            }
+        }
+
+        func testCodexStopBeforeDispatchReturnsTheClaimedHeadFirst() async throws {
+            let fixture = makeFixture()
+            try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+            let session = fixture.session
+            let tag = AgentTaggedFileAttachment(relativePath: "Sources/Test.swift", displayName: "Test.swift")
+            for text in ["sibling", "last"] {
+                session.pendingTaggedFileAttachments = [tag]
+                try await queueTypedFollowUp(text, on: fixture)
+            }
+            _ = await saveChat(fixture)
+            var head = session.codexFallbackQueue.removeFirst()
+            head.state = .dispatching
+            session.codexFallbackDispatchInFlight = head
+
+            await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+            XCTAssertEqual(session.draftText, "queued follow-up\nsibling\nlast")
+            XCTAssertEqual(session.pendingTaggedFileAttachments, [tag])
+            XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first"])
+            XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, ["first"])
+        }
+
+        func testCodexControlResetDoesNotReturnAnOldQueueToAReboundChat() async throws {
+            let fixture = makeFixture()
+            try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+            let session = fixture.session
+            session.testInstallPersistentSessionBinding(sessionID: UUID())
+            session.draftText = "replacement"
+            let rows = session.items.map(\.id)
+
+            fixture.viewModel.test_codexCoordinator.handleMCPControlReset(for: session, reason: "reset")
+            XCTAssertEqual(session.draftText, "replacement")
+            XCTAssertEqual(session.items.map(\.id), rows)
+        }
+
+        func testCodexRejectedPublicationDoesNotWithdrawTheNewQueueHead() async throws {
+            let fixture = makeFixture()
+            try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+            try await queueTypedFollowUp("replacement", on: fixture)
+            fixture.viewModel.test_setTerminalPublicationOverride { revision, _, session in
+                session.codexFallbackQueue.removeAll { $0.id == revision.providerSuccessorID }
+                return .rejected(reason: "activation_replaced")
+            }
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "turn-1", status: .completed), session: fixture.session, sourceController: fixture.controller
+            )
+            XCTAssertEqual(fixture.session.codexFallbackQueue.map(\.draftText), ["replacement"])
+            XCTAssertEqual(fixture.session.draftText, "")
+        }
+
+        private func startQueuedTurnHoldingReceipt(on fixture: Fixture) async throws -> StartupTestHeldGate {
+            let session = fixture.session
+            let request = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(request)
+            fixture.controller.startUserTurnHold = request
+            let coordinator = fixture.viewModel.test_codexCoordinator
+            await coordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: fixture.controller
+            )
+            try await eventually { request.isWaiting }
+            await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: "turn-2"), session: session, sourceController: fixture.controller)
+            return request
+        }
+
+        func testCodexCompletionBeforeTheQueuedWriteReturnsReleasesTheClaim() async throws {
+            for (hasSibling, failsDuringPublication) in [(false, false), (true, false), (true, true)] {
+                let fixture = makeFixture()
+                try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+                if hasSibling {
+                    try await queueTypedFollowUp("sibling", on: fixture)
+                }
+                let session = fixture.session
+                fixture.controller.startUserTurnError = CancellationError()
+                let request = try await startQueuedTurnHoldingReceipt(on: fixture)
+                let workspace = await saveChat(fixture)
+                fixture.viewModel.test_setTerminalPublicationOverride { [controller = fixture.controller] _, _, _ in
+                    if failsDuringPublication {
+                        request.release()
+                        let failed = await startupTestWaitBounded { controller.failedStartUserTurnCount == 1 }
+                        XCTAssertTrue(failed)
+                    }
+                    return .rejected(reason: "activation_replaced")
+                }
+                await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                    .turnCompleted(turnID: "turn-2", status: .completed), session: session, sourceController: fixture.controller
+                )
+                request.release()
+                try await eventually { fixture.controller.failedStartUserTurnCount == 1 }
+                XCTAssertNil(session.codexFallbackDispatchInFlight)
+                XCTAssertEqual(session.draftText, hasSibling ? "sibling" : "")
+                XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, ["first", "queued follow-up"])
+                await fixture.viewModel.flushSave(for: fixture.tabID)
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
+                let turn = try XCTUnwrap(saved?.transcript?.turns.last)
+                XCTAssertEqual(turn.request?.text, "queued follow-up")
+                XCTAssertEqual(turn.allActivities.filter { $0.text.contains("Codex may have received this message") }.count, 1)
+            }
+        }
+
+        func testCodexLateReceiptDoesNotLeaveAWarningOnTheReturnedSibling() async throws {
+            let fixture = makeFixture()
+            try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+            try await queueTypedFollowUp("sibling", on: fixture)
+            let session = fixture.session
+            let request = try await startQueuedTurnHoldingReceipt(on: fixture)
+            let delivery = try XCTUnwrap(session.codexFallbackDispatchInFlight?.delivery)
+            fixture.viewModel.test_setTerminalPublicationOverride { _, _, _ in .rejected(reason: "activation_replaced") }
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnCompleted(turnID: "turn-2", status: .completed), session: session, sourceController: fixture.controller
+            )
+            request.release()
+            try await eventually { delivery.state == .accepted }
+            XCTAssertEqual(session.draftText, "sibling")
+            XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, ["first", "queued follow-up"])
+            XCTAssertFalse(fixture.errorTexts.contains { $0.contains("Codex may have received this message") })
+        }
+
+        func testCodexFailedQueuedWriteKeepsTheUploadAndReturnsOnlyTheSibling() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let upload = try stagedImage()
+            try await fixture.activateMCPControl(startPending: false)
+            let first = try fixture.submit("first")
+            try await startupTestJoin(first.task)
+            session.pendingImageAttachments = [upload.attachment]
+            try await queueTypedFollowUp("writing", on: fixture)
+            try await queueTypedFollowUp("sibling", on: fixture)
+            session.appendItem(.assistant("reply", sequenceIndex: session.nextSequenceIndex))
+            let workspace = await saveChat(fixture)
+            fixture.controller.startUserTurnError = NSError(
+                domain: "QueuedTurn", code: 1, userInfo: [NSLocalizedDescriptionKey: "Model unavailable"]
+            )
+            for event: CodexNativeSessionController.Event in [
+                .turnStarted(turnID: "turn-1"), .turnCompleted(turnID: "turn-1", status: .completed)
+            ] {
+                await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(event, session: session, sourceController: fixture.controller)
+            }
+            try await eventually { fixture.controller.failedStartUserTurnCount == 1 && !session.terminalCommitInProgress }
+            XCTAssertEqual(session.draftText, "sibling")
+            XCTAssertEqual(session.pendingImageAttachments, [])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: upload.fileURL.path))
+            await fixture.viewModel.flushSave(for: fixture.tabID)
+            let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
+            let turns = try XCTUnwrap(saved?.transcript?.turns)
+            XCTAssertEqual(turns.compactMap { $0.request?.text }, ["first", "writing", "sibling"])
+            let uncertain = turns.filter { $0.allActivities.contains { $0.text.contains("Codex may have received") } }
+            XCTAssertEqual(uncertain.compactMap { $0.request?.text }, ["writing"])
+            XCTAssertTrue(uncertain.first?.allActivities.contains { $0.text.contains("Model unavailable") } == true)
+        }
+
+        func testCodexUncertainSteerDoesNotKeepTheNextRefusedRequest() async throws {
+            let fixture = try await steeringFixture()
+            let hold = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(hold)
+            fixture.controller.steer = { [unowned controller = fixture.controller] _, _ in
+                await hold.wait()
+                controller.steer = nil
+                controller.steerError = .activeTurnNotSteerable(
+                    turnKind: "review", failure: .init(method: "turn/steer", code: nil, message: "review", data: nil)
+                )
+                throw CancellationError()
+            }
+            let session = fixture.session
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "uncertain", tabID: fixture.tabID), .submitted)
+            try await eventually { hold.isWaiting }
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "refused", tabID: fixture.tabID), .submitted)
+            _ = await saveChat(fixture)
+            hold.release()
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+            XCTAssertEqual(session.draftText, "refused")
+            XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, ["first", "uncertain"])
+        }
+
+        private func holdRefusedSteer(on fixture: Fixture) -> StartupTestHeldGate {
+            let hold = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(hold)
+            fixture.controller.steer = { [mismatch] _, _ in
+                await hold.wait()
+                throw mismatch
+            }
+            return hold
+        }
+
+        func testCodexRefusedAutomatedSteerLeavesNoRequestAfterStop() async throws {
+            let fixture = try await steeringFixture()
+            let hold = holdRefusedSteer(on: fixture)
+            let send = Task { @MainActor in
+                try await fixture.viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "automated", allowStartingRun: false)
+            }
+            try await eventually { hold.isWaiting }
+            _ = await saveChat(fixture)
+            XCTAssertEqual(fixture.session.transcript.turns.last?.request?.text, "automated")
+            await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+            hold.release()
+            if case .success = await send.result {
+                XCTFail("Codex refused the steer")
+            }
+            try await eventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(fixture.session.draftText, "")
+            XCTAssertEqual(fixture.session.transcript.turns.compactMap { $0.request?.text }, ["first"])
+        }
+
         func testCodexLostRunBeforeRetryReturnsOnlyTheRefusedInput() async throws {
             for stop in [false, true] {
                 let fixture = try await steeringFixture()
-                let hold = StartupTestHeldGate()
-                fixture.cleanup.heldGates.append(hold)
-                fixture.controller.steer = { [mismatch] _, _ in
-                    await hold.wait()
-                    throw mismatch
-                }
+                let hold = holdRefusedSteer(on: fixture)
                 XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "refused", tabID: fixture.tabID), .submitted)
                 try await eventually { hold.isWaiting }
+                _ = await saveChat(fixture)
+                XCTAssertEqual(fixture.session.transcript.turns.last?.request?.text, "refused")
                 if stop {
                     await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
                 } else {
@@ -1345,6 +1623,7 @@ import XCTest
                 try await eventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
                 XCTAssertEqual(fixture.controller.steerUserTurnTexts.count, 1)
                 XCTAssertEqual(fixture.session.draftText, "refused")
+                XCTAssertEqual(fixture.session.transcript.turns.compactMap { $0.request?.text }, ["first"])
             }
         }
 

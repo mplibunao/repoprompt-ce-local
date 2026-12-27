@@ -3671,27 +3671,40 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         ) else {
             return false
         }
-        dispatched = await dispatchClaimedCodexFallback(head, session: session)
+        dispatched = await dispatchClaimedCodexFallback(head, session: session, ownership: session.activeRunOwnership)
         return true
     }
 
     @discardableResult
     private func dispatchClaimedCodexFallback(
         _ head: AgentTabSession.CodexFallbackQueueEntry,
-        session: AgentTabSession
+        session: AgentTabSession,
+        ownership: AgentRunOwnership?
     ) async -> Bool {
-        guard let controller = session.codexController,
+        func ownsDispatch() -> Bool {
+            guard let ownership else { return false }
+            return session.codexFallbackDispatchInFlight?.id == head.id && head.delivery.matches(session)
+                && session.isCurrentRunAttemptForCurrentBinding(ownership, expectedRunID: head.originRunID)
+        }
+        defer {
+            if session.codexFallbackDispatchInFlight?.id == head.id, !ownsDispatch() {
+                session.codexFallbackDispatchInFlight = nil
+                detachCodexFallbackAttachmentReservation(head.attachmentReservationID, session: session)
+            }
+        }
+        guard ownsDispatch() else { return false }
+        guard !Task.isCancelled, let controller = session.codexController,
+              session.codexControllerGeneration == head.originControllerGeneration,
+              session.codexConversationID == head.originThreadID,
               ObjectIdentifier(controller) == head.originControllerInstanceID
         else {
-            await failCodexFallbackDispatch(
-                session: session,
-                entry: head,
-                message: "Codex queued follow-up lost its controller before dispatch."
-            )
+            await failCodexFallbackDispatch(session: session)
             return false
         }
         do {
             updateCodexStallWatchdogState(for: session)
+            detachCodexFallbackAttachmentReservation(head.attachmentReservationID, session: session)
+            head.delivery.state = .uncertain
             _ = try await controller.startUserTurn(
                 text: head.providerText,
                 images: head.images,
@@ -3699,8 +3712,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 reasoningEffort: head.reasoningEffort,
                 serviceTier: head.serviceTier
             )
-            guard var inFlight = session.codexFallbackDispatchInFlight,
-                  inFlight.id == head.id,
+            head.delivery.state = .accepted
+            guard ownsDispatch(), var inFlight = session.codexFallbackDispatchInFlight,
                   session.codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID
             else { return true }
             if case .lifecycleStarted = inFlight.state {
@@ -3715,7 +3728,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 attachments: head.images,
                 attachmentReservationID: head.attachmentReservationID
             )
-            if let ownership = session.activeRunOwnership {
+            if let ownership, session.isCurrentRunAttemptForCurrentBinding(ownership) {
                 session.recordRunProgress(
                     ownership: ownership,
                     kind: .stageTransition,
@@ -3724,32 +3737,19 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             return true
         } catch {
-            await failCodexFallbackDispatch(
-                session: session,
-                entry: head,
-                message: "Codex queued follow-up failed to start: \(error.localizedDescription)"
-            )
+            if head.delivery.matches(session), session.codexConversationID == head.originThreadID {
+                let message = "Codex may have received this message. \(error.localizedDescription)"
+                viewModel?.reportCodexDeliveryIssue(message, after: head.optimisticUserItemID, in: session)
+            }
+            guard ownsDispatch() else { return false }
+            await failCodexFallbackDispatch(session: session)
             return false
         }
     }
 
-    private func failCodexFallbackDispatch(
-        session: AgentTabSession,
-        entry: AgentTabSession.CodexFallbackQueueEntry,
-        message: String
-    ) async {
-        // A dispatch that was already given up, for example with the turn it started, doesn't decide
-        // about the run that is current now.
-        guard session.codexFallbackDispatchInFlight?.id == entry.id else { return }
-        session.codexFallbackDispatchInFlight = nil
-        session.mcpFollowUpRunPending = false
+    private func failCodexFallbackDispatch(session: AgentTabSession) async {
         session.codexPendingTurnKind = nil
-        viewModel?.finalizeAttachmentsForTurn(
-            for: session,
-            reservationID: entry.attachmentReservationID,
-            disposition: .restoreToPending
-        )
-        session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
+        abandonCodexFallbackQueue(session: session, reason: "Codex cancelled the queued follow-ups.")
         if session.activeRunOwnership != nil {
             await finalizeCodexRun(
                 session,
@@ -3762,14 +3762,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             session.runState = .failed
             viewModel?.setAgentRunActive(session.tabID, isActive: false)
         }
-        if !session.codexFallbackQueue.isEmpty {
-            abandonCodexFallbackQueue(
-                session: session,
-                reason: "Codex queued follow-ups were cancelled after an earlier queued dispatch failed."
-            )
-        }
-        viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
-        viewModel?.scheduleSave(for: session.tabID)
     }
 
     private enum CodexFallbackAbandonmentMode: Equatable {
@@ -3788,44 +3780,37 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         session.codexFallbackSuccessorRetryTask = nil
         session.mcpFollowUpRunPending = false
         session.codexFallbackHookGateOwnerBlocker = nil
-        let queued = session.codexFallbackQueue
+        var entries = session.codexFallbackQueue
         session.codexFallbackQueue.removeAll()
-        for entry in queued {
+        if let head = session.codexFallbackDispatchInFlight {
+            session.codexFallbackDispatchInFlight = nil
+            detachCodexFallbackAttachmentReservation(head.attachmentReservationID, session: session)
+            entries.insert(head, at: 0)
+        }
+        let originalItems = session.items
+        let current = entries.filter { entry in
+            entry.delivery.matches(session) && (entry.optimisticUserItemID.map { id in
+                originalItems.contains { $0.id == id }
+            } ?? true)
+        }
+        let queued = current.filter { $0.delivery.state == .queued }
+        viewModel?.withdrawUnsentCodexRequests(Set(queued.compactMap(\.optimisticUserItemID)), from: session)
+        for entry in current {
             if case let .mcp(attemptID) = entry.origin {
                 session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
             }
-            if let optimisticUserItemID = entry.optimisticUserItemID,
-               let index = session.items.firstIndex(where: { $0.id == optimisticUserItemID })
-            {
-                _ = session.removeItem(at: index)
-            }
             // The agent that sent it was told that it's queued, so the chat keeps what wasn't sent.
-            if entry.origin.isMCP, mode == .restoreInput {
-                session.appendItem(.error(
-                    "\(reason) This message wasn't sent:\n\(entry.draftText)",
-                    sequenceIndex: session.nextSequenceIndex
-                ))
+            if entry.delivery.state == .queued, entry.origin.isMCP, mode == .restoreInput {
+                let message = "\(reason) This message wasn't sent:\n\(entry.draftText)"
+                viewModel?.reportCodexDeliveryIssue(message, after: entry.optimisticUserItemID, in: session, originalItems: originalItems)
             }
         }
         if mode == .restoreInput {
             returnQueuedCodexFallbacksToComposer(queued, session: session, reason: reason)
         }
         // The composer shows why a message came back only while its tab is on screen.
-        var reportsReason = viewModel?.currentTabID != session.tabID && queued.contains { !$0.origin.isMCP }
-        if let inFlight = session.codexFallbackDispatchInFlight {
-            if case let .mcp(attemptID) = inFlight.origin {
-                session.codexSteerAckTracker.markStale(attemptID: attemptID, reason: reason)
-            }
-            viewModel?.finalizeAttachmentsForTurn(
-                for: session,
-                reservationID: inFlight.attachmentReservationID,
-                disposition: .keepFiles
-            )
-            session.codexFallbackDispatchInFlight = nil
-            reportsReason = true
-        }
-        if reportsReason, mode == .restoreInput {
-            session.appendItem(.error(reason, sequenceIndex: session.nextSequenceIndex))
+        if mode == .restoreInput, viewModel?.currentTabID != session.tabID, let typed = queued.last(where: { !$0.origin.isMCP }) {
+            viewModel?.reportCodexDeliveryIssue(reason, after: typed.optimisticUserItemID, in: session, originalItems: originalItems)
         }
         viewModel?.publishMCPStateChange(for: session)
         viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
@@ -3840,8 +3825,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         reason: String
     ) {
         let typedEntries = entries.filter { !$0.origin.isMCP }
-        let images = entries.flatMap(\.images)
-        let taggedFiles = entries.flatMap(\.taggedFileAttachments)
+        var imageIDs = Set<UUID>()
+        var paths = Set<String>()
+        let images = entries.flatMap(\.images).filter { imageIDs.insert($0.id).inserted }
+        let taggedFiles = entries.flatMap(\.taggedFileAttachments).filter { paths.insert($0.relativePath).inserted }
         guard !typedEntries.isEmpty || !images.isEmpty || !taggedFiles.isEmpty else { return }
         viewModel?.restoreRejectedManualSubmissionComposerState(
             tabID: session.tabID,
@@ -4057,10 +4044,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 false
             }
         }
+        let head = session.codexFallbackDispatchInFlight
+        if hasClaimedSuccessor, head?.state == .lifecycleStarted {
+            // The identified turn completed. Its late receipt no longer owns the successor's slot.
+            session.codexFallbackDispatchInFlight = nil
+        }
         let dispatchFollowsOwner = ownerBlocker != nil
             && session.codexFallbackDispatchInFlight?.blockingTurn == ownerBlocker
-        guard !hasClaimedSuccessor, !session.codexFallbackQueue.isEmpty || dispatchFollowsOwner else { return false }
+        guard !hasClaimedSuccessor, !session.codexFallbackQueue.isEmpty || dispatchFollowsOwner || head?.delivery.state == .queued else { return false }
         let hasSteer = session.codexFallbackQueue.contains(where: \.origin.isMCP)
+            || (head?.delivery.state == .queued && head?.origin.isMCP == true)
         abandonCodexFallbackQueue(
             session: session,
             reason: "Codex queued follow-ups were cancelled because the run they waited for ended."
@@ -4173,7 +4166,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             transitionKind: .relatedFollowUp,
             consumeAfterPublication: { [weak self, weak session] revision, publicationResult in
                 guard let self, let session,
-                      revision.providerSuccessorID == head.id
+                      revision.providerSuccessorID == head.id, head.delivery.matches(session),
+                      session.codexFallbackQueue.first?.id == head.id,
+                      session.codexFallbackQueue.first?.state == head.state
                 else { return false }
                 switch publicationResult {
                 case .accepted:
@@ -4197,13 +4192,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     viewModel?.publishMCPStateChange(for: session)
                     return false
                 }
-                guard session.codexFallbackQueue.first?.id == head.id,
-                      session.codexFallbackQueue.first?.state == .eligibleForSuccessor(completedTurnID: turnID)
-                else {
-                    session.mcpFollowUpRunPending = false
-                    viewModel?.publishMCPStateChange(for: session)
-                    return false
-                }
                 guard let claimedHead = claimCodexFallbackHead(
                     session: session,
                     expectedQueueID: head.id,
@@ -4212,9 +4200,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     viewModel?.publishMCPStateChange(for: session)
                     return false
                 }
-                Task { @MainActor [weak self, weak session, claimedHead] in
+                Task { @MainActor [weak self, weak session, ownership = session.activeRunOwnership] in
                     guard let self, let session else { return }
-                    await dispatchClaimedCodexFallback(claimedHead, session: session)
+                    await dispatchClaimedCodexFallback(claimedHead, session: session, ownership: ownership)
                 }
                 return true
             }

@@ -17656,6 +17656,39 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     #endif
 
+    func reportCodexDeliveryIssue(_ message: String, after id: UUID?, in session: TabSession, originalItems: [AgentChatItem]? = nil) {
+        guard let id, let row = (originalItems ?? session.items).first(where: { $0.id == id }) else { return }
+        // Timestamps break sequence ties. Renumbering a sibling would invalidate its saved anchor.
+        session.mutateItemsBatch { items in
+            let index = items.firstIndex { $0.sequenceIndex > row.sequenceIndex } ?? items.endIndex
+            items.insert(.error(message, sequenceIndex: row.sequenceIndex), at: index)
+        }
+        requestUIRefresh(tabID: session.tabID, urgent: true)
+        scheduleSave(for: session.tabID)
+    }
+
+    func withdrawUnsentCodexRequests(_ ids: Set<UUID>, from session: TabSession) {
+        guard !ids.isEmpty, canSynchronizeDerivedTranscript(for: session) else { return }
+        let result = AgentTranscriptIO.withdrawingRequests(
+            ids,
+            from: session.transcript,
+            workingItems: session.items,
+            policy: .liveSession(hidePendingQuestionToolCall: session.hasPendingQuestionUI)
+        )
+        applyTranscriptPresentation(result.transcript, to: session)
+        session.derivedTranscriptSyncState = nil
+        session.pendingTurnRuntimeAnchors.removeAll { ids.contains($0.userItemID) }
+        let withdrawn = ids.subtracting(result.retainedIDs)
+        for index in session.items.indices.reversed() where withdrawn.contains(session.items[index].id) {
+            _ = session.removeItem(at: index)
+        }
+        for id in result.retainedIDs {
+            reportCodexDeliveryIssue("Unsent input was kept in the chat to preserve its history.", after: id, in: session)
+        }
+        requestUIRefresh(tabID: session.tabID, urgent: true)
+        scheduleSave(for: session.tabID)
+    }
+
     private func removeUnconfirmedOptimisticUserItem(
         session: TabSession,
         tabID: UUID,
@@ -17971,12 +18004,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         attemptID: codexAttemptID
                     ) else {
                         startupTicket?.resolve(.rejected)
-                        self.removeUnconfirmedOptimisticUserItem(
-                            session: session,
-                            tabID: tabID,
-                            itemID: userItem.id,
-                            reason: "dispatch authorization did not complete"
-                        )
+                        if delivery.matches(session) {
+                            self.withdrawUnsentCodexRequests([userItem.id], from: session)
+                        }
                         return
                     }
                 }
@@ -18029,9 +18059,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         session.codexSteerAckTracker.resolve(attemptID: codexAttemptID, state: .failed(message: message))
                     }
                     if delivery.matches(session) {
-                        session.appendItem(.error(message, sequenceIndex: session.nextSequenceIndex))
-                        self.requestUIRefresh(tabID: tabID, urgent: true)
-                        self.scheduleSave(for: tabID)
+                        self.reportCodexDeliveryIssue(message, after: userItem.id, in: session)
                     }
                 }
                 guard delivery.matches(session) else {
@@ -18054,12 +18082,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 let sentAttempt = dispatchStartupTicket?.ownership?.attemptID ?? originalAttempt
                 let sameAttempt = session.activeRunAttemptID == nil || session.activeRunAttemptID == sentAttempt
                 if delivery.state == .unsent, sendOutcome?.didSend != true, codexAttemptID != nil {
-                    self.removeUnconfirmedOptimisticUserItem(
-                        session: session,
-                        tabID: tabID,
-                        itemID: userItem.id,
-                        reason: "send outcome was not accepted or durably queued"
-                    )
+                    self.withdrawUnsentCodexRequests([userItem.id], from: session)
                 }
                 let rejectedManualSubmissionMessage: String? = switch sendOutcome {
                 case let .preDispatchRejected(message)?, let .stale(message)?:
@@ -18077,12 +18100,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     // The dispatch ticket remains held through this synchronous
                     // rollback/restore, so the next queued send cannot observe
                     // partially restored state.
-                    self.removeUnconfirmedOptimisticUserItem(
-                        session: session,
-                        tabID: tabID,
-                        itemID: userItem.id,
-                        reason: "manual send was rejected before provider dispatch"
-                    )
+                    self.withdrawUnsentCodexRequests([userItem.id], from: session)
                     if sameAttempt {
                         self.rollbackAgentTurnUserAnchor(turnRuntimeAnchorRollback, session: session)
                     }
