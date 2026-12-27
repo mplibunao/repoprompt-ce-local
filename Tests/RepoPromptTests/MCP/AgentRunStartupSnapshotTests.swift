@@ -1165,6 +1165,239 @@ import XCTest
             )
         }
 
+        private func steeringFixture() async throws -> Fixture {
+            let fixture = makeFixture()
+            try await fixture.activateMCPControl(startPending: false)
+            let first = try fixture.submit("first")
+            try await startupTestJoin(first.task)
+            await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                .turnStarted(turnID: "turn-1"), session: fixture.session, sourceController: fixture.controller
+            )
+            return fixture
+        }
+
+        private var mismatch: CodexTurnSteerError {
+            .expectedTurnMismatch(
+                expectedTurnID: "turn-1", actualTurnID: "second",
+                failure: .init(method: "turn/steer", code: nil, message: "turn changed", data: nil)
+            )
+        }
+
+        private func stagedImage() throws -> AgentAttachmentStore.ImportResult {
+            let file = storageRoot.appendingPathComponent("upload.png")
+            try Data([1]).write(to: file)
+            return try AgentAttachmentStore().importImageFile(sourceURL: file, workspaceDirectory: storageRoot)
+        }
+
+        func testCodexRetryReceiptKeepsTheMessageWhenPreparationFailsOrTheTurnChanges() async throws {
+            for (accepted, completes) in [("second", false), ("third", true)] {
+                let fixture = try await steeringFixture()
+                let upload = try stagedImage()
+                fixture.session.pendingImageAttachments = [upload.attachment]
+                var targets: [String] = []
+                fixture.controller.steer = { [mismatch] target, images in
+                    targets.append(target)
+                    XCTAssertEqual(images, [upload.attachment])
+                    if target == "turn-1" {
+                        throw mismatch
+                    }
+                    return accepted
+                }
+                fixture.controller.prepareMismatch = { prior, next in
+                    XCTAssertEqual([prior, next], ["turn-1", accepted])
+                    return false
+                }
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "retry", tabID: fixture.tabID), .submitted)
+                try await eventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
+                XCTAssertEqual(targets, ["turn-1", "second"])
+                let texts = fixture.controller.steerUserTurnTexts
+                XCTAssertEqual(texts.first, texts.last)
+                XCTAssertEqual(fixture.session.codexPendingSteerLifecycleReconciliation?.acceptedDispatchTurnID, accepted)
+                if completes {
+                    await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                        .turnCompleted(turnID: accepted, status: .completed), session: fixture.session, sourceController: fixture.controller
+                    )
+                    XCTAssertEqual(fixture.session.runState, .completed)
+                } else {
+                    await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+                }
+                XCTAssertEqual(fixture.session.items.filter { $0.kind == .user && $0.text == "retry" }.count, 1)
+                XCTAssertEqual(fixture.session.draftText, "")
+                XCTAssertEqual(fixture.session.pendingImageAttachments, [])
+                XCTAssertTrue(FileManager.default.fileExists(atPath: upload.fileURL.path))
+            }
+        }
+
+        func testCodexRetryCanReturnToTheOriginalTurnAfterTheSecondStarts() async throws {
+            let fixture = try await steeringFixture()
+            let coordinator = fixture.viewModel.test_codexCoordinator
+            let session = fixture.session
+            let controller = fixture.controller
+            controller.steer = { [mismatch, unowned controller] target, _ in
+                if target == "turn-1" {
+                    throw mismatch
+                }
+                await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: target), session: session, sourceController: controller)
+                return "turn-1"
+            }
+            let result = try await fixture.viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "retry", allowStartingRun: false)
+            XCTAssertEqual(result, .dispatchedCodexTurn)
+            await coordinator.test_handleCodexNativeEvent(.turnCompleted(turnID: "turn-1", status: .completed), session: session, sourceController: controller)
+            XCTAssertEqual(session.runState, .completed)
+            controller.steer = nil
+        }
+
+        func testCodexAcknowledgesTheReceiptBeforePreparingTheTurn() async throws {
+            let fixture = try await steeringFixture()
+            let hold = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(hold)
+            fixture.controller.steer = { _, _ in "second" }
+            fixture.controller.prepareMismatch = { _, _ in
+                await hold.wait()
+                return true
+            }
+            var acknowledged = false
+            let send = Task { @MainActor in
+                let result = try await fixture.viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "steer", allowStartingRun: false)
+                acknowledged = result == .dispatchedCodexTurn
+            }
+            defer { hold.release() }
+            try await eventually { hold.isWaiting && acknowledged }
+            try await send.value
+            await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+            let session = fixture.session
+            let successor = session.beginRunAttempt(source: "successor")
+            defer { session.endRunAttempt(ifCurrent: successor, source: "cleanup") }
+            session.pendingHandoff.payload = "next"
+            session.pendingHandoff.isStagedForSend = true
+            session.runningStatusText = "next"
+            hold.release()
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(session.pendingHandoff.payload, "next")
+            XCTAssertEqual(session.runningStatusText, "next")
+        }
+
+        func testCodexQueuesTheSecondRefusal() async throws {
+            let fixture = try await steeringFixture()
+            fixture.controller.steer = { [mismatch] target, _ in
+                if target == "turn-1" {
+                    throw mismatch
+                }
+                throw CodexTurnSteerError.activeTurnNotSteerable(turnKind: "review", failure: .init(method: "turn/steer", code: nil, message: "review", data: nil))
+            }
+            let result = try await fixture.viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "retry", allowStartingRun: false)
+            XCTAssertEqual(result, .queuedFollowUp)
+            XCTAssertEqual(fixture.controller.steerUserTurnTexts.count, 2)
+            guard case .activeTurnNotSteerable = fixture.session.codexFallbackQueue.first?.fallbackReason else {
+                return XCTFail("The queue lost the retry refusal")
+            }
+        }
+
+        func testCodexRetryWithoutAnActiveTurnChecksForIdleDelivery() async throws {
+            let fixture = try await steeringFixture()
+            let reads = fixture.controller.snapshotReadCount
+            fixture.controller.steer = { [mismatch] target, _ in
+                if target == "turn-1" {
+                    throw mismatch
+                }
+                throw CodexTurnSteerError.noActiveTurn(.init(method: "turn/steer", code: nil, message: "idle", data: nil))
+            }
+            let result = try await fixture.viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "retry", allowStartingRun: false)
+            XCTAssertEqual(result, .queuedFollowUp)
+            try await eventually { fixture.controller.snapshotReadCount > reads }
+        }
+
+        func testCodexDoesNotRetryIntoAReboundChat() async throws {
+            let fixture = try await steeringFixture()
+            let session = fixture.session
+            fixture.controller.steer = { [mismatch] target, _ in
+                if target == "turn-1" {
+                    session.testInstallPersistentSessionBinding(sessionID: UUID())
+                    throw mismatch
+                }
+                return target
+            }
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "refused", tabID: fixture.tabID), .submitted)
+            try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(fixture.controller.steerUserTurnTexts.count, 1)
+            XCTAssertTrue(session.codexFallbackQueue.isEmpty)
+            XCTAssertEqual(session.draftText, "")
+            fixture.controller.steer = nil
+        }
+
+        func testCodexLostRunBeforeRetryReturnsOnlyTheRefusedInput() async throws {
+            for stop in [false, true] {
+                let fixture = try await steeringFixture()
+                let hold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(hold)
+                fixture.controller.steer = { [mismatch] _, _ in
+                    await hold.wait()
+                    throw mismatch
+                }
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "refused", tabID: fixture.tabID), .submitted)
+                try await eventually { hold.isWaiting }
+                if stop {
+                    await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+                } else {
+                    fixture.session.codexController = nil
+                }
+                hold.release()
+                try await eventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
+                XCTAssertEqual(fixture.controller.steerUserTurnTexts.count, 1)
+                XCTAssertEqual(fixture.session.draftText, "refused")
+            }
+        }
+
+        func testCodexCancelledRetryReportsUncertaintyToTheCaller() async throws {
+            let fixture = try await steeringFixture()
+            fixture.controller.steer = { [mismatch] target, _ in
+                if target == "turn-1" {
+                    throw mismatch
+                }
+                throw CancellationError()
+            }
+            do {
+                _ = try await fixture.viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "retry", allowStartingRun: false)
+                XCTFail("A possible write must not be queued")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("Codex may have received this message"), "\(error)")
+            }
+            XCTAssertTrue(fixture.session.codexFallbackQueue.isEmpty)
+            XCTAssertEqual(fixture.session.items.filter { $0.kind == .user && $0.text == "retry" }.count, 1)
+        }
+
+        func testCodexStopDuringAWriteKeepsTheRequestAndImageOutOfTheDraft() async throws {
+            for start in [true, false] {
+                let fixture = start ? makeFixture() : try await steeringFixture()
+                let upload = try stagedImage()
+                fixture.session.pendingImageAttachments = [upload.attachment]
+                let hold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(hold)
+                fixture.controller.startUserTurnHold = hold
+                fixture.controller.startUserTurnError = CancellationError()
+                fixture.controller.steer = { _, _ in
+                    await hold.wait()
+                    throw CancellationError()
+                }
+                let ticket = start ? try fixture.submit("writing") : nil
+                if !start {
+                    XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "writing", tabID: fixture.tabID), .submitted)
+                }
+                try await eventually { hold.isWaiting }
+                await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID)
+                hold.release()
+                if let ticket {
+                    try await startupTestJoin(ticket.task)
+                }
+                try await eventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
+                XCTAssertEqual(fixture.session.items.filter { $0.kind == .user && $0.text == "writing" }.count, 1)
+                XCTAssertEqual(fixture.session.draftText, "")
+                XCTAssertEqual(fixture.session.pendingImageAttachments, [])
+                XCTAssertTrue(FileManager.default.fileExists(atPath: upload.fileURL.path))
+                XCTAssertTrue(fixture.errorTexts.contains { $0.contains("Codex may have received this message") })
+            }
+        }
+
         /// Starts a turn that Codex can't steer and queues a follow-up behind it.
         private func queueFollowUp(behindTurn turnID: String, on fixture: Fixture) async throws {
             let session = fixture.session

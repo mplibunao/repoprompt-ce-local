@@ -3324,22 +3324,24 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     /// user's input, so this rebinds lifecycle identity without resending.
     private func reconcileAcceptedCodexSteerMismatch(
         from identity: AgentTabSession.CodexAuthoritativeTurnIdentity,
+        retryTurnID: String?,
         acceptedTurnID: String,
         controller: any CodexSessionControlling,
         session: AgentTabSession
     ) async {
-        guard session.codexAuthoritativeActiveTurn == identity,
-              authoritativeCodexTurnIsCurrent(identity, session: session),
-              session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller)
+        guard let prior = session.codexAuthoritativeActiveTurn,
+              prior == identity || prior.turnID == retryTurnID,
+              authoritativeCodexTurnIsCurrent(prior, session: session)
         else { return }
-        logCodex(
-            "[AgentModeVM] sendCodexNativeMessage: steer accepted into different turn expected=\(identity.turnID) actual=\(acceptedTurnID); reconciling without resend"
-        )
+        // A start event may already have consumed the provisional move to the retry target.
         let reconciliation = AgentTabSession.CodexPendingSteerLifecycleReconciliation(
-            priorIdentity: identity,
+            priorIdentity: prior,
             acceptedDispatchTurnID: acceptedTurnID
         )
-        session.codexPendingSteerLifecycleReconciliation = reconciliation
+        if prior.turnID != acceptedTurnID {
+            session.codexPendingSteerLifecycleReconciliation = reconciliation
+        }
+        guard identity.turnID != acceptedTurnID else { return }
         let prepared = await controller.prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
             expectedCurrentTurnID: identity.turnID,
             acceptedDispatchTurnID: acceptedTurnID
@@ -3350,7 +3352,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             )
         }
         if session.codexPendingSteerLifecycleReconciliation == reconciliation,
-           session.codexAuthoritativeActiveTurn != identity
+           authoritativeCodexTurnIsCurrent(identity, session: session),
+           session.codexAuthoritativeActiveTurn != prior
         {
             session.codexPendingSteerLifecycleReconciliation = nil
         }
@@ -3393,11 +3396,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
     private func fallbackSubmissionContext(
         _ context: AgentTabSession.CodexFallbackSubmissionContext?,
+        session: AgentTabSession,
         text: String,
         images: [AgentImageAttachment]
     ) -> AgentTabSession.CodexFallbackSubmissionContext {
         context ?? .init(
-            queueID: UUID(),
+            delivery: .init(session, viewModel: viewModel),
             providerText: text,
             images: images,
             taggedFileAttachments: [],
@@ -3408,7 +3412,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         )
     }
 
-    private func detachCodexFallbackAttachmentReservation(
+    func detachCodexFallbackAttachmentReservation(
         _ reservationID: UUID?,
         session: AgentTabSession
     ) {
@@ -3438,14 +3442,14 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         else {
             return .stale(reason: "Codex could not queue fallback delivery because its run lineage changed.")
         }
-        let submission = fallbackSubmissionContext(context, text: text, images: images)
+        let submission = fallbackSubmissionContext(context, session: session, text: text, images: images)
         if session.codexFallbackQueue.contains(where: { $0.id == submission.queueID })
             || session.codexFallbackDispatchInFlight?.id == submission.queueID
         {
             return .queuedFallback(queueID: submission.queueID, reason: reason)
         }
         let entry = AgentTabSession.CodexFallbackQueueEntry(
-            id: submission.queueID,
+            delivery: submission.delivery,
             providerText: submission.providerText,
             images: submission.images,
             taggedFileAttachments: submission.taggedFileAttachments,
@@ -3467,14 +3471,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         )
         detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
         session.codexFallbackQueue.append(entry)
+        submission.delivery.state = .queued
         if case let .mcp(attemptID) = submission.origin {
             session.codexSteerAckTracker.resolve(
                 attemptID: attemptID,
                 state: .durablyQueued(queueID: submission.queueID)
             )
-        } else if session.mcpControlContext != nil {
+        } else if let context = session.mcpControlContext {
             Task { @MainActor [weak viewModel, weak session] in
-                guard let viewModel, let session else { return }
+                guard let viewModel, let session, submission.delivery.matches(session),
+                      session.activeRunAttemptID == runAttemptID, session.runState.isActive,
+                      session.mcpControlContext == context else { return }
                 await viewModel.signalCodexInstructionDelivered(for: session)
             }
         }
@@ -3588,7 +3595,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     ) -> AgentTabSession.CodexFallbackQueueEntry? {
         guard session.codexFallbackDispatchInFlight == nil,
               var head = session.codexFallbackQueue.first,
-              head.id == expectedQueueID,
+              head.id == expectedQueueID, head.delivery.matches(session),
               let controller = session.codexController,
               ObjectIdentifier(controller) == head.originControllerInstanceID,
               session.codexControllerGeneration == head.originControllerGeneration,
@@ -4741,15 +4748,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         ObjectIdentifier(lhs as AnyObject) == ObjectIdentifier(rhs as AnyObject)
     }
 
-    private static func capturedSendIsCurrent(
-        session: AgentTabSession,
-        sendRunID: UUID,
-        controller: any CodexSessionControlling
-    ) -> Bool {
-        session.runID == sendRunID
-            && session.codexController.map { sameCodexControllerInstance($0, controller) } == true
-    }
-
     private func clearCodexRecoveryAttempt(
         for runID: UUID?,
         runAttemptID: UUID? = nil
@@ -5795,8 +5793,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         attachmentReservationID: UUID?
     ) async {
         setRunningStatus("Waiting for response…", source: .transport, session: session, urgent: true)
-        viewModel?.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session: session)
-        viewModel?.markAttachmentsConsumed(for: session, reservationID: attachmentReservationID)
+        if case let .reserved(id, _) = session.attachmentTurnState, id == attachmentReservationID {
+            viewModel?.stageConsumedAttachmentFilesForDeferredCleanup(attachments, session: session)
+            viewModel?.markAttachmentsConsumed(for: session, reservationID: attachmentReservationID)
+        }
         updateCodexStallWatchdogState(for: session)
     }
 
@@ -5805,7 +5805,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         for session: AgentTabSession,
         issue: CodexNativeSessionController.ServerRequestIssue?,
         message: String,
-        sourceController: (any CodexSessionControlling)?
+        sourceController: (any CodexSessionControlling)?,
+        onReplayAccepted: (() -> Void)? = nil
     ) async -> Bool {
         guard session.selectedAgent == .codexExec, session.runState.isActive else { return false }
         // A startup that holds the claim owns its provider response, and reports any auth failure itself.
@@ -5947,6 +5948,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 )
             }
             dispatched = true
+            onReplayAccepted?()
+            guard session.activeRunOwnership == ownershipBeforeRefresh, session.runState.isActive,
+                  session.codexController === controller else { return true }
             await applySuccessfulCodexNativeSend(
                 for: session,
                 runID: runID,
@@ -7442,17 +7446,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 )
             }
         } else {
-            viewModel?.finalizeAttachmentsForTurn(
-                for: session,
-                reservationID: attachmentReservationID,
-                disposition: .restoreToPending
-            )
             session.appendItem(AgentChatItem.error(failure.message, sequenceIndex: session.nextSequenceIndex))
             setRunningStatus(nil, source: nil, session: session)
             viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
             viewModel?.scheduleSave(for: session.tabID)
         }
-        return .failed(message: failure.message)
+        return terminalizeRejectedSend ? .failed(message: failure.message) : .preDispatchRejected(message: failure.message)
     }
 
     private enum CodexTurnDispatchPlan {
@@ -7519,70 +7518,56 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     ) async -> NativeSendOutcome {
         logCodex("[AgentModeVM] sendCodexNativeMessage called for tab \(session.tabID)")
         if hasCodexStartupClaim(for: session) {
-            viewModel?.finalizeAttachmentsForTurn(
-                for: session,
-                reservationID: attachmentReservationID,
-                disposition: .restoreToPending
-            )
             return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
         }
         let wasRunAlreadyActive = session.runState.isActive
         let runAttemptIDAtSendEntry = session.activeRunAttemptID
         let ownershipAtSendEntry = session.activeRunOwnership
         let activeSendRunID = wasRunAlreadyActive ? session.runID : nil
-        let activeSendRunAttemptID = wasRunAlreadyActive ? session.activeRunAttemptID : nil
+        let turn = session.codexDispatchTargetTurnID
+        let generation = session.codexControllerGeneration
+        let thread = session.codexConversationID
+        let delivery = fallbackContext?.delivery
+        let control = session.mcpControlContext
+
+        func ownsAttempt() -> Bool {
+            session.activeRunAttemptID == runAttemptIDAtSendEntry && delivery?.matches(session) != false
+                && ownershipAtSendEntry.map { session.isCurrentRunAttemptForCurrentBinding($0) } != false
+        }
+
+        func ownsActiveTurn() -> Bool {
+            ownsAttempt() && session.runState.isActive && session.runID == activeSendRunID
+                && session.matchesCodexDispatchTarget(generation: generation, threadID: thread, turnID: turn)
+        }
+
         let shouldDrainActiveAgentRunWaits = fallbackContext?.origin.isMCP != true
         if let activeSendRunID, shouldDrainActiveAgentRunWaits {
             let normalizedDraftText = fallbackContext?.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
             let steeringMessage = normalizedDraftText?.isEmpty == false ? normalizedDraftText : nil
             let drained = await activeAgentRunWaitDrain(
                 activeSendRunID,
-                activeSendRunAttemptID,
+                runAttemptIDAtSendEntry,
                 "codex-native-active-send",
                 steeringMessage
             )
             if Task.isCancelled {
-                viewModel?.finalizeAttachmentsForTurn(
-                    for: session,
-                    reservationID: attachmentReservationID,
-                    disposition: .restoreToPending
-                )
                 return .cancelled
+            }
+            guard ownsActiveTurn() else {
+                return .preDispatchRejected(message: "The Codex run changed before dispatch.")
             }
             guard drained else {
                 let message = "Codex did not send because child agent_run.wait scopes did not drain after steering wake."
                 logCodex("[AgentModeVM] sendCodexNativeMessage: \(message)")
-                viewModel?.finalizeAttachmentsForTurn(
-                    for: session,
-                    reservationID: attachmentReservationID,
-                    disposition: .restoreToPending
-                )
                 session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
                 viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
                 viewModel?.scheduleSave(for: session.tabID)
-                return .preDispatchRejected(message: message)
-            }
-            guard session.runID == activeSendRunID,
-                  session.runState.isActive,
-                  session.selectedAgent == .codexExec
-            else {
-                let message = "Codex did not send because the active run changed while waiting for child agent_run.wait scopes to drain."
-                viewModel?.finalizeAttachmentsForTurn(
-                    for: session,
-                    reservationID: attachmentReservationID,
-                    disposition: .restoreToPending
-                )
                 return .preDispatchRejected(message: message)
             }
         }
         // Another startup has not published its thread yet; this send changes nothing and the user
         // resends once it settles.
         if hasCodexStartupClaim(for: session) {
-            viewModel?.finalizeAttachmentsForTurn(
-                for: session,
-                reservationID: attachmentReservationID,
-                disposition: .restoreToPending
-            )
             return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
         }
         let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(session.items)
@@ -7610,15 +7595,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 : nil
         )
         let installedAuthRetryTurn = session.codexPendingAuthRetryTurn
-        // Returns this send's attachments and drops the auth retry it installed, unless a later
-        // send replaced it; nothing else is this send's to change once another attempt owns the run.
-        let releaseStaleSend = { [weak self] in
-            self?.viewModel?.finalizeAttachmentsForTurn(
-                for: session,
-                reservationID: attachmentReservationID,
-                disposition: .restoreToPending
-            )
-            if session.codexPendingAuthRetryTurn == installedAuthRetryTurn {
+        func clearInstalledRetry() {
+            if ownsAttempt(), session.codexPendingAuthRetryTurn == installedAuthRetryTurn {
                 session.codexPendingAuthRetryTurn = nil
             }
         }
@@ -7641,26 +7619,18 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             // invalidates it, so re-check cancellation here rather than trusting the controller guard,
             // and unwind without dispatching a first turn. Cancellation owns the terminal state, so this
             // publishes no failure.
-            viewModel?.finalizeAttachmentsForTurn(
-                for: session,
-                reservationID: attachmentReservationID,
-                disposition: .restoreToPending
-            )
             return .cancelled
+        }
+        if case let .failed(failure) = readiness, failure.isSettled {
+            return .failed(message: failure.message)
+        }
+        guard ownsAttempt(), !wasRunAlreadyActive || ownsActiveTurn() else {
+            clearInstalledRetry()
+            return .stale(reason: "The run changed before the native session was ready.")
         }
         let controller: any CodexSessionControlling
         switch readiness {
         case let .ready(ready):
-            // Startup suspends; an attempt begun meanwhile, even where this send had none, is not
-            // this send's to dispatch into.
-            guard session.activeRunAttemptID == runAttemptIDAtSendEntry else {
-                releaseStaleSend()
-                return .stale(reason: "Codex startup was superseded before turn dispatch.")
-            }
-            if let ownershipAtSendEntry, !session.isCurrentRunAttemptForCurrentBinding(ownershipAtSendEntry) {
-                releaseStaleSend()
-                return .stale(reason: "The run changed before the native session was ready.")
-            }
             guard let activeController = session.codexController,
                   Self.sameCodexControllerInstance(activeController, ready.controller),
                   ready.controllerGeneration == session.codexControllerGeneration,
@@ -7697,7 +7667,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 && runAttemptIDAtSendEntry == session.activeRunAttemptID
                 && session.runState.isActive
             guard stillOwnsAttempt, session.selectedAgent == .codexExec else {
-                releaseStaleSend()
+                clearInstalledRetry()
                 return .stale(reason: "Codex startup was superseded before the native session was ready.")
             }
             return await rejectCodexStartup(
@@ -7712,7 +7682,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 terminalizeRejectedSend: terminalizeRejectedSend
             )
         case .startupInProgress:
-            releaseStaleSend()
+            clearInstalledRetry()
             return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
         case .cancelled:
             preconditionFailure("Cancelled readiness returns before controller selection")
@@ -7730,17 +7700,26 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     notifyOnCompleted: false
                 )
             } else {
-                viewModel?.finalizeAttachmentsForTurn(
-                    for: session,
-                    reservationID: attachmentReservationID,
-                    disposition: .restoreToPending
-                )
                 session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
                 setRunningStatus(nil, source: nil, session: session)
                 viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
                 viewModel?.scheduleSave(for: session.tabID)
             }
             return .failed(message: message)
+        }
+
+        let readyGeneration = session.codexControllerGeneration
+        func current() -> Bool {
+            ownsAttempt() && session.runID == sendRunID && session.runState.isActive
+                && session.codexControllerGeneration == readyGeneration
+                && (!wasRunAlreadyActive || session.codexConversationID == thread)
+        }
+
+        func accepted(_ state: CodexSteerAckTracker.TerminalState) {
+            delivery?.state = .accepted
+            if case let .mcp(attemptID) = fallbackContext?.origin {
+                session.codexSteerAckTracker.resolve(attemptID: attemptID, state: state)
+            }
         }
 
         let dispatchPlan = codexTurnDispatchPlan(
@@ -7779,15 +7758,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                             )
                         }
                     }
+                    guard current(), !Task.isCancelled else { throw CancellationError() }
                     beginTrackedCodexUserTurn(session)
                     updateCodexStallWatchdogState(for: session)
-                    logCodex("[AgentModeVM] sendCodexNativeMessage: calling controller.startUserTurn")
                     try await startCodexHookGateOwnerTurn(
                         ownerToken: hookGateDispatchOwnerToken,
                         controller: controller,
                         session: session
                     ) {
-                        try await controller.startUserTurn(
+                        detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
+                        delivery?.state = .uncertain
+                        return try await controller.startUserTurn(
                             text: text,
                             images: attachments,
                             model: selection.model,
@@ -7795,132 +7776,77 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                             serviceTier: selection.serviceTier
                         )
                     }
+                    accepted(.startAccepted)
                     dispatched = true
                 }
             case let .steer(identity):
-                logCodex("[AgentModeVM] sendCodexNativeMessage: calling controller.steerUserTurn expectedTurnID=\(identity.turnID)")
+                guard ownsActiveTurn(), !Task.isCancelled else { throw CancellationError() }
+                session.codexPendingAuthRetryTurn?.expectedTurnID = identity.turnID
+                detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
+                delivery?.state = .uncertain
+                let receipt: CodexTurnSteerReceipt
+                var retryTurnID: String?
                 do {
-                    let receipt = try await controller.steerUserTurn(
+                    receipt = try await controller.steerUserTurn(
                         text: text,
                         images: attachments,
                         expectedTurnID: identity.turnID
                     )
-                    if receipt.acceptedTurnID != identity.turnID {
-                        await reconcileAcceptedCodexSteerMismatch(
-                            from: identity,
-                            acceptedTurnID: receipt.acceptedTurnID,
-                            controller: controller,
-                            session: session
-                        )
-                    }
                 } catch let mismatch as CodexTurnSteerError {
-                    guard case let .expectedTurnMismatch(expectedTurnID, actualTurnID, failure) = mismatch,
+                    guard case let .expectedTurnMismatch(expectedTurnID, actualTurnID, _) = mismatch,
+                          expectedTurnID == identity.turnID,
                           let actualTurnID = actualTurnID?.trimmingCharacters(in: .whitespacesAndNewlines),
-                          !actualTurnID.isEmpty,
-                          session.codexAuthoritativeActiveTurn == identity,
-                          authoritativeCodexTurnIsCurrent(identity, session: session),
-                          session.codexController.map(ObjectIdentifier.init) == ObjectIdentifier(controller)
+                          !actualTurnID.isEmpty, actualTurnID != expectedTurnID,
+                          current(), session.codexAuthoritativeActiveTurn == identity, !Task.isCancelled
                     else {
                         throw mismatch
                     }
-                    logCodex(
-                        "[AgentModeVM] sendCodexNativeMessage: retrying turn/steer once expected=\(expectedTurnID) actual=\(actualTurnID)"
-                    )
+                    retryTurnID = actualTurnID
                     let reconciliation = AgentTabSession.CodexPendingSteerLifecycleReconciliation(
                         priorIdentity: identity,
                         acceptedDispatchTurnID: actualTurnID
                     )
                     session.codexPendingSteerLifecycleReconciliation = reconciliation
-                    do {
-                        let receipt = try await controller.steerUserTurn(
-                            text: text,
-                            images: attachments,
-                            expectedTurnID: actualTurnID
-                        )
-                        guard receipt.acceptedTurnID == actualTurnID, await controller.prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
-                            expectedCurrentTurnID: identity.turnID,
-                            acceptedDispatchTurnID: actualTurnID
-                        ) else {
-                            throw CodexTurnSteerError.expectedTurnMismatch(
-                                expectedTurnID: expectedTurnID,
-                                actualTurnID: actualTurnID,
-                                failure: failure
-                            )
-                        }
-                        if session.codexPendingSteerLifecycleReconciliation == reconciliation,
-                           session.codexAuthoritativeActiveTurn != identity
-                        {
+                    defer {
+                        if current(), session.codexPendingSteerLifecycleReconciliation == reconciliation {
                             session.codexPendingSteerLifecycleReconciliation = nil
                         }
-                    } catch {
-                        if session.codexPendingSteerLifecycleReconciliation == reconciliation {
-                            session.codexPendingSteerLifecycleReconciliation = nil
-                        }
-                        throw CodexTurnSteerError.expectedTurnMismatch(
-                            expectedTurnID: expectedTurnID,
-                            actualTurnID: actualTurnID,
-                            failure: failure
-                        )
                     }
+                    receipt = try await controller.steerUserTurn(
+                        text: text,
+                        images: attachments,
+                        expectedTurnID: actualTurnID
+                    )
                 }
+                accepted(.steerAccepted)
+                guard current() else { return .sent }
+                await reconcileAcceptedCodexSteerMismatch(
+                    from: identity,
+                    retryTurnID: retryTurnID,
+                    acceptedTurnID: receipt.acceptedTurnID,
+                    controller: controller,
+                    session: session
+                )
             case .fallback:
                 preconditionFailure("Fallback dispatch plans return before provider dispatch")
             }
-            guard session.runID == sendRunID,
-                  session.runState.isActive,
-                  let activeController = session.codexController,
-                  Self.sameCodexControllerInstance(activeController, controller)
-            else {
-                if case let .mcp(attemptID) = fallbackContext?.origin {
-                    let state: CodexSteerAckTracker.TerminalState = switch dispatchPlan {
-                    case .start:
-                        .startAccepted
-                    case .steer:
-                        .steerAccepted
-                    case .fallback:
-                        preconditionFailure("Fallback dispatch plans return before provider dispatch")
-                    }
-                    session.codexSteerAckTracker.resolve(attemptID: attemptID, state: state)
-                } else if fallbackContext?.origin == .manual,
-                          session.mcpControlContext != nil
-                {
-                    await viewModel?.signalCodexInstructionDelivered(for: session)
-                }
-                logCodex("[AgentModeVM] sendCodexNativeMessage: provider accepted typed dispatch after the local run/controller changed")
-                return .sent
-            }
-            logCodex("[AgentModeVM] sendCodexNativeMessage: typed turn dispatch returned successfully")
+            guard current() else { return .sent }
             await applySuccessfulCodexNativeSend(
                 for: session,
                 runID: sendRunID,
                 attachments: attachments,
                 attachmentReservationID: attachmentReservationID
             )
-            if case let .mcp(attemptID) = fallbackContext?.origin {
-                let state: CodexSteerAckTracker.TerminalState = switch dispatchPlan {
-                case .start:
-                    .startAccepted
-                case .steer:
-                    .steerAccepted
-                case .fallback:
-                    preconditionFailure("Fallback dispatch plans return before provider dispatch")
-                }
-                session.codexSteerAckTracker.resolve(attemptID: attemptID, state: state)
-            } else if fallbackContext?.origin == .manual,
-                      session.mcpControlContext != nil
-            {
+            if fallbackContext?.origin == .manual, let control, current(), session.mcpControlContext == control {
                 await viewModel?.signalCodexInstructionDelivered(for: session)
             }
             return .sent
         } catch let steerError as CodexTurnSteerError {
-            session.codexPendingTurnKind = nil
-            guard Self.capturedSendIsCurrent(
-                session: session,
-                sendRunID: sendRunID,
-                controller: controller
-            ) else {
-                return .stale(reason: "Codex ignored a late steer rejection because the active run/controller changed.")
+            delivery?.state = .unsent
+            guard current(), !Task.isCancelled else {
+                return .preDispatchRejected(message: "Codex refused the message after the run changed.")
             }
+            session.codexPendingTurnKind = nil
             let decision: CodexTurnFallbackDecision = switch steerError {
             case let .noActiveTurn(failure):
                 .noActiveTurn(failure: failure)
@@ -7945,19 +7871,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 controller: controller
             )
         } catch {
+            guard current() else {
+                return .stale(reason: "The Codex run changed during dispatch.")
+            }
             if error is CancellationError {
-                guard Self.capturedSendIsCurrent(
-                    session: session,
-                    sendRunID: sendRunID,
-                    controller: controller
-                ) else {
-                    viewModel?.finalizeAttachmentsForTurn(
-                        for: session,
-                        reservationID: attachmentReservationID,
-                        disposition: .restoreToPending
-                    )
-                    return .stale(reason: "Codex ignored a late send cancellation because the active run/controller changed.")
-                }
                 session.codexPendingTurnKind = nil
                 clearCodexPendingAuthRetryTurn(session)
                 if terminalizeRejectedSend {
@@ -7968,33 +7885,21 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                         notifyOnCompleted: false
                     )
                 } else {
-                    viewModel?.finalizeAttachmentsForTurn(
-                        for: session,
-                        reservationID: attachmentReservationID,
-                        disposition: .restoreToPending
-                    )
                     setRunningStatus(nil, source: nil, session: session)
                     viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
                 }
                 return .cancelled
             }
             session.codexPendingTurnKind = nil
-            guard Self.capturedSendIsCurrent(
-                session: session,
-                sendRunID: sendRunID,
-                controller: controller
-            ) else {
-                logCodex("[AgentModeVM] sendCodexNativeMessage: ignoring late send error for stale controller - \(error.localizedDescription)")
-                return .stale(reason: "Codex ignored a late send failure because the active run/controller changed.")
-            }
             logCodex("[AgentModeVM] sendCodexNativeMessage: error - \(error)")
-            if await attemptManagedCodexAuthRecovery(
+            if !wasRunAlreadyActive, await attemptManagedCodexAuthRecovery(
                 for: session,
                 issue: nil,
                 message: error.localizedDescription,
-                sourceController: controller
+                sourceController: controller,
+                onReplayAccepted: { accepted(.startAccepted) }
             ) {
-                return session.runState.isActive
+                return delivery.map { $0.state == .accepted } ?? session.runState.isActive
                     ? .sent
                     : .failed(message: "Codex native send failed after managed authentication recovery.")
             }
@@ -8011,11 +7916,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     notifyOnCompleted: false
                 )
             } else {
-                viewModel?.finalizeAttachmentsForTurn(
-                    for: session,
-                    reservationID: attachmentReservationID,
-                    disposition: .restoreToPending
-                )
                 session.appendItem(AgentChatItem.error(message, sequenceIndex: session.nextSequenceIndex))
                 setRunningStatus(nil, source: nil, session: session)
                 viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)

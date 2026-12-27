@@ -117,6 +117,50 @@ import XCTest
             XCTAssertEqual(fixture.errorTexts.count, 1)
         }
 
+        func testFollowUpSteersTheTurnThatStartsDuringReadiness() async throws {
+            for (native, reconciling) in [(false, false), (true, false), (true, true)] {
+                let fixture = makeFixture(gatedReadinessCalls: native ? [] : [2])
+                let head = try fixture.submit("head")
+                try await startupTestJoin(head.task)
+                let coordinator = fixture.viewModel.test_codexCoordinator
+                if reconciling {
+                    await coordinator.test_handleCodexNativeEvent(
+                        .turnStarted(turnID: "prior"), session: fixture.session, sourceController: fixture.controller
+                    )
+                    fixture.controller.steer = { _, _ in "head" }
+                    XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "move", tabID: fixture.tabID), .submitted)
+                    try await eventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
+                    fixture.controller.steer = nil
+                }
+                let gate = StartupTestHeldGate()
+                if native {
+                    fixture.cleanup.heldGates.append(gate)
+                    coordinator.test_setReadySessionToolTrackingGate { await gate.wait() }
+                }
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "follower", tabID: fixture.tabID), .submitted)
+                try await eventually { native ? gate.isWaiting : fixture.readiness.isWaiting(2) }
+                await coordinator.test_handleCodexNativeEvent(
+                    .turnStarted(turnID: "head"), session: fixture.session, sourceController: fixture.controller
+                )
+                gate.release()
+                fixture.readiness.release(2, ready: true)
+                try await eventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
+                XCTAssertEqual(fixture.controller.steerUserTurnTexts, reconciling ? ["move", "follower"] : ["follower"])
+                XCTAssertEqual(fixture.session.codexPendingAuthRetryTurn?.expectedTurnID, "head", "A replay must not start a new turn for the steer")
+            }
+        }
+
+        func testUnavailableCodexReturnsTheActiveFollowUpBeforeDispatch() async throws {
+            let fixture = makeFixture()
+            let head = try fixture.submit("head")
+            try await startupTestJoin(head.task)
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "follower", tabID: fixture.tabID), .submitted)
+            fixture.viewModel.test_agentAvailabilityForRunOverride = { _ in false }
+            try await eventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
+            XCTAssertEqual(fixture.session.draftText, "follower")
+            XCTAssertEqual(fixture.session.runState, .running)
+        }
+
         func testReadinessRejectionIntoAnActiveRunLeavesThatRunAlone() async throws {
             let fixture = makeFixture()
             let head = try fixture.submit("head")
@@ -127,8 +171,9 @@ import XCTest
 
             fixture.readiness.failures[2] = MCPBootstrapReadinessError.readinessHostUnavailable
             XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "follower", tabID: fixture.tabID), .submitted)
-            try await eventually { fixture.readiness.callCount == 2 && !fixture.errorTexts.isEmpty }
+            try await eventually { fixture.readiness.callCount == 2 && !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
 
+            XCTAssertEqual(fixture.session.draftText, "follower")
             XCTAssertEqual(fixture.session.runState, .running)
             XCTAssertEqual(fixture.session.activeRunOwnership, activeOwnership)
             XCTAssertNil(fixture.session.lastTerminalCommitRevision)
@@ -212,6 +257,8 @@ import XCTest
 
         func testLateReadinessFailureAfterCancellationAddsNoError() async throws {
             let fixture = makeFixture(gatedReadinessCalls: [1])
+            let image = AgentImageAttachment(source: .url("https://example.invalid/unsent.png"))
+            fixture.session.pendingImageAttachments = [image]
             let ticket = try fixture.submit("cancelled")
             try await eventually { fixture.readiness.isWaiting(1) }
 
@@ -219,6 +266,9 @@ import XCTest
             fixture.readiness.release(1, failingWith: MCPBootstrapReadinessError.windowDisabledDuringReadiness)
             try await startupTestJoin(ticket.task)
 
+            XCTAssertEqual(fixture.session.draftText, "cancelled")
+            XCTAssertEqual(fixture.session.pendingImageAttachments, [image])
+            XCTAssertTrue(fixture.controller.startUserTurnTexts.isEmpty)
             XCTAssertEqual(ticket.phase, .cancelled)
             XCTAssertEqual(fixture.session.runState, .cancelled)
             XCTAssertEqual(fixture.session.lastTerminalCommitRevision?.terminalState, .cancelled)

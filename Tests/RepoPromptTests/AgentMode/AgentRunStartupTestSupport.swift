@@ -1235,6 +1235,8 @@ import XCTest
         private(set) var steerUserTurnTexts: [String] = []
         /// Rejects every later steer when set, the way the app-server does for a turn it can't steer.
         var steerError: CodexTurnSteerError?
+        var steer: ((String, [AgentImageAttachment]) async throws -> String)?
+        var prepareMismatch: ((String, String) async -> Bool)?
         /// Holds every later turn-start request open after it was recorded.
         var startUserTurnHold: StartupTestHeldGate?
         /// Fails every later turn-start request, after its hold.
@@ -1452,10 +1454,13 @@ import XCTest
 
         func steerUserTurn(
             text: String,
-            images _: [AgentImageAttachment],
+            images: [AgentImageAttachment],
             expectedTurnID: String
         ) async throws -> CodexTurnSteerReceipt {
             steerUserTurnTexts.append(text)
+            if let steer {
+                return try await CodexTurnSteerReceipt(acceptedTurnID: steer(expectedTurnID, images))
+            }
             if let steerError {
                 throw steerError
             }
@@ -1463,10 +1468,10 @@ import XCTest
         }
 
         func prepareLifecycleAuthorityReconciliationAfterAcceptedMismatch(
-            expectedCurrentTurnID _: String,
-            acceptedDispatchTurnID _: String
+            expectedCurrentTurnID: String,
+            acceptedDispatchTurnID: String
         ) async -> Bool {
-            true
+            await prepareMismatch?(expectedCurrentTurnID, acceptedDispatchTurnID) ?? true
         }
 
         func interruptUserTurn(expectedTurnID: String) async throws -> CodexTurnInterruptReceipt {
