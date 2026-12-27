@@ -994,6 +994,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             aiQueriesServiceFactory: { AIQueriesService(keyManager: $0, sendPromptOverride: sendPrompt) },
             loadStoredAPISettingsDataOnInit: false
         )
+        addTeardownBlock { @MainActor in await composition.workspaceFilesViewModel.stopFileWatchers() }
         await composition.workspaceManager.awaitInitialized()
 
         let repoRoot = chatWorkspaceRoot

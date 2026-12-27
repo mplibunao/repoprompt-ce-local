@@ -46,6 +46,7 @@ import XCTest
             _ = await window.mcpServer.setWindowToolsEnabled(false)
             window.beginClose()
             await window.tearDown()
+            await window.workspaceFilesViewModel.stopFileWatchers()
             WindowStatesManager.shared.unregisterWindowState(window)
         }
 

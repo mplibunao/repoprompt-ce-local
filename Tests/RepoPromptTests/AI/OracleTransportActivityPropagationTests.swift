@@ -724,6 +724,7 @@ private struct OracleStreamingFixture {
     func cleanup() async {
         oracle.setOraclePostPackagingTransportOverrideForTesting(nil)
         window.beginClose()
+        await window.workspaceFilesViewModel.stopFileWatchers()
         WindowStatesManager.shared.unregisterWindowState(window)
         await ChatDataService.test_setWorkspaceRootOverride(nil)
         try? FileManager.default.removeItem(at: repositoryRoot)

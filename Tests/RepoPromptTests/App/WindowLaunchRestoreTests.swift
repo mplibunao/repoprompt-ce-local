@@ -644,6 +644,7 @@ import XCTest
                 for window in self.registeredWindows {
                     window.beginClose()
                     await window.tearDown()
+                    await window.workspaceFilesViewModel.stopFileWatchers()
                     windowStates.unregisterWindowState(window)
                 }
             }

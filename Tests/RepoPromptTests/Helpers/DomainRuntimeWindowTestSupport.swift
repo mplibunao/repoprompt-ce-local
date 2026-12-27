@@ -58,11 +58,7 @@ import XCTest
                 guard let window else { return }
                 window.beginClose()
                 await window.tearDown()
-                // A closing window leaves its folders loaded. Their file watchers would run until the test
-                // process ends, and the process can only start a limited number of them.
-                for folder in window.workspaceFilesViewModel.rootFolders {
-                    await window.workspaceFilesViewModel.unloadRootFolder(folder)
-                }
+                await window.workspaceFilesViewModel.stopFileWatchers()
                 WindowStatesManager.shared.unregisterWindowState(window)
             }
             await window.workspaceManager.awaitInitialized()
