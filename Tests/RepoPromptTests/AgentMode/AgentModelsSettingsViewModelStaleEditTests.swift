@@ -209,6 +209,88 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
         XCTAssertTrue(viewModel.syncChatWithOracle)
     }
 
+    // MARK: - Additional Oracles
+
+    func testStaleAddReloadsTheNewPrimaryWithoutAddingItUntilTheNextClick() throws {
+        let fixture = try makeFixture()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: nil)
+        viewModel.setOracleModel(raw: "old")
+        fixture.store.setGlobalAgentModelsProfile(
+            AgentModelsSettingsProfile(planningModelRaw: "new", additionalOracleModelRaws: ["saved"]),
+            contextBuilderWriteIntent: .preserveExistingOwnership
+        )
+
+        viewModel.addOracle()
+
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile().additionalOracleModelRaws, ["saved"])
+        XCTAssertEqual(viewModel.profileSnapshot.planningModelRaw, "new")
+        viewModel.addOracle()
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile().additionalOracleModelRaws, ["saved", "new"])
+    }
+
+    func testWorkspaceOracleEditsPreserveGlobalProfileAndWorkspacePins() throws {
+        let fixture = try makeCursorFixture()
+        let workspaceID = UUID()
+        let pin = cursorPin(kind: .thinking, configID: "effort", valueRaw: "high")
+        fixture.store.setAgentModelsRoleModelParameter(
+            .set(pin), roleRawValue: "engineer", displayedSelectionID: cursorSelectionID, scope: .global
+        )
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: workspaceID)
+        viewModel.setOracleModel(raw: "global")
+        fixture.store.setAdditionalOracleModelRaws(["retired", "other", "other"])
+        let global = fixture.store.globalAgentModelsProfile()
+
+        viewModel.setInheritanceMode(.useWorkspaceOverrides)
+        XCTAssertEqual(viewModel.additionalOracleModelRaws, ["retired", "other", "other"])
+        viewModel.setOracleModel(raw: "workspace")
+        viewModel.syncChatWithOracle = true
+        viewModel.removeOracle(at: 0)
+        viewModel.additionalOracleModelDestination(at: 1).apply("replacement")
+        viewModel.addOracle()
+
+        let workspace = try XCTUnwrap(fixture.store.workspaceAgentModelsProfile(for: workspaceID))
+        XCTAssertEqual(workspace.additionalOracleModelRaws, ["other", "replacement", "workspace"])
+        XCTAssertEqual(workspace.planningModelRaw, "workspace")
+        XCTAssertEqual(workspace.preferredComposeModelRaw, "workspace")
+        XCTAssertEqual(workspace.mcpAgentRoleModelParameters?["engineer"], [pin])
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), global)
+    }
+
+    func testHeldOracleMenuCannotEditAnInheritedCopyOrAShiftedDuplicate() throws {
+        let fixture = try makeFixture()
+        fixture.store.setAdditionalOracleModelRaws(["same", "same"])
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: UUID())
+        let globalMenu = viewModel.additionalOracleModelDestination(at: 0)
+        viewModel.setInheritanceMode(.useWorkspaceOverrides)
+        globalMenu.apply("wrong-scope")
+        XCTAssertEqual(viewModel.additionalOracleModelRaws, ["same", "same"])
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile().additionalOracleModelRaws, ["same", "same"])
+
+        let firstMenu = viewModel.additionalOracleModelDestination(at: 0)
+        viewModel.removeOracle(at: 0)
+        firstMenu.apply("wrong-row")
+        XCTAssertEqual(viewModel.additionalOracleModelRaws, ["same"])
+        viewModel.additionalOracleModelDestination(at: 0).apply("fresh")
+        XCTAssertEqual(viewModel.additionalOracleModelRaws, ["fresh"])
+    }
+
+    func testAddRequiresAPrimaryAndStopsAtFiveOracles() throws {
+        let fixture = try makeFixture()
+        fixture.store.setAdditionalOracleModelRaws(["a", "b", "a"])
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: nil)
+        XCTAssertFalse(viewModel.canAddOracle)
+        viewModel.addOracle()
+        viewModel.setOracleModel(raw: "b")
+        XCTAssertTrue(viewModel.canAddOracle)
+        viewModel.addOracle()
+        XCTAssertFalse(viewModel.canAddOracle)
+        viewModel.addOracle()
+        viewModel.removeOracle(at: -1)
+        viewModel.additionalOracleModelDestination(at: 4).apply("outside")
+        viewModel.additionalOracleModelDestination(at: 0).apply(" ")
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile().additionalOracleModelRaws, ["a", "b", "a", "b"])
+    }
+
     // MARK: - Per-identity pin edits
 
     /// A menu opened before another surface pinned effort sends only its speed edit, so the
