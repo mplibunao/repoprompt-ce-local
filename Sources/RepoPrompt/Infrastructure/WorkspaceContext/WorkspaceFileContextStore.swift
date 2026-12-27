@@ -6189,6 +6189,12 @@ actor WorkspaceFileContextStore {
             scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
         }
         scheduleOrphanedSessionWorktreeResourceCleanup(previousResources)
+        // Publishing a seeded root needs its running watcher, so a closed window can only stop it here.
+        if isWindowClosed {
+            for rootID in newlyPublishedRootIDs {
+                try? await reconcileAggregateWatcherDemand(rootID: rootID)
+            }
+        }
         return installedRoots
     }
 
