@@ -14973,7 +14973,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session.provider = nil
         session.acpSteeringFlushTask?.cancel()
         session.acpSteeringFlushTask = nil
-        session.pendingACPSteeringInstructions.removeAll()
         let acpController = session.acpController
         session.acpController = nil
         // Workspace switch is context-terminal for the discarded session: force
@@ -15834,6 +15833,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             if let capturedSession = capturedSessionsByTabID[tabID] ?? nil,
                sessions[tabID] === capturedSession
             {
+                if reason == .stash {
+                    writeBeforeDrop(capturedSession)
+                }
                 sessions.removeValue(forKey: tabID)
                 // A chat whose file couldn't take the text keeps it with the tab until the app quits.
                 if reason == .stash, capturedSession.needsSave {
@@ -16489,7 +16491,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Copies a chat whose session is about to be dropped or to get another chat, and writes the copy
     /// in the background, if it has unsaved changes. Its delayed save would no longer find the chat.
     /// The write comes after one that is still running for the chat, and a load of the chat waits for it.
+    /// Messages that still wait go back to the message box first, so that the copy has them there.
     private func writeBeforeDrop(_ session: TabSession) {
+        runService.returnWaitingMessages(session: session)
         // `needsSave` compares the composer with the file from before a running save, and that save
         // may be writing other text.
         let saveIsRunning = session.activeAgentSessionID.map { saveInFlightSessionIDs.contains($0) } ?? false

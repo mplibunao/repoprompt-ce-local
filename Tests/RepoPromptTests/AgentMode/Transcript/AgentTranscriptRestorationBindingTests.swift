@@ -1595,7 +1595,7 @@
 
                 let reopened = try await reopenArchivedTab(fixture)
                 XCTAssertFalse(reopened === held.session, "Precondition: the tab got a new session.")
-                XCTAssertEqual(viewModel.mergeDraftForEditor(tabID: tabID, editorText: nil), text)
+                XCTAssertEqual(viewModel.mergeDraftForEditor(tabID: tabID, editorText: text), text)
                 XCTAssertEqual(reopened.pendingImageAttachments.map(\.id), [images[0].id])
                 XCTAssertEqual(reopened.pendingTaggedFileAttachments.map(\.relativePath), [taggedPath])
                 XCTAssertEqual(reopened.selectedWorkflow?.id, AgentWorkflow.review.definition.id)
@@ -1668,6 +1668,81 @@
                     XCTAssertEqual(reopened.draftText, "Returned follow-up")
                     XCTAssertEqual(reopened.pendingTaggedFileAttachments.map(\.relativePath), [taggedFile.relativePath])
                     XCTAssertEqual(reopened.items.map(\.id), [fixture.savedRowID], "Nothing was sent.")
+                }
+            }
+        }
+
+        /// Archiving, a workspace switch and a window close end the run or the start that was to deliver
+        /// the follow-ups. The chat's file then has their text and files in its message box, above what
+        /// was typed since, and no row that looks sent. The editor can leave the tab after the drop and
+        /// store its text again, which must not double it.
+        func testDroppingAChatSavesItsWaitingFollowUpsAsUnsent() async throws {
+            enum Drop: CaseIterable {
+                case archive, workspaceSwitch, windowClose
+            }
+            for (drop, startIsPending) in Drop.allCases.flatMap({ [($0, false), ($0, true)] }) {
+                let label = "\(drop), \(startIsPending ? "the first one's start is pending" : "a run is active")"
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    let tabID = fixture.tabID
+                    viewModel.test_agentAvailabilityForRunOverride = { _ in true }
+                    let session = try await loadSavedChat(fixture).session
+                    let sent = send("Sent message", in: session)
+                    session.runState = .waitingForApproval
+                    let image = AgentImageAttachment(source: .url("https://example.invalid/queued.png"))
+                    let file = AgentTaggedFileAttachment(relativePath: "Sources/Tagged.swift", displayName: "Tagged.swift")
+                    session.pendingImageAttachments = [image]
+                    session.pendingTaggedFileAttachments = [file]
+                    for text in ["First follow-up", "Second follow-up"] {
+                        XCTAssertEqual(viewModel.submitUserTurn(text: text, tabID: tabID), .submitted, label)
+                    }
+                    XCTAssertEqual(session.pendingInstructions.count, 2, "\(label): precondition, both wait")
+                    viewModel.storeEditorDraftText(for: tabID, "Typed since")
+                    let preparation = StartupTestHeldGate()
+                    defer { preparation.release() }
+                    if startIsPending {
+                        session.runState = .completed
+                        viewModel.test_beforeStartMessageAugmentation = { _ in await preparation.wait() }
+                        let first = session.pendingInstructions.removeFirst()
+                        Task { await viewModel.test_startFollowUpRun(for: session, initialMessage: first.text) }
+                        try await waitUntil("\(label): the start prepares its message") { preparation.isWaiting }
+                        try XCTUnwrap(session.unresolvedStartupTicket, label).followUp = first
+                    }
+
+                    @MainActor func assertUnsent(
+                        _ reopened: AgentModeViewModel.TabSession,
+                        in model: AgentModeViewModel,
+                        editorText: String?
+                    ) throws {
+                        XCTAssertFalse(reopened === session, "\(label): precondition, the chat was loaded again")
+                        XCTAssertEqual(reopened.items.filter { $0.kind == .user }.map(\.id), [fixture.savedRowID, sent], label)
+                        let unsent = try XCTUnwrap(savedChat(fixture).unsentMessage, label)
+                        XCTAssertEqual(unsent.text, "First follow-up\nSecond follow-up\nTyped since", label)
+                        XCTAssertEqual(unsent.images.map(\.id), [image.id], label)
+                        XCTAssertEqual(unsent.taggedFiles.map(\.relativePath), [file.relativePath], label)
+                        XCTAssertEqual(reopened.draftText, unsent.text, label)
+                        // The editor shows what it held for the tab until the chat has loaded.
+                        XCTAssertEqual(model.mergeDraftForEditor(tabID: tabID, editorText: editorText), unsent.text, label)
+                    }
+                    switch drop {
+                    case .archive:
+                        let archived = await fixture.prompt.stashTab(tabID)
+                        XCTAssertEqual(archived.removedComposeTabIDs, [tabID], "\(label): precondition, it was archived")
+                        viewModel.storeEditorDraftText(for: tabID, "Typed since")
+                        try await assertUnsent(reopenArchivedTab(fixture), in: viewModel, editorText: "Typed since")
+                    case .workspaceSwitch:
+                        _ = try await switchToAnotherWorkspace(fixture)
+                        viewModel.storeEditorDraftText(for: tabID, "Typed since")
+                        try await switchWorkspace(of: fixture, to: fixture.workspace.id)
+                        // The way back clears what the app kept for the editor, so it starts empty.
+                        try await assertUnsent(viewModel.ensureSessionReady(tabID: tabID), in: viewModel, editorText: "")
+                    case .windowClose:
+                        try await closeWindow(fixture)
+                        await withSecondWindow(fixture) { second in
+                            let model = second.agentModeViewModel
+                            try await assertUnsent(model.ensureSessionReady(tabID: tabID), in: model, editorText: nil)
+                        }
+                    }
                 }
             }
         }

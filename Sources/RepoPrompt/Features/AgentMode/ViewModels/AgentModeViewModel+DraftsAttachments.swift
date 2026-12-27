@@ -104,12 +104,18 @@ extension AgentModeViewModel {
         // A chat that is only read again already holds the message, with any edits made since.
         guard let saved, saved != previous else { return }
         let wasDirty = session.isDirty
+        // The editor stores its text again when it leaves a tab whose session was dropped, so the text
+        // can already be here, or only its last lines, below a message that came back at the drop.
+        var missingText = saved.text
+        if session.draftText.hasPrefix(saved.text) {
+            missingText = ""
+        } else if ("\n" + saved.text).hasSuffix("\n" + session.draftText) {
+            missingText = String(saved.text.dropLast(session.draftText.count + 1))
+        }
         restoreRejectedManualSubmissionComposerState(
             tabID: session.tabID,
             session: session,
-            // The editor stores its text again when it leaves a tab whose session was dropped, so
-            // the text can already be here.
-            draftText: session.draftText.hasPrefix(saved.text) ? "" : saved.text,
+            draftText: missingText,
             images: saved.images.filter { image in
                 guard case let .localFile(path) = image.source else { return true }
                 return FileManager.default.fileExists(atPath: path)

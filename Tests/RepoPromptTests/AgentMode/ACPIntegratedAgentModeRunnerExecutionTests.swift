@@ -1600,6 +1600,33 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             XCTAssertFalse(session.items.contains { $0.text.contains("wasn't sent") })
         }
 
+        /// The chat is archived while a steer waits for the turn it interrupts to end. The agent doesn't
+        /// have the steer yet, so it goes back before the chat is dropped, and nothing writes it later.
+        func testArchivingWhileASteerInterruptsTheTurnReturnsTheSteer() async throws {
+            let fixture = try makeACPRetirementFixture()
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let first = try fixture.submit("[hold:\(Self.heldPrompt)] first message")
+            try await startupTestJoin(first.task)
+            try await startupTestEventually(seconds: 15) { fixture.promptCount == 1 }
+            XCTAssertEqual(viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
+            try await startupTestEventually { session.runningStatusText == "Interrupting…" }
+            let flush = try XCTUnwrap(session.acpSteeringFlushTask)
+
+            try await startupTestSettle(on: fixture) {
+                _ = await viewModel.handleComposeTabsDidRemove([fixture.tabID], reason: .stash, workspaceID: UUID())
+            }
+            try fixture.peer.releaseHold(Self.heldPrompt)
+            try await startupTestJoin(flush)
+
+            XCTAssertEqual(session.draftText, "steer")
+            XCTAssertEqual(
+                session.items.filter { $0.kind == .user }.map(\.text),
+                ["[hold:\(Self.heldPrompt)] first message"]
+            )
+            XCTAssertEqual(fixture.promptCount, 1)
+        }
+
         /// Work that holds an idle session, here a binding transition, keeps the process at the
         /// deadline. The timer asks again an interval later and retires the process once the work
         /// has ended.

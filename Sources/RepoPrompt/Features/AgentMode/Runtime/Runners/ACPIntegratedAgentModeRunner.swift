@@ -473,7 +473,8 @@ final class ACPIntegratedAgentModeRunner {
         runRequest: ACPRunRequest,
         targetRunID: UUID?,
         targetRunAttemptID: UUID?,
-        targetController: ACPAgentSessionController
+        targetController: ACPAgentSessionController,
+        takeSteers: @MainActor () -> Bool
     ) async -> Bool {
         guard runRequest.agentKind == session.selectedAgent,
               runRequest.agentKind.acpProviderID != nil,
@@ -535,6 +536,7 @@ final class ACPIntegratedAgentModeRunner {
             attachments
         )
 
+        guard takeSteers() else { return false }
         do {
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             try await controller.prompt(agentMessage, request: runRequest)
