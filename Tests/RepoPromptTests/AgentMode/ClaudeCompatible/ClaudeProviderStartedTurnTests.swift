@@ -453,12 +453,7 @@ import XCTest
             let first = try await fixture.sendHostTurn("first message")
             let followUpSubmission = UUID()
             fixture.session.pendingNonCodexUserInputTokenQueue.append(.init(submissionID: followUpSubmission, tokens: 7))
-            fixture.session.pendingInstructions = [AgentQueuedInstruction(
-                text: "follow-up message",
-                submissionID: followUpSubmission,
-                constituentSubmissionIDs: [followUpSubmission],
-                restorationDraftText: "follow-up message"
-            )]
+            fixture.session.startupTestQueueFollowUp("follow-up message", itemID: followUpSubmission)
             let runtime = try fixture.runtime()
             let wakeUp = UUID()
             let publicationHold = try await fixture.answerHoldingPublication(
@@ -1667,41 +1662,63 @@ import XCTest
             }
         }
 
-        /// A change of execution location returns the queued follow-ups, and then the queued steer.
-        /// When the editor receives only the last of the two restorations, each text is there once,
-        /// the follow-ups in the order they were sent, above what was typed since.
-        func testExecutionLocationChangeReturnsFollowUpsAndSteersOnce() async throws {
-            let fixture = makeFixture()
-            fixture.viewModel.test_setCurrentTabIDOverride(fixture.tabID)
-            fixture.claude.steeringSupport = .undetermined
-            _ = try await fixture.sendHostTurn("first message")
-            fixture.claude.reportsTurnInFlight = true
-            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted)
-            fixture.session.pendingInstructions = ["follow-up 1", "follow-up 2"].map { text in
-                AgentQueuedInstruction(
-                    text: text,
-                    submissionID: nil,
-                    constituentSubmissionIDs: [],
-                    restorationDraftText: text
-                )
+        /// Follow-ups queue while an approval is open, and a steer sent after it waits. A run that ends
+        /// without delivering them returns all of them at once, in the order they were sent, above what
+        /// was typed since.
+        func testFollowUpsAndASteerComeBackInTheOrderTheyWereSent() async throws {
+            enum Ending: CaseIterable {
+                case stop, checkoutChange, processExit
             }
-            fixture.type("typed since")
-            let firstRestoration = fixture.restorations.count
+            for ending in Ending.allCases {
+                let label = "\(ending)"
+                let fixture = makeFixture()
+                let viewModel = fixture.viewModel
+                viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+                fixture.claude.steeringSupport = .undetermined
+                _ = try await fixture.sendHostTurn("first message")
+                let runtime = try fixture.runtime()
+                await runtime.emit(.approvalRequest(startupTestClaudeApprovalRequest(id: "approval")))
+                try await startupTestEventually { fixture.session.runState == .waitingForApproval }
+                for text in ["follow-up 1", "follow-up 2"] {
+                    XCTAssertEqual(viewModel.submitUserTurn(text: text, tabID: fixture.tabID), .submitted, label)
+                }
+                await runtime.emit(.approvalCancelled(requestID: "approval"))
+                try await startupTestEventually { fixture.session.runState == .running }
+                fixture.claude.reportsTurnInFlight = true
+                // The steer waits here for Claude Code to say how it takes one.
+                let supportHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(supportHold)
+                fixture.claude.steeringSupportHold = supportHold
+                XCTAssertEqual(viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, label)
+                try await startupTestEventually { supportHold.isWaiting }
+                fixture.type("typed since")
+                let firstRestoration = fixture.restorations.count
 
-            await fixture.viewModel.test_cancelAgentRunForExecutionLocationChange(tabID: fixture.tabID)
+                switch ending {
+                case .stop:
+                    try await startupTestSettle(on: fixture) { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                case .checkoutChange:
+                    try await startupTestSettle(on: fixture) {
+                        await viewModel.test_cancelAgentRunForExecutionLocationChange(tabID: fixture.tabID)
+                    }
+                case .processExit:
+                    try await fixture.awaitNextPublication(ending: .failed) { await runtime.finishEventStream() }
+                }
 
-            let expected = "steer\nfollow-up 1\nfollow-up 2\ntyped since"
-            XCTAssertEqual(fixture.restorations.count - firstRestoration, 2)
-            XCTAssertEqual(fixture.draftText, expected)
-            let shown = fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration, onlyLast: true)
-            XCTAssertEqual(shown, expected)
-            XCTAssertEqual(fixture.claude.sentMessages.count, 1)
+                let expected = "follow-up 1\nfollow-up 2\nsteer\ntyped since"
+                XCTAssertEqual(fixture.restorations.count - firstRestoration, 1, label)
+                XCTAssertEqual(fixture.draftText, expected, label)
+                let shown = fixture.visibleDraftText(typed: "typed since", restorationsFrom: firstRestoration)
+                XCTAssertEqual(shown, expected, label)
+                XCTAssertEqual(fixture.session.pendingInstructions.count, 0, label)
+                XCTAssertEqual(fixture.claude.sentMessages.count, 1, label)
+            }
         }
 
         /// Messages come back in two chats, and the editor receives one update for both. That update is
         /// about the chat on screen, whichever return came last, and it brings that chat's message
         /// back above its newer typing. The other chat shows its own message when it opens. One of
-        /// the chats runs an ACP agent, whose text the editor itself puts above newer typing.
+        /// the chats runs an ACP agent.
         func testReturnInABackgroundChatLeavesTheVisibleOneAlone() async throws {
             for (visibleIsACP, visibleReturnsFirst) in [(true, true), (true, false), (false, true), (false, false)] {
                 let label = "\(visibleIsACP ? "ACP" : "Claude") chat visible, returns \(visibleReturnsFirst ? "first" : "last")"
@@ -1714,12 +1731,7 @@ import XCTest
                 let acpChat = startupTestCodexSession()
                 acpChat.selectedAgent = .openCode
                 acpChat.runState = .running
-                acpChat.pendingInstructions = [AgentQueuedInstruction(
-                    text: "ACP message",
-                    submissionID: nil,
-                    constituentSubmissionIDs: [],
-                    restorationDraftText: "ACP message"
-                )]
+                acpChat.startupTestQueueFollowUp("ACP message")
                 viewModel.test_installLiveSession(acpChat)
                 let visible = visibleIsACP ? acpChat.tabID : fixture.tabID
                 let background = visibleIsACP ? fixture.tabID : acpChat.tabID
@@ -1735,11 +1747,7 @@ import XCTest
                 }
 
                 XCTAssertEqual(fixture.restorations.map(\.tabID), [visible], label)
-                let update = try XCTUnwrap(viewModel.draftRestorationEvent, label)
-                XCTAssertEqual(update.strategy, visibleIsACP ? .prependAlways : .replaceAlways, label)
-                let shown = visibleIsACP
-                    ? "\(update.text)\ntyped since"
-                    : viewModel.mergeDraftForEditor(tabID: visible, editorText: "typed since")
+                let shown = viewModel.mergeDraftForEditor(tabID: visible, editorText: "typed since")
                 XCTAssertEqual(shown, "\(visibleIsACP ? "ACP message" : "Claude steer")\ntyped since", label)
                 XCTAssertEqual(
                     viewModel.mergeDraftForEditor(tabID: background, editorText: nil),
@@ -2247,6 +2255,55 @@ import XCTest
             }
         }
 
+        /// A follow-up sent through `agent_run` that never runs stays out of the message box, its row
+        /// goes, and the result of the run that ended without it says it wasn't delivered. That also
+        /// holds when it waited through the run of a follow-up queued before it.
+        func testAgentRunFollowUpThatIsNotSentStaysOutOfTheMessageBoxAndIsReported() async throws {
+            for waitsThroughAnotherRun in [false, true] {
+                let label = waitsThroughAnotherRun ? "Stop during the next run" : "its own run fails"
+                let fixture = makeFixture()
+                let viewModel = fixture.viewModel
+                let publications = StartupTestPublicationRecorder()
+                publications.install(on: viewModel)
+                try await fixture.activateMCPControl()
+                let firstTurn = try await fixture.sendHostTurn("first message")
+                let runtime = try fixture.runtime()
+                // A run that waits for the user takes no steer, so these messages queue.
+                fixture.session.runState = .waitingForQuestion
+                if waitsThroughAnotherRun {
+                    XCTAssertEqual(viewModel.submitUserTurn(text: "typed follow-up", tabID: fixture.tabID), .submitted, label)
+                }
+                let delivery = try await viewModel.mcpDispatchInstruction(
+                    sessionID: fixture.sessionID,
+                    text: "agent follow-up",
+                    allowStartingRun: false
+                )
+                XCTAssertEqual(delivery, .queuedFollowUp, label)
+                fixture.session.runState = .running
+                fixture.type("typed since")
+
+                if waitsThroughAnotherRun {
+                    await fixture.answer(firstTurn, with: "first answer", on: runtime)
+                    try await startupTestEventually(seconds: 15) { fixture.claude.sentMessages.count == 2 }
+                    try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(fixture.session.runID))
+                    try await startupTestSettle(on: fixture) { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                } else {
+                    try await fixture.awaitNextPublication(ending: .failed) {
+                        await runtime.emit(.turnsCompleted(turnIDs: [firstTurn], status: .failed))
+                    }
+                }
+
+                let note = AgentModeRunService.ClaudeUnsentSteerReason.runEnded.agentRunNote
+                let outcome = waitsThroughAnotherRun ? "Run cancelled." : "Run failed without additional error details."
+                let published = try XCTUnwrap(publications.revisions.last?.mcpPublicationEnvelope?.snapshot, label)
+                XCTAssertEqual(published.statusText, "\(outcome) \(note)", label)
+                XCTAssertEqual(fixture.draftText, "typed since", label)
+                XCTAssertFalse(fixture.session.items.contains { $0.text.contains("agent follow-up") }, label)
+                XCTAssertEqual(fixture.session.pendingInstructions.count, 0, label)
+                XCTAssertFalse(fixture.claude.sentMessages.contains { $0.contains("agent follow-up") }, label)
+            }
+        }
+
         /// Stop comes while a steer sent through `agent_run` is being sent. The result the stopped run
         /// publishes says what is known by then: the steer wasn't delivered when its write hadn't
         /// begun, and may or may not have been when it had. The caller that waits gets that result,
@@ -2418,12 +2475,7 @@ import XCTest
                 allowStartingRun: false
             )
             try await startupTestEventually { fixture.errorTexts == [note] && fixture.session.claudeSteeringFlush == nil }
-            fixture.session.pendingInstructions = [AgentQueuedInstruction(
-                text: "follow-up",
-                submissionID: nil,
-                constituentSubmissionIDs: [],
-                restorationDraftText: "follow-up"
-            )]
+            fixture.session.startupTestQueueFollowUp("follow-up")
             let waiter = Task { await Self.awaitResult(registration: registration, epoch: epoch) }
 
             await fixture.answer(firstTurn, with: "first answer", on: runtime)
@@ -2469,12 +2521,7 @@ import XCTest
                     allowStartingRun: false
                 )
                 try await startupTestEventually { fixture.errorTexts == [note] && fixture.session.claudeSteeringFlush == nil }
-                fixture.session.pendingInstructions = [AgentQueuedInstruction(
-                    text: "follow-up",
-                    submissionID: nil,
-                    constituentSubmissionIDs: [],
-                    restorationDraftText: "follow-up"
-                )]
+                fixture.session.startupTestQueueFollowUp("follow-up")
                 try await fixture.answer(firstTurn, with: "first answer", on: fixture.runtime())
                 try await startupTestEventually(seconds: 15) { fixture.claude.sentMessages.count == 2 }
                 try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(fixture.session.runID))
@@ -2762,7 +2809,7 @@ import XCTest
 
         /// Stop while a provider turn waits for adoption, before the adoption takes admission,
         /// stops the provider process without starting a run: the previous result stays the last
-        /// publication, and queued work stays queued.
+        /// publication. A follow-up that waited comes back, because nothing would start it.
         func testStopBeforeTheAdoptionTakesAdmissionStopsTheProcessWithoutARun() async throws {
             let fixture = makeFixture()
             let publications = StartupTestPublicationRecorder()
@@ -2770,12 +2817,7 @@ import XCTest
             let first = try await fixture.sendHostTurn("first message")
             let publicationHold = try await fixture.answerHoldingPublication(first, with: "first answer", publications: publications)
             _ = try await fixture.startProviderTurn()
-            fixture.session.pendingInstructions = [AgentQueuedInstruction(
-                text: "queued message",
-                submissionID: nil,
-                constituentSubmissionIDs: [],
-                restorationDraftText: "queued message"
-            )]
+            fixture.session.startupTestQueueFollowUp("queued message")
 
             let stop = Task { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
             fixture.cleanup.join(stop)
@@ -2787,7 +2829,8 @@ import XCTest
             XCTAssertFalse(fixture.session.runState.isActive)
             XCTAssertNil(fixture.session.activeRunOwnership)
             XCTAssertNil(fixture.session.claudeController)
-            XCTAssertEqual(fixture.session.pendingInstructions.map(\.text), ["queued message"])
+            XCTAssertEqual(fixture.session.pendingInstructions.count, 0)
+            XCTAssertEqual(fixture.draftText, "queued message")
         }
 
         /// Stop while the adoption holds its startup ticket settles that start as cancelled: one

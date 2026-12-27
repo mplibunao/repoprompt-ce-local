@@ -83,85 +83,129 @@ final class AgentRunLifecycleContractsTests: XCTestCase {
 
     @MainActor
     func testTerminalCommitRejectsStaleDrainAndDoesNotRepublishResolvedRevision() async throws {
-        let tabID = UUID()
-        let lifecycle = AgentRunAttemptLifecycle()
-        let ownership = lifecycle.beginAttempt(
-            context: .init(tabID: tabID, persistentSessionID: nil)
-        )
-        let providerDrainGeneration: UInt64 = 7
-        var publicationCount = 0
-        let hooks = AgentRunTerminalSessionBinding.Hooks(
-            flushPendingAssistantDelta: {},
-            finalizeStreamingItems: {},
-            finalizePendingToolCalls: { _ in },
-            finalizeNonCodexTurnUsage: {},
-            cancelPendingInteractions: { _ in },
-            finalizeAttachments: { _, _ in },
-            setAgentRunInactive: {},
-            prepareTerminalPublication: {},
-            makeTerminalPublicationEnvelope: { _, _, _, _ in nil },
-            updateBindings: {},
-            notifyAgentTurnComplete: {},
-            scheduleSave: {},
-            publishTerminalCommit: { _, _ in
-                publicationCount += 1
-                return .accepted(successorEpoch: nil)
-            },
-            admitQueuedFollowUp: { nil },
-            startFollowUpRun: { _, _ in },
-            returnQueuedFollowUpsToComposer: {}
-        )
-        let binding = AgentRunTerminalSessionBinding(
+        let host = TerminalCommitHost()
+        let drainGeneration = host.providerDrainGeneration
+
+        let staleRevision = await host.commit(.completed, drainGeneration: drainGeneration - 1)
+        XCTAssertNil(staleRevision)
+        XCTAssertEqual(host.publicationCount, 0)
+        XCTAssertNil(host.lifecycle.lastTerminalCommitRevision)
+        XCTAssertEqual(host.rows, ["sent", "queued"], "a rejected commit took the queue from the run that goes on")
+
+        let firstCandidate = await host.commit(.completed, drainGeneration: drainGeneration)
+        let firstRevision = try XCTUnwrap(firstCandidate)
+        XCTAssertEqual(host.publicationCount, 1)
+        XCTAssertEqual(host.lifecycle.lastTerminalPublicationResult, .accepted(successorEpoch: nil))
+
+        let repeatedCandidate = await host.commit(.completed, drainGeneration: drainGeneration)
+        let repeatedRevision = try XCTUnwrap(repeatedCandidate)
+        XCTAssertEqual(repeatedRevision, firstRevision)
+        XCTAssertEqual(host.publicationCount, 1)
+    }
+
+    /// A run that ends without starting its follow-up gives the queue back before its end is recorded,
+    /// so the end belongs to the last message that was sent.
+    @MainActor
+    func testTerminalCommitReturnsTheQueueBeforeItChoosesTheRunsLastRow() async {
+        let endings: [(state: AgentSessionRunState, supportsFollowUp: Bool)] = [
+            (.failed, true),
+            (.cancelled, true),
+            (.completed, false)
+        ]
+        for ending in endings {
+            let host = TerminalCommitHost()
+            _ = await host.commit(ending.state, supportsFollowUp: ending.supportsFollowUp)
+            XCTAssertEqual(host.rowsAtRecordedEnds, ["sent"], "\(ending)")
+        }
+
+        let host = TerminalCommitHost()
+        _ = await host.commit(.completed, supportsFollowUp: true)
+        XCTAssertEqual(host.publicationCount, 1)
+        XCTAssertEqual(host.rows, ["sent", "queued"], "the follow-up this run starts went back to the user")
+    }
+}
+
+/// The state a terminal commit works on: one run, the row of its last sent message, and the row of a
+/// message queued behind it, which goes when the queue is returned.
+@MainActor
+private final class TerminalCommitHost {
+    let lifecycle = AgentRunAttemptLifecycle()
+    let providerDrainGeneration: UInt64 = 7
+    private(set) var rows = ["sent", "queued"]
+    private(set) var publicationCount = 0
+    /// The row each recorded end belongs to.
+    private(set) var rowsAtRecordedEnds: [String] = []
+
+    private let tabID = UUID()
+    private let runID = UUID()
+    private let rowIDs = ["sent": UUID(), "queued": UUID()]
+    private let barrier = AgentRunTerminalCommitBarrier()
+    private let ownership: AgentRunOwnership
+
+    init() {
+        ownership = lifecycle.beginAttempt(context: .init(tabID: tabID, persistentSessionID: nil))
+    }
+
+    func commit(
+        _ state: AgentSessionRunState,
+        supportsFollowUp: Bool = false,
+        drainGeneration: UInt64? = nil
+    ) async -> AgentRunTerminalCommitRevision? {
+        await barrier.commit(.init(
+            binding: binding,
+            ownership: ownership,
+            expectedRunID: runID,
+            terminalState: state,
+            source: "test.terminalCommit",
+            attachmentDisposition: .deleteFiles,
+            finalizeNonCodexUsage: false,
+            supportsFollowUp: supportsFollowUp,
+            notifyTurnComplete: false,
+            providerDrainGeneration: drainGeneration ?? providerDrainGeneration
+        ))
+    }
+
+    private var binding: AgentRunTerminalSessionBinding {
+        AgentRunTerminalSessionBinding(
             tabID: tabID,
             lifecycle: lifecycle,
-            hooks: hooks,
-            validatesOwnership: { candidate, expectedRunID in
-                lifecycle.isCurrentAttempt(candidate, expectedRunID: expectedRunID)
-            },
-            providerDrainGeneration: { providerDrainGeneration },
-            terminalTurnID: { nil },
+            hooks: .init(
+                flushPendingAssistantDelta: {},
+                finalizeStreamingItems: {},
+                finalizePendingToolCalls: { _ in },
+                finalizeNonCodexTurnUsage: {},
+                cancelPendingInteractions: { _ in },
+                finalizeAttachments: { _, _ in },
+                setAgentRunInactive: {},
+                prepareTerminalPublication: {},
+                makeTerminalPublicationEnvelope: { _, _, _, _ in nil },
+                updateBindings: {},
+                notifyAgentTurnComplete: {},
+                scheduleSave: {},
+                publishTerminalCommit: { [self] _, _ in
+                    publicationCount += 1
+                    return .accepted(successorEpoch: nil)
+                },
+                admitQueuedFollowUp: { nil },
+                startFollowUpRun: { _, _ in },
+                returnQueuedFollowUpsToComposer: { [self] in rows = ["sent"] }
+            ),
+            validatesOwnership: { [self] candidate, _ in candidate == lifecycle.activeOwnership },
+            providerDrainGeneration: { [self] in providerDrainGeneration },
+            terminalTurnID: { [self] in rows.last.flatMap { rowIDs[$0] } },
             queuedFollowUp: { nil },
             setFollowUpPending: { _ in },
             removeFirstQueuedFollowUp: { nil },
             appendError: { _ in },
-            finishActiveState: { candidate, _, _ in
+            finishActiveState: { [self] candidate, _, _ in
                 _ = lifecycle.endAttempt(ifCurrent: candidate)
             },
-            retainProcessRunIdentity: { _, _ in },
+            retainProcessRunIdentity: { [self] _, rowID in
+                rowsAtRecordedEnds += rowIDs.filter { $0.value == rowID }.map(\.key)
+            },
             sourceItemsRevision: { 3 },
             assistantDeltaFlushGeneration: { 5 },
             latestFailureText: { nil }
         )
-        let barrier = AgentRunTerminalCommitBarrier()
-
-        func request(drainGeneration: UInt64) -> AgentRunTerminalCommitBarrier.Request {
-            AgentRunTerminalCommitBarrier.Request(
-                binding: binding,
-                ownership: ownership,
-                expectedRunID: nil,
-                terminalState: .completed,
-                source: "test.terminalCommit",
-                attachmentDisposition: .deleteFiles,
-                finalizeNonCodexUsage: false,
-                supportsFollowUp: false,
-                notifyTurnComplete: false,
-                providerDrainGeneration: drainGeneration
-            )
-        }
-
-        let staleRevision = await barrier.commit(request(drainGeneration: providerDrainGeneration - 1))
-        XCTAssertNil(staleRevision)
-        XCTAssertEqual(publicationCount, 0)
-        XCTAssertNil(lifecycle.lastTerminalCommitRevision)
-
-        let firstCandidate = await barrier.commit(request(drainGeneration: providerDrainGeneration))
-        let firstRevision = try XCTUnwrap(firstCandidate)
-        XCTAssertEqual(publicationCount, 1)
-        XCTAssertEqual(lifecycle.lastTerminalPublicationResult, .accepted(successorEpoch: nil))
-
-        let repeatedCandidate = await barrier.commit(request(drainGeneration: providerDrainGeneration))
-        let repeatedRevision = try XCTUnwrap(repeatedCandidate)
-        XCTAssertEqual(repeatedRevision, firstRevision)
-        XCTAssertEqual(publicationCount, 1)
     }
 }

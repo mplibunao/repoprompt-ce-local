@@ -407,65 +407,162 @@ import XCTest
             )
         }
 
-        func testQueuedFollowUpOfARunWhosePublicationWentStaleReturnsToTheComposer() async throws {
-            let claude = StartupTestClaudeRecorder()
-            let fixture = makeFixture(claude: claude)
-            let runtime = try await startClaudeRunWaitingOnApproval(fixture: fixture, claude: claude)
-            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued follow-up", tabID: fixture.tabID), .submitted)
-            let followUpItemID = try XCTUnwrap(fixture.session.items.last { $0.kind == .user }?.id)
-
-            _ = try await finishClaudeRunWithStalePublication(fixture: fixture, claude: claude, runtime: runtime)
-
-            XCTAssertTrue(
-                fixture.viewModel.retrieveDraftText(for: fixture.tabID).contains("queued follow-up"),
-                "the stale publication dropped the queued follow-up"
-            )
-            XCTAssertFalse(fixture.session.items.contains { $0.id == followUpItemID })
-            XCTAssertEqual(fixture.session.pendingNonCodexUserInputTokenQueue, [])
-            XCTAssertFalse(fixture.session.mcpFollowUpRunPending)
-            XCTAssertNil(fixture.session.unresolvedStartupTicket)
-            XCTAssertEqual(claude.sentMessages.count, 1)
-        }
-
-        func testQueuedFollowUpReturnedToTheComposerBringsBackItsAttachments() async throws {
+        /// A follow-up reaches the agent in one message, with its image and its tagged file in it once.
+        func testQueuedFollowUpDeliversItsImageAndTaggedFileOnce() async throws {
             let claude = StartupTestClaudeRecorder()
             let fixture = makeFixture(claude: claude)
             let session = fixture.session
+            let taggedContent = "let queuedMarker = 1"
+            let prompt = try await startupTestMakePromptManager(
+                storageRoot: storageRoot,
+                files: ["Queued.swift": taggedContent]
+            )
+            defer { withExtendedLifetime(prompt) {} }
+            fixture.viewModel.promptManager = prompt
             let runtime = try await startClaudeRunWaitingOnApproval(fixture: fixture, claude: claude)
-
-            // The follow-up queues with an image and a tagged file, which leave the composer with it.
-            let queuedImage = AgentImageAttachment(source: .url("https://example.invalid/queued.png"))
-            let queuedFile = AgentTaggedFileAttachment(relativePath: "Sources/Queued.swift", displayName: "Queued.swift")
-            session.pendingImageAttachments = [queuedImage]
-            session.pendingTaggedFileAttachments = [queuedFile]
+            let imageURL = "https://example.invalid/queued.png"
+            session.pendingImageAttachments = [AgentImageAttachment(source: .url(imageURL))]
+            session.pendingTaggedFileAttachments = [
+                AgentTaggedFileAttachment(relativePath: "Queued.swift", displayName: "Queued.swift")
+            ]
             XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued follow-up", tabID: fixture.tabID), .submitted)
-            let followUpItem = try XCTUnwrap(session.items.last { $0.kind == .user })
-            XCTAssertEqual(followUpItem.attachments, [queuedImage])
-            XCTAssertEqual(followUpItem.taggedFileAttachments, [queuedFile])
-            XCTAssertEqual(session.pendingInstructions.map(\.submissionID), [followUpItem.id])
+
+            try await endClaudeTurn(.completed, fixture: fixture, claude: claude, runtime: runtime)
+            try await eventually(seconds: 15) { claude.sentMessages.count == 2 }
+
+            let delivered = claude.sentMessages[1]
+            for part in ["queued follow-up", imageURL, taggedContent] {
+                XCTAssertEqual(delivered.components(separatedBy: part).count - 1, 1, "\(part) in: \(delivered)")
+            }
             XCTAssertEqual(session.pendingImageAttachments, [])
             XCTAssertEqual(session.pendingTaggedFileAttachments, [])
+        }
 
-            // The user stages more attachments while it waits.
-            let stagedImage = AgentImageAttachment(source: .url("https://example.invalid/staged.png"))
-            let stagedFile = AgentTaggedFileAttachment(relativePath: "Sources/Staged.swift", displayName: "Staged.swift")
-            session.pendingImageAttachments = [stagedImage]
-            session.pendingTaggedFileAttachments = [stagedFile]
+        /// A follow-up that won't run comes back whole, once: its text above what was typed since, its
+        /// image and tagged file ahead of those staged since. The chat keeps only the copy marked as not
+        /// sent, and nothing sends the follow-up later.
+        func testQueuedFollowUpThatWillNotRunComesBackWhole() async throws {
+            enum Ending: CaseIterable {
+                case stalePublication, failedRun, stop, checkoutChange
+            }
+            for ending in Ending.allCases {
+                let label = "\(ending)"
+                let claude = StartupTestClaudeRecorder()
+                let fixture = makeFixture(claude: claude)
+                let session = fixture.session
+                let viewModel = fixture.viewModel
+                // A chat under MCP control can't change its checkout.
+                let runtime = try await startClaudeRunWaitingOnApproval(
+                    fixture: fixture,
+                    claude: claude,
+                    mcpControlled: ending != .checkoutChange
+                )
 
-            let followUpAdmission = try await finishClaudeRunWithStalePublication(
-                fixture: fixture,
-                claude: claude,
-                runtime: runtime
-            )
+                let queuedImage = AgentImageAttachment(source: .url("https://example.invalid/queued.png"))
+                let queuedFile = AgentTaggedFileAttachment(relativePath: "Sources/Queued.swift", displayName: "Queued.swift")
+                session.pendingImageAttachments = [queuedImage]
+                session.pendingTaggedFileAttachments = [queuedFile]
+                XCTAssertEqual(viewModel.submitUserTurn(text: "queued follow-up", tabID: fixture.tabID), .submitted, label)
+                XCTAssertEqual(session.pendingInstructions.count, 1, label)
+                XCTAssertEqual(session.pendingImageAttachments, [], label)
+                XCTAssertEqual(session.pendingTaggedFileAttachments, [], label)
 
-            XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.tabID), "queued follow-up")
-            XCTAssertEqual(session.pendingImageAttachments, [queuedImage, stagedImage])
-            XCTAssertEqual(session.pendingTaggedFileAttachments, [queuedFile, stagedFile])
-            XCTAssertFalse(session.items.contains { $0.id == followUpItem.id }, "the returned follow-up still looks sent")
-            let admission = try XCTUnwrap(followUpAdmission, "the follow-up was not admitted before its run's result published")
-            XCTAssertEqual(admission.phase, .rejected)
-            XCTAssertNil(session.unresolvedStartupTicket)
-            XCTAssertEqual(claude.sentMessages.count, 1)
+                let stagedImage = AgentImageAttachment(source: .url("https://example.invalid/staged.png"))
+                let stagedFile = AgentTaggedFileAttachment(relativePath: "Sources/Staged.swift", displayName: "Staged.swift")
+                session.pendingImageAttachments = [stagedImage]
+                session.pendingTaggedFileAttachments = [stagedFile]
+                viewModel.storeDraftText(for: fixture.tabID, "typed since")
+
+                switch ending {
+                case .stalePublication:
+                    let followUpAdmission = try await finishClaudeRunWithStalePublication(
+                        fixture: fixture,
+                        claude: claude,
+                        runtime: runtime
+                    )
+                    let admission = try XCTUnwrap(
+                        followUpAdmission,
+                        "the follow-up was not admitted before its run's result published"
+                    )
+                    XCTAssertEqual(admission.phase, .rejected)
+                case .failedRun:
+                    try await endClaudeTurn(.failed, fixture: fixture, claude: claude, runtime: runtime)
+                    try await eventually(seconds: 15) { session.runState == .failed && !session.terminalCommitInProgress }
+                case .stop:
+                    try await settle(on: fixture) { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                case .checkoutChange:
+                    viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+                    session.worktreeBindings = [worktreeBinding()]
+                    var result: AgentModeViewModel.ExecutionLocationChangeResult?
+                    try await settle(on: fixture) {
+                        result = await viewModel.selectExecutionLocation(
+                            .local,
+                            for: fixture.tabID,
+                            confirmedChange: .activeRunStop
+                        )
+                    }
+                    XCTAssertEqual(result, .applied, label)
+                }
+
+                XCTAssertEqual(viewModel.retrieveDraftText(for: fixture.tabID), "queued follow-up\ntyped since", label)
+                XCTAssertEqual(session.pendingImageAttachments, [queuedImage, stagedImage], label)
+                XCTAssertEqual(session.pendingTaggedFileAttachments, [queuedFile, stagedFile], label)
+                let rows = session.items.filter { $0.text.contains("queued follow-up") }
+                XCTAssertEqual(rows.map { $0.kind == .user }, [false], "\(label): the chat keeps one copy, not the sent row")
+                XCTAssertEqual(session.pendingInstructions.count, 0, "\(label): it would run after a later run")
+                XCTAssertEqual(session.pendingNonCodexUserInputTokenQueue, [], label)
+                XCTAssertFalse(session.mcpFollowUpRunPending, label)
+                XCTAssertNil(session.unresolvedStartupTicket, label)
+                XCTAssertEqual(claude.sentMessages.count, 1, label)
+            }
+        }
+
+        /// A follow-up whose own start is stopped while its text is prepared, or refused, comes back
+        /// together with the one that waited behind it, in the order they were sent.
+        func testFollowUpWhoseOwnStartEndsBeforeARunnerHasItComesBack() async throws {
+            for stopped in [true, false] {
+                let label = stopped ? "stopped" : "refused"
+                let claude = StartupTestClaudeRecorder()
+                let fixture = makeFixture(claude: claude)
+                let session = fixture.session
+                let viewModel = fixture.viewModel
+                let runtime = try await startClaudeRunWaitingOnApproval(fixture: fixture, claude: claude)
+                let image = AgentImageAttachment(source: .url("https://example.invalid/first.png"))
+                session.pendingImageAttachments = [image]
+                XCTAssertEqual(viewModel.submitUserTurn(text: "first follow-up", tabID: fixture.tabID), .submitted, label)
+                XCTAssertEqual(viewModel.submitUserTurn(text: "second follow-up", tabID: fixture.tabID), .submitted, label)
+                let preparation = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(preparation)
+                viewModel.test_beforeStartMessageAugmentation = { _ in await preparation.wait() }
+                viewModel.test_agentAvailabilityForRunOverride = { _ in stopped }
+
+                try await endClaudeTurn(.completed, fixture: fixture, claude: claude, runtime: runtime)
+                if stopped {
+                    try await eventually(seconds: 15) { preparation.isWaiting }
+                    let start = try XCTUnwrap(session.unresolvedStartupTicket?.task, label)
+                    let stop = Task { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                    fixture.cleanup.join(stop)
+                    try await eventually { !session.hasPendingStartup }
+                    preparation.release()
+                    try await startupTestJoin(stop)
+                    try await startupTestJoin(start)
+                } else {
+                    try await eventually(seconds: 15) {
+                        session.runState == .failed && !session.terminalCommitInProgress && !session.hasPendingStartup
+                    }
+                }
+
+                XCTAssertEqual(
+                    viewModel.retrieveDraftText(for: fixture.tabID),
+                    "first follow-up\nsecond follow-up",
+                    label
+                )
+                XCTAssertEqual(session.pendingImageAttachments, [image], label)
+                XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["head"], label)
+                XCTAssertEqual(session.pendingInstructions.count, 0, label)
+                XCTAssertFalse(session.mcpFollowUpRunPending, label)
+                XCTAssertEqual(claude.sentMessages.count, 1, label)
+            }
         }
 
         /// An MCP message carries only its own attachments. What is staged in the composer stays there,
@@ -478,7 +575,10 @@ import XCTest
             let viewModel = fixture.viewModel
             session.selectedAgent = .claudeCode
             let taggedContent = "let stagedMarker = 1"
-            let prompt = try await makePromptManager(files: ["Staged.swift": taggedContent])
+            let prompt = try await startupTestMakePromptManager(
+                storageRoot: storageRoot,
+                files: ["Staged.swift": taggedContent]
+            )
             defer { withExtendedLifetime(prompt) {} }
             viewModel.promptManager = prompt
             try await fixture.activateMCPControl(startPending: false)
@@ -568,6 +668,7 @@ import XCTest
             _ = try await finishClaudeRunWithStalePublication(fixture: fixture, claude: claude, runtime: runtime)
 
             XCTAssertEqual(fixture.viewModel.retrieveDraftText(for: fixture.tabID), "check the diff")
+            XCTAssertEqual(session.selectedWorkflow?.displayName, "Careful review")
             XCTAssertFalse(session.items.contains { $0.id == followUpItem.id })
             XCTAssertEqual(claude.sentMessages.count, 1)
         }
@@ -578,15 +679,7 @@ import XCTest
             let viewModel = fixture.viewModel
             viewModel.test_setCurrentTabIDOverride(fixture.tabID)
             session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
-            let binding = AgentSessionWorktreeBinding(
-                id: "binding",
-                repositoryID: "repo",
-                repoKey: "repo",
-                logicalRootPath: storageRoot.path,
-                worktreeID: "worktree",
-                worktreeRootPath: storageRoot.appendingPathComponent("worktree").path,
-                source: "test"
-            )
+            let binding = worktreeBinding()
             session.worktreeBindings = [binding]
             session.installRunID(UUID())
             let first = session.beginRunAttempt(source: "first")
@@ -687,18 +780,15 @@ import XCTest
                     targetRunAttemptID: session.activeRunAttemptID,
                     providerText: "<wrapped>\(text)</wrapped>",
                     interruptedPromptProviderText: nil,
-                    attachments: [],
-                    taggedFileAttachments: [file],
-                    draftText: text,
-                    optimisticUserItemID: item.id,
+                    message: session.startupTestMessage(text, itemID: item.id, taggedFiles: [file]),
                     createdAt: Date()
                 )
             }
-            let itemIDs = steerings.compactMap(\.optimisticUserItemID)
+            let itemIDs = steerings.compactMap(\.message.optimisticUserItemID)
             session.pendingACPSteeringInstructions = steerings
             fixture.viewModel.test_requeueAllQueuedACPSteeringAsFollowUp(session: session)
             XCTAssertEqual(session.pendingInstructions.map(\.submissionID), [itemIDs[0]])
-            XCTAssertEqual(session.pendingInstructions.map(\.constituentSubmissionIDs), [itemIDs])
+            XCTAssertEqual(session.pendingInstructions.map { $0.messages.compactMap(\.optimisticUserItemID) }, [itemIDs])
 
             _ = try await finishClaudeRunWithStalePublication(fixture: fixture, claude: claude, runtime: runtime)
 
@@ -708,14 +798,29 @@ import XCTest
             XCTAssertEqual(claude.sentMessages.count, 1)
         }
 
-        /// Starts a Claude run under MCP control and leaves it waiting on an approval, where turns
-        /// the user sends queue as follow-ups.
+        private func worktreeBinding() -> AgentSessionWorktreeBinding {
+            AgentSessionWorktreeBinding(
+                id: "binding",
+                repositoryID: "repo",
+                repoKey: "repo",
+                logicalRootPath: storageRoot.path,
+                worktreeID: "worktree",
+                worktreeRootPath: storageRoot.appendingPathComponent("worktree").path,
+                source: "test"
+            )
+        }
+
+        /// Starts a Claude run, under MCP control by default, and leaves it waiting on an approval,
+        /// where turns the user sends queue as follow-ups.
         private func startClaudeRunWaitingOnApproval(
             fixture: Fixture,
-            claude: StartupTestClaudeRecorder
+            claude: StartupTestClaudeRecorder,
+            mcpControlled: Bool = true
         ) async throws -> StartupTestClaudeRuntime {
             fixture.session.selectedAgent = .claudeCode
-            _ = try await activateMCPControl(fixture: fixture, sessionID: fixture.sessionID)
+            if mcpControlled {
+                _ = try await activateMCPControl(fixture: fixture, sessionID: fixture.sessionID)
+            }
             let head = try fixture.submit("head")
             try await startupTestJoin(head.task)
             try await eventually { claude.sentMessages.count == 1 }
@@ -724,6 +829,19 @@ import XCTest
             await runtime.emit(.approvalRequest(Self.claudeApprovalRequest(id: "approval")))
             try await eventually(seconds: 15) { fixture.session.runState == .waitingForApproval }
             return runtime
+        }
+
+        /// Answers the approval and ends the head's turn with `status`.
+        private func endClaudeTurn(
+            _ status: NativeAgentRuntimeTurnStatus,
+            fixture: Fixture,
+            claude: StartupTestClaudeRecorder,
+            runtime: StartupTestClaudeRuntime
+        ) async throws {
+            await runtime.emit(.approvalCancelled(requestID: "approval"))
+            try await eventually { fixture.session.runState == .running }
+            let headTurnID = try XCTUnwrap(claude.sentTurnIDs.first)
+            await runtime.emit(.turnCompleted(turnID: headTurnID, status: status))
         }
 
         /// Answers the approval and completes the run, whose terminal publication goes stale, then
@@ -741,10 +859,7 @@ import XCTest
                 return .stale
             }
             fixture.cleanup.releases.append { fixture.viewModel.test_setTerminalPublicationOverride(nil) }
-            await runtime.emit(.approvalCancelled(requestID: "approval"))
-            try await eventually { session.runState == .running }
-            let headTurnID = try XCTUnwrap(claude.sentTurnIDs.first)
-            await runtime.emit(.turnCompleted(turnID: headTurnID, status: .completed))
+            try await endClaudeTurn(.completed, fixture: fixture, claude: claude, runtime: runtime)
             try await eventually(seconds: 15) { session.runState == .completed }
             try await eventually { session.pendingInstructions.isEmpty }
             return followUpAdmission
@@ -1524,28 +1639,6 @@ import XCTest
             )
             addTeardownBlock { @MainActor in await fixture.tearDown() }
             return fixture
-        }
-
-        /// A prompt manager whose workspace has one root with `files`, by relative path.
-        private func makePromptManager(files: [String: String]) async throws -> PromptViewModel {
-            let root = storageRoot.appendingPathComponent("workspace-root", isDirectory: true)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            for (path, content) in files {
-                try content.write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
-            }
-            let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
-            let prompt = PromptViewModel(
-                fileManager: WorkspaceFilesViewModel(),
-                apiSettingsViewModel: APISettingsViewModel(
-                    aiQueriesService: AIQueriesService(keyManager: keyManager),
-                    keyManager: keyManager,
-                    loadStoredDataOnInit: false
-                ),
-                windowID: -1,
-                settingsManager: WindowSettingsManager(windowID: -1)
-            )
-            _ = try await prompt.workspaceFileContextStore.loadRoot(path: root.path)
-            return prompt
         }
 
         private func awaitTurn(

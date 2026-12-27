@@ -1498,6 +1498,108 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
             XCTAssertEqual(fixture.peer.startedPIDs, [pid])
         }
 
+        /// Two steers that go back to the queue together become one follow-up, which delivers the tagged
+        /// files of both, each once.
+        func testFollowUpMadeOfTwoSteersDeliversBothTaggedFiles() async throws {
+            let fixture = try makeACPRetirementFixture()
+            let session = fixture.session
+            let contents = ["B.swift": "let markerB = 1", "C.swift": "let markerC = 1"]
+            let prompt = try await startupTestMakePromptManager(storageRoot: makeTestDirectory(), files: contents)
+            defer { withExtendedLifetime(prompt) {} }
+            fixture.viewModel.promptManager = prompt
+            let first = try fixture.submit("[hold:\(Self.heldPrompt)] first message")
+            try await startupTestJoin(first.task)
+            try await startupTestEventually(seconds: 15) { fixture.promptCount == 1 }
+            for file in contents.keys.sorted() {
+                session.pendingTaggedFileAttachments = [AgentTaggedFileAttachment(relativePath: file, displayName: file)]
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "read \(file)", tabID: fixture.tabID), .submitted)
+            }
+            // The steers' own delivery hasn't started yet, so both go back together.
+            XCTAssertEqual(session.pendingACPSteeringInstructions.count, 2)
+            fixture.viewModel.test_requeueAllQueuedACPSteeringAsFollowUp(session: session)
+            XCTAssertEqual(session.pendingInstructions.count, 1)
+
+            try fixture.peer.releaseHold(Self.heldPrompt)
+            try await startupTestEventually(seconds: 15) { fixture.promptCount == 2 }
+
+            let delivered = try XCTUnwrap(fixture.peer.records.last { $0.event == "session/prompt" }?.text)
+            for content in contents.values {
+                XCTAssertEqual(delivered.components(separatedBy: content).count - 1, 1, "\(content) in: \(delivered)")
+            }
+            try await fixture.awaitCompletedTurn()
+        }
+
+        /// Stop finds a steer that was refused and queued as a follow-up, a message with an image, which
+        /// can't steer, and a steer that still waits. All three come back in the order they were sent.
+        func testStopReturnsWaitingSteersAndFollowUpsInOrder() async throws {
+            let fixture = try makeACPRetirementFixture()
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let first = try fixture.submit("[hold:\(Self.heldPrompt)] first message")
+            try await startupTestJoin(first.task)
+            try await startupTestEventually(seconds: 15) { fixture.promptCount == 1 }
+            let image = AgentImageAttachment(source: .url("https://example.invalid/image.png"))
+            let refusedFile = AgentTaggedFileAttachment(relativePath: "Sources/Refused.swift", displayName: "Refused.swift")
+            let waitingFile = AgentTaggedFileAttachment(relativePath: "Sources/Waiting.swift", displayName: "Waiting.swift")
+
+            session.pendingTaggedFileAttachments = [refusedFile]
+            XCTAssertEqual(viewModel.submitUserTurn(text: "refused steer", tabID: fixture.tabID), .submitted)
+            XCTAssertEqual(session.pendingACPSteeringInstructions.count, 1)
+            session.runState = .waitingForApproval
+            try await startupTestEventually { session.pendingInstructions.count == 1 }
+            session.runState = .running
+            session.pendingImageAttachments = [image]
+            XCTAssertEqual(viewModel.submitUserTurn(text: "message with an image", tabID: fixture.tabID), .submitted)
+            session.pendingTaggedFileAttachments = [waitingFile]
+            XCTAssertEqual(viewModel.submitUserTurn(text: "waiting steer", tabID: fixture.tabID), .submitted)
+            XCTAssertEqual(session.pendingACPSteeringInstructions.count, 1)
+
+            // Stop takes the steer before its delivery starts, because nothing suspends in between.
+            await viewModel.cancelAgentRun(tabID: fixture.tabID)
+
+            XCTAssertEqual(
+                viewModel.retrieveDraftText(for: fixture.tabID),
+                "refused steer\nmessage with an image\nwaiting steer"
+            )
+            XCTAssertEqual(session.pendingImageAttachments, [image])
+            XCTAssertEqual(session.pendingTaggedFileAttachments, [refusedFile, waitingFile])
+            XCTAssertEqual(
+                session.items.filter { $0.kind == .user }.map(\.text),
+                ["[hold:\(Self.heldPrompt)] first message"]
+            )
+            XCTAssertEqual(session.pendingInstructions.count, 0)
+            XCTAssertEqual(fixture.promptCount, 1)
+        }
+
+        /// Stop comes while the agent works on a steer it received. The steer keeps its row, and nothing
+        /// sends it again or offers it for another send, because the agent has it.
+        func testStopDuringASteersOwnTurnLeavesItSent() async throws {
+            let fixture = try makeACPRetirementFixture()
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let first = try fixture.submit("[hold:\(Self.heldPrompt)] first message")
+            try await startupTestJoin(first.task)
+            try await startupTestEventually(seconds: 15) { fixture.promptCount == 1 }
+            XCTAssertEqual(viewModel.submitUserTurn(text: "[hold:steer] steer", tabID: fixture.tabID), .submitted)
+            // The steer goes out once the prompt it interrupts is answered. The agent then works on it.
+            try await startupTestEventually { session.pendingSupersedingTurnCompletions == 1 }
+            try fixture.peer.releaseHold(Self.heldPrompt)
+            try await startupTestEventually(seconds: 15) { fixture.promptCount == 2 }
+            let flush = try XCTUnwrap(session.acpSteeringFlushTask)
+
+            try await startupTestSettle(on: fixture) { await viewModel.cancelAgentRun(tabID: fixture.tabID) }
+            try await startupTestJoin(flush)
+
+            XCTAssertEqual(
+                session.items.filter { $0.kind == .user }.map(\.text),
+                ["[hold:\(Self.heldPrompt)] first message", "[hold:steer] steer"]
+            )
+            XCTAssertEqual(viewModel.retrieveDraftText(for: fixture.tabID), "")
+            XCTAssertEqual(session.pendingInstructions.count, 0)
+            XCTAssertEqual(session.pendingACPSteeringInstructions.count, 0)
+            XCTAssertFalse(session.items.contains { $0.text.contains("wasn't sent") })
+        }
+
         /// Work that holds an idle session, here a binding transition, keeps the process at the
         /// deadline. The timer asks again an interval later and retires the process once the work
         /// has ended.

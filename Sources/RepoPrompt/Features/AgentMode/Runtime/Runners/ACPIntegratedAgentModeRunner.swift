@@ -465,6 +465,7 @@ final class ACPIntegratedAgentModeRunner {
         retirementByTabID[tabID]?.task
     }
 
+    /// Returns whether the agent has the message, also when its turn failed or was stopped.
     func submitActivePrompt(
         session: AgentTabSession,
         messageForRun: String,
@@ -546,12 +547,13 @@ final class ACPIntegratedAgentModeRunner {
             // activeRunAttemptID to still be present here.
             return true
         } catch {
+            let agentHasMessage = await controller.promptWasWritten
             let identity = await controller.refreshProviderSessionIdentityAfterPromptInterruption()
             applyProviderSessionIdentity(identity, session: session)
             let normalized = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalized)
             log("active steering session/prompt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
-            return false
+            return agentHasMessage
         }
     }
 

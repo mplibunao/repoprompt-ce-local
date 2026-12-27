@@ -321,7 +321,7 @@ final class AgentTabSession: ObservableObject {
             .compactMap(\.optimisticUserItemID))
     }
 
-    /// What `agent_run` reports about messages it sent to the current or last Claude attempt that
+    /// What `agent_run` reports about messages it sent to the current or last run that
     /// were accepted and then not delivered, or possibly not. A new run clears them, unless it
     /// continues the previous one for `agent_run`'s callers.
     private(set) var claudeUndeliveredAgentRunSteerNotes: [String] = []
@@ -371,12 +371,7 @@ final class AgentTabSession: ObservableObject {
         /// providers drop the cancelled prompt from provider history, so the flush
         /// re-bundles this with `providerText` after session/cancel.
         let interruptedPromptProviderText: String?
-        let attachments: [AgentImageAttachment]
-        let taggedFileAttachments: [AgentTaggedFileAttachment]
-        /// The original user-typed text to restore into the composer on failure/cancel.
-        let draftText: String
-        /// The optimistic user bubble we appended (for potential removal on failure).
-        let optimisticUserItemID: UUID?
+        let message: AgentQueuedInstruction.Message
         let createdAt: Date
     }
 

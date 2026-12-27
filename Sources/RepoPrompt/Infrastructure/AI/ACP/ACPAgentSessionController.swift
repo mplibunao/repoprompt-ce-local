@@ -279,6 +279,9 @@ actor ACPAgentSessionController {
     private var pendingRequests: [String: PendingRequest] = [:]
     private var pendingPermissionRequests: [String: PendingPermissionRequest] = [:]
     private var activePromptTurnID: UUID?
+    /// Whether the latest `prompt` call wrote its message. The agent can then have it, even when the
+    /// call throws.
+    private(set) var promptWasWritten = false
     private var activePromptOpenCodeStderrError: String?
     #if DEBUG
         private var activePromptSessionUpdateCounts: [String: Int] = [:]
@@ -614,6 +617,7 @@ actor ACPAgentSessionController {
         _ message: AgentMessage,
         request overrideRunRequest: ACPRunRequest? = nil
     ) async throws {
+        promptWasWritten = false
         guard state == .sessionOpen || state == .promptRunning, let sessionID else {
             throw ControllerError.invalidState(expected: "sessionOpen or promptRunning", actual: state)
         }
@@ -1985,6 +1989,9 @@ actor ACPAgentSessionController {
                     "method": method,
                     "params": params
                 ])
+                if method == "session/prompt" {
+                    promptWasWritten = true
+                }
             } catch {
                 let pendingRequest = pendingRequests.removeValue(forKey: requestID.storageKey)
                 pendingRequest?.timeoutTask?.cancel()

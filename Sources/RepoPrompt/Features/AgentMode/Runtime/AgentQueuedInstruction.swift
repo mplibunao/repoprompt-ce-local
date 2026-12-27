@@ -1,8 +1,7 @@
 import Foundation
 
-/// A user instruction queued for delivery at the next turn boundary. It carries the submissions
-/// it stands for, so the turn that delivers it consumes their queued input-token estimate and no
-/// other, and so it can give them back to the composer if it never runs.
+/// Follow-up work queued for the next turn boundary. The turn that delivers it sends one provider
+/// text with every image and tagged file of the messages it stands for.
 struct AgentQueuedInstruction: Equatable {
     /// One message as it was sent, so it can go back whole if no agent gets it.
     struct Message: Equatable {
@@ -26,13 +25,20 @@ struct AgentQueuedInstruction: Equatable {
 
     /// The provider text the delivering turn sends, after workflow wrapping.
     let text: String
+    /// The messages it stands for, in the order they were sent.
+    let messages: [Message]
+
     /// The submission whose queued input-token estimate the delivering turn consumes; an entry
-    /// standing for several submissions holds all of their estimates under this one. `nil` for an
-    /// instruction that has no queued estimate.
-    let submissionID: UUID?
-    /// Every optimistic user item this entry stands for, in submission order.
-    let constituentSubmissionIDs: [UUID]
-    /// What the user typed for this entry, before workflow wrapping or slash-skill expansion; an
-    /// entry standing for several submissions joins their drafts with newlines.
-    let restorationDraftText: String
+    /// standing for several messages holds all of their estimates under this one.
+    var submissionID: UUID? {
+        messages.compactMap(\.optimisticUserItemID).first
+    }
+
+    var attachments: [AgentImageAttachment] {
+        messages.flatMap(\.attachments)
+    }
+
+    var taggedFileAttachments: [AgentTaggedFileAttachment] {
+        messages.flatMap(\.taggedFileAttachments)
+    }
 }

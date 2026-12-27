@@ -8,7 +8,7 @@ import XCTest
 /// conversation's prompts are kept in a store that outlives the process, and `session/load` of a
 /// stored conversation records what it recovered.
 ///
-/// A prompt containing `[hold:<name>]` is answered only after `releaseHold(<name>)`. A prompt
+/// A prompt is answered only after `releaseHold(<name>)` for each `[hold:<name>]` in it. A prompt
 /// containing `[permission]` asks the client for permission first and is answered once the client
 /// responds.
 final class StartupTestACPPeer: @unchecked Sendable {
@@ -223,9 +223,8 @@ final class StartupTestACPPeer: @unchecked Sendable {
             history = stored(session_id) or []
             history.append(text)
             store(session_id, history)
-            hold = re.search(r"\[hold:([A-Za-z0-9_-]+)\]", text)
-            if hold:
-                release_path = os.path.join(store_dir, hold.group(1) + ".release")
+            for hold in re.findall(r"\[hold:([A-Za-z0-9_-]+)\]", text):
+                release_path = os.path.join(store_dir, hold + ".release")
                 while not os.path.exists(release_path):
                     time.sleep(0.01)
             if "[permission]" in text:

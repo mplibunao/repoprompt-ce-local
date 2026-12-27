@@ -20,8 +20,13 @@ final class ClaudeIntegratedAgentModeRunner {
     private let terminalCommitBarrier: AgentRunTerminalCommitBarrier
     /// Runs right before each terminal commit of an attempt, with the attempt's ID, so the steers
     /// still queued for it and a handoff staged for one of them are settled before its result is
-    /// published. The run service sets it.
-    var settleSteeringBeforeTerminalCommit: @MainActor (_ session: AgentTabSession, _ attemptID: UUID) -> Void = { _, _ in }
+    /// published. `returnsFollowUps` is set when the commit starts no queued follow-up. The run
+    /// service sets it.
+    var settleSteeringBeforeTerminalCommit: @MainActor (
+        _ session: AgentTabSession,
+        _ attemptID: UUID,
+        _ returnsFollowUps: Bool
+    ) -> Void = { _, _, _ in }
 
     #if DEBUG
         private func reasoningDebug(_ message: @autoclosure () -> String) {
@@ -723,7 +728,7 @@ final class ClaudeIntegratedAgentModeRunner {
         attachmentReservationID: UUID?
     ) async {
         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
-        settleSteeringBeforeTerminalCommit(session, ownership.attemptID)
+        settleSteeringBeforeTerminalCommit(session, ownership.attemptID, true)
         await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
@@ -752,7 +757,7 @@ final class ClaudeIntegratedAgentModeRunner {
         notifyTurnComplete: Bool,
         shouldShutdownSession: Bool = false
     ) async -> AgentRunTerminalCommitRevision? {
-        settleSteeringBeforeTerminalCommit(session, ownership.attemptID)
+        settleSteeringBeforeTerminalCommit(session, ownership.attemptID, terminalState != .completed)
         return await terminalCommitBarrier.commit(.init(
             binding: hooks.bindTerminalSession(session),
             ownership: ownership,
