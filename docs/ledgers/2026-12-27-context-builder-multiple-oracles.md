@@ -7,7 +7,7 @@ I ported the Context Builder changes from upstream PR 884 and its follow-ups so 
 | 1. Prepare the prompt | done | `feat(context-builder): prepare one prompt for several Oracles` |
 | 2. Run and stop the Oracles | done | `feat(context-builder): run and settle each Oracle separately` |
 | 3. Deliver the answers through MCP | done | `feat(mcp): return every Context Builder answer and export large replies` |
-| 4. Show the result on the card | pending | |
+| 4. Show the result on the card | done | `feat(agent-mode): show how many Oracles answered Context Builder` |
 
 ## 1. Prepare the prompt
 
@@ -36,3 +36,11 @@ I measure the whole formatted reply against the limit of 20,000 estimated tokens
 At `4039458b4`, `MCPContextBuilderDescriptions.workflow` was at `MCPDomainCanonicalToolDefinitions.swift:1485`. I changed the canonical schema as well as the tool registration because the canonical definition supplies the text in `tools/list`. The export instruction already took the lane count at `MCPContextBuilderToolProvider.swift:952`. I reused the formatter in `ToolOutputFormatter.swift`. The limit on reading back one chat message was at `OracleViewModel+MCP.swift:1394`.
 
 All 25 tests in `OracleGroupReplyTests`, `DirectHeadlessCompositionTests` and `MCPDomainStandaloneCompositionTests` passed. I checked the failed primary, both continuation hints, the export options and cancellation during a write. I regenerated the schema, checked it again without the update marker and verified the catalog fingerprint. Only the `context_builder` entry changed.
+
+## 4. Show the result on the card
+
+When I ask several Oracles, I show the number of answers on the completed card. I open the first complete answer in that call’s roster, or the primary if nobody answered. For a fresh result I read the lane statuses, including those in an exported reply. For a saved result I use the count and chat ID saved with the call. The card opens the same chat even after a later turn.
+
+At `4039458b4`, `ContextBuilderToolCards.swift:195` already used the group status from #550. I found `contextBuilderFollowUpChatID` at line 568. I also read grouped results inside `rawOutput`, so the card can find the counts and chat ID inside that wrapper. The Settings view had no sentence about asking only the first Oracle, so I left it alone.
+
+All 24 tests in `OracleGroupReplyTests` and `OracleOperationToolCardRoutingTests` passed. I checked the count, status and chat ID for two turns of one group before and after saving each result. I also checked the case where nobody answered. I still need to check how the card looks and which chat it opens after restarting the app.

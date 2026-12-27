@@ -157,6 +157,32 @@ final class OracleGroupReplyTests: XCTestCase {
                 XCTAssertTrue(output.hasSuffix("Continue here."))
                 let dto = try XCTUnwrap(short.decode(ToolResultDTOs.ContextBuilderDTO.self))
                 XCTAssertEqual(dto.plan?.oracleResults?.map(\.status), ["completed", "failed", "completed"])
+                XCTAssertEqual(contextBuilderAnswerCount(for: dto), "2 of 3 Oracles answered")
+            }
+        }
+    }
+
+    func testContextBuilderCardKeepsThisCallsAnswersAfterAnotherTurnAndReload() throws {
+        let groupID = UUID()
+        let first = try makeReply(makeGroup(answers: [nil, "Second", "Third"], groupID: groupID))
+        let next = try makeReply(makeGroup(answers: ["Primary", nil, nil], groupID: groupID))
+        let none = try makeReply(makeGroup(answers: [nil, nil, nil]))
+        for type in ["plan", "question", "review"] {
+            let result = contextResult(first, prompt: "Task", type: type)
+            let wrapped = Value.object(["status": .string("completed"), "rawOutput": result])
+            for (value, chat, count, status) in [
+                (result, "b", 2, "failed"), (contextResult(next, prompt: "More", type: type), "a", 1, "warning"),
+                (contextResult(none, prompt: "Retry", type: type), "a", 0, "failed"), (wrapped, "b", 2, "failed")
+            ] {
+                let item = toolResult("context_builder", value)
+                let saved = try XCTUnwrap(AgentToolResultPersistencePolicy.persistedToolResultSummary(for: item))
+                let restored = AgentChatItem(kind: .toolResult, text: "", toolName: item.toolName, toolResultJSON: saved.resultJSON)
+                for card in [item, restored] {
+                    let dto = contextBuilderResultDTO(for: card)
+                    XCTAssertEqual(contextBuilderFollowUpChatID(for: dto), chat, type)
+                    XCTAssertEqual(contextBuilderAnswerCount(for: dto), "\(count) of 3 Oracles answered", type)
+                    XCTAssertEqual(ToolResultStatusResolver.oracleGroupStatus(for: card) ?? dto?.status, status, type)
+                }
             }
         }
     }
@@ -258,7 +284,7 @@ final class OracleGroupReplyTests: XCTestCase {
         AgentChatItem(kind: .toolResult, text: "", toolName: name, toolResultJSON: ToolOutputFormatter.rawJSONString(value))
     }
 
-    private func makeGroup(answers: [String?] = ["First answer", nil, "Last answer"]) throws -> OracleGroupResult {
+    private func makeGroup(answers: [String?] = ["First answer", nil, "Last answer"], groupID: UUID = UUID()) throws -> OracleGroupResult {
         let results = try answers.enumerated().map { index, answer in
             let lane = OracleLane(laneIndex: index, chatID: ["a", "b", "c", "d", "e"][index], modelID: "model")
             if let answer {
@@ -266,7 +292,7 @@ final class OracleGroupReplyTests: XCTestCase {
             }
             return OracleLaneResult(lane: lane, error: .init(code: .timeout, message: "Timed out.", partialResponse: "Unfinished"))
         }
-        return try OracleGroupResult(groupID: UUID(), oracleResults: results, warnings: [.init(code: "note", message: "Saved late.")])
+        return try OracleGroupResult(groupID: groupID, oracleResults: results, warnings: [.init(code: "note", message: "Saved late.")])
     }
 
     private func makeReply(_ group: OracleGroupResult) -> ChatSendReply {
