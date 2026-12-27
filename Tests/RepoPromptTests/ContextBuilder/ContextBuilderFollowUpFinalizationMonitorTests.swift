@@ -398,7 +398,9 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         private func makeGroup(
             primary: String? = AIModel.gpt61SolHigh.rawValue,
             additional: [AIModel] = [.gpt5, .gpt54],
-            claimMCP: Bool = false
+            claimMCP: Bool = false,
+            inactive: Bool = false,
+            sendPrompt: AIQueriesService.SendPromptOverride? = nil
         ) async throws -> (WindowStateComposition, ContextBuilderAgentViewModel.TabSession, GlobalSettingsStore) {
             let suite = UUID().uuidString
             let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -407,8 +409,15 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
                 fileStore: GlobalSettingsFileStore(fileURL: chatWorkspaceRoot.appendingPathComponent("\(suite).json"))
             )
             let (window, workspace, tab) = try await makeCompositionWithComposeTab(
-                workspaceName: suite, settingsStore: store, prompt: "Check this."
+                workspaceName: suite, settingsStore: store, prompt: "Check this.", sendPrompt: sendPrompt
             )
+            if inactive {
+                let manager = window.workspaceManager
+                let other = manager.createWorkspace(name: UUID().uuidString, repoPaths: workspace.repoPaths, ephemeral: true)
+                let result = await manager.switchWorkspace(to: other, saveState: false)
+                XCTAssertTrue(result.didSwitch)
+                XCTAssertNotEqual(manager.activeWorkspaceID, workspace.id)
+            }
             await window.oracleViewModel.loadSessionsFromWorkspace()
             let presets = GlobalSettingsStore.shared.mcpShowModelPresets()
             GlobalSettingsStore.shared.setMCPShowModelPresets(false, commit: false)
@@ -426,7 +435,6 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             ))
             let builder = window.contextBuilderAgentViewModel
             builder.refreshActiveSessionBindings()
-            let session = try XCTUnwrap(builder.sessions[tab])
             var nested = MCPServerViewModel.TabContextSnapshot(
                 tabID: tab, windowID: window.mcpServer.windowID, workspaceID: workspace.id, promptText: "",
                 selection: StoredSelection(), selectedMetaPromptIDs: [], selectedContextBuilderPromptIDs: [],
@@ -438,21 +446,26 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
                 workspaceContext: nil, responseType: "plan"
             )
             if claimMCP {
-                let token = try builder.beginMCPControlledRun(forTabID: tab, responseType: "plan", planModelName: nil)
+                let token = try builder.beginMCPControlledRun(
+                    forTabID: tab, workspaceID: workspace.id, responseType: "plan", planModelName: nil
+                )
                 addTeardownBlock { @MainActor in
                     await builder.clearMCPControlledRun(forTabID: tab, controlToken: token)
                 }
             }
+            let session = try XCTUnwrap(builder.sessions[tab])
             session.captureMCPFollowUp(authority.configuration, planModelName: nil)
             return (window, session, store)
         }
 
         private func runMCP(
-            _ window: WindowStateComposition, _ tab: UUID, mode: HeadlessMode = .plan,
+            _ window: WindowStateComposition, _ tab: UUID, workspaceID: UUID? = nil, mode: HeadlessMode = .plan,
             owner: UUID? = nil, progress: ContextBuilderMCPProgressReporter? = nil
         ) async throws -> ChatSendReply {
-            try await window.contextBuilderAgentViewModel.runMCPPlanOrQuestion(
-                for: tab, oracleViewModel: window.oracleViewModel, agentModeSessionID: owner, agentModeRunID: owner,
+            let origin = try XCTUnwrap(workspaceID ?? window.workspaceManager.activeWorkspaceID)
+            return try await window.contextBuilderAgentViewModel.runMCPPlanOrQuestion(
+                for: WorkspaceSelectionIdentity(workspaceID: origin, tabID: tab),
+                oracleViewModel: window.oracleViewModel, agentModeSessionID: owner, agentModeRunID: owner,
                 mode: mode, prompt: "  Check cafe\u{301}.\r\n", selection: StoredSelection(),
                 reviewGitContext: .automaticOnly(base: "HEAD"), progressReporter: progress
             )
@@ -484,15 +497,47 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         }
 
         func testInactiveWorkspaceReducesOnlyAGroupToItsPrimary() async throws {
-            let oracle = try await makeGroup().0.oracleViewModel
-            let models = [AIModel.gpt5.rawValue, AIModel.gpt54.rawValue]
-            let group = try await oracle.headlessFollowUpModel(.group(models), mode: "review")
-            XCTAssertEqual(group.model, .gpt5)
-            XCTAssertTrue(group.reduced)
-            let single = OracleViewModel.SelectedModel(model: .gpt54, mcpControlInfo: "Preset", chatPresetID: UUID())
-            let preset = try await oracle.headlessFollowUpModel(.single(single), mode: "review")
-            XCTAssertEqual(preset.model, .gpt54)
-            XCTAssertFalse(preset.reduced)
+            let cases: [(name: String, additional: [AIModel], preset: AIModel?, reduced: Bool)] = [
+                ("group", [.gpt5], nil, true),
+                ("single", [], nil, false),
+                ("preset", [.gpt5], .gpt54, false)
+            ]
+            for row in cases {
+                var sends: [AIModel] = []
+                let (window, session, _) = try await makeGroup(
+                    additional: row.additional, claimMCP: true, inactive: true
+                ) { @MainActor [self] _, model in
+                    sends.append(model)
+                    return (UUID(), output("Answer from \(model.rawValue)"))
+                }
+                let origin = try XCTUnwrap(session.operationToken?.workspaceID)
+                if let model = row.preset {
+                    let manager = ModelPresetsManager.shared
+                    let previous = manager.presets
+                    let settings = GlobalSettingsStore.shared
+                    let disabled = settings.mcpTemporarilyDisablePresets()
+                    addTeardownBlock { @MainActor in
+                        manager.presets = previous
+                        settings.setMCPTemporarilyDisablePresets(disabled, commit: false)
+                    }
+                    manager.presets = [ModelPreset(name: "Plan", model: model)]
+                    settings.setMCPTemporarilyDisablePresets(false, commit: false)
+                    settings.setMCPShowModelPresets(true, commit: false)
+                }
+
+                let reply = try await runMCP(window, session.tabID, workspaceID: origin)
+                let expected = row.preset ?? .gpt61SolHigh
+                XCTAssertEqual(sends, [expected], row.name)
+                XCTAssertEqual(reply.response, "Answer from \(expected.rawValue)", row.name)
+                XCTAssertNil(reply.oracleGroup, row.name)
+                XCTAssertEqual(reply.reducedToPrimaryForInactiveWorkspace, row.reduced, row.name)
+                let note = "Only the primary Oracle answered, because the target workspace isn't the one open in this window. "
+                let hint = "Continue this plan conversation with oracle_send: {\"chat_id\":\"\(reply.shortId)\",\"message\":\"<message>\"}"
+                XCTAssertEqual(
+                    ContextBuilderToolResult.continuationHint(for: reply, mode: "plan", managed: false),
+                    (row.reduced ? note : "") + hint, row.name
+                )
+            }
         }
 
         func testEveryOracleReceivesTheSamePreparedFollowUpAndSavesTheUnwrappedQuestion() async throws {
@@ -886,13 +931,15 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
     private func makeCompositionWithComposeTab(
         workspaceName: String,
         settingsStore: GlobalSettingsStore = .shared,
-        prompt: String = ""
+        prompt: String = "",
+        sendPrompt: AIQueriesService.SendPromptOverride? = nil
     ) async throws -> (composition: WindowStateComposition, workspace: WorkspaceModel, tabID: UUID) {
         let composition = WindowStateCompositionFactory.make(
             windowID: -704,
             deferredInitialAgentSystemWorkspaceRefresh: true,
             sharedMCPService: MCPService(),
             settingsStore: settingsStore,
+            aiQueriesServiceFactory: { AIQueriesService(keyManager: $0, sendPromptOverride: sendPrompt) },
             loadStoredAPISettingsDataOnInit: false
         )
         await composition.workspaceManager.awaitInitialized()
