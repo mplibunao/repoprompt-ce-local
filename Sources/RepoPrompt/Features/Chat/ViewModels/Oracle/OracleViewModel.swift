@@ -2116,12 +2116,12 @@ class OracleViewModel: ObservableObject {
                     return current
                 }
                 sessions[index] = resolved
-                nextSequenceIndexBySession[session.id] = (parsed.last?.sequenceIndex ?? -1) + 1
-                installMessages(parsed, for: resolved)
+                // A workspace restore can list a stub for a chat that already has live messages.
+                installMessages(parsed, for: resolved, replacing: [])
                 if currentSessionID == session.id {
                     setDisplayedSession(session.id)
                 }
-                return resolved
+                return sessions[index]
             } catch {
                 print("Warning: Failed to load full session for background use: \(error)")
                 return nil
@@ -2132,7 +2132,7 @@ class OracleViewModel: ObservableObject {
             sessions[idx] = session
         }
         await reloadSessionFromMemory(session)
-        return session
+        return sessions.first { $0.id == session.id }
     }
 
     @MainActor
@@ -2796,7 +2796,7 @@ class OracleViewModel: ObservableObject {
         if let fileURL = session.fileURL {
             await loadChatSession(from: fileURL)
         } else {
-            await reloadSessionFromMemory(session)
+            await reloadSessionFromMemory(session, replacing: messageStore[session.id] ?? [])
         }
     }
 
@@ -2915,6 +2915,7 @@ class OracleViewModel: ObservableObject {
     func loadChatSession(from fileURL: URL) async {
         do {
             guard let workspace = workspaceManager.activeWorkspace else { return }
+            let original = sessions.first { $0.fileURL == fileURL }.flatMap { messageStore[$0.id] } ?? []
             let session = try await chatData.loadChatSession(from: fileURL, for: workspace)
             guard workspaceManager.activeWorkspace?.id == workspace.id else { return }
             if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
@@ -2923,7 +2924,7 @@ class OracleViewModel: ObservableObject {
                 sessions.append(session)
             }
             currentSessionID = session.id
-            await reloadSessionFromMemory(session)
+            await reloadSessionFromMemory(session, replacing: original)
             unloadNonCurrentSessions()
             promptViewModel.MarkDirty()
         } catch {
@@ -2953,18 +2954,32 @@ class OracleViewModel: ObservableObject {
         }
 
         let loaded = chat.messages.sorted { $0.sequenceIndex < $1.sequenceIndex }.map(Self.parseSingleRawMessage)
-        nextSequenceIndexBySession[chat.id] = (loaded.last?.sequenceIndex ?? -1) + 1
         installMessages(loaded, for: chat)
         if currentSessionID == chat.id {
             setDisplayedSession(chat.id)
         }
     }
 
-    private func installMessages(_ newSortedMessages: [AIChatMessage], for session: ChatSession) {
-        if let existing = messageStore[session.id] {
-            for message in existing {
-                sessionIDByMessageId.removeValue(forKey: message.id)
+    @discardableResult
+    private func installMessages(_ newSortedMessages: [AIChatMessage], for session: ChatSession, replacing expected: [AIChatMessage]? = nil) -> Bool {
+        let live = messageStore[session.id]
+        // Unloading removes the entry. Resending the only turn can leave it empty.
+        // Rebuilding an answer can reset its revision count without changing its ID.
+        if let expected, let live, !live.elementsEqual(expected, by: { $0 == $1 && $0.content == $1.content }) {
+            if let index = sessions.firstIndex(where: { $0.id == session.id }) {
+                var updated = sessions[index]
+                updated.messages = Self.storedMessages(from: live)
+                updated.messageCount = nil
+                // The row now matches the live answer even if the file still has the old one.
+                staleAutosaveBaselines.insert(session.id)
+                sessions[index] = updated
             }
+            return false
+        }
+
+        nextSequenceIndexBySession[session.id] = (newSortedMessages.last?.sequenceIndex ?? -1) + 1
+        for message in live ?? [] {
+            sessionIDByMessageId.removeValue(forKey: message.id)
         }
         objectWillChange.send()
         messageStore[session.id] = newSortedMessages
@@ -2972,6 +2987,7 @@ class OracleViewModel: ObservableObject {
             registerMessage(msg.id, sessionID: session.id)
         }
         transcriptUpdates.send(session.id)
+        return true
     }
 
     private nonisolated static func parseStoredMessages(_ messages: [StoredMessage]) async -> [AIChatMessage] {
@@ -2993,7 +3009,7 @@ class OracleViewModel: ObservableObject {
     }
 
     @MainActor
-    private func reloadSessionFromMemory(_ session: ChatSession) async {
+    private func reloadSessionFromMemory(_ session: ChatSession, replacing original: [AIChatMessage] = []) async {
         let shouldAffectDisplayed = (session.id == currentSessionID)
         if shouldAffectDisplayed {
             // Clear existing messages first but maintain ephemeral state
@@ -3001,24 +3017,20 @@ class OracleViewModel: ObservableObject {
             clearMessagesGradually()
         }
 
-        nextSequenceIndexBySession[session.id] = (session.messages.map(\.sequenceIndex).max() ?? -1) + 1
         let newSortedMessages = await Self.parseStoredMessages(session.messages)
-        installMessages(newSortedMessages, for: session)
-
-        if shouldAffectDisplayed {
-            currentQueryId = nil
-            setDisplayedSession(session.id)
-        }
-
-        // Historical messages now display directly from raw stored text.
-        withSessionMessages(session.id) { msgs in
-            for index in msgs.indices where !msgs[index].isUser {
-                msgs[index].setIsFinalized(true)
+        if installMessages(newSortedMessages, for: session, replacing: original) {
+            withSessionMessages(session.id) { msgs in
+                for index in msgs.indices where !msgs[index].isUser {
+                    msgs[index].setIsFinalized(true)
+                }
             }
         }
-        // Batch finished – re-enable token updates and do a single refresh
+
+        // Refresh the displayed chat even when we kept its newer messages.
         if shouldAffectDisplayed {
             isBatchLoadingMessages = false
+            guard currentSessionID == session.id else { return }
+            setDisplayedSession(session.id)
             updateLatestTokenCounts()
             updateUpcomingInputTokenText()
             await workspaceManager.restoreChatSessionState(session, restoreSelection: false)
