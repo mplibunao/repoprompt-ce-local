@@ -2020,9 +2020,9 @@ final class MCPServerViewModel: ObservableObject {
             }
             return await computeSelectionSlicesVirtual(base: base, entries: entries, mode: mode, lookupRootScope: lookupRootScope)
         },
-        persistResolvedTabContextSnapshot: { [weak self] resolvedContext, metadata, mutated in
+        persistResolvedTabContextSnapshot: { [weak self] resolvedContext, metadata, mutated, lookupContext in
             guard let self else { return nil }
-            return await persistResolvedTabContextSnapshot(resolvedContext, metadata: metadata, mutated: mutated)
+            return await persistResolvedTabContextSnapshot(resolvedContext, metadata: metadata, mutated: mutated, operationLookup: lookupContext)
         },
         makeSelectionHintError: { [weak self] paths, operation, lookupContext in
             guard let self else { return "Window deallocated while resolving selection inputs." }
@@ -7457,8 +7457,8 @@ final class MCPServerViewModel: ObservableObject {
             )
             let requestedSelection = addResult.selection
             if requestedSelection != baseSelection {
-                resolvedContext.snapshot.selection = lookupContext.logicalizeSelection(requestedSelection)
-                let verification = await persistResolvedTabContextSnapshot(resolvedContext, metadata: metadata, mutated: true)
+                resolvedContext.snapshot.selection = requestedSelection
+                let verification = await persistResolvedTabContextSnapshot(resolvedContext, metadata: metadata, mutated: true, operationLookup: lookupContext)
                 do {
                     _ = try MCPSelectionToolProvider.requireCanonicalSelection(
                         verification,
