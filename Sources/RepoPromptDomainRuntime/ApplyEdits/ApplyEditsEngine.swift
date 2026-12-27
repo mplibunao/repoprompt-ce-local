@@ -248,13 +248,30 @@ package struct ApplyEditsEngine {
     /// least one for `replaceAll`. Returns the updated text, or nil.
     private func literalReplacement(of edit: ApplyEditsOperation, in text: String) -> String? {
         let matches = text.ranges(of: edit.search)
-        if edit.replaceAll, !matches.isEmpty {
-            return text.replacingOccurrences(of: edit.search, with: edit.replace)
+        guard edit.replaceAll ? !matches.isEmpty : matches.count == 1 else { return nil }
+        let isLineBreak: (Character) -> Bool = { $0 == "\n" || $0 == "\r\n" || $0 == "\r" }
+        // A search that spans a line break names the endings it replaces, so its replacement goes in as written.
+        let newLines = edit.search.contains(where: isLineBreak)
+            ? []
+            : edit.replace.split(omittingEmptySubsequences: false, whereSeparator: isLineBreak)
+        var replacement = edit.replace
+        var updated = ""
+        var rest = text.startIndex
+        var lineEnd = text.startIndex
+        for match in matches {
+            // Lines that the replacement adds end like the line they go into, or like the one above an unterminated line.
+            if newLines.count > 1, lineEnd < match.upperBound {
+                lineEnd = text[match.upperBound...].firstIndex(where: isLineBreak) ?? text.endIndex
+                let ending: Character? = lineEnd < text.endIndex
+                    ? text[lineEnd]
+                    : text[..<match.lowerBound].last(where: isLineBreak)
+                if let ending { replacement = newLines.joined(separator: String(ending)) }
+            }
+            updated += text[rest ..< match.lowerBound]
+            updated += replacement
+            rest = match.upperBound
         }
-        guard !edit.replaceAll, matches.count == 1 else { return nil }
-        var updated = text
-        updated.replaceSubrange(matches[0], with: edit.replace)
-        return updated
+        return updated + text[rest...]
     }
 
     private static let repeatedSearchRefusal =

@@ -90,6 +90,26 @@ final class DiffChunkTextApplierTests: XCTestCase {
         }
     }
 
+    func testEachLineKeepsItsOwnEnding() throws {
+        func chunk(_ lines: [String], at startLine: Int) -> DiffChunk {
+            DiffChunk(lines: lines.map { DiffLine(content: $0) }, startLine: startLine)
+        }
+        let scenarios: [(name: String, original: String, chunk: DiffChunk, expected: String)] = [
+            ("a replaced line keeps its ending", "a\r\nb\nc\r\nd\n", chunk(["-b", "+B"], at: 1), "a\r\nB\nc\r\nd\n"),
+            ("a final newline of the rarer kind stays", "a\r\nb\r\nc\n", chunk(["-a", "+A"], at: 0), "A\r\nb\r\nc\n"),
+            ("a new line ends like the line above", "a\r\nb\nc\n", chunk(["+new"], at: 1), "a\r\nnew\r\nb\nc\n"),
+            ("a new first line ends like the line below", "a\r\nb\nc\n", chunk(["+new"], at: 0), "new\r\na\r\nb\nc\n"),
+            ("joined lines end like the last of them", "a\r\nb\nc\r\n", chunk(["-a", "-b", "+ab"], at: 0), "ab\nc\r\n"),
+            ("a line added after an unterminated one stays unterminated", "a\r\nb", chunk(["+c"], at: 2), "a\r\nb\r\nc"),
+            ("removing every line removes its newline", "a\n", chunk(["-a"], at: 0), "")
+        ]
+
+        for scenario in scenarios {
+            let result = try DiffChunkTextApplier.apply(chunks: [scenario.chunk], to: scenario.original)
+            XCTAssertEqual(result, scenario.expected, scenario.name)
+        }
+    }
+
     func testAppliesChunksInInputOrder() throws {
         let original = "a\nb"
         let chunks = [
