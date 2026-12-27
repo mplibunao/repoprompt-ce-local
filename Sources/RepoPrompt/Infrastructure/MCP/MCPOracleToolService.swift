@@ -146,7 +146,7 @@ struct MCPOracleToolService {
         let requestContext = try? await requireCurrentTabContext(askOracleToolName)
         let virtualContext = (requestContext?.tabID == tabID) ? requestContext : nil
         if let normalizedChatID {
-            guard let session = oracleVM.resolveSession(id: normalizedChatID) else {
+            guard let session = try await oracleVM.resolveSessionForExplicitContinuation(id: normalizedChatID, tabID: tabID) else {
                 throw MCPError.invalidParams("Chat with ID '\(normalizedChatID)' not found")
             }
             guard let sessionTabID = session.composeTabID else {

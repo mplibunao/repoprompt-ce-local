@@ -6,8 +6,9 @@ I want to reopen and continue Oracle chats saved under either workspace name. Th
 |---|---|---|
 | 1. List chats without deleting files | done | Keep older Oracle chats on disk when listing workspace history |
 | 2. Save each chat in its original folder | done | Save Oracle chats in the folder I opened them from |
-| 3. Restore and open the requested conversation | parked | #498 |
-| 4. Continue the original group | parked | #498 |
+| 3. Restore and open the requested conversation | done | Restore the requested Oracle chat even when the list omits it |
+| 4. Continue the original group | done | Continue a saved Oracle group only after checking every chat |
+| 5. Recheck queued saves and deletes | done | Recheck the workspace before saving or deleting an Oracle chat |
 
 ## 1. List chats without deleting files
 
@@ -50,6 +51,40 @@ On `679ebf268` I reopened a workspace with 60 newer chats on another tab. The li
 
 Creating the blank chat also forced a save of the chat I was leaving. I ran a temporary test with a question and an answer on `0ad48fb53`. The text matched, but both message timestamps, the save time and the file bytes changed. I repeated the test after the tab fix and the file matched byte for byte.
 
-## Remaining work
+## 3. Restore and open the requested conversation
 
-I split #498 after listing and saving because those changes alone added 307 source lines. I still need to restore a bound chat missing from the list, open answers found only on disk and recheck every lane together before a follow-up. #556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.
+If the list misses the chat bound to the tab, I look up its UUID before choosing another chat. I also load the saved answer when I open a link or send a follow-up by ID. Reading the log alone leaves the list and selection unchanged. After waiting for disk I check the tab, workspace and request again. I keep any newer selection. Switching tabs cancels a display request but lets a background lookup finish.
+
+With the source from `0e8caad57`, four tests failed nine checks. Restore skipped the chat beyond the first 50, a late result changed the binding, the generated answer was blank and the log missed the chat. Separate runs caught a cancelled popover lookup registering the chat and a follow-up that refused an unlisted chat. In the race tests I reproduced a send after an owner change, a stale selection replacing a newer one and a background read failing on a tab switch. All 162 tests passed across nine suites after the fixes.
+
+### Continue a bound Oracle chat after switching workspaces
+
+On `294981bce` I switched workspaces and sent a follow-up from the connection still bound to the earlier tab. In `testOracleSendContinuesTheBoundChatAfterSwitchingWorkspaces`, `oracle_send` couldn't find the chat by ID. I now look up an ordinary chat there in the background. After the read I check that the window still shows the same workspace, the tab still belongs to the original workspace and the binding hasn't changed.
+
+I used a simulated provider reply and found the earlier answer, follow-up question and new answer in the original file. The second workspace kept its tab, prompt text and displayed chat. In a separate test, `oracle_send` refused a request without the chat's Agent Mode owner. The run that created that chat continued it through `ask_oracle`.
+
+In one run of `testExplicitSendRefusesAnOwnerChangeDuringLookup`, the displayed chat differed from the one I created during setup. Workspace restoration could still replace that chat. I now wait for restoration before I create the test tab. All 66 tests in the suite passed, then all 167 tests across nine suites.
+
+## 4. Continue the original group
+
+I check the file for each chat before refreshing any of them. I keep local edits. A follow-up by a secondary ID still activates the primary and uses the original models in order. If the primary is already on screen, I bind it to the tab. If the binding changes during the switch, I stop before sending and release the group for a retry.
+
+After item 3, `testGroupChecksAllChatsBeforeContinuingAndRefreshesCleanCopies` caught two extra submissions and changes to both files. `testOracleSendKeepsTheDraftAndContinuesTheOriginalRoster` caught two extra submissions after a binding change. My first fix refused a valid retry when the primary was already on screen. The retry now works with a different binding and the next implicit send works after I clear the binding.
+
+I also reproduced a send after a secondary switched files during the first read and a send that restored a row removed during loading. I now read from the original files and check the registered chats again before updating the list. The background test caught a refusal when the tab briefly gained focus during lookup. I keep the request's original choice about switching tabs. All 65 tests in `MCPOracleCompletionPolicyTests` passed.
+
+## 5. Recheck queued saves and deletes
+
+A delete rebuilds and rechecks its location, as a write does. I use the workspace's current name and storage setting when the queued write starts.
+
+On `6f78da706`, `testQueuedSaveUsesCurrentWorkspaceStorage` failed its destination check and `testDeleteRequiresTheSelectedChat` failed its file contents check. I paused the file queue to change storage while a save waited. With the fix I read the chat from the new location. In the delete test I confirmed the file matched byte for byte after a refused delete. All 168 tests passed across nine suites.
+
+## Share the Oracle restore and follow-up test fixtures
+
+I combined the two tab switch cases and the two generated answer cases. I open the same saved answer by short ID and UUID in the popover test. I reset the binding before each generated answer case. The restore test now loads the workspace and shows a newer answer before I bind the tab to the earlier one.
+
+The first run timed out in `testCancelledPackagingTurnCannotStopItsReplacement` while I waited for the first question to finish packaging. It passed alongside five related tests. I then ran all nine suites again and all 166 tests passed.
+
+## Limits
+
+#556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.

@@ -413,6 +413,235 @@ import XCTest
             XCTAssertEqual(second.messages.last?.rawText, "Edited")
         }
 
+        func testRestoreFindsTheBindingChosenAfterListing() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "restore-bound")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            let workspace = try XCTUnwrap(manager.activeWorkspace)
+            var earlier = workspace
+            earlier.name = "Earlier"
+            let answer = StoredMessage(isUser: false, rawText: "Earlier answer", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: workspace.id, composeTabID: fixture.tabID, messages: [answer])
+            let file = try await oracle.chatData.saveChatSession(chat, for: earlier)
+            try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: file.path)
+            for _ in 0 ..< 50 {
+                let distractor = StoredMessage(isUser: false, rawText: "Newer answer", sequenceIndex: 0)
+                let newer = ChatSession(workspaceID: workspace.id, composeTabID: fixture.tabID, messages: [distractor])
+                _ = try await oracle.chatData.saveChatSession(newer, for: earlier)
+            }
+            await oracle.loadSessionsFromWorkspace()
+            XCTAssertEqual(oracle.messages.map(\.content), ["Newer answer"])
+            XCTAssertNil(oracle.resolveSession(id: chat.shortID))
+            manager.setActiveChatSessionID(chat.id, forTabID: fixture.tabID)
+
+            let restored = await oracle.ensureActiveSessionForCurrentTab()
+            XCTAssertEqual(restored, chat.id)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Earlier answer"])
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), chat.id)
+        }
+
+        func testTabSwitchDiscardsRestoreButAllowsBackgroundLookup() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            for background in [false, true] {
+                let route = background ? "background" : "restore"
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: route)
+                addTeardownBlock { await fixture.cleanup() }
+                let oracle = fixture.window.oracleViewModel
+                let manager = fixture.window.workspaceManager
+                let prompts = fixture.window.promptManager
+                let other = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Other")
+                var workspace = try XCTUnwrap(manager.activeWorkspace)
+                workspace.activeComposeTabID = try XCTUnwrap(other).id
+                let chat = try await fixture.savedAnswer()
+                manager.setActiveChatSessionID(background ? fixture.sessionID : chat.id, forTabID: fixture.tabID)
+
+                let lookup = Task.immediate { @MainActor () throws -> UUID? in
+                    if background {
+                        return try await oracle.locateOrCreateChat(chat.id.uuidString, tabID: fixture.tabID, activateInUI: false)
+                    }
+                    return await oracle.ensureActiveSessionForCurrentTab()
+                }
+                prompts.loadComposeTabsFromWorkspace(workspace)
+                let opened = try await lookup.value
+                XCTAssertEqual(opened, background ? chat.id : nil, route)
+                XCTAssertEqual(oracle.resolveSession(id: chat.shortID)?.id, opened, route)
+                XCTAssertEqual(prompts.activeComposeTabID, other?.id, route)
+                XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), chat.id, route)
+            }
+        }
+
+        func testExplicitSendRefusesAnOwnerChangeDuringLookup() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "changed-owner")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            var chat = try await fixture.savedAnswer()
+            let binding = manager.activeChatSessionID(forTabID: fixture.tabID)
+            let turns = makeTurnDriver(for: fixture)
+            oracle.setOracleTurnObserverForTesting(nil)
+
+            let send = Task.immediate { @MainActor [chat] in
+                try await oracle.tool_chatSend(
+                    args: ["chat_id": .string(chat.id.uuidString), "message": .string("Continue")],
+                    promptVM: fixture.window.promptManager, completionPolicy: .contextBuilderStrict,
+                    selected: .init(model: fixture.model, mcpControlInfo: nil, chatPresetID: nil)
+                )
+            }
+            chat.agentModeSessionID = UUID()
+            oracle.sessions.append(chat)
+            let result = await send.result
+            XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is ChatToolError) }
+            XCTAssertEqual(oracle.resolveSession(id: chat.shortID), chat)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), binding)
+            XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
+            XCTAssertTrue(turns.submissions.messages.isEmpty)
+        }
+
+        func testConcurrentRegistrationCannotReplaceANewerBinding() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "changed-binding")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            for listed in [false, true] {
+                let chat = try await fixture.savedAnswer()
+                if listed {
+                    oracle.sessions.append(chat.listStub())
+                }
+                let lookup = Task.immediate { @MainActor in
+                    try await oracle.locateOrCreateChat(chat.id.uuidString, tabID: fixture.tabID, activateInUI: false)
+                }
+                if !listed {
+                    oracle.refreshOracleChat(chat)
+                }
+                let newer = UUID()
+                manager.setActiveChatSessionID(newer, forTabID: fixture.tabID)
+                let result = await lookup.result
+                XCTAssertThrowsError(try result.get())
+                XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), newer)
+            }
+        }
+
+        func testGeneratedAnswerKeepsTheLatestSelection() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "generated-answer")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            let chat = try await fixture.savedAnswer("Generated answer")
+            let original = manager.activeChatSessionID(forTabID: fixture.tabID)
+
+            for rebind in [true, false] {
+                manager.setActiveChatSessionID(original, forTabID: fixture.tabID)
+                let listed = try await fixture.savedAnswer("Listed answer")
+                oracle.sessions.append(listed.listStub())
+                let newer = UUID()
+                let next = oracle.$messageStoreRevision.dropFirst().first().sink { _ in
+                    if rebind {
+                        manager.setActiveChatSessionID(newer, forTabID: fixture.tabID)
+                    } else {
+                        oracle.selectSession(byShortID: chat.shortID)
+                    }
+                }
+                defer { next.cancel() }
+                oracle.selectSession(byShortID: listed.shortID)
+                let loaded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(3)) {
+                    rebind ? !oracle.messagesSnapshot(for: listed.id).isEmpty : oracle.currentSessionID == chat.id
+                }
+                XCTAssertTrue(loaded)
+                XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), rebind ? newer : chat.id)
+                XCTAssertEqual(oracle.currentSessionID, rebind ? fixture.sessionID : chat.id)
+            }
+            XCTAssertEqual(oracle.messages.map(\.content), ["Generated answer"])
+
+            let older = try await fixture.savedAnswer()
+            oracle.selectSession(byShortID: older.shortID)
+            oracle.selectSession(byShortID: chat.shortID)
+            let loaded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(3)) { oracle.resolveSession(id: older.shortID) != nil }
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(oracle.currentSessionID, chat.id)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), chat.id)
+        }
+
+        func testOracleSendContinuesTheBoundChatAfterSwitchingWorkspaces() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "bound-workspace")
+            addTeardownBlock { await fixture.cleanup() }
+            let manager = fixture.window.workspaceManager
+            let prompt = fixture.window.promptManager
+            let oracle = fixture.window.oracleViewModel
+            let chat = try await fixture.savedAnswer()
+            let original = try XCTUnwrap(chat.fileURL)
+
+            let other = manager.createWorkspace(name: "Other", repoPaths: [], ephemeral: true)
+            await manager.switchWorkspace(to: other, saveState: false, reason: "background follow-up")
+            await oracle.loadSessionsFromWorkspace()
+            let displayed = try XCTUnwrap(oracle.currentSessionID)
+            XCTAssertEqual(manager.activeWorkspaceID, other.id)
+            let tabID = try XCTUnwrap(prompt.activeComposeTabID)
+            XCTAssertNotEqual(tabID, fixture.tabID)
+            prompt.promptText = "Draft in the other workspace"
+            XCTAssertFalse(oracle.sessions.contains { $0.id == chat.id })
+
+            XCTAssertEqual(fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID]?.tabID, fixture.tabID)
+            let turns = makeTurnDriver(for: fixture)
+            fixture.answerWith("Later")
+            let reply = try await turns.outcome(of: turns.call([
+                "chat_id": .string(chat.shortID), "message": .string("Continue"), "mode": .string("chat")
+            ])).get()
+            XCTAssertEqual(reply.objectValue?["chat_id"]?.stringValue, chat.shortID)
+            XCTAssertEqual(reply.objectValue?["response"]?.stringValue, "Later")
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let saved = try await oracle.chatData.loadChatSession(from: original)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Earlier", "Continue", "Later"])
+            XCTAssertEqual(manager.activeWorkspaceID, other.id)
+            XCTAssertEqual(prompt.activeComposeTabID, tabID)
+            XCTAssertEqual(prompt.promptText, "Draft in the other workspace")
+            XCTAssertEqual(oracle.currentSessionID, displayed)
+        }
+
+        func testExplicitAgentLogAndFollowUpFindAnUnlistedChat() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unlisted-agent")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let agents = fixture.window.agentModeViewModel
+            let owner = UUID()
+            let session = await agents.ensureSessionReady(tabID: fixture.tabID)
+            _ = agents.test_installPersistentSessionBinding(sessionID: owner, on: session)
+            await startAgentRun(fixture.runID, in: fixture)
+
+            let answer = StoredMessage(isUser: false, rawText: "Earlier answer", sequenceIndex: 0)
+            let chat = ChatSession(
+                workspaceID: fixture.workspaceID,
+                composeTabID: fixture.tabID,
+                agentModeSessionID: owner,
+                agentModeRunID: fixture.runID,
+                messages: [answer]
+            )
+            _ = try await oracle.autosaveSession(chat)
+            let args: [String: Value] = ["chat_id": .string(chat.shortID)]
+            do {
+                _ = try await oracle.tool_oracleChatLog(args: args, tabID: fixture.tabID, agentModeSessionID: owner, agentModeRunID: UUID())
+                XCTFail("A sibling run read the answer")
+            } catch {
+                XCTAssertTrue("\(error)".contains("different Agent Mode owner"))
+            }
+            let log = try? await oracle.tool_oracleChatLog(args: args, tabID: fixture.tabID, agentModeSessionID: owner, agentModeRunID: fixture.runID)
+            XCTAssertEqual(log?["messages"]?.arrayValue?.first?.objectValue?["text"]?.stringValue, "Earlier answer")
+            XCTAssertNil(oracle.resolveSession(id: chat.shortID))
+
+            let turns = makeTurnDriver(for: fixture)
+            fixture.answerWith("Next answer")
+            let followUp: [String: Value] = ["message": .string("Continue"), "chat_id": .string(chat.shortID)]
+            let unowned = try await turns.outcome(of: turns.call(followUp))
+            XCTAssertThrowsError(try unowned.get()) { XCTAssertTrue("\($0)".contains("different Agent Mode owner")) }
+            XCTAssertNil(oracle.resolveSession(id: chat.shortID))
+
+            let reply = try await turns.outcome(of: turns.call(followUp, through: MCPWindowToolName.askOracle)).get()
+            XCTAssertEqual(reply.objectValue?["response"]?.stringValue, "Next answer")
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.content), ["Earlier answer", "Continue", "Next answer"])
+        }
+
         func testTabSwitchKeepsTheLoadedTranscriptUntilDisplay() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "switch-unload")
             addTeardownBlock { await fixture.cleanup() }
@@ -493,6 +722,44 @@ import XCTest
             XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), fixture.sessionID)
         }
 
+        func testQueuedSaveUsesCurrentWorkspaceStorage() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the save synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "queued-save")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspaceID })
+            let chat = ChatSession(workspaceID: fixture.workspaceID, name: "Queued answer")
+            let custom = fixture.storageRoot.appendingPathComponent("Custom", isDirectory: true)
+
+            let save = ChatDataService.test_withFileSavesPaused {
+                let task = Task.immediate { @MainActor in try await oracle.autosaveSession(chat) }
+                manager.workspaces[index].customStoragePath = custom
+                return task
+            }
+            let url = try await save.value
+            XCTAssertEqual(url.deletingLastPathComponent(), custom.appendingPathComponent("Chats", isDirectory: true))
+            let saved = try await oracle.chatData.loadChatSession(from: url)
+            XCTAssertEqual(saved.id, chat.id)
+        }
+
+        func testDeleteRequiresTheSelectedChat() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "selected-chat")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            var chat = ChatSession(workspaceID: fixture.workspaceID, name: "Saved answer")
+            let url = try await oracle.autosaveSession(chat)
+            let original = try Data(contentsOf: url)
+            var other = ChatSession(workspaceID: fixture.workspaceID)
+            other.fileURL = url
+            await oracle.deleteSession(other)
+            XCTAssertEqual(try Data(contentsOf: url), original)
+
+            chat.fileURL = url
+            await oracle.deleteSession(chat)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        }
+
         func testStubRenameRequiresItsOwnReadableTranscript() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "stub-rename")
             addTeardownBlock { await fixture.cleanup() }
@@ -560,15 +827,13 @@ import XCTest
             oracle.storeDraftText(for: fixture.sessionID, "Draft")
             await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
 
-            func checkRefusal(_ reason: String = "can't continue") async throws {
+            func checkRefusal(_ reason: ChatToolError = OracleViewModel.oracleGroupUnavailable) async throws {
                 let before = urls.map { try? Data(contentsOf: $0) }
-                do {
-                    try await oracle.prepareOracleGroup(group, tabContext: nil)
-                    oracle.releaseOracleGroup(group)
-                    XCTFail("Expected a refusal")
-                } catch let error as ChatToolError {
-                    XCTAssertTrue(error.message.contains(reason))
-                }
+                let messages = ids.map { oracle.messagesSnapshot(for: $0).map(\.content) }
+                let call = try turns.call("Again", in: ids[1], through: MCPWindowToolName.oracleSend)
+                let result = try await turns.outcome(of: call)
+                XCTAssertThrowsError(try result.get()) { XCTAssertEqual(($0 as? ChatToolError)?.message, reason.message) }
+                XCTAssertEqual(ids.map { oracle.messagesSnapshot(for: $0).map(\.content) }, messages)
                 XCTAssertEqual(urls.map { try? Data(contentsOf: $0) }, before)
                 XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
                 XCTAssertEqual(oracle.retrieveDraftText(for: fixture.sessionID), "Draft")
@@ -585,6 +850,7 @@ import XCTest
             _ = try await oracle.chatData.loadChatSessionStub(from: urls[1])
             try await checkRefusal()
             let changes: [(inout ChatSession) -> Void] = [
+                { $0.oracleGroup = .init(groupID: group.groupID, members: group.members.reversed()) },
                 { $0.oracleGroup = nil }, { $0.workspaceID = UUID() }, { $0.composeTabID = UUID() },
                 { $0.agentModeRunID = UUID() }, { $0.agentModeSessionID = UUID() }
             ]
@@ -603,19 +869,95 @@ import XCTest
             oracle.updateMessage(withId: message.id) { $0.updateContent("Local") }
             secondary.messages[1] = StoredMessage(isUser: false, rawText: "New", sequenceIndex: 1)
             try JSONEncoder().encode(secondary).write(to: urls[1])
-            try await oracle.prepareOracleGroup(group, tabContext: nil)
+
+            turns.rejectSubmissions()
+            let observer = oracle.oracleTurnObserverForTesting
+            let sibling = try fixture.copyToEarlierFolder(urls[1])
+            let untouched = try Data(contentsOf: sibling)
+            for (lane, replacement) in [(0, nil), (1, Optional(sibling))] {
+                let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == ids[lane] })
+                oracle.setOracleTurnObserverForTesting { [weak oracle] id, checkpoint in
+                    if case .groupMemberLoaded = checkpoint, id == ids[1 - lane] {
+                        oracle?.sessions[index].fileURL = replacement
+                    }
+                }
+                try await checkRefusal()
+                XCTAssertEqual(oracle.sessions[index].fileURL, replacement)
+                XCTAssertEqual(try Data(contentsOf: sibling), untouched)
+                oracle.sessions[index].fileURL = urls[lane]
+            }
+
+            let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == ids[0] })
+            let primary = oracle.sessions[index]
+            oracle.setOracleTurnObserverForTesting { [weak oracle] id, checkpoint in
+                if case .groupMemberLoaded = checkpoint, id == primary.id {
+                    oracle?.sessions.remove(at: index)
+                }
+            }
+            try await checkRefusal()
+            guard !oracle.sessions.contains(where: { $0.id == primary.id }) else {
+                return XCTFail("The follow-up restored the removed primary")
+            }
+            oracle.sessions.insert(primary, at: index)
+            oracle.setOracleTurnObserverForTesting(observer)
+            try await oracle.prepareOracleGroup(group, tabContext: nil, activateInUI: true)
             XCTAssertEqual(ids.map { oracle.messagesSnapshot(for: $0).last?.content }, ["Local", "New"])
             oracle.releaseOracleGroup(group)
 
             oracle.sessions.removeAll { $0.id == ids[1] }
-            try await oracle.prepareOracleGroup(group, tabContext: nil)
+            try await oracle.prepareOracleGroup(group, tabContext: nil, activateInUI: true)
             XCTAssertEqual(oracle.sessions.first { $0.id == ids[1] }?.messages.last?.rawText, "New")
             oracle.releaseOracleGroup(group)
 
             _ = await oracle.sendMessage("Busy", sessionID: ids[0], overrideModel: fixture.model)
             _ = try await turns.packaged(ids[0])
-            try await checkRefusal("still answering")
+            try await checkRefusal(OracleViewModel.oracleGroupBusy)
             await oracle.cancelStreaming(in: ids[0])
+        }
+
+        func testBackgroundGroupContinuesAfterItsTabGainsAndLosesFocusDuringLookup() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-background")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let prompts = fixture.window.promptManager
+            let server = fixture.window.mcpServer
+            let turns = makeTurnDriver(for: fixture)
+            let group = await turns.savedGroup()
+            let ids = group.members.map(\.chatID)
+            let other = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Other")
+            let otherID = try XCTUnwrap(other).id
+            await prompts.switchComposeTab(otherID)
+            let displayed = oracle.currentSessionID
+            let background = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            oracle.sessions.removeAll { ids.contains($0.id) }
+
+            server.setOracleChatSendOverrideForTesting { args, promptVM, context, policy in
+                let send = Task.immediate { @MainActor in
+                    try await oracle.tool_oracleSend(args: args, promptVM: promptVM, completionPolicy: policy, tabContext: context)
+                }
+                var focused = background
+                focused.activeComposeTabID = fixture.tabID
+                prompts.loadComposeTabsFromWorkspace(focused)
+                return try await send.value
+            }
+            defer { server.setOracleChatSendOverrideForTesting(nil) }
+            let observe = oracle.oracleTurnObserverForTesting
+            oracle.setOracleTurnObserverForTesting { id, checkpoint in
+                if case .groupMemberLoaded = checkpoint, id == ids[0] {
+                    XCTAssertEqual(prompts.activeComposeTabID, fixture.tabID)
+                    prompts.loadComposeTabsFromWorkspace(background)
+                }
+                await observe?(id, checkpoint)
+            }
+            let call = turns.call(["message": .string("Again"), "chat_id": .string(ids[1].uuidString)])
+            for id in ids {
+                try await turns.answer(id, "Answer")
+            }
+            let reply = try await turns.outcome(of: call).get()
+            XCTAssertEqual(reply.decode(OracleGroupResult.self)?.oracleResults.map(\.response), ["Answer", "Answer"])
+            XCTAssertEqual(prompts.activeComposeTabID, otherID)
+            XCTAssertEqual(oracle.currentSessionID, displayed)
         }
 
         func testDeletingALaneDuringPreparationRefusesTheFollowUp() async throws {
@@ -623,13 +965,8 @@ import XCTest
             addTeardownBlock { await fixture.cleanup() }
             let turns = makeTurnDriver(for: fixture)
             let oracle = fixture.window.oracleViewModel
-            let group = await turns.newGroup()
+            let group = await turns.savedGroup()
             let ids = group.members.map(\.chatID)
-            for id in ids {
-                oracle.autosaveChatHistory(for: id, force: true)
-            }
-            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
-            oracle.releaseOracleGroup(group)
             await oracle.switchToSession(ids[1])
             let primary = try await turns.readChat(ids[0])
             let url = try XCTUnwrap(primary.fileURL)
@@ -668,12 +1005,8 @@ import XCTest
             XCTAssertEqual(oracle.retrieveDraftText(for: fixture.sessionID), "Draft")
             fixture.configureRoster([])
 
-            for step in 1 ... 3 {
-                let call = switch step {
-                case 1: first
-                case 2: try turns.call("Explicit", in: ids[1], through: MCPWindowToolName.oracleSend)
-                default: turns.call(["message": .string("Implicit"), "chat_id": .null, "mode": .null, "model": .null])
-                }
+            let manager = fixture.window.workspaceManager
+            func finish(_ call: Task<Value, Error>, step: Int) async throws {
                 try await turns.answer(ids[1], "Fast \(step)")
                 try await turns.answer(ids[0], "Slow \(step)")
                 let reply = try await turns.outcome(of: call).get()
@@ -684,6 +1017,45 @@ import XCTest
                 XCTAssertEqual(result.oracleResults.map(\.response), ["Slow \(step)", "Fast \(step)"])
                 XCTAssertEqual(oracle.currentSessionID, ids[0])
             }
+            try await finish(first, step: 1)
+
+            await oracle.switchToSession(fixture.sessionID)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let files = try ids.map { id in try XCTUnwrap(oracle.sessions.first { $0.id == id }?.fileURL) }
+            let original = try Data(contentsOf: files[1])
+            let sibling = try fixture.copyToEarlierFolder(files[1])
+            oracle.sessions.removeAll { ids.contains($0.id) }
+
+            let explicit: [String: Value] = ["message": .string("Explicit"), "chat_id": .string(ids[1].uuidString)]
+            let observer = oracle.oracleTurnObserverForTesting
+            turns.rejectSubmissions()
+            oracle.setOracleTurnObserverForTesting(nil)
+            let changed = oracle.$currentSessionID.first { $0 == ids[0] }.sink { _ in
+                manager.setActiveChatSessionID(fixture.sessionID, forTabID: fixture.tabID)
+            }
+            let result = try await turns.outcome(of: turns.call(explicit))
+            changed.cancel()
+            XCTAssertThrowsError(try result.get()) {
+                XCTAssertEqual(($0 as? ChatToolError)?.message, OracleViewModel.oracleGroupUnavailable.message)
+            }
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), fixture.sessionID)
+            XCTAssertEqual(oracle.currentSessionID, ids[0])
+            XCTAssertFalse(ids.contains { oracle.isSessionPinnedForTesting($0) })
+            XCTAssertFalse(OracleViewModel.runningOracleGroupIDs.contains(group.groupID))
+            XCTAssertEqual(turns.submissions.messages.count, 2)
+            oracle.setOracleTurnObserverForTesting(observer)
+
+            try await finish(turns.call(explicit), step: 2)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), ids[0])
+            manager.setActiveChatSessionID(nil, forTabID: fixture.tabID)
+            try await finish(turns.call(["message": .string("Implicit"), "chat_id": .null, "mode": .null, "model": .null]), step: 3)
+            XCTAssertEqual(try Data(contentsOf: files[1]), original)
+            for (index, file) in [files[0], sibling].enumerated() {
+                let saved = try await oracle.chatData.loadChatSession(from: file)
+                let answer = index == 0 ? "Slow" : "Fast"
+                XCTAssertEqual(saved.messages.map(\.rawText), ["First", "\(answer) 1", "Explicit", "\(answer) 2", "Implicit", "\(answer) 3"])
+            }
+            XCTAssertEqual(oracle.retrieveDraftText(for: fixture.sessionID), "Draft")
             let override = turns.call(["message": .string("Change"), "model": .string("current_chat_model")])
             let refusal = try await turns.outcome(of: override)
             XCTAssertThrowsError(try refusal.get()) { XCTAssertTrue("\($0)".contains("Omit model")) }
@@ -2271,10 +2643,7 @@ import XCTest
 
         init(fixture: MCPOracleCompletionPolicyFixture) {
             self.fixture = fixture
-            oracle.setOraclePostPackagingTransportOverrideForTesting { [submissions] message, _ in
-                submissions.messages.append(message)
-                throw UnexpectedTransportSubmission()
-            }
+            rejectSubmissions()
             oracle.setOracleTurnObserverForTesting { [weak self] id, checkpoint in
                 switch checkpoint {
                 case .groupMemberLoaded:
@@ -2295,6 +2664,13 @@ import XCTest
             }
         }
 
+        func rejectSubmissions() {
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [submissions] message, _ in
+                submissions.messages.append(message)
+                throw UnexpectedTransportSubmission()
+            }
+        }
+
         func startedGroup() async throws -> OracleGroupMembership {
             try await wait(until: "A group starts") { [self] in
                 oracle.sessions.contains { $0.oracleGroup != nil } || !gates.isEmpty
@@ -2307,6 +2683,16 @@ import XCTest
                 modelRaws: models ?? Array(repeating: fixture.model.rawValue, count: count),
                 name: name, tabContext: nil, activateInUI: true
             )
+        }
+
+        func savedGroup() async -> OracleGroupMembership {
+            let group = await newGroup()
+            for member in group.members {
+                oracle.autosaveChatHistory(for: member.chatID, force: true)
+            }
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            oracle.releaseOracleGroup(group)
+            return group
         }
 
         func run(
@@ -2544,6 +2930,32 @@ import XCTest
         let stream: OracleControlledStream
         let previousShowModelPresets: Bool
 
+        func answerWith(_ text: String) {
+            window.oracleViewModel.setOracleTurnObserverForTesting(nil)
+            window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { [stream] _, _ in
+                let opened = await stream.makeStream()
+                await stream.yield(ChatStreamOutput(text: text, reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                await stream.finish()
+                return opened
+            }
+        }
+
+        func savedAnswer(_ text: String = "Earlier") async throws -> ChatSession {
+            let answer = StoredMessage(isUser: false, rawText: text, sequenceIndex: 0)
+            var chat = ChatSession(workspaceID: workspaceID, composeTabID: tabID, messages: [answer])
+            chat.fileURL = try await window.oracleViewModel.autosaveSession(chat)
+            return chat
+        }
+
+        func copyToEarlierFolder(_ file: URL) throws -> URL {
+            let earlier = WorkspaceDirectoryName.directoryName(name: "Earlier", id: workspaceID)
+            let folder = storageRoot.appendingPathComponent(earlier).appendingPathComponent("Chats")
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let sibling = folder.appendingPathComponent(file.lastPathComponent)
+            try FileManager.default.copyItem(at: file, to: sibling)
+            return sibling
+        }
+
         func configureRoster(_ extra: [String], primary: String? = nil) {
             var profile = GlobalSettingsStore.shared.globalAgentModelsProfile()
             profile.syncChatModelWithOracle = false
@@ -2575,6 +2987,7 @@ import XCTest
                 ephemeral: true
             )
             await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: name)
+            await window.oracleViewModel.loadSessionsFromWorkspace()
             let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.id)
             let createdTab = await window.promptManager.createBackgroundComposeTab(
                 strategy: .blank,

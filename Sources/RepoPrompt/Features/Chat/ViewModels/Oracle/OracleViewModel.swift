@@ -1,4 +1,5 @@
 import Combine
+import os
 import SwiftUI
 
 #if DEBUG
@@ -515,7 +516,8 @@ class OracleViewModel: ObservableObject {
     private var recentDisplayedSessionIDs: [UUID] = []
     private let recentDisplayedSessionLimit = 2
     private var sessionSwitchGeneration: Int = 0
-    private var workspaceChatSessionLoadGeneration: UInt64 = 0
+    private var generatedSelectionGeneration = 0
+    private(set) var workspaceChatSessionLoadGeneration: UInt64 = 0
     private var workspaceChatSessionLoadTasks: [UUID: Task<Void, Never>] = [:]
     private let workspaceSwitchChatStubLoadConcurrency = 4
 
@@ -744,13 +746,14 @@ class OracleViewModel: ObservableObject {
                 && session.workspaceID == workspaceID
                 && session.composeTabID == tabID
         }
+        let generation = workspaceChatSessionLoadGeneration
+        func stillInScope() -> Bool {
+            !Task.isCancelled && generation == workspaceChatSessionLoadGeneration
+                && workspaceManager.activeWorkspaceID == workspaceID && workspaceManager.composeTab(with: tabID) != nil
+        }
         func stableScopedSession(_ loaded: ChatSession) -> ChatSession? {
-            guard matchesRequestedTab(loaded), workspaceManager.activeWorkspaceID == workspaceID else { return nil }
-            if let registered = sessions.first(where: { $0.id == loaded.id }) {
-                return matchesRequestedTab(registered) ? registered : nil
-            }
-            sessions.append(loaded)
-            return loaded
+            guard stillInScope() else { return nil }
+            return sessions.first { $0.id == loaded.id && $0.fileURL == loaded.fileURL && matchesRequestedTab($0) }
         }
 
         let initialIdentityMatches = sessions.filter(matchesIdentity)
@@ -777,7 +780,7 @@ class OracleViewModel: ObservableObject {
         } catch {
             return nil
         }
-        guard workspaceManager.activeWorkspaceID == workspaceID else { return nil }
+        guard stillInScope() else { return nil }
         let persisted: ChatSession?
         switch persistedLookup {
         case .notFound:
@@ -809,13 +812,9 @@ class OracleViewModel: ObservableObject {
         if targetUUID != nil, !refreshedIdentityMatches.isEmpty {
             return nil
         }
-        guard let persisted else { return nil }
-
-        sessions.append(persisted)
-        guard let loaded = await ensureSessionLoadedForBackground(persisted), matchesRequestedTab(loaded) else {
-            return nil
-        }
-        return stableScopedSession(loaded)
+        guard let persisted, oracleChatStillExists(persisted), !sessions.contains(where: { $0.id == persisted.id }) else { return nil }
+        refreshOracleChat(persisted)
+        return persisted
     }
 
     var isAnySessionStreaming: Bool {
@@ -1933,10 +1932,11 @@ class OracleViewModel: ObservableObject {
         }
         clearMCPSessionUIState(for: session.id)
         // 1) Attempt to delete file from disk (if it exists).
-        if let fileURL = session.fileURL {
+        if session.fileURL != nil {
             do {
-                // Ensure we do it on background or in an actor
-                try await chatData.deleteChatSessionFile(fileURL)
+                let (subscription, currentWorkspace) = observeWorkspace(session.workspaceID)
+                defer { subscription.cancel() }
+                try await chatData.deleteChatSessionFile(session, currentWorkspace: currentWorkspace)
             } catch {
                 print("Error deleting chat session file: \(error)")
             }
@@ -1992,11 +1992,34 @@ class OracleViewModel: ObservableObject {
     func ensureActiveSessionForCurrentTab(createIfMissing: Bool = true) async -> UUID? {
         guard let tabID = promptViewModel.activeComposeTabID else { return nil }
 
-        if let activeID = workspaceManager.activeChatSessionID(forTabID: tabID),
-           sessions.contains(where: { $0.id == activeID })
-        {
-            await switchToSession(activeID, setActiveForTab: false)
-            return currentSessionID == activeID ? activeID : nil
+        if let activeID = workspaceManager.activeChatSessionID(forTabID: tabID) {
+            guard let workspace = workspaceManager.activeWorkspace else { return nil }
+            let generation = workspaceChatSessionLoadGeneration
+            func stillBound() -> Bool {
+                !Task.isCancelled && generation == workspaceChatSessionLoadGeneration
+                    && workspaceManager.activeWorkspaceID == workspace.id && promptViewModel.activeComposeTabID == tabID
+                    && workspaceManager.activeChatSessionID(forTabID: tabID) == activeID
+            }
+            if !sessions.contains(where: { $0.id == activeID }) {
+                do {
+                    let chat = try await chatData.findSession(for: workspace, id: activeID.uuidString, composeTabID: tabID)
+                    guard stillBound() else { return nil }
+                    if let chat, !sessions.contains(where: { $0.id == activeID }) {
+                        guard oracleChatStillExists(chat) else { return nil }
+                        refreshOracleChat(chat)
+                    }
+                } catch {
+                    guard stillBound() else { return nil }
+                    print("Warning: Failed to restore the bound Oracle chat")
+                    guard sessions.contains(where: { $0.id == activeID && $0.composeTabID == tabID }) else { return nil }
+                }
+            }
+            if let chat = sessions.first(where: { $0.id == activeID && $0.composeTabID == tabID }) {
+                guard chat.workspaceID == workspace.id, await ensureSessionLoadedForBackground(chat) != nil,
+                      stillBound() else { return nil }
+                await switchToSession(activeID, setActiveForTab: false)
+                return currentSessionID == activeID ? activeID : nil
+            }
         }
 
         if let candidate = sessions(forTabID: tabID)
@@ -2682,8 +2705,20 @@ class OracleViewModel: ObservableObject {
     /// Selects a session by its short ID (e.g., "plan-ABC123")
     @MainActor
     func selectSession(byShortID shortID: String) {
-        guard let session = sessions.first(where: { $0.shortID == shortID }) else { return }
+        generatedSelectionGeneration += 1
+        let request = generatedSelectionGeneration
+        guard let workspaceID = workspaceManager.activeWorkspaceID, let tabID = promptViewModel.activeComposeTabID else { return }
+        let binding = workspaceManager.activeChatSessionID(forTabID: tabID)
+        let generation = sessionSwitchGeneration
         Task {
+            let target: ChatSession? = if let cached = sessions.first(where: { $0.shortID == shortID }) {
+                cached.isListStub ? await ensureSessionLoadedForBackground(cached) : cached
+            } else {
+                await resolveExactSessionForPopover(chatID: shortID, workspaceID: workspaceID, tabID: tabID)
+            }
+            guard let session = target, generation == sessionSwitchGeneration, request == generatedSelectionGeneration,
+                  workspaceManager.activeWorkspaceID == workspaceID, promptViewModel.activeComposeTabID == tabID,
+                  workspaceManager.activeChatSessionID(forTabID: tabID) == binding else { return }
             await switchToSession(session.id)
         }
     }
@@ -2980,7 +3015,20 @@ class OracleViewModel: ObservableObject {
             guard !deletingSessionIDs.contains(session.id) else { throw CancellationError() }
         }
 
-        return try await chatData.saveChatSession(sessionToSave, for: ws)
+        let (subscription, currentWorkspace) = observeWorkspace(wsId)
+        defer { subscription.cancel() }
+        return try await chatData.saveChatSession(sessionToSave, for: ws, currentWorkspace: currentWorkspace)
+    }
+
+    private func observeWorkspace(_ id: UUID?) -> (AnyCancellable, @Sendable () throws -> WorkspaceModel) {
+        let current = OSAllocatedUnfairLock<WorkspaceModel?>(initialState: nil)
+        let subscription = workspaceManager.$workspaces.sink { workspaces in
+            current.withLock { $0 = workspaces.first { $0.id == id } }
+        }
+        return (subscription, {
+            guard let workspace = current.withLock({ $0 }) else { throw CocoaError(.fileNoSuchFile) }
+            return workspace
+        })
     }
 
     // MARK: - Loading All Sessions
