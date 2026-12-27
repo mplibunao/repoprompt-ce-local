@@ -276,14 +276,24 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
     }
 
-    func testStandardPopoverSurvivesWorkspaceRefreshButClosesOnWorkspaceChange() {
-        let workspaceID = UUID()
-        let chat = ChatSession(workspaceID: workspaceID, composeTabID: UUID())
-        let popover = AgentOraclePill.PopoverPresentation(anchor: chat.listStub(), isExplicit: false, route: .standard)
+    func testStandardPopoverSurvivesWorkspaceRefreshButClosesOnWorkspaceChange() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let (pill, _) = installGroup(in: fixture)
+        let manager = fixture.composition.workspaceManager
+        let chat = fixture.oracleViewModel.sessions[0]
+        var generation: UInt64 = 1
+        let subscription = pill.workspaceChanges.sink { _ in generation += 1 }
+        defer { subscription.cancel() }
 
-        XCTAssertEqual(popover.retained(in: workspaceID)?.anchor.id, chat.id)
-        XCTAssertNil(popover.retained(in: UUID()))
-        XCTAssertNil(popover.retained(in: nil))
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: chat.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID, generation: generation
+        ))
+        manager.activeWorkspace = fixture.workspace
+        let choice = pill.resolvedPresentation(chat, for: request, expected: nil, currentGeneration: generation)
+        XCTAssertEqual(choice?.anchor.id, chat.id)
+        manager.activeWorkspace = nil
+        XCTAssertEqual(generation, 2)
     }
 
     func testTranscriptActionPolicyMatchesPopoverPresentation() {
@@ -370,7 +380,9 @@ final class AgentOraclePillRoutingTests: XCTestCase {
     private func installGroup(in fixture: Fixture) -> (AgentOraclePill, OracleGroupMembership) {
         let agent = UUID()
         let run = UUID()
-        let group = OracleGroupMembership(groupID: UUID(), members: (1 ... 3).map { .init(chatID: UUID(), modelRaw: "model \($0)") })
+        let group = OracleGroupMembership(groupID: UUID(), members: [AIModel.gpt54.rawValue, "model 2", "model 3"].map {
+            .init(chatID: UUID(), modelRaw: $0)
+        })
         fixture.oracleViewModel.sessions = group.members.map { member in
             ChatSession(
                 id: member.chatID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID,
@@ -405,6 +417,31 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         oracle.sessions[1].agentModeRunID = UUID()
         XCTAssertNil(pill.resolvedPresentation(oracle.sessions[1], for: request, expected: initial, currentGeneration: 2))
         XCTAssertNil(pill.presentedSession(for: choice))
+    }
+
+    func testOpenEditCannotRewriteTheForkOrReadOnlyHistory() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (_, group) = installGroup(in: fixture)
+        let primary = group.members[0].chatID
+        let question = StoredMessage(isUser: true, rawText: "Question", sequenceIndex: 0)
+        let answer = StoredMessage(isUser: false, rawText: "Answer", sequenceIndex: 1)
+        oracle.sessions[0].messages = [question, answer]
+        await oracle.switchToSession(primary)
+        let edit = MessageBubble.Edit(sessionID: primary, messageID: question.id, text: "Replacement")
+        await oracle.forkChatSession(from: answer.id)
+        let fork = try XCTUnwrap(oracle.currentSessionID)
+        XCTAssertNotEqual(fork, primary)
+        let ids = [question.id, answer.id]
+        XCTAssertEqual(oracle.messagesSnapshot(for: fork).map(\.id), ids)
+
+        await edit.submit(to: oracle, policy: .standard)
+        XCTAssertEqual(oracle.messagesSnapshot(for: fork).map(\.id), ids)
+        await oracle.switchToSession(primary)
+        await edit.submit(to: oracle, policy: .nonMutating)
+        XCTAssertEqual(oracle.messagesSnapshot(for: primary).map(\.id), ids)
+        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
     }
 
     func testGeneratedAnswerKeepsItsUnownedLanesWhenAnAgentAnswers() async throws {
@@ -473,6 +510,43 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1", "Oracle 3"])
     }
 
+    func testDiscardingSessionsRetiresOnlyFullySavedInactiveTurns() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (_, group) = installGroup(in: fixture)
+        let turn = UUID()
+        oracle.latestOracleTurnIDs[group.groupID] = turn
+        var chats = oracle.sessions
+        for index in chats.indices {
+            chats[index].agentModeSessionID = nil
+            chats[index].agentModeRunID = nil
+            chats[index].oracleLaneOutcome = .init(turnID: turn, status: .completed, message: nil, answerMessageID: nil)
+            chats[index].fileURL = try await oracle.chatData.saveChatSession(chats[index], for: fixture.workspace)
+        }
+        oracle.sessions = chats
+
+        oracle.answeringOracleLanes[group.groupID] = []
+        await oracle.loadSessionsFromWorkspace()
+        XCTAssertEqual(oracle.latestOracleTurnIDs[group.groupID], turn)
+
+        oracle.answeringOracleLanes[group.groupID] = nil
+        let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chats[1].id })
+        oracle.sessions[index].oracleLaneOutcome = nil
+        await oracle.loadSessionsFromWorkspace()
+        XCTAssertEqual(oracle.latestOracleTurnIDs[group.groupID], turn)
+
+        let otherWriter = ChatDataService()
+        let newer = UUID()
+        for var chat in chats {
+            chat.oracleLaneOutcome = .init(turnID: newer, status: .completed, message: nil, answerMessageID: nil)
+            _ = try await otherWriter.saveChatSession(chat, for: fixture.workspace)
+        }
+        await oracle.loadSessionsFromWorkspace()
+        let primary = try XCTUnwrap(oracle.sessions.first { $0.id == chats[0].id })
+        XCTAssertEqual(oracle.latestOracleLaneOutcome(for: primary)?.turnID, newer)
+    }
+
     func testRestartRequiresAgreementAndUsesTheAnswerModelRatherThanALaterMessage() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
@@ -487,12 +561,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(buttons.lanes.map(\.status), Array(repeating: "No result saved", count: 3))
         oracle.sessions[2].oracleLaneOutcome = .init(turnID: UUID(), status: .cancelled, message: nil, answerMessageID: nil)
         XCTAssertEqual(buttons.lanes.map(\.status), Array(repeating: "No result saved", count: 3))
-        XCTAssertEqual(buttons.lanes.first?.model, "model 1")
+        XCTAssertEqual(buttons.lanes.first?.model, AIModel.gpt54.displayName)
         oracle.sessions[2].oracleLaneOutcome = .init(turnID: turn, status: .cancelled, message: nil, answerMessageID: nil)
         XCTAssertEqual(buttons.lanes.map(\.status), ["completed", "failed: offline", "cancelled"])
         XCTAssertEqual(buttons.lanes.map(\.model), ["answered", "model 2", "model 3"])
         oracle.sessions[0] = oracle.sessions[0].listStub()
-        XCTAssertEqual(buttons.lanes.first?.model, "model 1")
+        XCTAssertEqual(buttons.lanes.first?.model, AIModel.gpt54.displayName)
     }
 
     func testLanesWaitForTheirSiblingsAndTheFinalSaveBeforeShowingResults() async throws {
@@ -616,6 +690,42 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             )?.id,
             staleCompleted.id
         )
+    }
+
+    func testExactLinkRestoresOnlyMatchingLaneHeadersPastTheHistoryLimit() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        let previousLimit = UserDefaults.standard.object(forKey: "chatHistoryLimit")
+        defer { UserDefaults.standard.set(previousLimit, forKey: "chatHistoryLimit") }
+        UserDefaults.standard.set(ChatHistoryLimit.fifty.rawValue, forKey: "chatHistoryLimit")
+        let turn = UUID()
+        var chats = oracle.sessions
+        for index in chats.indices {
+            chats[index].oracleLaneOutcome = .init(turnID: turn, status: .completed, message: nil, answerMessageID: chats[index].messages[0].id)
+            let url = try await oracle.chatData.saveChatSession(chats[index], for: fixture.workspace)
+            try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: url.path)
+        }
+        for _ in 0 ..< ChatHistoryLimit.fifty.rawValue {
+            _ = try await oracle.chatData.saveChatSession(ChatSession(composeTabID: fixture.tabID), for: fixture.workspace)
+        }
+        await oracle.loadSessionsFromWorkspace()
+        XCTAssertFalse(oracle.sessions.contains { $0.oracleGroup == group })
+        let linked = chats[1]
+        let target = await oracle.resolveExactSessionForPopover(chatID: linked.shortID, workspaceID: fixture.workspace.id, tabID: fixture.tabID)
+        XCTAssertEqual(target?.messages.map(\.id), linked.messages.map(\.id))
+        let buttons = pill.laneButtons(for: linked.id)
+        XCTAssertEqual(buttons.lanes.map(\.id), chats.map(\.id))
+        XCTAssertEqual(buttons.lanes.map(\.status), ["completed", "completed", "completed"])
+        XCTAssertEqual(oracle.sessions.filter(\.isListStub).filter { $0.oracleGroup == group }.count, 2)
+
+        await oracle.loadSessionsFromWorkspace()
+        chats[0].agentModeRunID = UUID()
+        _ = try await oracle.chatData.saveChatSession(chats[0], for: fixture.workspace)
+        _ = await oracle.resolveExactSessionForPopover(chatID: linked.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID)
+        XCTAssertFalse(oracle.sessions.contains { $0.id == chats[0].id })
+        XCTAssertEqual(buttons.lanes.map(\.id), [linked.id, chats[2].id])
     }
 
     func testExactPersistedResolutionHydratesAndRegistersUUIDAndShortID() async throws {
@@ -838,6 +948,28 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                 return (UUID(), streams[index].stream)
             }
             return streams.map(\.continuation)
+        }
+
+        func testOpenEditCannotInterruptANewQuery() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.cleanup() }
+            let oracle = fixture.oracleViewModel
+            let (_, group) = installGroup(in: fixture)
+            let primary = group.members[0].chatID
+            let question = StoredMessage(isUser: true, rawText: "Original")
+            oracle.sessions[0].messages = [question]
+            await oracle.switchToSession(primary)
+            let edit = MessageBubble.Edit(sessionID: primary, messageID: question.id, text: "Replacement")
+            let model = AIModel.openaiCustom(name: "Streaming")
+            let streams = installStreams(in: fixture, models: [model])
+            defer { streams.forEach { $0.finish() } }
+            await oracle.sendMessage("Next", sessionID: primary, overrideModel: model)
+            let query = try XCTUnwrap(oracle.activeQueryId(for: primary))
+            await edit.submit(to: oracle, policy: .standard)
+            XCTAssertEqual(oracle.activeQueryId(for: primary), query)
+            XCTAssertEqual(oracle.messagesSnapshot(for: primary).first?.id, question.id)
+            await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+            await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
         }
 
         func testStopLeavesTheSiblingAndTheNextQueryAnswering() async throws {

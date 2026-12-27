@@ -762,9 +762,26 @@ class OracleViewModel: ObservableObject {
             !Task.isCancelled && generation == workspaceChatSessionLoadGeneration
                 && workspaceManager.activeWorkspaceID == workspaceID && workspaceManager.composeTab(with: tabID) != nil
         }
-        func stableScopedSession(_ loaded: ChatSession) -> ChatSession? {
-            guard stillInScope() else { return nil }
-            return sessions.first { $0.id == loaded.id && $0.fileURL == loaded.fileURL && matchesRequestedTab($0) }
+        func stableScopedSession(_ loaded: ChatSession) async -> ChatSession? {
+            // An exact link can reach an entire group outside the history display limit.
+            var headers: [ChatSession] = []
+            if let group = loaded.validOracleGroup {
+                for member in group.members where !sessions.contains(where: { $0.id == member.chatID }) {
+                    if let header = try? await chatData.loadChatSession(id: member.chatID, for: workspace, stub: true),
+                       header.sharesOracleGroup(with: loaded)
+                    {
+                        headers.append(header)
+                    }
+                }
+            }
+            guard stillInScope(),
+                  let current = sessions.first(where: { $0.id == loaded.id && $0.fileURL == loaded.fileURL && matchesRequestedTab($0) }),
+                  current.oracleGroup == loaded.oracleGroup, current.agentModeSessionID == loaded.agentModeSessionID,
+                  current.agentModeRunID == loaded.agentModeRunID, !deletingSessionIDs.contains(current.id) else { return nil }
+            for header in headers where !sessions.contains(where: { $0.id == header.id }) && oracleChatStillExists(header) {
+                sessions.append(header)
+            }
+            return current
         }
 
         let initialIdentityMatches = sessions.filter(matchesIdentity)
@@ -775,7 +792,7 @@ class OracleViewModel: ObservableObject {
                   let loaded = await ensureSessionLoadedForBackground(inMemory),
                   matchesRequestedTab(loaded)
             else { return nil }
-            return stableScopedSession(loaded)
+            return await stableScopedSession(loaded)
         }
         if targetUUID != nil, !initialIdentityMatches.isEmpty {
             return nil
@@ -818,14 +835,14 @@ class OracleViewModel: ObservableObject {
                   let loaded = await ensureSessionLoadedForBackground(inMemory),
                   matchesRequestedTab(loaded)
             else { return nil }
-            return stableScopedSession(loaded)
+            return await stableScopedSession(loaded)
         }
         if targetUUID != nil, !refreshedIdentityMatches.isEmpty {
             return nil
         }
         guard let persisted, oracleChatStillExists(persisted), !sessions.contains(where: { $0.id == persisted.id }) else { return nil }
         refreshOracleChat(persisted)
-        return persisted
+        return await stableScopedSession(persisted)
     }
 
     var isAnySessionStreaming: Bool {
@@ -2081,7 +2098,7 @@ class OracleViewModel: ObservableObject {
             let generation = workspaceChatSessionLoadGeneration
             do {
                 let resolved = try await chatData.loadChatSession(id: session.id, for: workspace, source: fileURL)
-                guard resolved.composeTabID == session.composeTabID,
+                guard resolved.oracleGroup == session.oracleGroup, resolved.composeTabID == session.composeTabID,
                       resolved.agentModeSessionID == session.agentModeSessionID,
                       resolved.agentModeRunID == session.agentModeRunID else { return nil }
 
@@ -2092,7 +2109,7 @@ class OracleViewModel: ObservableObject {
                       let index = sessions.firstIndex(where: { $0.id == session.id }) else { return nil }
                 let current = sessions[index]
                 if current != session {
-                    guard !sessionNeedsMessageLoad(current), current.workspaceID == workspace.id,
+                    guard !sessionNeedsMessageLoad(current), current.workspaceID == workspace.id, current.oracleGroup == session.oracleGroup,
                           current.fileURL == fileURL, current.composeTabID == session.composeTabID,
                           current.agentModeSessionID == session.agentModeSessionID,
                           current.agentModeRunID == session.agentModeRunID else { return nil }
@@ -2190,6 +2207,15 @@ class OracleViewModel: ObservableObject {
                 ]
             )
         #endif
+        // Another window can advance a saved group while this workspace is closed.
+        for chat in sessions {
+            guard let group = chat.validOracleGroup, group.members.first?.chatID == chat.id,
+                  let turn = latestOracleTurnIDs[group.groupID], answeringOracleLanes[group.groupID] == nil,
+                  !Self.runningOracleGroupIDs.contains(group.groupID),
+                  allLanesSaved(turn, for: chat, group: group) else { continue }
+            latestOracleTurnIDs[group.groupID] = nil
+        }
+
         // If there's no new workspace, clear sessions or do fallback
         guard let workspace = newWorkspace else {
             // Clear sessions

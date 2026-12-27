@@ -283,6 +283,7 @@ struct MessageBubble: View {
     @ObservedObject var viewModel: OracleViewModel
     let isLatestMessage: Bool
     let actionPolicy: ChatTranscriptActionPolicy
+    let sessionID: UUID?
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     // Flags for hover states
@@ -292,9 +293,28 @@ struct MessageBubble: View {
     @State private var isHoveringFork = false // Add state for fork button hover
     @State private var isHoveringEdit = false // Add state for edit button hover
 
-    // Edit mode state
-    @State private var isEditingMessage = false
-    @State private var editedText = ""
+    @State private var draft: Edit?
+
+    struct Edit {
+        let sessionID: UUID?
+        let messageID: UUID
+        var text: String
+
+        @MainActor
+        func submit(to oracle: OracleViewModel, policy: ChatTranscriptActionPolicy) async {
+            // Fork copies message IDs, so the message alone can't identify the chat being edited.
+            guard policy.allowsEdit(in: sessionID, oracle: oracle),
+                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            await oracle.editAndResendMessage(messageId: messageID, newContent: text)
+        }
+    }
+
+    private func submitEdit() {
+        Task {
+            await draft?.submit(to: viewModel, policy: actionPolicy)
+            draft = nil
+        }
+    }
 
     /// For adaptive colors
     @Environment(\.colorScheme) private var colorScheme
@@ -314,47 +334,37 @@ struct MessageBubble: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
+        .onChange(of: actionPolicy.allowsEdit(in: sessionID, oracle: viewModel) ? sessionID : nil) { _, _ in
+            draft = nil
+        }
     }
 
     private var userBubble: some View {
         VStack(alignment: .trailing, spacing: 4) {
             // The user bubble content
             Group {
-                if isEditingMessage {
+                if let edit = draft {
                     // Edit mode: show text editor
                     VStack(alignment: .leading, spacing: 8) {
                         ZStack {
-                            TextEditor(text: $editedText)
+                            TextEditor(text: Binding(get: { draft?.text ?? edit.text }, set: { draft?.text = $0 }))
                                 .font(fontPreset.font)
                                 .frame(minHeight: 60)
                                 .scrollContentBackground(.hidden)
                                 .background(Color.clear)
 
-                            // Invisible buttons to capture keyboard shortcuts
+                            // Invisible button to capture Escape
                             Button("") {
-                                isEditingMessage = false
-                                editedText = message.content
+                                draft = nil
                             }
                             .keyboardShortcut(.escape, modifiers: [])
-                            .hidden()
-
-                            Button("") {
-                                if !editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Task {
-                                        await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                        isEditingMessage = false
-                                    }
-                                }
-                            }
-                            .keyboardShortcut(.return, modifiers: .command)
                             .hidden()
                         }
 
                         // Submit and Cancel buttons
                         HStack(spacing: 8) {
                             Button {
-                                isEditingMessage = false
-                                editedText = message.content
+                                draft = nil
                             } label: {
                                 HStack(spacing: 4) {
                                     Text("Cancel")
@@ -364,12 +374,7 @@ struct MessageBubble: View {
                             }
                             .buttonStyle(CustomButtonStyle())
 
-                            Button {
-                                Task {
-                                    await viewModel.editAndResendMessage(messageId: message.id, newContent: editedText)
-                                    isEditingMessage = false
-                                }
-                            } label: {
+                            Button(action: submitEdit) {
                                 HStack(spacing: 4) {
                                     Text("Submit")
                                     Text("⌘⏎")
@@ -377,7 +382,8 @@ struct MessageBubble: View {
                                 }
                             }
                             .buttonStyle(CustomButtonStyle())
-                            .disabled(editedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .disabled(edit.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                         }
                     }
                 } else {
@@ -416,13 +422,11 @@ struct MessageBubble: View {
                     )
 
                     if actionPolicy.allowsMutatingActions {
-                        EditButtonOverlay(
-                            isHoveringEdit: $isHoveringEdit,
-                            isEditingMessage: $isEditingMessage,
-                            editedText: $editedText,
-                            messageContent: message.content,
-                            isDisabled: viewModel.isSessionStreaming(viewModel.currentSessionID)
-                        )
+                        if let sessionID, sessionID == viewModel.currentSessionID {
+                            EditButtonOverlay(isHoveringEdit: $isHoveringEdit, isDisabled: viewModel.isSessionStreaming(sessionID)) {
+                                draft = Edit(sessionID: sessionID, messageID: message.id, text: message.content)
+                            }
+                        }
 
                         DeleteButtonOverlay(
                             message: message,
@@ -569,16 +573,11 @@ private struct BubbleContainer<Content: View>: View {
 
 private struct EditButtonOverlay: View {
     @Binding var isHoveringEdit: Bool
-    @Binding var isEditingMessage: Bool
-    @Binding var editedText: String
-    let messageContent: String
     let isDisabled: Bool
+    let edit: () -> Void
 
     var body: some View {
-        Button(action: {
-            editedText = messageContent
-            isEditingMessage = true
-        }) {
+        Button(action: edit) {
             Image(systemName: "pencil")
                 .foregroundColor(isDisabled ? BubbleColors.copyIconNormal.opacity(0.3) : (isHoveringEdit ? BubbleColors.highContrastCopyIconHover : BubbleColors.copyIconNormal))
                 .frame(width: 20, height: 20)

@@ -9,6 +9,12 @@ enum ChatTranscriptActionPolicy: Equatable {
         self == .standard
     }
 
+    @MainActor
+    func allowsEdit(in sessionID: UUID?, oracle: OracleViewModel) -> Bool {
+        guard allowsMutatingActions, let sessionID, sessionID == oracle.currentSessionID else { return false }
+        return !oracle.isSessionStreaming(sessionID)
+    }
+
     /// Whether this transcript displays provider token accounting.
     var showsTokenUsage: Bool {
         self == .standard
@@ -131,6 +137,7 @@ struct ChatMessagesView: View {
             }
             .onAppear {
                 if autoScrollOnAppear {
+                    setAutoScrollEnabled(isRenderedSessionStreaming)
                     // Scroll to the bottom immediately with no animation
                     scrollToBottom(proxy, true, false)
                 }
@@ -258,7 +265,8 @@ struct ChatMessagesView: View {
                     message: message,
                     viewModel: viewModel,
                     isLatestMessage: message.id == renderedMessages.last?.id,
-                    actionPolicy: actionPolicy
+                    actionPolicy: actionPolicy,
+                    sessionID: renderedSessionID
                 )
                 .id(message.id)
             }

@@ -1,3 +1,4 @@
+import Combine
 import RepoPromptDomainRuntime
 import SwiftUI
 
@@ -67,9 +68,7 @@ enum AgentOraclePillLogic {
     }
 
     static func isGroupAnchor(_ session: ChatSession, agentID: UUID?, runID: UUID?) -> Bool {
-        guard let group = session.oracleGroup, OracleRosterContract.groupLaneCounts.contains(group.members.count) else { return false }
-        let ids = Set(group.members.map(\.chatID))
-        guard ids.count == group.members.count, ids.contains(session.id) else { return false }
+        guard session.validOracleGroup != nil else { return false }
         if session.agentModeSessionID == nil, session.agentModeRunID == nil {
             return true
         }
@@ -206,17 +205,10 @@ struct AgentOraclePill: View {
             !isExplicit && anchor.oracleGroup == nil
         }
 
-        func retained(in workspaceID: UUID?) -> Self? {
-            guard let workspaceID, anchor.workspaceID == workspaceID else { return nil }
-            return self
-        }
-
         func accepts(_ chat: ChatSession) -> Bool {
-            guard chat.workspaceID == anchor.workspaceID, chat.composeTabID == anchor.composeTabID,
-                  chat.oracleGroup == anchor.oracleGroup else { return false }
-            guard let group = anchor.oracleGroup else { return chat.id == anchor.id }
-            return group.members.contains { $0.chatID == chat.id }
-                && chat.agentModeSessionID == anchor.agentModeSessionID && chat.agentModeRunID == anchor.agentModeRunID
+            guard anchor.oracleGroup == nil else { return chat.sharesOracleGroup(with: anchor) }
+            return chat.oracleGroup == nil && chat.id == anchor.id && chat.workspaceID == anchor.workspaceID
+                && chat.composeTabID == anchor.composeTabID
         }
 
         func actionPolicy(currentSessionID: UUID?) -> ChatTranscriptActionPolicy {
@@ -233,6 +225,10 @@ struct AgentOraclePill: View {
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
         fontScale.preset
+    }
+
+    var workspaceChanges: some Publisher<UUID?, Never> {
+        oracleViewModel.workspaceManager.$activeWorkspaceID.removeDuplicates().dropFirst()
     }
 
     private var eligibleTabSessions: [ChatSession] {
@@ -383,11 +379,7 @@ struct AgentOraclePill: View {
             openRequestGeneration &+= 1
             reconcilePresentedSession()
         }
-        .onReceive(oracleViewModel.workspaceManager.$activeWorkspaceID) { workspaceID in
-            if presentedPopover?.retained(in: workspaceID) == nil {
-                dismissPopover()
-            }
-        }
+        .onReceive(workspaceChanges) { _ in dismissPopover() }
     }
 
     @ViewBuilder
@@ -469,10 +461,7 @@ struct AgentOraclePill: View {
             // History can belong to an earlier run. Every sibling must match that run exactly.
             return group.members.enumerated().compactMap { index, member in
                 guard let chat = oracle.sessions.first(where: { $0.id == member.chatID }),
-                      chat.oracleGroup == group, chat.workspaceID == workspaceID,
-                      OracleViewModel.sessionBelongsToResolvedTab(chat, tabID: tabID),
-                      chat.agentModeSessionID == anchor.agentModeSessionID,
-                      chat.agentModeRunID == anchor.agentModeRunID else { return nil }
+                      chat.sharesOracleGroup(with: anchor) else { return nil }
                 let outcome = oracle.latestOracleLaneOutcome(for: chat)
                 let model = outcome?.answerMessageID.flatMap { oracle.oracleAnswerModel($0, in: chat) }
                 let status: String = if let answering = oracle.answeringOracleLanes[group.groupID] {
@@ -482,7 +471,8 @@ struct AgentOraclePill: View {
                 } else {
                     "No result saved"
                 }
-                return Lane(id: chat.id, name: OracleRosterContract.displayLabel(laneIndex: index), model: model ?? member.modelRaw, status: status)
+                let label = model ?? AIModel.fromModelName(member.modelRaw)?.displayName ?? member.modelRaw
+                return Lane(id: chat.id, name: OracleRosterContract.displayLabel(laneIndex: index), model: label, status: status)
             }
         }
 
@@ -505,6 +495,7 @@ struct AgentOraclePill: View {
                     .tint(lane.id == anchorID ? Color.accentColor : Color.secondary)
                     .hoverTooltip(description, .top)
                     .accessibilityLabel(description)
+                    .accessibilityAddTraits(lane.id == anchorID ? .isSelected : [])
                 }
             }
         }

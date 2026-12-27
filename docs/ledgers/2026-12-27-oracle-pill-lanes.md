@@ -9,6 +9,7 @@ I want to read each Oracle’s answer and stop one Oracle while the others keep 
 | 3. Open the selected transcript and guard its actions | done | `feat(agent-mode): open the selected Oracle transcript` |
 | 4. Stop the selected lane | done | `fix(agent-mode): stop only the selected Oracle` |
 | 5. Keep the selected answer open across workspace list refreshes | done | `fix(agent-mode): keep the Oracle popover open on workspace refresh` |
+| 6. Keep edits and saved answers with their chats | done | `fix(agent-mode): keep Oracle edits and saved answers with their chats` |
 
 ## 1. Limit stream updates to the open transcript
 
@@ -56,6 +57,16 @@ Before the change I counted one update each for the status row, the Oracle, Cont
 
 ## 5. Keep the selected answer open across workspace list refreshes
 
-When I rename a workspace in another window, `reloadWorkspacesFromDisk` can publish the same active workspace ID again. The popover closed even though I was still reading an answer in that workspace. I now compare the published ID with the workspace of the open chat. This keeps the answer open whether I clicked the pill or followed a link. I still dismiss the popover when I switch workspaces.
+When I rename a workspace in another window, `reloadWorkspacesFromDisk` can publish the same active workspace ID again. The popover closed even though I was still reading an answer in that workspace. I first compared the published ID with the workspace of the open chat. This keeps the answer open whether I clicked the pill or followed a link. I still dismiss the popover when I switch workspaces.
 
-I opened a standard popover for a streaming chat in an offscreen window. At `34ccb05ee` the chat lost its pin when I assigned the same workspace. With the fix it kept the pin until I switched workspaces. I removed the temporary window setup. `testStandardPopoverSurvivesWorkspaceRefreshButClosesOnWorkspaceChange` checks the selected chat ID after a refresh and dismissal after a switch.
+I opened a standard popover for a streaming chat in an offscreen window. At `34ccb05ee` the chat lost its pin when I assigned the same workspace. With the fix it kept the pin until I switched workspaces. I removed the temporary window setup. `testStandardPopoverSurvivesWorkspaceRefreshButClosesOnWorkspaceChange` now checks that a refresh preserves the selected chat ID and a workspace change invalidates the pending request.
+
+## 6. Keep edits and saved answers with their chats
+
+Fork copies message IDs. I opened a draft on the first question, forked its answer and submitted the old draft. The fork lost both original messages. I also reproduced an old draft cancelling a new query in the same chat. Submit and ⌘⏎ now share one button. Before sending, I check that the chat I edited is still current, allows edits and has no active stream. I close the editor when the chat loses permission.
+
+I saved three answers and 50 newer chats, then reopened the second answer by its short ID. I saw “No result saved” on the only button. I now read the missing headers by UUID and check each one against the opening chat before showing the group. I loaded the chosen answer and got all three statuses. The other two chats stayed unloaded. A header from another run didn’t get a button.
+
+I reproduced a stale request ID by saving a newer turn through a second writer. When I leave a workspace I forget the local ID only if the group is idle and every lane saved that turn. I also found that publishing the same workspace ID during a load discarded the first click. I now ignore workspace notifications that repeat the same ID.
+
+In an offscreen SwiftUI panel I opened Edit and forked the answer. Submit disappeared and both chats kept their message IDs. I also opened Oracle 2 while it was already streaming. Before the change, automatic scrolling stayed off and none of the buttons reported the selected accessibility trait. Afterward, automatic scrolling turned on and only Oracle 2 reported that trait. I removed the panel. The 200 ms delay can still postpone scrolling during sustained output. I still need to check that in the native popover.

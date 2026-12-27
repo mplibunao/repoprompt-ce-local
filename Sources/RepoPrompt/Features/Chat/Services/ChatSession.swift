@@ -1,4 +1,5 @@
 import Foundation
+import RepoPromptDomainRuntime
 
 enum ChatSessionError: Error {
     case emptySession
@@ -203,6 +204,18 @@ extension ChatSession {
     var isListStub: Bool {
         messages.isEmpty &&
             messageCount != nil
+    }
+
+    var validOracleGroup: OracleGroupMembership? {
+        guard let group = oracleGroup, OracleRosterContract.groupLaneCounts.contains(group.members.count) else { return nil }
+        let ids = Set(group.members.map(\.chatID))
+        return ids.count == group.members.count && ids.contains(id) ? group : nil
+    }
+
+    func sharesOracleGroup(with anchor: ChatSession) -> Bool {
+        guard let group = validOracleGroup, group == anchor.oracleGroup else { return false }
+        return workspaceID == anchor.workspaceID && composeTabID == anchor.composeTabID
+            && agentModeSessionID == anchor.agentModeSessionID && agentModeRunID == anchor.agentModeRunID
     }
 
     /// Returns a lightweight copy suitable for session lists (drops heavy payloads).

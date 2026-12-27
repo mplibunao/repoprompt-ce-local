@@ -366,10 +366,13 @@ extension OracleViewModel {
         if let latest = latestOracleTurnIDs[group.groupID] {
             return latest == outcome.turnID ? outcome : nil
         }
-        let agreed = group.members.allSatisfy { member in
-            sessions.contains { $0.id == member.chatID && $0.oracleGroup == group && $0.oracleLaneOutcome?.turnID == outcome.turnID }
+        return allLanesSaved(outcome.turnID, for: session, group: group) ? outcome : nil
+    }
+
+    func allLanesSaved(_ turnID: UUID, for anchor: ChatSession, group: OracleGroupMembership) -> Bool {
+        group.members.allSatisfy { member in
+            sessions.contains { $0.id == member.chatID && $0.sharesOracleGroup(with: anchor) && $0.oracleLaneOutcome?.turnID == turnID }
         }
-        return agreed ? outcome : nil
     }
 
     func settleOracleGroup(
