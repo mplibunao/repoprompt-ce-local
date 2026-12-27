@@ -365,6 +365,8 @@ final class DomainWorkspacePresentationBridge {
     }
 
     private func consume(_ event: DomainWorkspaceEvent) async {
+        // This includes an event that is skipped below, because a snapshot has already brought its change.
+        defer { event.operationID.map { workspaceManager?.forgetWrite($0) } }
         guard event.sequence > lastPublicationSequence else { return }
         let gap = lastPublicationSequence != 0 && event.sequence != lastPublicationSequence &+ 1
         if !gap, await suppressSelfEcho(for: event) {

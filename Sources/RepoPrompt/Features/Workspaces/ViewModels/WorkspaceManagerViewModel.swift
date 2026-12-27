@@ -902,6 +902,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var pendingPromptEdit: String?
     /// Passes text to the runs bound to a tab at the moment it is stored there.
     var storedPromptEditHandler: ((_ text: String, _ tab: WorkspaceSelectionIdentity) -> Void)?
+    /// What this window has sent to the runtime, by operation, until it has handled the write's event.
+    private var writesUnderWay: [UUID: WorkspaceModel] = [:]
     private var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingDefaultWorkspaceCreationTask: Task<Void, Never>?
     private var awaitInitialDomainWorkspaceProjection: (@MainActor () async -> Void)?
@@ -5234,6 +5236,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                       domainWorkingCommitGeneration[workspaceID] == generation,
                       self.workspace(withID: workspaceID)?.isEphemeral == false
                 else { return }
+                writesUnderWay[operationID] = workspace
                 let outcome = try await domainWorkspaceAuthorityClient.replaceWorking(
                     workspace,
                     fileURL: fileURL,
@@ -5245,6 +5248,10 @@ class WorkspaceManagerViewModel: ObservableObject {
                 #else
                     let abandonAfterOutcome = false
                 #endif
+                // Only an applied write has an event.
+                if outcome.disposition != .applied {
+                    forgetWrite(operationID)
+                }
                 applyDomainAuthorityOutcome(outcome, workspaceID: workspaceID)
                 guard !abandonAfterOutcome, !Task.isCancelled, outcome.errorCode != .cancelled else { return }
                 if !Self.isSuccessfulDomainOutcome(outcome) {
@@ -5830,7 +5837,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     ) {
         guard publicationSequence >= lastDomainProjectionSequence else { return }
         lastDomainProjectionSequence = publicationSequence
-        let persistedProjection = projectedWorkspaces.filter { !$0.isEphemeral }
+        let persistedProjection = keepingNewerPrompts(in: projectedWorkspaces.filter { !$0.isEphemeral })
         let persistedWorkspaceIDs = Set(persistedProjection.map(\.id))
         let localProjection = Self.preservingLocalEphemeralWorkspaces(
             in: persistedProjection,
@@ -5912,6 +5919,27 @@ class WorkspaceManagerViewModel: ObservableObject {
             publishDomainAuthorityIssueIfChanged(nil)
         }
         synchronizeDomainAuthorityIssueForActiveWorkspace(operation: "authority_projection")
+    }
+
+    /// A change of another workspace can bring a write of this window before the window has handled
+    /// the write's own event. The stored prompt then stays, because it can have been edited since.
+    /// Any other text comes from outside and is taken.
+    private func keepingNewerPrompts(in projectedWorkspaces: [WorkspaceModel]) -> [WorkspaceModel] {
+        projectedWorkspaces.map { projected in
+            let sentTabs = writesUnderWay.values.filter { $0.id == projected.id }.flatMap(\.composeTabs)
+            var result = projected
+            for (index, tab) in projected.composeTabs.enumerated()
+                where sentTabs.contains(where: { $0.id == tab.id && $0.promptText == tab.promptText })
+            {
+                let identity = WorkspaceSelectionIdentity(workspaceID: projected.id, tabID: tab.id)
+                result.composeTabs[index].promptText = composeTab(for: identity)?.promptText ?? tab.promptText
+            }
+            return result
+        }
+    }
+
+    func forgetWrite(_ operationID: UUID) {
+        writesUnderWay[operationID] = nil
     }
 
     /// Canonical projections intentionally exclude ephemeral records. Preserve locally owned
@@ -7675,7 +7703,9 @@ class WorkspaceManagerViewModel: ObservableObject {
             pending.cancel()
             await pending.value
         }
-        if let scheduled = scheduledWorkspaceSaveTasks.removeValue(forKey: workspaceID) {
+        // Each save removes its own entry when it ends. A closing window and a quit wait until then,
+        // because a canceled save can already be writing.
+        if let scheduled = scheduledWorkspaceSaveTasks[workspaceID] {
             scheduled.values.forEach { $0.cancel() }
             for task in scheduled.values {
                 await task.value
@@ -8706,7 +8736,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func pollAndSaveState(source: WorkspaceSaveSource = .pollAndSaveState) {
-        guard let active = activeWorkspace else { return }
+        // The quit runs its own save. One that starts later could write after the quit has moved on.
+        guard !WindowStatesManager.shared.isTerminating, let active = activeWorkspace else { return }
         let workspaceID = active.id
 
         // Post notification to allow SwiftUI views to flush pending state
@@ -12434,20 +12465,25 @@ class WorkspaceManagerViewModel: ObservableObject {
             for earlierSave in earlierSaves {
                 await earlierSave.value
             }
-            guard !Task.isCancelled, let self else { return }
+            guard let self else { return }
+            let windows = WindowStatesManager.shared
+            // The quit can be past its deadline before it gets to cancel what is left.
+            var outcome: WorkspacePersistenceOutcome = if windows.isPastSaveDeadline {
+                .rejected(reason: "quit_deadline_passed", category: .cancelled)
+            } else {
+                await save(self)
+            }
             // Typing moves the version for a moment longer, and a save gives up after two moves. It runs
             // once more when no tick follows. After a conflict, or beside the save that a switch or a
             // refresh runs itself, that could overwrite newer text.
-            var outcome = await save(self)
             if case let .rejected(rejection) = outcome,
-               rejection.category == .localSavePreparationRetryExhausted, !Task.isCancelled,
+               rejection.category == .localSavePreparationRetryExhausted, !windows.isPastSaveDeadline,
                !isSwitchingWorkspace, !isRefreshing,
-               pollTimer?.isValid != true || WindowStatesManager.shared.isTerminating
+               pollTimer?.isValid != true || windows.isTerminating
             {
                 outcome = await save(self)
             }
-            guard case let .rejected(rejection) = outcome, !Task.isCancelled, WindowStatesManager.shared.isTerminating
-            else { return }
+            guard case let .rejected(rejection) = outcome, !Task.isCancelled, windows.isTerminating else { return }
             Self.logger.error("A save of workspace \(workspaceID, privacy: .public) failed at quit: \(rejection.category.rawValue, privacy: .public)")
         }
         scheduledWorkspaceSaveTasks[workspaceID, default: [:]][taskID] = task
@@ -12673,6 +12709,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             let exists = snapshot.workspaces.contains {
                 $0.document.workspaceID == workspaceToSave.id
             }
+            let operationID = UUID()
+            writesUnderWay[operationID] = workspaceToSave
             outcome = if exists {
                 try await domainWorkspaceAuthorityClient.save(
                     workspaceToSave,
@@ -12681,14 +12719,17 @@ class WorkspaceManagerViewModel: ObservableObject {
                         workspaceToSave.id
                     ]?.workingRevision,
                     expectedContentDigest: domainWorkspaceDigestsByID[workspaceToSave.id],
-                    operationIDs: .init()
+                    operationIDs: .init(saved: operationID)
                 )
             } else {
                 try await domainWorkspaceAuthorityClient.create(
                     workspaceToSave,
                     fileURL: targetURL,
-                    operationID: UUID()
+                    operationID: operationID
                 )
+            }
+            if outcome.disposition != .applied {
+                forgetWrite(operationID)
             }
         }
         if !requiresExactSnapshotAttempt {

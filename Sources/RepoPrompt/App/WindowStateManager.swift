@@ -306,6 +306,13 @@ class WindowStatesManager: ObservableObject {
     /// This is checked by views and view models before triggering updates.
     private(set) var isTerminating = false
 
+    /// When the quit stops waiting for saves, set once it starts to. No save starts after it.
+    var saveDeadline: ContinuousClock.Instant?
+
+    var isPastSaveDeadline: Bool {
+        saveDeadline.map { $0 <= .now } ?? false
+    }
+
     /// Prevent accidental secondary instances
     private init() {
         autoRestoreWorkspacesEnabled = UserDefaults.standard.object(forKey: WindowStatesManager.autoRestoreDefaultsKey) as? Bool ?? false
@@ -1194,6 +1201,7 @@ class WindowStatesManager: ObservableObject {
             self.isTerminating = isTerminating
             if !isTerminating {
                 terminationWindowSnapshot.removeAll()
+                saveDeadline = nil
             }
         }
     #endif
@@ -1239,6 +1247,8 @@ class WindowStatesManager: ObservableObject {
     /// Saves the open workspaces once more and waits for the saves of closing windows. Call it after
     /// `signalTermination()`. A save can ignore cancellation, so at `limit` the quit goes on without it.
     func saveWorkspacesBeforeShutdown(limit: Duration = .seconds(3)) async {
+        let deadline = ContinuousClock.now.advanced(by: limit)
+        saveDeadline = deadline
         let managers = terminationWindowSnapshot.map(\.workspaceManager)
         managers.forEach { $0.storePendingPromptEdit() }
         // A window that has left the list scheduled its own save when it closed.
@@ -1252,7 +1262,7 @@ class WindowStatesManager: ObservableObject {
             result.yield(true)
         }
         let timer = Task {
-            try? await Task.sleep(for: limit)
+            try? await Task.sleep(until: deadline, clock: .continuous)
             result.yield(false)
         }
         defer { timer.cancel() }
