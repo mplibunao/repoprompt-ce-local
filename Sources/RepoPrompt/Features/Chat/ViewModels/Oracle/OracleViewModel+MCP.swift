@@ -644,7 +644,10 @@ extension OracleViewModel {
             throw ChatToolError.internalError("Chat session '\(session.shortID)' is missing its backing file")
         }
         do {
-            return try await chatData.loadChatSession(from: fileURL)
+            guard let workspace = workspaceManager.workspaces.first(where: { $0.id == session.workspaceID }) else {
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            return try await chatData.loadChatSession(id: session.id, for: workspace, source: fileURL)
         } catch {
             throw ChatToolError.internalError("Failed to load chat session '\(session.shortID)'")
         }
@@ -1002,6 +1005,9 @@ extension OracleViewModel {
             agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID
         ) {
             guard candidate.oracleGroup == nil else { throw Self.oracleGroupBusy }
+            if candidate.isListStub, await ensureSessionLoadedForBackground(candidate) == nil {
+                throw ChatToolError.internalError("Failed to load chat session '\(candidate.shortID)'")
+            }
             if !sessions.contains(where: { $0.id == candidate.id }) {
                 sessions.append(candidate)
             }
@@ -1011,7 +1017,8 @@ extension OracleViewModel {
                 agentModeSessionID: agentModeSessionID,
                 agentModeRunID: agentModeRunID
             )
-            await activateResolvedChatSession(candidate, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
+            let loaded = sessions.first { $0.id == candidate.id } ?? candidate
+            await activateResolvedChatSession(loaded, resolvedTabID: resolvedTabID, activateInUI: activateInUI)
             if let newName = desiredName,
                !newName.isEmpty,
                newName != candidate.name
