@@ -1216,16 +1216,18 @@
         }
 
         /// Deleting a chat's file refuses every later save, so `cleanup_sessions` leaves a chat alone
-        /// while another window runs it or has it open, even if that window opens it during the
-        /// cleanup. A closing window still finishes its runs, but nobody can continue an idle chat there.
+        /// while any window runs it or is about to, or another window has it open, even if that window
+        /// opens it during the cleanup. A closing window still finishes its runs, but nobody can continue
+        /// an idle chat there.
         func testMCPCleanupLeavesChatsThatAnotherWindowUses() async throws {
             try await withSavedTabFixture { fixture in
                 let running = UUID()
                 let runningAndOpenHere = UUID()
+                let aboutToStartHere = UUID()
                 let idle = UUID()
                 let openedDuringCleanup = UUID()
                 let unused = UUID()
-                let chats = [running, runningAndOpenHere, idle, openedDuringCleanup, unused]
+                let chats = [running, runningAndOpenHere, aboutToStartHere, idle, openedDuringCleanup, unused]
                 var files: [UUID: URL] = [:]
                 for sessionID in chats {
                     files[sessionID] = try await AgentSessionDataService.shared.saveAgentSession(
@@ -1240,12 +1242,20 @@
                         for: fixture.workspace
                     )
                 }
-                @MainActor func openChat(_ sessionID: UUID, in window: WindowState, runState: AgentSessionRunState = .idle) {
+                @MainActor @discardableResult
+                func openChat(
+                    _ sessionID: UUID,
+                    in window: WindowState,
+                    runState: AgentSessionRunState = .idle
+                ) -> AgentModeViewModel.TabSession {
                     let session = window.agentModeViewModel.session(for: UUID())
                     session.testInstallPersistentSessionBinding(sessionID: sessionID)
                     session.isMCPOriginated = true
                     session.runState = runState
+                    return session
                 }
+                let startupTicket = try XCTUnwrap(openChat(aboutToStartHere, in: fixture.window).installStartupTicketIfAbsent())
+                defer { startupTicket.resolve(.cancelled) }
 
                 await withSecondWindow(fixture) { second in
                     openChat(running, in: second, runState: .running)
@@ -1290,16 +1300,17 @@
                     XCTAssertEqual(whileOpen, [
                         running: "skipped_active",
                         runningAndOpenHere: "skipped_active",
+                        aboutToStartHere: "skipped_active",
                         idle: "open_in_another_window",
                         openedDuringCleanup: "open_in_another_window",
                         unused: "deleted"
                     ])
-                    XCTAssertEqual(remainingFiles(), [running, runningAndOpenHere, idle, openedDuringCleanup])
+                    XCTAssertEqual(remainingFiles(), [running, runningAndOpenHere, aboutToStartHere, idle, openedDuringCleanup])
 
                     WindowStatesManager.shared.unregisterWindowState(second)
                     let whileClosing = try await cleanUp([running, idle])
                     XCTAssertEqual(whileClosing, [running: "skipped_active", idle: "deleted"])
-                    XCTAssertEqual(remainingFiles(), [running, runningAndOpenHere, openedDuringCleanup])
+                    XCTAssertEqual(remainingFiles(), [running, runningAndOpenHere, aboutToStartHere, openedDuringCleanup])
                 }
             }
         }

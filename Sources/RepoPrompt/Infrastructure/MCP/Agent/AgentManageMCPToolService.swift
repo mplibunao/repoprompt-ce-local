@@ -1017,6 +1017,7 @@ struct AgentManageMCPToolService {
             return !status.isTerminal
         }
         return session.runState.isActive
+            || session.hasPendingStartup
             || session.mcpFollowUpRunPending
             || session.pendingSupersedingTurnCompletions > 0
     }
@@ -1209,8 +1210,9 @@ struct AgentManageMCPToolService {
                 continue
             }
 
-            // Nothing waits between this check and the deletion of a chat that has a tab here. The other
-            // path reads the file first and then asks again.
+            // For a chat that has a tab here, this is the last check. The deletion still waits for the
+            // actor that stores chats and for its disk writer. The other path reads the file first and
+            // then asks again.
             let skipReason = candidate.isEffectivelyActive
                 ? "skipped_active"
                 : cleanupSkipReasonFromWindows(sessionID: sessionID, targetWindow: targetWindow)
