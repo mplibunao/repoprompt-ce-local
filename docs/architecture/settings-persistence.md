@@ -319,6 +319,7 @@ Context Builder `ask_user` calls without an explicit timeout use the Question Ti
 Agent Models settings cover the controls shown on Settings → Agent Models:
 
 - Oracle model (`planningModelRaw`)
+- Additional Oracles (`additionalOracleModelRaws`)
 - Built-in Chat model (`preferredComposeModelRaw`)
 - Oracle ↔ Built-in Chat sync toggle
 - Context Builder agent/model
@@ -326,9 +327,11 @@ Agent Models settings cover the controls shown on Settings → Agent Models:
 - MCP role-label discovery filtering
 - ACP parameter pins (OpenCode effort) for role defaults and Context Builder agents
 
-These fields are grouped in `AgentModelsSettingsProfile`. The profile also has the Oracle
-roster (`additionalOracleModelRaws`), which the app only keeps for now: no control or
-`app_settings` key sets it, and Oracle requests don't use it.
+These fields are grouped in `AgentModelsSettingsProfile`. **Add Oracle** copies the
+primary model into a new row in the selected profile, up to four additional Oracles.
+A saved list keeps its order and duplicates, even if it already exceeds that limit.
+Changing the primary or syncing it with Built-in Chat leaves the list alone.
+Missing models show their saved identifiers. Only additional Oracles can be removed.
 
 ### Global profile
 
@@ -425,6 +428,7 @@ settings stored only in `UserDefaults` don't inherit a warning about the JSON fi
 The MCP `app_settings` surface remains global for model-related keys such as:
 
 - `models.planning_model`
+- `models.additional_oracle_models`
 - `models.preferred_compose_model`
 - `context_builder.agent`
 - `context_builder.model`

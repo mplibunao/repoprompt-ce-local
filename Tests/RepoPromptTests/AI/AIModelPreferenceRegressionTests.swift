@@ -25,6 +25,36 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
     }
 
     @MainActor
+    func testUnconfiguredPrimaryOracleDoesNotShowFirstAvailableModel() {
+        let name = AIModelDropdown.displayName(
+            forRawValue: "",
+            destinationID: "agentModels.oracle",
+            availableModels: [.codexCustom(name: "gpt-5.5-low")],
+            customOpenRouterModels: []
+        )
+        XCTAssertEqual(name, "Select an Oracle model")
+    }
+
+    @MainActor
+    func testOracleRosterShowsSavedIdentifierWhenModelIsMissing() {
+        let available: [AIModel] = [.codexCustom(name: "gpt-5.5-low")]
+        let missing = AIModel.codexCustom(name: "gpt-5.5-high").rawValue
+        let unknown = "legacy-provider/retired-account/retired-model"
+
+        for destination in ["agentModels.oracle", "agentModels.additionalOracle.0"] {
+            for (raw, models) in [(unknown, available), (missing, available), (missing, [])] {
+                let name = AIModelDropdown.displayName(
+                    forRawValue: raw,
+                    destinationID: destination,
+                    availableModels: models,
+                    customOpenRouterModels: []
+                )
+                XCTAssertEqual(name, raw, destination)
+            }
+        }
+    }
+
+    @MainActor
     func testNonPlanningDropdownRetainsFirstAvailableFallbackForInvalidRaw() {
         let availableModels: [AIModel] = [.codexCustom(name: "gpt-5.5-low")]
 
