@@ -452,6 +452,39 @@ final class AgentTabSession: ObservableObject {
         private var cancelledTickets: Set<UInt64> = []
         private var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
 
+        private var stopHandlers: [UInt64: () -> Void] = [:]
+        private var stoppedSteerReports: [UInt64: [() -> Void]] = [:]
+
+        func onStop(_ ticket: UInt64, _ handler: @escaping () -> Void) {
+            stopHandlers[ticket] = handler
+        }
+
+        func claimSubmission(_ ticket: UInt64) -> Bool {
+            stopHandlers.removeValue(forKey: ticket) != nil
+        }
+
+        func stopWaitingSubmissions(excluding startup: AgentRunStartupTicket?) -> [() -> Void] {
+            // Each restored draft goes above the previous one. Claim them before waking any task.
+            let head = servingTicket
+            for ticket in stopHandlers.keys.sorted(by: >) where ticket >= head && !cancelledTickets.contains(ticket) {
+                guard startup?.followerDispatchGateTickets.contains(ticket) != true else { continue }
+                stopHandlers.removeValue(forKey: ticket)?()
+                cancel(ticket)
+            }
+            // With no send in progress, let the caller withdraw queued drafts before adding errors.
+            return servingTicket != head ? takeStoppedSteers(after: head) : []
+        }
+
+        /// An error inserted before the held send withdraws would count as its reply and keep it saved.
+        func reportAfterCurrentSend(_ report: @escaping () -> Void) {
+            stoppedSteerReports[servingTicket, default: []].append(report)
+        }
+
+        private func takeStoppedSteers(after ticket: UInt64) -> [() -> Void] {
+            // Replace the oldest request first so a later error can't count as its reply.
+            (stoppedSteerReports.removeValue(forKey: ticket) ?? []).reversed()
+        }
+
         func issueTicket() -> UInt64 {
             defer { nextTicket &+= 1 }
             return nextTicket
@@ -476,8 +509,8 @@ final class AgentTabSession: ObservableObject {
         }
 
         func finish(_ ticket: UInt64) {
-            guard ticket == servingTicket else { return }
-            advanceServingTicket()
+            takeStoppedSteers(after: ticket).forEach { $0() }
+            cancel(ticket)
         }
 
         func cancel(_ ticket: UInt64) {
