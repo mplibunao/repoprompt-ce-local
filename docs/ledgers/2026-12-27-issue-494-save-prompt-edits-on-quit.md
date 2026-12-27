@@ -10,6 +10,7 @@ Text typed right before a quit was lost, because no quit step saved a workspace.
 | 2. Ledger and checks | done | orchestrator | the same commit |
 | 3. Fixes from the review of the finished change | done | pair (Claude Opus 5.6) | `fix(workspaces): keep the last edit when another window saves` |
 | 4. A window recognizes its own writes by the document | done | pair (Claude Opus 5.6), orchestrator | `fix(workspaces): recognize a window's own writes by their digest` |
+| 5. A digest stays while its write runs, and goes with its workspace | done | orchestrator | `fix(workspaces): remember a window's write until it has ended` |
 
 ## Guarantee
 
@@ -84,7 +85,7 @@ The three parts come from the approved plan:
 ## 2. Ledger and checks
 
 - Evidence: the commit preflight passes. The result of the full `pr-ready` check is in the pull request description.
-- Size of the whole change: 180 added and 58 removed lines of source, where the plan expected about 92 added. Item 1 alone has 111. The difference to the plan is the repeat and the log line for a failed save. Items 3 and 4 came from reviews. The tests have 637 added lines, where the plan expected about 250.
+- Size of the whole change: 201 added and 58 removed lines of source, where the plan expected about 92 added. Item 1 alone has 111. The difference to the plan is the repeat and the log line for a failed save. Items 3 to 5 came from reviews. The tests have 697 added lines, where the plan expected about 250.
 - Not run: the live checks. They are in the pull request description. No test covers the call in `applicationShouldTerminate`, so only they do.
 - Refactor pass: three suggestions, none taken. Merging the timer's save handle into the list of queued saves would remove about three lines, but it needs a new structure for the entries and touches the recovery code. The other two, a rename and a shared helper for stopping the timer, don't remove any lines.
 
@@ -117,11 +118,11 @@ The three parts come from the approved plan:
 ## 4. A window recognizes its own writes by the document
 
 - Decision: a window recognizes its own write by the digest of the document it sent. Only in such a document does it keep its stored prompts. Before, it compared the text of each tab, and that could ignore a real change: while a save with `Second` is held, another window writes `newer` and then a different document in which the tab has `Second` again. The window took that for its own write and kept `newer`. The digest is taken from the bytes that are sent, because encoding the same workspace again can give different bytes. Source: review finding.
-- Decision: the revision isn't part of the comparison. When two writes of a window overlap in the runtime, both are meant for the same revision, and the second one lands at a later one. In a test, comparing the revision too lost the newest text there. Without it, a document from outside could match only if it were byte for byte what the window sent, and nothing outside can read those bytes before they are published. Source: orchestrator judgment.
+- Decision: the revision isn't part of the comparison. When two writes of a window overlap in the runtime, both are meant for the same revision, and the second one lands at a later one. In a test, comparing the revision too lost the newest text there. Without it, a document from outside can match only when it is byte for byte what the window sent. That takes another program that copies a published document, writes something else, and restores the copy while the window still has the digest. The window then keeps its newer prompts, and its next save replaces the copy. I accept that limit. Source: orchestrator judgment, confirmed in the review.
 - Decision: the revision decides how long a digest is remembered. The window forgets the digests that were meant for a revision before the one it has handled, both when it reads all workspaces and at its own events, so a missed event leaves nothing behind for long. The document it has just handled stays, because the event and the reload of the workspace list can each bring it. Source: review finding.
 - Decision: a write that throws leaves nothing to remember. Encoding is the only step that can throw, and the digest is recorded after it. A write that fails later keeps its entry, because the runtime can have taken the document. Source: review finding.
 - Effect: a save whose file write fails after its document reached the runtime no longer brings its older text back. Before this item it could, when another window saved at that moment.
-- What can stay: the last digests of a deleted workspace, and one digest for each attempt while the runtime refuses every write. A digest needs about a hundred bytes and has no effect without the document that belongs to it.
+- What can stay: one digest for each attempt while the runtime refuses every write, until a later revision arrives. A digest needs about a hundred bytes and has no effect without the document that belongs to it.
 - Evidence: each protection of this item was switched off once, and at least one test failed each time.
 
   | Switched off | What failed | What it showed |
@@ -130,10 +131,9 @@ The three parts come from the approved plan:
   | A working commit is reported | `testASaveInAnotherWindowKeepsTheLastEdit`, rows "during a working commit" and "the next write has landed after it" | the text before the last edit |
   | A new workspace is reported | `testANewWorkspaceKeepsTextTypedBeforeItIsCreated` | an empty prompt, not `typed` |
   | The digest is compared | `testTypedTextReachesItsOwnTab`, both rows "another window brings back …" | the tab never gets the text from outside |
-  | The revision isn't compared | `testASaveInAnotherWindowKeepsTheLastEdit`, row "the next write has landed after it" | the text before the last edit |
+  | The revision isn't compared | `testASaveInAnotherWindowKeepsTheLastEdit`, rows "the next write has landed after it" and "… before it" | the text before the last edit |
   | Older digests are forgotten, when the window reads all workspaces and at its own events | `testAWindowForgetsItsOlderWrites`, for each of the two | the older digests stay |
   | The handled document stays | `testASaveInAnotherWindowKeepsTheLastEdit`, row "the next write has landed after it" | the text before the last edit |
-  | A digest that was meant for the handled revision stays | `testASaveInAnotherWindowKeepsTheLastEdit`, row "the next write has landed after it" | the text before the last edit |
   | The digest is recorded after the encoding | `testAWindowForgetsItsOlderWrites` | a digest stays after a write that can't be encoded |
   | The check in `scheduleSave` | `testNoSaveStartsAfterTheQuitsWaitHasEndedEarly`, row "a changed prompt selection" | the file and the journal changed |
 
@@ -141,3 +141,21 @@ The three parts come from the approved plan:
 - Decision: the tests for the limit, the deadline and the queued working commit were rewritten to wait for a signal, where one counted on a single turn of the main queue. I switched off what they cover again, and each one failed. Source: review finding.
 - Evidence: `PromptEditSaveTests` (17), `AgentAdmissionRecoveryTests` (40) and `WorkspaceDuplicateCleanupTests` (8) pass. The last independent review pass has no open finding in the source.
 - Decision: the helper that opens a test window also unloads its folders after the teardown. A closing window leaves them loaded, and each one holds a file watcher. `PromptEditSaveTests` left 80 watchers running, and the full check then failed in later suites, because the test process couldn't start any more. Now it leaves 4, from the rows where the window itself is gone before the test ends. Source: failed full check.
+
+## 5. A digest stays while its write runs, and goes with its workspace
+
+- Decision: a digest stays until the write that recorded it has ended, whatever the window handles in between. A save writes the journal first and the file second. When a working commit overtakes it in between, the runtime puts the save's document back at a third revision before it writes the file. The window had forgotten that digest by then, so the save's older text replaced the newest one in the tab, in the file and after a relaunch. Source: review finding.
+- What stays as it is: the save still writes its older text to the file, whichever of the two writes lands first (#491). The editor keeps the newest text, and the next save or the save at quit writes it. Source: throwaway test that read the file before the quit.
+- Decision: the digests of a workspace go when the runtime no longer lists a workspace that the window had from it. A new workspace that still waits to be created was never listed, so it isn't affected. A digest whose write is running stays here too, because that write can create the workspace again. A deletion that the runtime notices without an event is covered as well. Source: review finding.
+- What can stay: when another client deletes a workspace and creates it again with the same ID before the window looks, the old digests stay. They matter only for an exact copy of the old document.
+- Evidence: each protection of this item was switched off once, and at least one test failed each time. The rows of the table under item 4 that use the row "the next write has landed after it" were run again, because that row changed.
+
+  | Switched off | What failed | What it showed |
+  | --- | --- | --- |
+  | A digest stays while its write runs | `testASaveInAnotherWindowKeepsTheLastEdit`, row "the next write has landed after it" | the save's text in the tab, in the file and after a relaunch |
+  | A save's digest is released when it has ended | `testAWindowForgetsItsOlderWrites` and `testAWindowForgetsTheWritesOfADeletedWorkspace` | the older digests stay |
+  | A working commit's digest is released when it has ended | `testAWindowForgetsItsOlderWrites` | the older digests stay |
+  | A deletion drops the digests | `testAWindowForgetsTheWritesOfADeletedWorkspace` | two digests are left, and the text from outside never arrives |
+  | A deletion spares a write that is running | `testAWindowForgetsTheWritesOfADeletedWorkspace` | no digest is left |
+
+- Evidence: `PromptEditSaveTests` (18) pass. The independent review of this item, tests included, has no open finding.

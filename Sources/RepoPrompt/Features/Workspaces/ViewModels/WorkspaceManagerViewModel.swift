@@ -905,6 +905,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// What this window has sent to the runtime, by digest. `revision` is the one the document was meant
     /// to get. It lands at a later one when another write overlaps with it and lands first.
     private(set) var sentDocuments: [(workspaceID: UUID, revision: UInt64, digest: String)] = []
+    /// The digests of the writes that haven't ended yet, by write. The runtime can still replay such a
+    /// document at a later revision.
+    private var digestsUnderWay: [UUID: String] = [:]
     private var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingDefaultWorkspaceCreationTask: Task<Void, Never>?
     private var awaitInitialDomainWorkspaceProjection: (@MainActor () async -> Void)?
@@ -5237,12 +5240,13 @@ class WorkspaceManagerViewModel: ObservableObject {
                       domainWorkingCommitGeneration[workspaceID] == generation,
                       self.workspace(withID: workspaceID)?.isEphemeral == false
                 else { return }
+                defer { digestsUnderWay[operationID] = nil }
                 let outcome = try await domainWorkspaceAuthorityClient.replaceWorking(
                     workspace,
                     fileURL: fileURL,
                     expectedWorkspaceRevision: expectedWorkspaceRevision,
                     operationID: operationID,
-                    willSend: { self.sentDocuments.append((workspaceID, $0, $1)) }
+                    willSend: rememberDocument(of: workspaceID, writeID: operationID)
                 )
                 #if DEBUG
                     let abandonAfterOutcome = cancelWorkingCommitAfterOutcomeWorkspaceIDsForTesting.remove(workspaceID) != nil
@@ -5934,12 +5938,25 @@ class WorkspaceManagerViewModel: ObservableObject {
         return result
     }
 
+    private func rememberDocument(of workspaceID: UUID, writeID: UUID) -> DomainWorkspaceAuthorityClient.WillSend {
+        { revision, digest in
+            self.sentDocuments.append((workspaceID, revision, digest))
+            self.digestsUnderWay[writeID] = digest
+        }
+    }
+
+    /// A document whose write is under way stays, because that write can create the workspace again.
+    func forgetDocuments(of deletedWorkspaceID: UUID) {
+        sentDocuments.removeAll { $0.workspaceID == deletedWorkspaceID && !digestsUnderWay.values.contains($0.digest) }
+    }
+
     /// Forgets the documents that were meant for a revision before the one the window has handled. The
     /// handled document stays, because the bridge and the list reload can each bring it.
     func forgetOlderDocuments() {
         sentDocuments.removeAll {
             $0.revision < domainWorkspaceRevisionsByID[$0.workspaceID]?.workingRevision ?? 0
                 && $0.digest != domainWorkspaceDigestsByID[$0.workspaceID]
+                && !digestsUnderWay.values.contains($0.digest)
         }
     }
 
@@ -12711,6 +12728,9 @@ class WorkspaceManagerViewModel: ObservableObject {
             let exists = snapshot.workspaces.contains {
                 $0.document.workspaceID == workspaceToSave.id
             }
+            let writeID = UUID()
+            defer { digestsUnderWay[writeID] = nil }
+            let willSend = rememberDocument(of: workspaceToSave.id, writeID: writeID)
             outcome = if exists {
                 try await domainWorkspaceAuthorityClient.save(
                     workspaceToSave,
@@ -12719,13 +12739,13 @@ class WorkspaceManagerViewModel: ObservableObject {
                         workspaceToSave.id
                     ]?.workingRevision,
                     expectedContentDigest: domainWorkspaceDigestsByID[workspaceToSave.id],
-                    willSend: { self.sentDocuments.append((workspaceToSave.id, $0, $1)) }
+                    willSend: willSend
                 )
             } else {
                 try await domainWorkspaceAuthorityClient.create(
                     workspaceToSave,
                     fileURL: targetURL,
-                    willSend: { self.sentDocuments.append((workspaceToSave.id, $0, $1)) }
+                    willSend: willSend
                 )
             }
         }

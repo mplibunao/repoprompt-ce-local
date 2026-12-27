@@ -471,6 +471,7 @@ final class DomainWorkspacePresentationBridge {
         }
         for workspaceID in removedIDs {
             nextModels.removeValue(forKey: workspaceID)
+            workspaceManager?.forgetDocuments(of: workspaceID)
         }
         do {
             for workspace in snapshot.workspaces where changedIDs.contains(workspace.document.workspaceID) {

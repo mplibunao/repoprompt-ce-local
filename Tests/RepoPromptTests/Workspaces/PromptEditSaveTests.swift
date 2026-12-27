@@ -257,8 +257,10 @@ import XCTest
                 try await runQuitRow(label) { try await typeWhileAnotherWindowSaves($0, during: write, before: nextWrite) }
             }
             // Both writes were meant to get the same revision, so the second one lands at a later one.
-            try await runQuitRow("during a save, and the next write has landed after it") {
-                try await typeWhileAnotherWindowSaves($0, during: save, before: commit, nextWriteLands: true)
+            for (label, saveLandsFirst) in [("after", true), ("before", false)] {
+                try await runQuitRow("during a save, and the next write has landed \(label) it") {
+                    try await typeWhileAnotherWindowSaves($0, during: save, before: commit, saveLandsFirst: saveLandsFirst)
+                }
             }
         }
 
@@ -266,7 +268,7 @@ import XCTest
             _ row: Row,
             during startWrite: (Row) -> Void,
             before startNextWrite: ((Row) -> Void)?,
-            nextWriteLands: Bool = false
+            saveLandsFirst: Bool? = nil
         ) async throws {
             var otherStage = row.stage
             let otherWindow = await makeDomainRuntimeWindow(on: row.stage.runtime)
@@ -295,32 +297,41 @@ import XCTest
                 startNextWrite(row)
                 try await waitUntil("the next write to reach its hold") { await nextWriteHold.workspaceID != nil }
             }
-            let newest = nextWriteLands ? "typed during the next write" : "newest"
-            if nextWriteLands {
+            let newest = saveLandsFirst == nil ? "newest" : "typed during the next write"
+            let fileHold = WindowRestoreHold()
+            addTeardownBlock { await fileHold.open() }
+            var landingHolds = [holds[row.workspace.id], nextWriteHold]
+            if let saveLandsFirst {
                 try await typeAndSettle(newest, in: row)
-                // The save's file write could overlap with the next write and bring the save's document back.
-                let fileHold = WindowRestoreHold()
-                addTeardownBlock { await fileHold.open() }
-                await row.stage.runtime.workspaceStore.testSetBeforeSavedPersistence { workspaceID in
+                let store = row.stage.runtime.workspaceStore
+                await store.testSetBeforeSavedPersistence { workspaceID in
                     guard workspaceID == row.workspace.id else { return }
                     await fileHold.enterAndWait(workspaceID: workspaceID)
                 }
-                // The window handles the save's document before the next write lands.
-                await holds[row.workspace.id]?.open()
-                try await waitUntil("the save to reach its file write") { await fileHold.workspaceID != nil }
+                if !saveLandsFirst {
+                    landingHolds.reverse()
+                }
+                // The window handles the first document before the second one lands.
+                let revision = await store.canonicalWorkspaceSnapshot(row.workspace.id)?.revisions.workingRevision
+                await landingHolds.removeFirst()?.open()
+                try await waitUntil("the first write to land") {
+                    if saveLandsFirst {
+                        // It has to reach its file write before the next write overtakes it.
+                        await fileHold.workspaceID != nil
+                    } else {
+                        await store.canonicalWorkspaceSnapshot(row.workspace.id)?.revisions.workingRevision != revision
+                    }
+                }
                 _ = try await addUnshownWorkspace(on: row.stage)
             }
 
             other.manager.test_firePollTimer()
             try await waitUntil("the other save to reach its hold") { await holds[other.workspace.id]?.workspaceID != nil }
-            if nextWriteLands {
+            if saveLandsFirst != nil {
                 // This brings the last write too, before the window handles the other save's event.
                 row.manager.reloadWorkspacesFromDisk()
             }
-            writeWhileTheMainActorIsBusy(
-                [other, row],
-                holds: [holds[other.workspace.id], nextWriteLands ? nextWriteHold : holds[row.workspace.id]]
-            )
+            writeWhileTheMainActorIsBusy([other, row], holds: [holds[other.workspace.id], landingHolds[0]])
             try await waitUntil("the window to get the other workspace's text") {
                 row.manager.composeTab(for: other.identity(other.first))?.promptText == "other"
             }
@@ -328,11 +339,21 @@ import XCTest
             _ = try await addUnshownWorkspace(on: row.stage)
             XCTAssertEqual(row.storedTab(row.first)?.promptText, newest, "\(row.label): the tab after the other save")
             await nextWriteHold.open()
-            // Two writes that overlap in the runtime can make the save at quit fail with a conflict.
-            guard startNextWrite == nil else { return }
+            if saveLandsFirst != nil {
+                // When the save landed first, the runtime now replays its document at a third revision.
+                await fileHold.open()
+                await finishSaves(in: row)
+                _ = try await addUnshownWorkspace(on: row.stage)
+                XCTAssertEqual(row.storedTab(row.first)?.promptText, newest, "\(row.label): the tab after the save's file write")
+                XCTAssertEqual(row.editor.promptText, newest, "\(row.label): the editor after the save's file write")
+            } else if startNextWrite != nil {
+                // Two writes that overlap in the runtime can make the save at quit fail with a conflict.
+                return
+            }
             await startQuit().value
 
-            let window = try await assertRelaunchShows("newest", after: row)
+            XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs[0].promptText, newest, "\(row.label): the file")
+            let window = try await assertRelaunchShows(newest, after: row)
             try await switchWindow(window, to: other.workspace.id)
             XCTAssertEqual(window.promptManager.promptText, "other", "\(row.label): the other workspace after a relaunch")
         }
@@ -386,6 +407,8 @@ import XCTest
                     try await self.waitForACleanVersion(row.manager)
                 }
                 try await save("one")
+                try await typeAndSettle("committed", in: row)
+                try await row.manager.debugPublishWorkingDocumentToDomainAuthority(XCTUnwrap(row.manager.activeWorkspace))
                 try await save("two")
                 try await waitUntil("the window to handle its own events") { remembered() == 1 }
 
@@ -399,6 +422,43 @@ import XCTest
                 unencodable.dateModified = Date(timeIntervalSinceReferenceDate: .nan)
                 await row.manager.debugPublishWorkingDocumentToDomainAuthority(unencodable)
                 XCTAssertEqual(remembered(), 1, "after a write that can't be encoded")
+            }
+        }
+
+        /// Another client can create a deleted workspace again with its old ID. The revisions then start
+        /// again below the ones this window knew.
+        func testAWindowForgetsTheWritesOfADeletedWorkspace() async throws {
+            try await runQuitRow("a workspace that is created again") { row in
+                let store = row.stage.runtime.workspaceStore
+                let other = otherWriter(on: row.stage.runtime)
+                try await typeAndSettle("typed", in: row)
+                try await waitForACleanVersion(row.manager)
+                let snapshot = await store.canonicalWorkspaceSnapshot(row.workspace.id)
+                let sent = try XCTUnwrap(snapshot?.document)
+                let hold = try await holdSave(in: row, beforeItsJournalWrite: true) { row.manager.test_firePollTimer() }
+                _ = await other.delete(workspaceID: sent.workspaceID, expectedCatalogRevision: nil, expectedWorkspaceRevision: nil)
+                try await waitUntil("the window to drop the workspace") {
+                    row.manager.workspace(withID: sent.workspaceID) == nil
+                }
+                let remembered = row.manager.sentDocuments.filter { $0.workspaceID == sent.workspaceID }
+                XCTAssertEqual(remembered.count, 1, "only the write that is under way")
+                await hold.open()
+                await row.manager.waitForSaves()
+
+                var changed = row.workspace
+                changed.composeTabs[0].promptText = "created again"
+                _ = try await other.create(changed, fileURL: row.fileURL)
+                try await waitUntil("the window to list it again") {
+                    row.storedTab(row.first)?.promptText == "created again"
+                }
+                _ = await store.execute(.init(
+                    operationID: UUID(),
+                    origin: .appPresentation(windowID: other.windowID),
+                    command: .replaceWorkingDocument(sent)
+                ))
+                try await waitUntil("the window to take the outside text") {
+                    row.storedTab(row.first)?.promptText == "typed"
+                }
             }
         }
 
