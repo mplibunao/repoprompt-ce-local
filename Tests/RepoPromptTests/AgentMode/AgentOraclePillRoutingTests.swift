@@ -276,6 +276,16 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
     }
 
+    func testStandardPopoverSurvivesWorkspaceRefreshButClosesOnWorkspaceChange() {
+        let workspaceID = UUID()
+        let chat = ChatSession(workspaceID: workspaceID, composeTabID: UUID())
+        let popover = AgentOraclePill.PopoverPresentation(anchor: chat.listStub(), isExplicit: false, route: .standard)
+
+        XCTAssertEqual(popover.retained(in: workspaceID)?.anchor.id, chat.id)
+        XCTAssertNil(popover.retained(in: UUID()))
+        XCTAssertNil(popover.retained(in: nil))
+    }
+
     func testTranscriptActionPolicyMatchesPopoverPresentation() {
         let single = ChatSession()
         let ordinary = AgentOraclePill.PopoverPresentation(anchor: single, isExplicit: false, route: .standard)

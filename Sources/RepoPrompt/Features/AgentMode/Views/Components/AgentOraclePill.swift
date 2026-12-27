@@ -206,6 +206,11 @@ struct AgentOraclePill: View {
             !isExplicit && anchor.oracleGroup == nil
         }
 
+        func retained(in workspaceID: UUID?) -> Self? {
+            guard let workspaceID, anchor.workspaceID == workspaceID else { return nil }
+            return self
+        }
+
         func accepts(_ chat: ChatSession) -> Bool {
             guard chat.workspaceID == anchor.workspaceID, chat.composeTabID == anchor.composeTabID,
                   chat.oracleGroup == anchor.oracleGroup else { return false }
@@ -378,8 +383,10 @@ struct AgentOraclePill: View {
             openRequestGeneration &+= 1
             reconcilePresentedSession()
         }
-        .onReceive(oracleViewModel.workspaceManager.$activeWorkspaceID) { _ in
-            dismissPopover()
+        .onReceive(oracleViewModel.workspaceManager.$activeWorkspaceID) { workspaceID in
+            if presentedPopover?.retained(in: workspaceID) == nil {
+                dismissPopover()
+            }
         }
     }
 
