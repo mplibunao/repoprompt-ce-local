@@ -184,6 +184,13 @@ class LocalReleaseRollbackUnitTests(unittest.TestCase):
         for key, value in pairs.items():
             self.run_defaults(["write", str(self.defaults_domain), key, "-string", value])
 
+    def write_local_archive_manifest(self, name: str) -> Path:
+        tag = f"local/{name}"
+        folder = self.archive_root / tag
+        folder.mkdir(parents=True)
+        (folder / "manifest.json").write_text(json.dumps({"tag": tag}), encoding="utf-8")
+        return folder
+
     def write_baseline_fixture(
         self,
         *,
@@ -630,6 +637,58 @@ class LocalReleaseRollbackUnitTests(unittest.TestCase):
 
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("manifest.json", result.stdout + result.stderr)
+
+    def test_archive_keeps_the_current_and_newest_other_completed_build(self) -> None:
+        self.write_app(build="100", commit=self.archived_commit)
+        self.write_state("original")
+        self.write_defaults({"UpdateChannel": "stable"})
+        local = self.archive_root / "local"
+        for build in (9, 10, 99, 101, 102):
+            self.write_local_archive_manifest(f"v1.4.0-b{build}")
+        missing = local / "v1.4.0-b98"
+        missing.mkdir()
+        empty = local / "v1.4.0-b103"
+        empty.mkdir()
+        (empty / "manifest.json").touch()
+        rescue = self.write_local_archive_manifest("v1.4.0-b9.rescue-backup")
+        link = local / "v1.4.0-b8"
+        link.symlink_to(rescue)
+
+        result = self.archive(tag="local/v1.4.0-b100")
+
+        self.assertEqual(
+            set(local.iterdir()), {local / "v1.4.0-b100", local / "v1.4.0-b102", missing, empty, rescue, link}
+        )
+        self.assertTrue(link.is_symlink())
+        for folder in (missing, empty):
+            self.assertEqual(result.stderr.count(folder.name), 1, result.stderr)
+
+    def test_archive_refuses_a_linked_destination_before_writing(self) -> None:
+        self.write_baseline_fixture()
+        destination = self.archive_root / TAG
+        target = destination.with_name("v1.4.0-b9")
+        target.mkdir(parents=True)
+        destination.symlink_to(target)
+
+        result = self.run_script(ARCHIVE_SCRIPT)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("symbolic link", result.stderr)
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_failed_checksum_verification_leaves_prior_archives_intact(self) -> None:
+        self.write_baseline_fixture()
+        prior = [self.write_local_archive_manifest(f"v1.4.0-b{build}") for build in (9, 10, 11)]
+        write_executable(
+            self.tmp / "shasum",
+            '#!/bin/sh\nfor arg in "$@"; do\n    [ "$arg" = -c ] && exit 42\ndone\nexec /usr/bin/shasum "$@"\n',
+        )
+
+        result = self.run_script(ARCHIVE_SCRIPT, PATH=f"{self.tmp}{os.pathsep}{os.environ['PATH']}")
+
+        self.assertEqual(result.returncode, 42, result.stdout + result.stderr)
+        self.assertFalse((self.archive_root / TAG / "manifest.json").exists())
+        self.assertTrue(all((folder / "manifest.json").is_file() for folder in prior))
 
     def test_archive_refuses_to_overwrite_a_completed_archive_without_opt_in(self) -> None:
         self.write_baseline_fixture()

@@ -21,6 +21,9 @@ IDENTITY_ARCHIVE_NAME="local-signing-identity-v1.json"
 resolve_release_tag "$(basename "$0")" "${1:-}"
 MANIFEST_PATH="$ARCHIVE_DIR/manifest.json"
 
+# A link to an older build would overwrite that build's files with a different tag.
+[[ ! -L "$ARCHIVE_DIR" ]] ||
+    fail "$ARCHIVE_DIR is a symbolic link. Nothing was archived. Move the link aside and retry."
 [[ -d "$LOCAL_PRODUCTION_APP" ]] || fail "No installed app bundle at $LOCAL_PRODUCTION_APP."
 [[ -d "$LOCAL_APP_SUPPORT_DIR" ]] || fail "No application support directory at $LOCAL_APP_SUPPORT_DIR."
 require_no_running_repoprompt_processes "archiving"
@@ -98,15 +101,17 @@ else
         "$LOCAL_SIGNING_IDENTITY_REGISTRY_PATH"
 fi
 
-step "Writing checksums and manifest"
+step "Writing and verifying archive checksums"
+ARCHIVE_FILES=("$APP_ARCHIVE_NAME" "$STATE_ARCHIVE_NAME" "$DEFAULTS_ARCHIVE_NAME")
+if (( IDENTITY_ARCHIVED )); then
+    ARCHIVE_FILES+=("$IDENTITY_ARCHIVE_NAME")
+fi
 (
     cd "$ARCHIVE_DIR"
-    for name in "$APP_ARCHIVE_NAME" "$STATE_ARCHIVE_NAME" "$DEFAULTS_ARCHIVE_NAME"; do
+    for name in "${ARCHIVE_FILES[@]}"; do
         shasum -a 256 "$name" >"$name.sha256"
     done
-    if (( IDENTITY_ARCHIVED )); then
-        shasum -a 256 "$IDENTITY_ARCHIVE_NAME" >"$IDENTITY_ARCHIVE_NAME.sha256"
-    fi
+    shasum -a 256 -c "${ARCHIVE_FILES[@]/%/.sha256}"
 )
 
 ARCHIVE_TAG="$TAG" \
@@ -114,12 +119,11 @@ ARCHIVE_TAG="$TAG" \
     ARCHIVE_APP_PATH="$LOCAL_PRODUCTION_APP" \
     ARCHIVE_REPOSITORY_PATH="${LOCAL_RELEASE_SOURCE_REPOSITORY:-$LOCAL_RELEASE_ROOT_DIR}" \
     ARCHIVE_STATE_PATH="$LOCAL_APP_SUPPORT_DIR" \
-    ARCHIVE_STATE_FILE_NAME="$STATE_ARCHIVE_NAME" \
     ARCHIVE_DEFAULTS_DOMAIN="$LOCAL_DEFAULTS_DOMAIN" \
     ARCHIVE_IDENTITY_PATH="$LOCAL_SIGNING_IDENTITY_REGISTRY_PATH" \
     ARCHIVE_IDENTITY_PRESENT="$IDENTITY_ARCHIVED" \
     ARCHIVE_EXCLUDES="$(printf '%s\n' ${EXCLUDED_STATE_NAMES[@]+"${EXCLUDED_STATE_NAMES[@]}"})" \
-    python3 - <<'PY'
+    python3 - "${ARCHIVE_FILES[@]}" <<'PY'
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -128,7 +132,11 @@ import json
 import os
 import plistlib
 import re
+import shutil
+import stat
 import subprocess
+import sys
+import tempfile
 import time
 from uuid import UUID
 
@@ -243,10 +251,48 @@ def observed_working_journal_versions() -> tuple[list[int], list[str]]:
     return sorted(versions), sorted(unreadable)
 
 
-files = ["app.zip", os.environ["ARCHIVE_STATE_FILE_NAME"], "defaults.plist"]
-if os.environ["ARCHIVE_IDENTITY_PRESENT"] == "1":
-    files.append("local-signing-identity-v1.json")
+def has_matching_manifest(directory: Path) -> bool:
+    path = directory / "manifest.json"
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return False
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(record, dict) and record.get("tag") == f"local/{directory.name}"
 
+
+def prune_local_archives() -> None:
+    pattern = re.compile(r"v([0-9]+\.[0-9]+\.[0-9]+)-b([0-9]+)")
+    if os.environ["ARCHIVE_TAG"] != f"local/{archive_dir.name}" or not pattern.fullmatch(archive_dir.name):
+        return
+
+    # A rollback can put a lower build back in production. Always keep the archive we just wrote.
+    order = {}
+    with os.scandir(archive_dir.parent) as entries:
+        for entry in entries:
+            match = pattern.fullmatch(entry.name)
+            if not match or not entry.is_dir(follow_symlinks=False):
+                continue
+            if not has_matching_manifest(Path(entry.path)):
+                print(f"WARNING: skipping {entry.name} because manifest.json is missing or invalid.", file=sys.stderr)
+                continue
+
+            version, build = match.groups()
+            version_parts = tuple(int(part) for part in version.split("."))
+            order[entry.name] = (entry.name == archive_dir.name, int(build), version_parts)
+
+    names = sorted(order, key=order.get, reverse=True)
+    print("Keeping archives:", *names[:2])
+    for name in names[2:]:
+        try:
+            shutil.rmtree(archive_dir.parent / name)
+            print(f"Removed archive: {name}")
+        except OSError as error:
+            print(f"WARNING: could not remove {name}: {error}", file=sys.stderr)
+
+
+files = sys.argv[1:]
 provenance = bundle_provenance()
 observed_journal_versions, unreadable_journals = observed_working_journal_versions()
 provenance_commit_journal_schema_version = provenance_commit_working_journal_schema_version(provenance)
@@ -284,9 +330,23 @@ manifest = {
     },
     "files": {name: {"sha256": checksum(name), "bytes": (archive_dir / name).stat().st_size} for name in files},
 }
-(archive_dir / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-print(f"Manifest: {archive_dir / 'manifest.json'}")
+manifest_path = archive_dir / "manifest.json"
+descriptor, temporary = tempfile.mkstemp(dir=archive_dir, prefix=".manifest.")
+try:
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+    os.replace(temporary, manifest_path)
+finally:
+    Path(temporary).unlink(missing_ok=True)
+
+print(f"Manifest: {manifest_path}")
 print(f"  build {manifest['app']['build']}  commit {manifest['app']['commit']}")
+
+try:
+    prune_local_archives()
+except OSError as error:
+    print(f"WARNING: could not list archives in {archive_dir.parent}: {error}", file=sys.stderr)
 PY
 
 printf '\nArchived %s to %s\n' "$TAG" "$ARCHIVE_DIR"
