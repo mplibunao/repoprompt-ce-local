@@ -537,6 +537,66 @@ import XCTest
             XCTAssertTrue(FileManager.default.fileExists(atPath: worktreeRoot.path))
         }
 
+        /// A connection's stored checkout serves Oracle calls and selection replies only while the tab's Agent
+        /// session reads it. The session moves here while another owner keeps the old worktree loaded, and
+        /// calls are still refused once that worktree is gone too.
+        @MainActor
+        func testOracleAndSelectionRefuseACheckoutTheSessionLeft() async throws {
+            let root = try makeTemporaryRoot()
+            let first = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+            let second = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+            let sessionID = UUID()
+            let otherOwner = UUID()
+            let (fixture, authority) = try await makeBackgroundAgentConnection(
+                root: root,
+                sessionID: sessionID,
+                bindings: [first]
+            )
+            let store = fixture.window.promptManager.workspaceFileContextStore
+            let materializer = WorkspaceRootBindingProjectionMaterializer(store: store)
+            let keptWorktree = await materializer.materialize(sessionID: otherOwner, bindings: [first])
+            XCTAssertEqual(keptWorktree?.isFullyMaterialized, true)
+
+            installHydratedWorktreeBindings([second], on: fixture.window.mcpServer)
+            let newWorktree = await materializer.materialize(sessionID: sessionID, bindings: [second])
+            XCTAssertEqual(newWorktree?.isFullyMaterialized, true)
+            // The stored checkout is still loaded, so only the session's move can refuse the calls below.
+            try await authority.validate(workspaceManager: fixture.window.workspaceManager, store: store)
+            let refusalAfterMove = await oracleRefusal(in: fixture)
+            XCTAssertEqual(refusalAfterMove, .superseded)
+            let lookupAfterMove = try await selectionLookup(in: fixture)
+            XCTAssertEqual(lookupAfterMove, AgentWorkspaceLookupContextResolver.failClosedLookupContext)
+
+            await materializer.release(sessionID: otherOwner)
+            let refusalAfterUnload = await oracleRefusal(in: fixture)
+            XCTAssertEqual(refusalAfterUnload, .superseded)
+        }
+
+        /// A new Agent session in the tab leaves the stored checkout usable while it reads the same files: the
+        /// main checkout, or the same worktree. It's refused while the session's worktrees aren't known.
+        @MainActor
+        func testOracleAndSelectionKeepACheckoutANewSessionReads() async throws {
+            for usesWorktree in [false, true] {
+                let root = try makeTemporaryRoot()
+                let binding = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                let (fixture, authority) = try await makeBackgroundAgentConnection(
+                    root: root,
+                    sessionID: UUID(),
+                    bindings: usesWorktree ? [binding] : []
+                )
+
+                Self.reassignAgentSession(of: fixture)
+                let refusal = await oracleRefusal(in: fixture)
+                XCTAssertNil(refusal, "worktree: \(usesWorktree)")
+                let lookup = try await selectionLookup(in: fixture)
+                XCTAssertEqual(lookup, authority.lookupContext, "worktree: \(usesWorktree)")
+
+                fixture.window.mcpServer.agentWorktreeBindingStateProvider = { _, _ in .unhydrated }
+                let refusalWhileUnknown = await oracleRefusal(in: fixture)
+                XCTAssertEqual(refusalWhileUnknown, .superseded, "worktree: \(usesWorktree)")
+            }
+        }
+
         /// A worktree scope saved with its tab restores in a new window, so reads through the tab
         /// come from the worktree with no projection left from before the save. A saved scope that
         /// doesn't decode keeps that tab and its siblings, and the tab's reads are refused rather
@@ -897,6 +957,84 @@ import XCTest
                 args: args,
                 failure: .timedOut
             )
+        }
+
+        /// Binds a connection to a background tab whose Agent session reads through `bindings`. The active
+        /// tab's saves can refresh its connections at any time, so it can't show what a stored checkout does.
+        @MainActor
+        private func makeBackgroundAgentConnection(
+            root: URL,
+            sessionID: UUID,
+            bindings: [AgentSessionWorktreeBinding]
+        ) async throws -> (Fixture, MCPServerViewModel.FrozenFileToolAuthority) {
+            let agentTab = ComposeTabState(name: "Agent", activeAgentSessionID: sessionID)
+            let activeTab = ComposeTabState(name: "Active")
+            let fixture = try await makeFixture(
+                workspace: WorkspaceModel(
+                    name: "Authority",
+                    repoPaths: [root.path],
+                    composeTabs: [agentTab, activeTab],
+                    activeComposeTabID: activeTab.id
+                ),
+                contextID: agentTab.id
+            )
+            let previousWindows = WindowStatesManager.shared.allWindows
+            WindowStatesManager.shared.allWindows = [fixture.window]
+            let server = fixture.window.mcpServer
+            server.setOracleChatSendOverrideForTesting { _, _, _, _ in
+                ["chat_id": .string("stored-checkout"), "response": .string("ok")]
+            }
+            let store = fixture.window.promptManager.workspaceFileContextStore
+            addTeardownBlock { @MainActor in
+                WindowStatesManager.shared.allWindows = previousWindows
+                server.setOracleChatSendOverrideForTesting(nil)
+                await WorkspaceRootBindingProjectionMaterializer(store: store).release(sessionID: sessionID)
+            }
+            installHydratedWorktreeBindings(bindings, on: server)
+            let authority = try await server.resolveFileToolAuthority(
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id
+            )
+            try server.bindTabForConnection(
+                connectionID: fixture.connectionID,
+                clientName: nil,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id,
+                windowID: fixture.window.windowID,
+                frozenFileToolAuthority: authority
+            )
+            let refusal = await oracleRefusal(in: fixture)
+            XCTAssertNil(refusal, "the stored checkout must serve Oracle calls before anything changes")
+            return (fixture, authority)
+        }
+
+        /// Sends an Oracle message over the fixture's connection and returns the refusal, or nil if it was sent.
+        @MainActor
+        private func oracleRefusal(in fixture: Fixture) async -> MCPServerViewModel.FileToolAuthorityFailure? {
+            do {
+                _ = try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+                    try await fixture.window.mcpServer.executeOracleSendForTesting(args: [
+                        "message": .string("Which checkout?"),
+                        "mode": .string("chat"),
+                        "new_chat": .bool(true)
+                    ])
+                }
+                return nil
+            } catch {
+                let failure = error as? MCPServerViewModel.FileToolAuthorityFailure
+                XCTAssertNotNil(failure, "\(error)")
+                return failure
+            }
+        }
+
+        /// The lookup a selection reply over the fixture's connection uses.
+        @MainActor
+        private func selectionLookup(in fixture: Fixture) async throws -> WorkspaceLookupContext {
+            let context = try fixture.window.mcpServer.resolveTabContextSnapshot(
+                from: metadata(for: fixture),
+                toolName: "selection"
+            )
+            return await fixture.window.mcpServer.lookupContext(for: context.snapshot)
         }
 
         @MainActor

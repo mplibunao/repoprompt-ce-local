@@ -613,6 +613,53 @@ final class WorkspaceRootBindingProjectionTests: XCTestCase {
         await store.unloadRoot(id: loadedLogicalRoot.id)
     }
 
+    /// A scope snapshot follows only its own roots. Another owner's worktree that loads and unloads in the
+    /// same store leaves it current. Losing its own worktree ends it for good, even when the path loads again.
+    func testScopeSnapshotFollowsOnlyItsOwnRoots() async throws {
+        let store = WorkspaceFileContextStore()
+        let loadedRoot = try await store.loadRoot(path: makeTemporaryRoot(name: "ScopeLogical").path)
+        let logicalRoot = WorkspaceRootRef(
+            id: loadedRoot.id,
+            name: loadedRoot.name,
+            fullPath: loadedRoot.standardizedFullPath
+        )
+        let bindings = try ["own", "other"].map { worktreeID in
+            let physicalRoot = try WorkspaceRootRef(
+                id: UUID(),
+                name: logicalRoot.name,
+                fullPath: makeTemporaryRoot(name: "ScopeWorktree-\(worktreeID)").path
+            )
+            return Self.binding(logicalRoot: logicalRoot, physicalRoot: physicalRoot, worktreeID: worktreeID)
+        }
+        let materializer = WorkspaceRootBindingProjectionMaterializer(store: store)
+        let owner = UUID()
+        let otherOwner = UUID()
+        let ownScope = await materializer.materialize(sessionID: owner, bindings: [bindings[0]])
+        let projection = try XCTUnwrap(ownScope)
+        let captured = await store.sessionBoundRootScopeValidationSnapshot(
+            projection.lookupRootScope,
+            expectedPhysicalRoots: projection.physicalRootRefs
+        )
+        let snapshot = try XCTUnwrap(captured)
+
+        let otherScope = await materializer.materialize(sessionID: otherOwner, bindings: [bindings[1]])
+        XCTAssertEqual(otherScope?.isFullyMaterialized, true)
+        let isCurrentAfterOtherLoad = await snapshot.isCurrent()
+        XCTAssertTrue(isCurrentAfterOtherLoad, "another owner's worktree must not end this scope when it loads")
+        await materializer.release(sessionID: otherOwner)
+        let isCurrentAfterOtherUnload = await snapshot.isCurrent()
+        XCTAssertTrue(isCurrentAfterOtherUnload, "another owner's worktree must not end this scope when it unloads")
+
+        await materializer.release(sessionID: owner)
+        let isCurrentAfterLoss = await snapshot.isCurrent()
+        XCTAssertFalse(isCurrentAfterLoss, "losing its own worktree must end the scope")
+        let reloadedScope = await materializer.materialize(sessionID: owner, bindings: [bindings[0]])
+        XCTAssertEqual(reloadedScope?.isFullyMaterialized, true)
+        let isCurrentAfterReload = await snapshot.isCurrent()
+        XCTAssertFalse(isCurrentAfterReload, "loading the same path again must not bring the scope back")
+        await materializer.release(sessionID: owner)
+    }
+
     private static func binding(
         logicalRoot: WorkspaceRootRef,
         physicalRoot: WorkspaceRootRef,
