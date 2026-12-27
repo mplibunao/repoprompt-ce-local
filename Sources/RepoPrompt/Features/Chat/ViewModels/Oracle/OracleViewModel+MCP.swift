@@ -562,12 +562,18 @@ extension OracleViewModel {
         return sessions.first { $0.shortID == raw }
     }
 
+    enum ExplicitContinuationLookup {
+        case precheck
+        case log
+        case foregroundSend
+        case backgroundSend
+    }
+
     @MainActor
     func resolveSessionForExplicitContinuation(
         id rawID: String,
         tabID: UUID?,
-        activateInUI: Bool = false,
-        readOnly: Bool = false
+        lookup: ExplicitContinuationLookup = .precheck
     ) async throws -> ChatSession? {
         if let loaded = resolveSession(id: rawID) {
             return loaded
@@ -575,7 +581,8 @@ extension OracleViewModel {
         guard let tabID,
               let candidate = workspaceManager.storedBindingCandidate(forContextID: tabID),
               let workspace = workspaceManager.workspaces.first(where: { $0.id == candidate.workspaceID }),
-              workspaceManager.activeWorkspaceID == workspace.id
+              let shownWorkspaceID = workspaceManager.activeWorkspaceID,
+              shownWorkspaceID == workspace.id || lookup == .backgroundSend
         else {
             return nil
         }
@@ -584,20 +591,22 @@ extension OracleViewModel {
         let binding = workspaceManager.activeChatSessionID(forTabID: tabID)
         let persisted = try await chatData.findSession(for: workspace, id: rawID, composeTabID: tabID)
         try Task.checkCancellation()
-        guard generation == workspaceChatSessionLoadGeneration, workspaceManager.activeWorkspaceID == workspace.id,
+        guard generation == workspaceChatSessionLoadGeneration, workspaceManager.activeWorkspaceID == shownWorkspaceID,
               workspaceManager.storedBindingCandidate(forContextID: tabID)?.workspaceID == workspace.id,
-              readOnly || workspaceManager.activeChatSessionID(forTabID: tabID) == binding,
-              !activateInUI || promptViewModel.activeComposeTabID == tabID
+              lookup == .log || workspaceManager.activeChatSessionID(forTabID: tabID) == binding,
+              lookup != .foregroundSend || promptViewModel.activeComposeTabID == tabID
         else {
             throw ChatToolError.internalError("Chat context changed during lookup")
         }
-        guard let persisted, oracleChatStillExists(persisted) else { return nil }
+        guard let persisted, oracleChatStillExists(persisted),
+              shownWorkspaceID == workspace.id || persisted.oracleGroup == nil else { return nil }
 
         if let current = sessions.first(where: { $0.id == persisted.id }) {
             guard current.workspaceID == workspace.id, current.composeTabID == tabID,
                   current.fileURL == persisted.fileURL, current.shortID == persisted.shortID,
                   current.agentModeSessionID == persisted.agentModeSessionID,
-                  current.agentModeRunID == persisted.agentModeRunID else { return nil }
+                  current.agentModeRunID == persisted.agentModeRunID,
+                  shownWorkspaceID == workspace.id || current.oracleGroup == nil else { return nil }
             return current
         }
         return persisted
@@ -926,7 +935,7 @@ extension OracleViewModel {
     ) async throws -> ChatSession? {
         if let idString = idString?.trimmingCharacters(in: .whitespacesAndNewlines), !idString.isEmpty {
             guard let existing = try await resolveSessionForExplicitContinuation(
-                id: idString, tabID: resolvedTabID, activateInUI: activateInUI
+                id: idString, tabID: resolvedTabID, lookup: activateInUI ? .foregroundSend : .backgroundSend
             ) else {
                 throw ChatToolError.invalidParams("Chat with ID '\(idString)' not found")
             }
@@ -1404,7 +1413,7 @@ extension OracleViewModel {
 
         let resolvedSession: ChatSession
         if let normalizedChatID {
-            guard let found = try await resolveSessionForExplicitContinuation(id: normalizedChatID, tabID: tabID, readOnly: true) else {
+            guard let found = try await resolveSessionForExplicitContinuation(id: normalizedChatID, tabID: tabID, lookup: .log) else {
                 throw ChatToolError.invalidParams("Chat with ID '\(normalizedChatID)' not found")
             }
             guard found.composeTabID == tabID else {

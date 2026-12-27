@@ -57,6 +57,14 @@ If the list misses the chat bound to the tab, I look up its UUID before choosing
 
 With the source from `0e8caad57`, four tests failed nine checks. Restore skipped the chat beyond the first 50, a late result changed the binding, the generated answer was blank and the log missed the chat. Separate runs caught a cancelled popover lookup registering the chat and a follow-up that refused an unlisted chat. In the race tests I reproduced a send after an owner change, a stale selection replacing a newer one and a background read failing on a tab switch. All 162 tests passed across nine suites after the fixes.
 
+### Continue a bound Oracle chat after switching workspaces
+
+On `294981bce` I switched workspaces and sent a follow-up from the connection still bound to the earlier tab. In `testOracleSendContinuesTheBoundChatAfterSwitchingWorkspaces`, `oracle_send` couldn't find the chat by ID. I now look up an ordinary chat there in the background. After the read I check that the window still shows the same workspace, the tab still belongs to the original workspace and the binding hasn't changed.
+
+I used a simulated provider reply and found the earlier answer, follow-up question and new answer in the original file. The second workspace kept its tab, prompt text and displayed chat. In a separate test, `oracle_send` refused a request without the chat's Agent Mode owner. The run that created that chat continued it through `ask_oracle`.
+
+In one run of `testExplicitSendRefusesAnOwnerChangeDuringLookup`, the displayed chat differed from the one I created during setup. Workspace restoration could still replace that chat. I now wait for restoration before I create the test tab. All 66 tests in the suite passed, then all 167 tests across nine suites.
+
 ## 4. Continue the original group
 
 I check the file for each chat before refreshing any of them. I keep local edits. A follow-up by a secondary ID still activates the primary and uses the original models in order. If the primary is already on screen, I bind it to the tab. If the binding changes during the switch, I stop before sending and release the group for a retry.

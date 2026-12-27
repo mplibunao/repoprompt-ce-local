@@ -564,11 +564,46 @@ import XCTest
             XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), chat.id)
         }
 
+        func testOracleSendContinuesTheBoundChatAfterSwitchingWorkspaces() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "bound-workspace")
+            addTeardownBlock { await fixture.cleanup() }
+            let manager = fixture.window.workspaceManager
+            let prompt = fixture.window.promptManager
+            let oracle = fixture.window.oracleViewModel
+            let chat = try await fixture.savedAnswer()
+            let original = try XCTUnwrap(chat.fileURL)
+
+            let other = manager.createWorkspace(name: "Other", repoPaths: [], ephemeral: true)
+            await manager.switchWorkspace(to: other, saveState: false, reason: "background follow-up")
+            await oracle.loadSessionsFromWorkspace()
+            let displayed = try XCTUnwrap(oracle.currentSessionID)
+            XCTAssertEqual(manager.activeWorkspaceID, other.id)
+            let tabID = try XCTUnwrap(prompt.activeComposeTabID)
+            XCTAssertNotEqual(tabID, fixture.tabID)
+            prompt.promptText = "Draft in the other workspace"
+            XCTAssertFalse(oracle.sessions.contains { $0.id == chat.id })
+
+            XCTAssertEqual(fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID]?.tabID, fixture.tabID)
+            let turns = makeTurnDriver(for: fixture)
+            fixture.answerWith("Later")
+            let reply = try await turns.outcome(of: turns.call([
+                "chat_id": .string(chat.shortID), "message": .string("Continue"), "mode": .string("chat")
+            ])).get()
+            XCTAssertEqual(reply.objectValue?["chat_id"]?.stringValue, chat.shortID)
+            XCTAssertEqual(reply.objectValue?["response"]?.stringValue, "Later")
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let saved = try await oracle.chatData.loadChatSession(from: original)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Earlier", "Continue", "Later"])
+            XCTAssertEqual(manager.activeWorkspaceID, other.id)
+            XCTAssertEqual(prompt.activeComposeTabID, tabID)
+            XCTAssertEqual(prompt.promptText, "Draft in the other workspace")
+            XCTAssertEqual(oracle.currentSessionID, displayed)
+        }
+
         func testExplicitAgentLogAndFollowUpFindAnUnlistedChat() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unlisted-agent")
             addTeardownBlock { await fixture.cleanup() }
             let oracle = fixture.window.oracleViewModel
-            let server = fixture.window.mcpServer
             let agents = fixture.window.agentModeViewModel
             let owner = UUID()
             let session = await agents.ensureSessionReady(tabID: fixture.tabID)
@@ -595,23 +630,16 @@ import XCTest
             XCTAssertEqual(log?["messages"]?.arrayValue?.first?.objectValue?["text"]?.stringValue, "Earlier answer")
             XCTAssertNil(oracle.resolveSession(id: chat.shortID))
 
-            server.setOracleChatSendOverrideForTesting { args, _, context, _ in
-                let id = try await oracle.locateOrCreateChat(
-                    args["chat_id"]?.stringValue,
-                    tabID: context?.tabID,
-                    activateInUI: false,
-                    agentModeSessionID: context?.agentModeSessionID,
-                    agentModeRunID: context?.agentModeRunID
-                )
-                XCTAssertEqual(id, chat.id)
-                return ["chat_id": .string(chat.shortID), "response": .string("ok")]
-            }
-            defer { server.setOracleChatSendOverrideForTesting(nil) }
-            _ = try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
-                try await server.executeAskOracleForTesting(args: ["message": .string("Continue"), "chat_id": .string(chat.shortID)])
-            }
-            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.content), ["Earlier answer"])
-            XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
+            let turns = makeTurnDriver(for: fixture)
+            fixture.answerWith("Next answer")
+            let followUp: [String: Value] = ["message": .string("Continue"), "chat_id": .string(chat.shortID)]
+            let unowned = try await turns.outcome(of: turns.call(followUp))
+            XCTAssertThrowsError(try unowned.get()) { XCTAssertTrue("\($0)".contains("different Agent Mode owner")) }
+            XCTAssertNil(oracle.resolveSession(id: chat.shortID))
+
+            let reply = try await turns.outcome(of: turns.call(followUp, through: MCPWindowToolName.askOracle)).get()
+            XCTAssertEqual(reply.objectValue?["response"]?.stringValue, "Next answer")
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.content), ["Earlier answer", "Continue", "Next answer"])
         }
 
         func testTabSwitchKeepsTheLoadedTranscriptUntilDisplay() async throws {
@@ -2902,6 +2930,16 @@ import XCTest
         let stream: OracleControlledStream
         let previousShowModelPresets: Bool
 
+        func answerWith(_ text: String) {
+            window.oracleViewModel.setOracleTurnObserverForTesting(nil)
+            window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { [stream] _, _ in
+                let opened = await stream.makeStream()
+                await stream.yield(ChatStreamOutput(text: text, reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                await stream.finish()
+                return opened
+            }
+        }
+
         func savedAnswer(_ text: String = "Earlier") async throws -> ChatSession {
             let answer = StoredMessage(isUser: false, rawText: text, sequenceIndex: 0)
             var chat = ChatSession(workspaceID: workspaceID, composeTabID: tabID, messages: [answer])
@@ -2949,6 +2987,7 @@ import XCTest
                 ephemeral: true
             )
             await window.workspaceManager.switchWorkspace(to: workspace, saveState: false, reason: name)
+            await window.oracleViewModel.loadSessionsFromWorkspace()
             let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.id)
             let createdTab = await window.promptManager.createBackgroundComposeTab(
                 strategy: .blank,
