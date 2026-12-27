@@ -311,7 +311,7 @@ class ContributionPreflightRemoteGuardTests(unittest.TestCase):
         self.assertIn("Scan outgoing commit range for secrets", self.output(result))
 
     def run_lane_for_change(
-        self, relative_path: str, mode: str = "pr-ready"
+        self, relative_path: str, mode: str = "pr-ready", moved_from: str | None = None
     ) -> subprocess.CompletedProcess[str]:
         (self.repo / "Makefile").write_text(
             "guardrails:\n\t@:\n\n"
@@ -319,16 +319,26 @@ class ContributionPreflightRemoteGuardTests(unittest.TestCase):
             "dev-smoke-launch:\n\t@echo DEBUG_APP_SMOKE_SELECTED\n\n"
             "dev-lint:\n\t@:\n\n"
             "dev-test:\n\t@echo ROOT_TESTS_SELECTED\n\n"
+            "dev-provider-test:\n\t@:\n\n"
+            "xcode-validate:\n\t@:\n\n"
             "dev-swift-build:\n\t@echo $(PRODUCT)_BUILD_SELECTED\n",
             encoding="utf-8",
         )
         self.git("add", "Makefile")
+        if moved_from:
+            original = self.repo / moved_from
+            original.parent.mkdir(parents=True, exist_ok=True)
+            original.write_text("changed\n", encoding="utf-8")
+            self.git("add", moved_from)
         self.git("commit", "-q", "-m", "fixture make targets")
         self.prepare_push_branch()
         changed = self.repo / relative_path
         changed.parent.mkdir(parents=True, exist_ok=True)
-        changed.write_text("changed\n", encoding="utf-8")
-        self.git("add", relative_path)
+        if moved_from:
+            self.git("mv", moved_from, relative_path)
+        else:
+            changed.write_text("changed\n", encoding="utf-8")
+            self.git("add", relative_path)
         self.git("commit", "-q", "-m", f"change {relative_path}")
         return self.run_preflight(mode)
 
@@ -355,18 +365,36 @@ class ContributionPreflightRemoteGuardTests(unittest.TestCase):
         self.assertIn("Computed outgoing range", self.output(result))
         self.assertNotIn("CONDUCTOR_SELFTEST_SELECTED", self.output(result))
 
-    def test_pr_ready_tests_and_builds_what_a_library_change_reaches(self) -> None:
-        for relative_path in (
-            "Sources/RepoPromptDomainRuntime/DomainPersistence.swift",
-            "Sources/CSwiftPCRE2/bridge.c",
+    def test_pr_ready_tests_and_builds_what_a_dependency_change_reaches(self) -> None:
+        tests, app, mcp = (
+            "ROOT_TESTS_SELECTED",
+            "RepoPrompt_BUILD_SELECTED",
+            "repoprompt-mcp_BUILD_SELECTED",
+        )
+        for relative_path, expected in (
+            ("Sources/RepoPromptDomainRuntime/DomainPersistence.swift", {tests, app, mcp}),
+            ("Sources/CSwiftPCRE2/bridge.c", {tests, app, mcp}),
+            ("Package.resolved", {tests, app, mcp}),
+            ("Sources/RepoPromptWorkspaceCore/Search.swift", {tests, app}),
+            ("Packages/RepoPromptAgentProviders/Sources/Provider.swift", {tests, app}),
+            ("Vendor/UniversalCharsetDetection/Package.swift", {tests, app}),
+            ("docs/spec/mcp-domain-canonical-tool-definitions.generated.json", {tests}),
         ):
             with self.subTest(path=relative_path):
                 self.setUp()
                 result = self.run_lane_for_change(relative_path)
                 self.assertEqual(result.returncode, 0, self.output(result))
-                self.assertIn("ROOT_TESTS_SELECTED", self.output(result))
-                self.assertIn("RepoPrompt_BUILD_SELECTED", self.output(result))
-                self.assertIn("repoprompt-mcp_BUILD_SELECTED", self.output(result))
+                selected = {lane for lane in (tests, app, mcp) if lane in self.output(result)}
+                self.assertEqual(selected, expected)
+
+    def test_pr_ready_tests_and_builds_after_a_file_moves_out_of_sources(self) -> None:
+        result = self.run_lane_for_change(
+            "docs/bridge.c", moved_from="Sources/CSwiftPCRE2/bridge.c"
+        )
+
+        self.assertEqual(result.returncode, 0, self.output(result))
+        self.assertIn("ROOT_TESTS_SELECTED", self.output(result))
+        self.assertIn("repoprompt-mcp_BUILD_SELECTED", self.output(result))
 
     def test_candidate_selects_debug_app_smoke_for_packaging_change(self) -> None:
         result = self.run_lane_for_change("Scripts/package_app.sh", mode="candidate")
