@@ -10,7 +10,7 @@ Text typed right before a quit was lost, because no quit step saved a workspace.
 | 2. Ledger and checks | done | orchestrator | the same commit |
 | 3. Fixes from the review of the finished change | done | pair (Claude Opus 5.6) | `fix(workspaces): keep the last edit when another window saves` |
 | 4. A window recognizes its own writes by the document | done | pair (Claude Opus 5.6), orchestrator | `fix(workspaces): recognize a window's own writes by their digest` |
-| 5. A digest stays while its write runs, and goes with its workspace | done | orchestrator | `fix(workspaces): remember a window's write until it has ended` |
+| 5. The digests of running writes and of deleted workspaces | done | orchestrator | `fix(workspaces): remember a window's write until it has ended` |
 
 ## Guarantee
 
@@ -122,7 +122,7 @@ The three parts come from the approved plan:
 - Decision: the revision decides how long a digest is remembered. The window forgets the digests that were meant for a revision before the one it has handled, both when it reads all workspaces and at its own events, so a missed event leaves nothing behind for long. The document it has just handled stays, because the event and the reload of the workspace list can each bring it. Source: review finding.
 - Decision: a write that throws leaves nothing to remember. Encoding is the only step that can throw, and the digest is recorded after it. A write that fails later keeps its entry, because the runtime can have taken the document. Source: review finding.
 - Effect: a save whose file write fails after its document reached the runtime no longer brings its older text back. Before this item it could, when another window saved at that moment.
-- What can stay: one digest for each attempt while the runtime refuses every write, until a later revision arrives. A digest needs about a hundred bytes and has no effect without the document that belongs to it.
+- What can stay: one digest for each attempt while the runtime refuses every write, until the window has handled a revision after the one the attempt was meant for. Item 5 lists what can stay after a deletion. A digest needs about a hundred bytes and has no effect without the document that belongs to it.
 - Evidence: each protection of this item was switched off once, and at least one test failed each time.
 
   | Switched off | What failed | What it showed |
@@ -142,20 +142,23 @@ The three parts come from the approved plan:
 - Evidence: `PromptEditSaveTests` (17), `AgentAdmissionRecoveryTests` (40) and `WorkspaceDuplicateCleanupTests` (8) pass. The last independent review pass has no open finding in the source.
 - Decision: the helper that opens a test window also unloads its folders after the teardown. A closing window leaves them loaded, and each one holds a file watcher. `PromptEditSaveTests` left 80 watchers running, and the full check then failed in later suites, because the test process couldn't start any more. Now it leaves 4, from the rows where the window itself is gone before the test ends. Source: failed full check.
 
-## 5. A digest stays while its write runs, and goes with its workspace
+## 5. The digests of running writes and of deleted workspaces
 
 - Decision: a digest stays until the write that recorded it has ended, whatever the window handles in between. A save writes the journal first and the file second. When a working commit overtakes it in between, the runtime puts the save's document back at a third revision before it writes the file. The window had forgotten that digest by then, so the save's older text replaced the newest one in the tab, in the file and after a relaunch. Source: review finding.
 - What stays as it is: the save still writes its older text to the file, whichever of the two writes lands first (#491). The editor keeps the newest text, and the next save or the save at quit writes it. Source: throwaway test that read the file before the quit.
-- Decision: the digests of a workspace go when the runtime no longer lists a workspace that the window had from it. A new workspace that still waits to be created was never listed, so it isn't affected. A digest whose write is running stays here too, because that write can create the workspace again. A deletion that the runtime notices without an event is covered as well. Source: review finding.
-- What can stay: when another client deletes a workspace and creates it again with the same ID before the window looks, the old digests stay. They matter only for an exact copy of the old document.
+- Decision: the bridge forgets the digests of a workspace that it had from the runtime and no longer finds in its snapshot. It looks at every event except those of the window's own commits and saves, so a deletion without an event of its own is noticed at the next one from outside. A new workspace that still waits to be created was never in a snapshot, so it isn't affected. A digest whose write is running stays, because that write can create the workspace again. Source: review finding.
+- What can stay after a deletion. I accept these as a limit, because such a digest matters only when a workspace with the same ID is created again and then gets an exact copy of the old document. The window then keeps its newer prompts. Source: review finding.
+  - The digest of a write that was still running at the deletion. Nothing looks at it again when that write ends, so it can stay for the rest of the session.
+  - The digests of a workspace whose deletion the window learned from a reload of the workspace list. The reload doesn't forget them. The bridge does at the next event it looks at, which is usually the deletion's own. In a throwaway test the digest was still there after the reload and gone after the event, in all eight rounds.
+  - The digests of a workspace that another client deletes and creates again with the same ID before the bridge looks.
 - Evidence: each protection of this item was switched off once, and at least one test failed each time. The rows of the table under item 4 that use the row "the next write has landed after it" were run again, because that row changed.
 
   | Switched off | What failed | What it showed |
   | --- | --- | --- |
   | A digest stays while its write runs | `testASaveInAnotherWindowKeepsTheLastEdit`, row "the next write has landed after it" | the save's text in the tab, in the file and after a relaunch |
-  | A save's digest is released when it has ended | `testAWindowForgetsItsOlderWrites` and `testAWindowForgetsTheWritesOfADeletedWorkspace` | the older digests stay |
-  | A working commit's digest is released when it has ended | `testAWindowForgetsItsOlderWrites` | the older digests stay |
-  | A deletion drops the digests | `testAWindowForgetsTheWritesOfADeletedWorkspace` | two digests are left, and the text from outside never arrives |
-  | A deletion spares a write that is running | `testAWindowForgetsTheWritesOfADeletedWorkspace` | no digest is left |
+  | A finished save's digest can be forgotten | `testAWindowForgetsItsOlderWrites` and `testAWindowForgetsTheFinishedWritesOfADeletedWorkspace` | the older digests stay |
+  | A finished working commit's digest can be forgotten | `testAWindowForgetsItsOlderWrites` | the older digests stay |
+  | A deletion drops the digests of finished writes | `testAWindowForgetsTheFinishedWritesOfADeletedWorkspace` | two digests are left, and the text from outside never arrives |
+  | A deletion spares the digest of a running write | `testAWindowForgetsTheFinishedWritesOfADeletedWorkspace` | no digest is left |
 
-- Evidence: `PromptEditSaveTests` (18) pass. The independent review of this item, tests included, has no open finding.
+- Evidence: `PromptEditSaveTests` (18) pass. The review found no blocker. What it found about digests that stay after a deletion is the limit above.

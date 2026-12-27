@@ -427,7 +427,7 @@ import XCTest
 
         /// Another client can create a deleted workspace again with its old ID. The revisions then start
         /// again below the ones this window knew.
-        func testAWindowForgetsTheWritesOfADeletedWorkspace() async throws {
+        func testAWindowForgetsTheFinishedWritesOfADeletedWorkspace() async throws {
             try await runQuitRow("a workspace that is created again") { row in
                 let store = row.stage.runtime.workspaceStore
                 let other = otherWriter(on: row.stage.runtime)
