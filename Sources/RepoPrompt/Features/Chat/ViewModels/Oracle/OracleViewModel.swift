@@ -455,9 +455,18 @@ enum ChatSessionScope: String, CaseIterable, Identifiable {
 
 @MainActor
 class OracleViewModel: ObservableObject {
-    @Published var messages: [AIChatMessage] = []
+    /// Publishing the displayed copy would wake every transcript on each word.
+    var messages: [AIChatMessage] = [] {
+        didSet {
+            if !isBatchLoadingMessages, !isSessionStreaming(currentSessionID) {
+                historyChanges.send()
+            }
+        }
+    }
+
+    private let historyChanges = PassthroughSubject<Void, Never>()
+    private let transcriptUpdates = PassthroughSubject<UUID, Never>()
     @Published private(set) var streamingSessions: Set<UUID> = []
-    @Published private(set) var messageStoreRevision: Int = 0
     @Published private(set) var currentQueryId: UUID?
 
     /// Per-session stream state
@@ -509,6 +518,8 @@ class OracleViewModel: ObservableObject {
 
     static var runningOracleGroupIDs: Set<UUID> = []
     var latestOracleTurnIDs: [UUID: UUID] = [:]
+    /// An empty set means all lanes finished but the group is still saving.
+    @Published var answeringOracleLanes: [UUID: Set<UUID>] = [:]
     private var oracleLaneQueryIDs: Set<UUID> = []
 
     // Sessions pinned in memory (e.g. MCP tool calls building a reply).
@@ -562,7 +573,7 @@ class OracleViewModel: ObservableObject {
     @Published private(set) var upcomingInputTokenText: String = ""
 
     /// Tick counter to force UI refresh when reasoning content updates during streaming
-    @Published var reasoningUpdateTick: Int = 0
+    private(set) var reasoningUpdateTick: Int = 0
 
     @MainActor
     private func syncMCPGlobalsForCurrentSession() {
@@ -751,9 +762,26 @@ class OracleViewModel: ObservableObject {
             !Task.isCancelled && generation == workspaceChatSessionLoadGeneration
                 && workspaceManager.activeWorkspaceID == workspaceID && workspaceManager.composeTab(with: tabID) != nil
         }
-        func stableScopedSession(_ loaded: ChatSession) -> ChatSession? {
-            guard stillInScope() else { return nil }
-            return sessions.first { $0.id == loaded.id && $0.fileURL == loaded.fileURL && matchesRequestedTab($0) }
+        func stableScopedSession(_ loaded: ChatSession) async -> ChatSession? {
+            // An exact link can reach an entire group outside the history display limit.
+            var headers: [ChatSession] = []
+            if let group = loaded.validOracleGroup {
+                for member in group.members where !sessions.contains(where: { $0.id == member.chatID }) {
+                    if let header = try? await chatData.loadChatSession(id: member.chatID, for: workspace, stub: true),
+                       header.sharesOracleGroup(with: loaded)
+                    {
+                        headers.append(header)
+                    }
+                }
+            }
+            guard stillInScope(),
+                  let current = sessions.first(where: { $0.id == loaded.id && $0.fileURL == loaded.fileURL && matchesRequestedTab($0) }),
+                  current.oracleGroup == loaded.oracleGroup, current.agentModeSessionID == loaded.agentModeSessionID,
+                  current.agentModeRunID == loaded.agentModeRunID, !deletingSessionIDs.contains(current.id) else { return nil }
+            for header in headers where !sessions.contains(where: { $0.id == header.id }) && oracleChatStillExists(header) {
+                sessions.append(header)
+            }
+            return current
         }
 
         let initialIdentityMatches = sessions.filter(matchesIdentity)
@@ -764,7 +792,7 @@ class OracleViewModel: ObservableObject {
                   let loaded = await ensureSessionLoadedForBackground(inMemory),
                   matchesRequestedTab(loaded)
             else { return nil }
-            return stableScopedSession(loaded)
+            return await stableScopedSession(loaded)
         }
         if targetUUID != nil, !initialIdentityMatches.isEmpty {
             return nil
@@ -807,14 +835,14 @@ class OracleViewModel: ObservableObject {
                   let loaded = await ensureSessionLoadedForBackground(inMemory),
                   matchesRequestedTab(loaded)
             else { return nil }
-            return stableScopedSession(loaded)
+            return await stableScopedSession(loaded)
         }
         if targetUUID != nil, !refreshedIdentityMatches.isEmpty {
             return nil
         }
         guard let persisted, oracleChatStillExists(persisted), !sessions.contains(where: { $0.id == persisted.id }) else { return nil }
         refreshOracleChat(persisted)
-        return persisted
+        return await stableScopedSession(persisted)
     }
 
     var isAnySessionStreaming: Bool {
@@ -825,6 +853,17 @@ class OracleViewModel: ObservableObject {
     func isSessionStreaming(_ sessionID: UUID?) -> Bool {
         guard let sessionID else { return false }
         return streamingSessions.contains(sessionID)
+    }
+
+    func transcriptChanges(for sessionID: UUID?) -> AnyPublisher<UUID, Never> {
+        transcriptUpdates.filter { $0 == sessionID }.eraseToAnyPublisher()
+    }
+
+    func oracleAnswerModel(_ messageID: UUID, in chat: ChatSession) -> String? {
+        if let live = messageStore[chat.id] {
+            return live.first { $0.id == messageID }?.modelName
+        }
+        return chat.messages.first { $0.id == messageID }?.modelName
     }
 
     @MainActor
@@ -907,13 +946,17 @@ class OracleViewModel: ObservableObject {
     private func withSessionMessages(_ sessionID: UUID, _ mutate: (inout [AIChatMessage]) -> Void) {
         ensureSessionStorage(sessionID)
         var arr = messageStore[sessionID] ?? []
+        let oldCount = arr.count
         mutate(&arr)
+        // The pill needs to know when a chat gains or loses messages.
+        if arr.count != oldCount {
+            objectWillChange.send()
+        }
         messageStore[sessionID] = arr
-        messageStoreRevision &+= 1
-
         if currentSessionID == sessionID {
             messages = arr
         }
+        transcriptUpdates.send(sessionID)
     }
 
     @MainActor
@@ -1015,7 +1058,8 @@ class OracleViewModel: ObservableObject {
         staleAutosaveBaselines.remove(sessionID)
         let messageIDs: [UUID]
         if let stored = messageStore.removeValue(forKey: sessionID) {
-            messageStoreRevision &+= 1
+            objectWillChange.send()
+            transcriptUpdates.send(sessionID)
             messageIDs = stored.map(\.id)
         } else {
             messageIDs = sessionIDByMessageId.filter { $0.value == sessionID }.map(\.key)
@@ -1043,8 +1087,11 @@ class OracleViewModel: ObservableObject {
     private func clearAllSessionStorage() {
         sessionSwitchGeneration += 1
         staleAutosaveBaselines.removeAll()
+        let removedIDs = Array(messageStore.keys)
         messageStore.removeAll(keepingCapacity: false)
-        messageStoreRevision &+= 1
+        for id in removedIDs {
+            transcriptUpdates.send(id)
+        }
         sessionIDByMessageId.removeAll(keepingCapacity: false)
         runStateBySession.removeAll(keepingCapacity: false)
         nextSequenceIndexBySession.removeAll(keepingCapacity: false)
@@ -1088,6 +1135,8 @@ class OracleViewModel: ObservableObject {
 
         if currentSessionID == sessionID {
             currentQueryId = nil
+            // The final message was written while token estimates were suspended.
+            historyChanges.send()
         }
         recomputeWorkspaceBusyAndFontFreeze()
     }
@@ -1220,7 +1269,7 @@ class OracleViewModel: ObservableObject {
             .store(in: &cancellables)
 
         // Re-calculate estimate whenever chat history changes
-        $messages
+        historyChanges
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 guard let self else { return }
@@ -2049,7 +2098,7 @@ class OracleViewModel: ObservableObject {
             let generation = workspaceChatSessionLoadGeneration
             do {
                 let resolved = try await chatData.loadChatSession(id: session.id, for: workspace, source: fileURL)
-                guard resolved.composeTabID == session.composeTabID,
+                guard resolved.oracleGroup == session.oracleGroup, resolved.composeTabID == session.composeTabID,
                       resolved.agentModeSessionID == session.agentModeSessionID,
                       resolved.agentModeRunID == session.agentModeRunID else { return nil }
 
@@ -2060,7 +2109,7 @@ class OracleViewModel: ObservableObject {
                       let index = sessions.firstIndex(where: { $0.id == session.id }) else { return nil }
                 let current = sessions[index]
                 if current != session {
-                    guard !sessionNeedsMessageLoad(current), current.workspaceID == workspace.id,
+                    guard !sessionNeedsMessageLoad(current), current.workspaceID == workspace.id, current.oracleGroup == session.oracleGroup,
                           current.fileURL == fileURL, current.composeTabID == session.composeTabID,
                           current.agentModeSessionID == session.agentModeSessionID,
                           current.agentModeRunID == session.agentModeRunID else { return nil }
@@ -2158,6 +2207,15 @@ class OracleViewModel: ObservableObject {
                 ]
             )
         #endif
+        // Another window can advance a saved group while this workspace is closed.
+        for chat in sessions {
+            guard let group = chat.validOracleGroup, group.members.first?.chatID == chat.id,
+                  let turn = latestOracleTurnIDs[group.groupID], answeringOracleLanes[group.groupID] == nil,
+                  !Self.runningOracleGroupIDs.contains(group.groupID),
+                  allLanesSaved(turn, for: chat, group: group) else { continue }
+            latestOracleTurnIDs[group.groupID] = nil
+        }
+
         // If there's no new workspace, clear sessions or do fallback
         guard let workspace = newWorkspace else {
             // Clear sessions
@@ -2908,11 +2966,12 @@ class OracleViewModel: ObservableObject {
                 sessionIDByMessageId.removeValue(forKey: message.id)
             }
         }
+        objectWillChange.send()
         messageStore[session.id] = newSortedMessages
-        messageStoreRevision &+= 1
         for msg in newSortedMessages {
             registerMessage(msg.id, sessionID: session.id)
         }
+        transcriptUpdates.send(session.id)
     }
 
     private nonisolated static func parseStoredMessages(_ messages: [StoredMessage]) async -> [AIChatMessage] {
@@ -4320,7 +4379,7 @@ class OracleViewModel: ObservableObject {
         Binding<String>(
             get: {
                 // Only access ephemeral state if message still exists
-                if self.messages.contains(where: { $0.id == messageId }) {
+                if self.getChatMessage(withId: messageId) != nil {
                     return self.ephemeralState.reasoningContent(for: messageId)
                 } else {
                     #if DEBUG
@@ -4331,7 +4390,7 @@ class OracleViewModel: ObservableObject {
             },
             set: { newValue in
                 // Only update if message still exists
-                if self.messages.contains(where: { $0.id == messageId }) {
+                if self.getChatMessage(withId: messageId) != nil {
                     self.ephemeralState.setReasoningContent(newValue, for: messageId)
                 } else {
                     #if DEBUG

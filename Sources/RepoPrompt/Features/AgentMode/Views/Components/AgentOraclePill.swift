@@ -1,3 +1,5 @@
+import Combine
+import RepoPromptDomainRuntime
 import SwiftUI
 
 // MARK: - Oracle Pill
@@ -45,13 +47,16 @@ enum AgentOraclePillLogic {
         for request: ExplicitOpenRequest,
         currentGeneration: UInt64,
         currentWorkspaceID: UUID?,
-        currentTabID: UUID?
+        currentTabID: UUID?,
+        agentID: UUID? = nil,
+        runID: UUID? = nil
     ) -> Bool {
         guard request.generation == currentGeneration,
               request.workspaceID == currentWorkspaceID,
               request.tabID == currentTabID,
               session.workspaceID == request.workspaceID,
-              session.composeTabID == request.tabID else { return false }
+              session.composeTabID == request.tabID,
+              session.oracleGroup == nil || isGroupAnchor(session, agentID: agentID, runID: runID) else { return false }
         return Self.session(matchingChatID: request.chatID, in: [session]) != nil
     }
 
@@ -62,6 +67,14 @@ enum AgentOraclePillLogic {
         return session.hasMessages
     }
 
+    static func isGroupAnchor(_ session: ChatSession, agentID: UUID?, runID: UUID?) -> Bool {
+        guard session.validOracleGroup != nil else { return false }
+        if session.agentModeSessionID == nil, session.agentModeRunID == nil {
+            return true
+        }
+        return session.agentModeSessionID == agentID && (agentID != nil || session.agentModeRunID == runID)
+    }
+
     static func eligibleSessions(
         sessions: [ChatSession],
         streamingSessionIDs: Set<UUID>,
@@ -70,7 +83,10 @@ enum AgentOraclePillLogic {
         activeRunID: UUID? = nil
     ) -> [ChatSession] {
         let renderable = sessions.filter { session in
-            hasRenderableMessages(session: session, liveMessageCount: liveMessageCount(session.id))
+            if session.oracleGroup != nil, !isGroupAnchor(session, agentID: activeAgentSessionID, runID: activeRunID) {
+                return false
+            }
+            return hasRenderableMessages(session: session, liveMessageCount: liveMessageCount(session.id))
                 || streamingSessionIDs.contains(session.id)
         }
         guard activeAgentSessionID != nil || activeRunID != nil else { return renderable }
@@ -125,7 +141,9 @@ enum AgentOraclePillLogic {
 
     private static func primaryChat(for chat: ChatSession?, in sessions: [ChatSession]) -> ChatSession? {
         guard let group = chat?.oracleGroup, let id = group.members.first?.chatID else { return chat }
-        return sessions.first { $0.id == id && $0.oracleGroup == group } ?? chat
+        return sessions.first {
+            $0.id == id && $0.oracleGroup == group && $0.agentModeRunID == chat?.agentModeRunID
+        } ?? chat
     }
 
     static func reconciledPresentedSessionID(
@@ -179,12 +197,26 @@ struct AgentOraclePill: View {
     let activeAgentSessionID: UUID?
     let activeRunID: UUID?
 
-    private struct PopoverPresentation: Identifiable {
-        /// Identifies the open request; bump the generation whenever the session or policy changes
-        let id: UInt64
-        let sessionID: UUID
+    struct PopoverPresentation {
+        let anchor: ChatSession
         let isExplicit: Bool
-        let actionPolicy: ChatTranscriptActionPolicy
+        let route: AgentOraclePopoverPresentation
+        var followsTab: Bool {
+            !isExplicit && anchor.oracleGroup == nil
+        }
+
+        func accepts(_ chat: ChatSession) -> Bool {
+            guard anchor.oracleGroup == nil else { return chat.sharesOracleGroup(with: anchor) }
+            return chat.oracleGroup == nil && chat.id == anchor.id && chat.workspaceID == anchor.workspaceID
+                && chat.composeTabID == anchor.composeTabID
+        }
+
+        func actionPolicy(currentSessionID: UUID?) -> ChatTranscriptActionPolicy {
+            if anchor.oracleGroup != nil, anchor.id != currentSessionID {
+                return .nonMutating
+            }
+            return AgentOraclePillLogic.transcriptActionPolicy(for: route)
+        }
     }
 
     @State private var presentedPopover: PopoverPresentation?
@@ -195,10 +227,16 @@ struct AgentOraclePill: View {
         fontScale.preset
     }
 
+    var workspaceChanges: some Publisher<UUID?, Never> {
+        oracleViewModel.workspaceManager.$activeWorkspaceID.removeDuplicates().dropFirst()
+    }
+
     private var eligibleTabSessions: [ChatSession] {
         guard let tabID = currentTabID else { return [] }
         return AgentOraclePillLogic.eligibleSessions(
-            sessions: oracleViewModel.sessions(forTabID: tabID),
+            sessions: oracleViewModel.sessions(forTabID: tabID).filter {
+                $0.oracleGroup == nil || $0.workspaceID == oracleViewModel.workspaceManager.activeWorkspaceID
+            },
             streamingSessionIDs: oracleViewModel.streamingSessions,
             liveMessageCount: { oracleViewModel.liveMessageCount(for: $0) },
             activeAgentSessionID: activeAgentSessionID,
@@ -217,36 +255,55 @@ struct AgentOraclePill: View {
         eligibleTabSessions.contains { oracleViewModel.streamingSessions.contains($0.id) }
     }
 
-    private func presentedSession(for presentation: PopoverPresentation) -> ChatSession? {
-        guard let tabID = currentTabID else { return nil }
-        return oracleViewModel.sessions(forTabID: tabID).first { $0.id == presentation.sessionID }
+    func presentedSession(for presentation: PopoverPresentation) -> ChatSession? {
+        guard let tabID = currentTabID, let session = oracleViewModel.sessions.first(where: { $0.id == presentation.anchor.id }),
+              session.composeTabID == tabID, presentation.accepts(session),
+              presentation.followsTab || session.workspaceID == oracleViewModel.workspaceManager.activeWorkspaceID,
+              session.oracleGroup == nil || AgentOraclePillLogic.isGroupAnchor(session, agentID: activeAgentSessionID, runID: activeRunID)
+        else { return nil }
+        return session
     }
 
-    private func isPresentedSessionStreaming(_ presentation: PopoverPresentation) -> Bool {
-        oracleViewModel.streamingSessions.contains(presentation.sessionID)
+    func stopAction(for presentation: PopoverPresentation) -> (@MainActor () async -> Void)? {
+        guard presentation.route == .standard, presentation.anchor.oracleGroup != nil,
+              let session = presentedSession(for: presentation),
+              OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
+                  session, agentModeSessionID: activeAgentSessionID, agentModeRunID: activeRunID
+              ),
+              oracleViewModel.isSessionStreaming(session.id),
+              let queryID = oracleViewModel.activeQueryId(for: session.id) else { return nil }
+
+        return { [sessionID = session.id] in
+            guard presentedSession(for: presentation) != nil else { return }
+            await oracleViewModel.cancelStreaming(in: sessionID, ifActiveQueryIs: queryID)
+        }
     }
 
-    private func popoverSubtitle(_ presentation: PopoverPresentation) -> String {
-        guard let session = presentedSession(for: presentation) else { return "Latest tab chat" }
+    private func popoverSubtitle(_ session: ChatSession) -> String {
         if session.id == latestTabSession?.id {
             return "Latest tab chat"
         }
         return session.name
     }
 
-    private var hasAnySessions: Bool {
-        latestTabSession != nil
+    var pillLabel: String {
+        guard let group = latestTabSession?.oracleGroup else { return "Oracle" }
+        return "Oracles · \(group.members.count)"
     }
 
     var body: some View {
         #if DEBUG
             let _ = AgentModePerfDiagnostics.increment("ui.body.statusPills.oracle")
         #endif
-        Group {
-            if hasAnySessions {
+        let presentation = presentedPopover
+        let selected = presentation.flatMap { presentedSession(for: $0) }
+        ZStack {
+            if latestTabSession != nil {
                 let cornerRadius = AgentPillMetrics.cornerRadius()
                 Button {
-                    openPopover(chatID: nil)
+                    if let latestTabSession {
+                        openSession(latestTabSession)
+                    }
                 } label: {
                     HStack(spacing: 6) {
                         if isStreaming {
@@ -258,7 +315,7 @@ struct AgentOraclePill: View {
                                 .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                                 .foregroundStyle(.secondary)
                         }
-                        Text("Oracle")
+                        Text(pillLabel)
                             .font(fontPreset.swiftUIFont(sizeAtNormal: 12, weight: isStreaming ? .semibold : .medium))
                             .foregroundStyle(isStreaming ? .primary : .secondary)
                     }
@@ -299,53 +356,61 @@ struct AgentOraclePill: View {
             else { return }
             openLatestStreamingPopover()
         }
-        .popover(item: $presentedPopover, arrowEdge: .bottom) { presentation in
-            oraclePopoverContent(presentation)
-        }
-        .onChange(of: currentTabID) { _, _ in
-            openRequestGeneration &+= 1
-            reconcilePresentedSession()
-        }
-        .onReceive(oracleViewModel.workspaceManager.$activeWorkspaceID) { _ in
-            openRequestGeneration &+= 1
-            if presentedPopover?.isExplicit == true {
-                presentedPopover = nil
-            } else {
-                reconcilePresentedSession()
+        .popover(isPresented: Binding(
+            get: { presentedPopover != nil },
+            set: {
+                if !$0 {
+                    dismissPopover()
+                }
+            }
+        ), arrowEdge: .bottom) {
+            if let presentation, let selected {
+                oraclePopoverContent(presentation, session: selected)
             }
         }
-        .onChange(of: activeAgentSessionID) { _, _ in
+        .onChange(of: presentedPopover != nil && selected == nil) { _, invalid in
+            guard invalid, let presentation else { return }
+            if !presentation.followsTab || presentation.anchor.composeTabID == currentTabID {
+                dismissPopover()
+            }
+        }
+        .onDisappear { dismissPopover() }
+        .onChange(of: [currentTabID, activeAgentSessionID, activeRunID]) { _, _ in
+            openRequestGeneration &+= 1
             reconcilePresentedSession()
         }
-        .onChange(of: activeRunID) { _, _ in
-            reconcilePresentedSession()
-        }
+        .onReceive(workspaceChanges) { _ in dismissPopover() }
     }
 
     @ViewBuilder
-    private func oraclePopoverContent(_ presentation: PopoverPresentation) -> some View {
-        // Popover dimensions scale so chat messages don't feel cramped at
-        // Larger/Extra Large. Width gets a tighter cap than height because the
-        // popover is anchored to the composer and we don't want it to spill
-        // beyond the window edges; the chat transcript area takes the rest.
+    private func oraclePopoverContent(_ presentation: PopoverPresentation, session: ChatSession) -> some View {
+        // Keep the popover size independent of line wrapping in the streaming answer.
         let popoverWidth = fontPreset.scaledClamped(800, max: 1040)
-        let transcriptMinHeight = fontPreset.scaledClamped(350, max: 460)
-        let transcriptIdealHeight = fontPreset.scaledClamped(500, max: 660)
-        let transcriptMaxHeight = fontPreset.scaledClamped(600, max: 780)
+        let popoverHeight = fontPreset.scaledClamped(580, max: 760)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("Oracle")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: .semibold))
-                if isPresentedSessionStreaming(presentation) {
+                if oracleViewModel.isSessionStreaming(session.id) {
                     ProgressView()
                         .controlSize(.mini)
                         .scaleEffect(0.7)
                 }
+                if let stop = stopAction(for: presentation) {
+                    Button("Stop") {
+                        Task { await stop() }
+                    }
+                    .controlSize(.small)
+                }
                 Spacer()
-                Text(popoverSubtitle(presentation))
+                Text(popoverSubtitle(session))
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            }
+
+            if session.oracleGroup != nil {
+                laneButtons(for: session.id)
             }
 
             ChatMessagesView(
@@ -354,53 +419,121 @@ struct AgentOraclePill: View {
                 bottomOcclusion: 0,
                 showsScrollControls: true,
                 autoScrollOnAppear: true,
-                sessionIDOverride: presentation.sessionID,
-                actionPolicy: presentation.actionPolicy
+                sessionIDOverride: session.id,
+                actionPolicy: presentation.actionPolicy(currentSessionID: oracleViewModel.currentSessionID)
             )
-            .frame(minHeight: transcriptMinHeight, idealHeight: transcriptIdealHeight, maxHeight: transcriptMaxHeight)
+            .id(session.id)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .padding(14)
-        .frame(width: popoverWidth)
+        .frame(width: popoverWidth, height: popoverHeight)
+    }
+
+    func laneButtons(for sessionID: UUID) -> LaneButtons {
+        LaneButtons(oracle: oracleViewModel, anchorID: sessionID, tabID: currentTabID, agentID: activeAgentSessionID, runID: activeRunID) { id in
+            guard let choice = presentedPopover, choice.anchor.id == sessionID, presentedSession(for: choice) != nil else { return }
+            openPopover(chatID: id.uuidString, workspaceID: choice.anchor.workspaceID, expected: choice)
+        }
+    }
+
+    struct LaneButtons: View {
+        @ObservedObject var oracle: OracleViewModel
+        let anchorID: UUID
+        let tabID: UUID?
+        let agentID: UUID?
+        let runID: UUID?
+        let select: (UUID) -> Void
+
+        struct Lane: Identifiable {
+            let id: UUID
+            let name: String
+            let model: String
+            let status: String
+        }
+
+        var lanes: [Lane] {
+            guard let tabID, let anchor = oracle.sessions.first(where: { $0.id == anchorID }),
+                  OracleViewModel.sessionBelongsToResolvedTab(anchor, tabID: tabID),
+                  AgentOraclePillLogic.isGroupAnchor(anchor, agentID: agentID, runID: runID),
+                  let group = anchor.oracleGroup,
+                  let workspaceID = oracle.workspaceManager.activeWorkspaceID, anchor.workspaceID == workspaceID else { return [] }
+            // History can belong to an earlier run. Every sibling must match that run exactly.
+            return group.members.enumerated().compactMap { index, member in
+                guard let chat = oracle.sessions.first(where: { $0.id == member.chatID }),
+                      chat.sharesOracleGroup(with: anchor) else { return nil }
+                let outcome = oracle.latestOracleLaneOutcome(for: chat)
+                let model = outcome?.answerMessageID.flatMap { oracle.oracleAnswerModel($0, in: chat) }
+                let status: String = if let answering = oracle.answeringOracleLanes[group.groupID] {
+                    answering.contains(chat.id) ? "answering" : "Settled · awaiting group"
+                } else if let outcome {
+                    outcome.status == .failed ? "failed" + (outcome.message.map { ": \($0)" } ?? "") : outcome.status.rawValue
+                } else {
+                    "No result saved"
+                }
+                let label = model ?? AIModel.fromModelName(member.modelRaw)?.displayName ?? member.modelRaw
+                return Lane(id: chat.id, name: OracleRosterContract.displayLabel(laneIndex: index), model: label, status: status)
+            }
+        }
+
+        var body: some View {
+            VStack(spacing: 3) {
+                ForEach(lanes) { lane in
+                    let description = "\(lane.name) · \(lane.model) · \(lane.status)"
+                    Button {
+                        select(lane.id)
+                    } label: {
+                        HStack {
+                            Text(lane.name).fixedSize()
+                            Text(lane.model).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
+                            Text(lane.status).frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                        .lineLimit(1)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(lane.id == anchorID ? Color.accentColor : Color.secondary)
+                    .hoverTooltip(description, .top)
+                    .accessibilityLabel(description)
+                    .accessibilityAddTraits(lane.id == anchorID ? .isSelected : [])
+                }
+            }
+        }
     }
 
     private func reconcilePresentedSession() {
-        guard let presentation = presentedPopover else { return }
+        guard let presentation = presentedPopover, presentation.followsTab else { return }
         let sameTabSessions = currentTabID.map { oracleViewModel.sessions(forTabID: $0) } ?? []
         let resolvedID = AgentOraclePillLogic.reconciledPresentedSessionID(
-            currentSessionID: presentation.sessionID,
+            currentSessionID: presentation.anchor.id,
             isExplicit: presentation.isExplicit,
             currentWorkspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
             sameTabSessions: sameTabSessions,
             eligibleSessions: eligibleTabSessions,
             streamingSessionIDs: oracleViewModel.streamingSessions
         )
-        guard let resolvedID else {
-            presentedPopover = nil
-            return
+        guard resolvedID != presentation.anchor.id else { return }
+        dismissPopover()
+        if let target = sameTabSessions.first(where: { $0.id == resolvedID }) {
+            openSession(target)
         }
-        guard resolvedID != presentation.sessionID else { return }
-        openRequestGeneration &+= 1
-        present(
-            sessionID: resolvedID,
-            isExplicit: presentation.isExplicit,
-            actionPolicy: presentation.actionPolicy,
-            generation: openRequestGeneration
-        )
     }
 
-    private func present(
-        sessionID: UUID,
-        isExplicit: Bool,
-        actionPolicy: ChatTranscriptActionPolicy,
-        generation: UInt64
-    ) {
-        presentedPopover = PopoverPresentation(
-            id: generation,
-            sessionID: sessionID,
-            isExplicit: isExplicit,
-            actionPolicy: actionPolicy
-        )
+    private func dismissPopover() {
+        openRequestGeneration &+= 1
+        present(nil)
+    }
+
+    private func present(_ choice: PopoverPresentation?) {
+        // The old transcript releases its pin before the new view's task can acquire one.
+        if let choice {
+            oracleViewModel.pinSession(choice.anchor.id)
+        }
+        let previous = presentedPopover
+        presentedPopover = choice
+        if let previous {
+            oracleViewModel.unpinSession(previous.anchor.id)
+        }
     }
 
     private func openLatestStreamingPopover() {
@@ -408,36 +541,35 @@ struct AgentOraclePill: View {
             in: eligibleTabSessions,
             streamingSessionIDs: oracleViewModel.streamingSessions
         ) else { return }
-        openRequestGeneration &+= 1
-        present(
-            sessionID: target.id,
-            isExplicit: false,
-            actionPolicy: .standard,
-            generation: openRequestGeneration
-        )
+        openSession(target)
+    }
+
+    private func openSession(_ target: ChatSession) {
+        let choice = PopoverPresentation(anchor: target.listStub(), isExplicit: false, route: .standard)
+        if target.oracleGroup == nil {
+            openRequestGeneration &+= 1
+            present(choice)
+            return
+        }
+        openPopover(chatID: target.id.uuidString, workspaceID: target.workspaceID, expected: choice)
     }
 
     private func openPopover(
-        chatID: String?,
-        workspaceID: UUID? = nil,
-        presentation: AgentOraclePopoverPresentation = .standard
+        chatID: String,
+        workspaceID: UUID?,
+        presentation: AgentOraclePopoverPresentation = .standard,
+        expected: PopoverPresentation? = nil
     ) {
         guard let tabID = currentTabID else { return }
         openRequestGeneration &+= 1
         let generation = openRequestGeneration
 
-        guard let chatID else {
-            guard let target = latestTabSession else { return }
-            present(
-                sessionID: target.id,
-                isExplicit: false,
-                actionPolicy: .standard,
-                generation: generation
-            )
+        let candidates = oracleViewModel.sessions(forTabID: tabID).filter { $0.workspaceID == workspaceID }
+        let known = AgentOraclePillLogic.session(matchingChatID: chatID, in: candidates)
+        let scope = expected ?? known.map { PopoverPresentation(anchor: $0.listStub(), isExplicit: true, route: presentation) }
+        if let known, scope?.accepts(known) != true {
             return
         }
-
-        presentedPopover = nil
         guard let workspaceID,
               let request = AgentOraclePillLogic.explicitOpenRequest(
                   chatID: chatID,
@@ -448,26 +580,40 @@ struct AgentOraclePill: View {
               ) else { return }
 
         Task { @MainActor in
+            guard generation == openRequestGeneration else { return }
+            if let known {
+                oracleViewModel.pinSession(known.id)
+            }
+            defer {
+                if let known {
+                    oracleViewModel.unpinSession(known.id, unload: presentedPopover?.anchor.id != known.id)
+                }
+            }
             guard let target = await oracleViewModel.resolveExactSessionForPopover(
                       chatID: request.chatID,
                       workspaceID: request.workspaceID,
                       tabID: request.tabID
                   ),
-                  AgentOraclePillLogic.shouldPresent(
-                      session: target,
-                      for: request,
-                      currentGeneration: openRequestGeneration,
-                      currentWorkspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
-                      currentTabID: currentTabID
-                  )
-            else { return }
-
-            present(
-                sessionID: target.id,
-                isExplicit: true,
-                actionPolicy: AgentOraclePillLogic.transcriptActionPolicy(for: request.presentation),
-                generation: request.generation
-            )
+                  let choice = resolvedPresentation(
+                      target, for: request, expected: scope, currentGeneration: openRequestGeneration
+                  ) else { return }
+            present(choice)
         }
+    }
+
+    func resolvedPresentation(
+        _ target: ChatSession,
+        for request: AgentOraclePillLogic.ExplicitOpenRequest,
+        expected: PopoverPresentation?,
+        currentGeneration: UInt64
+    ) -> PopoverPresentation? {
+        guard AgentOraclePillLogic.shouldPresent(
+            session: target, for: request, currentGeneration: currentGeneration,
+            currentWorkspaceID: oracleViewModel.workspaceManager.activeWorkspaceID,
+            currentTabID: currentTabID, agentID: activeAgentSessionID, runID: activeRunID
+        ), expected?.accepts(target) ?? true else { return nil }
+        return PopoverPresentation(
+            anchor: target.listStub(), isExplicit: expected?.isExplicit ?? true, route: expected?.route ?? request.presentation
+        )
     }
 }

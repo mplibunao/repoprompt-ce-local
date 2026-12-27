@@ -407,11 +407,11 @@ actor ChatDataService {
         }
     }
 
-    func loadChatSession(id: UUID, for workspace: WorkspaceModel, source: URL? = nil) throws -> ChatSession {
+    func loadChatSession(id: UUID, for workspace: WorkspaceModel, source: URL? = nil, stub: Bool = false) throws -> ChatSession {
         let location = try Self.location(for: workspace)
         guard let url = try source ?? location.selectedFiles(id: id)[id] else { throw CocoaError(.fileReadNoSuchFile) }
         guard url.lastPathComponent == Self.filename(forChatID: id) else { throw ChatDataError.invalidFilename(url.path) }
-        return try Self.read(url, in: location)
+        return try Self.read(url, in: location, stub: stub)
     }
 
     func loadChatSession(from fileURL: URL, for workspace: WorkspaceModel) throws -> ChatSession {

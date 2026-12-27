@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 @testable import RepoPromptApp
 import XCTest
@@ -275,15 +276,33 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
     }
 
+    func testStandardPopoverSurvivesWorkspaceRefreshButClosesOnWorkspaceChange() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let (pill, _) = installGroup(in: fixture)
+        let manager = fixture.composition.workspaceManager
+        let chat = fixture.oracleViewModel.sessions[0]
+        var generation: UInt64 = 1
+        let subscription = pill.workspaceChanges.sink { _ in generation += 1 }
+        defer { subscription.cancel() }
+
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: chat.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID, generation: generation
+        ))
+        manager.activeWorkspace = fixture.workspace
+        let choice = pill.resolvedPresentation(chat, for: request, expected: nil, currentGeneration: generation)
+        XCTAssertEqual(choice?.anchor.id, chat.id)
+        manager.activeWorkspace = nil
+        XCTAssertEqual(generation, 2)
+    }
+
     func testTranscriptActionPolicyMatchesPopoverPresentation() {
-        XCTAssertEqual(
-            AgentOraclePillLogic.transcriptActionPolicy(for: .standard),
-            .standard
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.transcriptActionPolicy(for: .generatedAnswerReadOnly),
-            .nonMutating
-        )
+        let single = ChatSession()
+        let ordinary = AgentOraclePill.PopoverPresentation(anchor: single, isExplicit: false, route: .standard)
+        let generated = AgentOraclePill.PopoverPresentation(anchor: single, isExplicit: true, route: .generatedAnswerReadOnly)
+        XCTAssertEqual(ordinary.actionPolicy(currentSessionID: nil), .standard)
+        XCTAssertEqual(ordinary.actionPolicy(currentSessionID: UUID()), .standard)
+        XCTAssertEqual(generated.actionPolicy(currentSessionID: single.id), .nonMutating)
     }
 
     func testExactInMemoryResolutionUsesUUIDOrShortIDInsteadOfLatestSession() async throws {
@@ -330,6 +349,287 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
         XCTAssertEqual(byShortID?.id, exact.id)
         XCTAssertEqual(fixture.oracleViewModel.messagesSnapshot(for: exact.id).count, 1)
+    }
+
+    func testExactRouteCannotOpenAnotherAgentsGroupWithoutAnActiveOwner() throws {
+        let workspace = UUID()
+        let tab = UUID()
+        let group = OracleGroupMembership(groupID: UUID(), members: [UUID(), UUID()].map { .init(chatID: $0, modelRaw: "model") })
+        let foreign = ChatSession(
+            id: group.members[0].chatID, workspaceID: workspace, composeTabID: tab,
+            agentModeSessionID: UUID(), agentModeRunID: UUID(), oracleGroup: group
+        )
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: foreign.shortID, workspaceID: workspace, tabID: tab, generation: 1, presentation: .generatedAnswerReadOnly
+        ))
+        XCTAssertFalse(AgentOraclePillLogic.shouldPresent(
+            session: foreign, for: request, currentGeneration: 1, currentWorkspaceID: workspace, currentTabID: tab
+        ))
+    }
+
+    func testUnownedTabDoesNotOfferAnotherAgentsGroup() {
+        let group = OracleGroupMembership(groupID: UUID(), members: [UUID(), UUID()].map { .init(chatID: $0, modelRaw: "model") })
+        let foreign = ChatSession(id: group.members[0].chatID, agentModeSessionID: UUID(), agentModeRunID: UUID(), oracleGroup: group)
+        let single = ChatSession()
+        let eligible = AgentOraclePillLogic.eligibleSessions(
+            sessions: [single, foreign], streamingSessionIDs: [foreign.id], liveMessageCount: { _ in 1 }
+        )
+        XCTAssertEqual(eligible.map(\.id), [single.id])
+    }
+
+    private func installGroup(in fixture: Fixture) -> (AgentOraclePill, OracleGroupMembership) {
+        let agent = UUID()
+        let run = UUID()
+        let group = OracleGroupMembership(groupID: UUID(), members: [AIModel.gpt54.rawValue, "model 2", "model 3"].map {
+            .init(chatID: UUID(), modelRaw: $0)
+        })
+        fixture.oracleViewModel.sessions = group.members.map { member in
+            ChatSession(
+                id: member.chatID, workspaceID: fixture.workspace.id, composeTabID: fixture.tabID,
+                agentModeSessionID: agent, agentModeRunID: run,
+                messages: [StoredMessage(isUser: false, rawText: "answer", modelName: "answered")], oracleGroup: group
+            )
+        }
+        let pill = AgentOraclePill(
+            oracleViewModel: fixture.oracleViewModel, windowID: 1, currentTabID: fixture.tabID,
+            activeAgentSessionID: agent, activeRunID: UUID()
+        )
+        return (pill, group)
+    }
+
+    func testLaneChoiceKeepsTheRouteAndOnlyTheCurrentChatCanMutate() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, _) = installGroup(in: fixture)
+        let primary = oracle.sessions[0]
+        let sibling = oracle.sessions[1]
+        oracle.currentSessionID = primary.id
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: sibling.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID, generation: 2
+        ))
+        let initial = AgentOraclePill.PopoverPresentation(anchor: primary, isExplicit: true, route: .standard)
+        let choice = try XCTUnwrap(pill.resolvedPresentation(sibling, for: request, expected: initial, currentGeneration: 2))
+        XCTAssertEqual(pill.presentedSession(for: choice)?.id, sibling.id)
+        XCTAssertFalse(choice.actionPolicy(currentSessionID: oracle.currentSessionID).allowsMutatingActions)
+        XCTAssertTrue(choice.actionPolicy(currentSessionID: sibling.id).allowsMutatingActions)
+        XCTAssertNil(pill.resolvedPresentation(sibling, for: request, expected: initial, currentGeneration: 3))
+        oracle.sessions[1].agentModeRunID = UUID()
+        XCTAssertNil(pill.resolvedPresentation(oracle.sessions[1], for: request, expected: initial, currentGeneration: 2))
+        XCTAssertNil(pill.presentedSession(for: choice))
+    }
+
+    func testOpenEditCannotRewriteTheForkOrReadOnlyHistory() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (_, group) = installGroup(in: fixture)
+        let primary = group.members[0].chatID
+        let question = StoredMessage(isUser: true, rawText: "Question", sequenceIndex: 0)
+        let answer = StoredMessage(isUser: false, rawText: "Answer", sequenceIndex: 1)
+        oracle.sessions[0].messages = [question, answer]
+        await oracle.switchToSession(primary)
+        let edit = MessageBubble.Edit(sessionID: primary, messageID: question.id, text: "Replacement")
+        await oracle.forkChatSession(from: answer.id)
+        let fork = try XCTUnwrap(oracle.currentSessionID)
+        XCTAssertNotEqual(fork, primary)
+        let ids = [question.id, answer.id]
+        XCTAssertEqual(oracle.messagesSnapshot(for: fork).map(\.id), ids)
+
+        await edit.submit(to: oracle, policy: .standard)
+        XCTAssertEqual(oracle.messagesSnapshot(for: fork).map(\.id), ids)
+        await oracle.switchToSession(primary)
+        await edit.submit(to: oracle, policy: .nonMutating)
+        XCTAssertEqual(oracle.messagesSnapshot(for: primary).map(\.id), ids)
+        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+    }
+
+    func testGeneratedAnswerKeepsItsUnownedLanesWhenAnAgentAnswers() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        for i in oracle.sessions.indices {
+            oracle.sessions[i].agentModeSessionID = nil
+            oracle.sessions[i].agentModeRunID = nil
+        }
+        let initial = AgentOraclePill.PopoverPresentation(anchor: oracle.sessions[0], isExplicit: true, route: .generatedAnswerReadOnly)
+        oracle.sessions.append(ChatSession(
+            workspaceID: fixture.workspace.id, composeTabID: fixture.tabID,
+            agentModeSessionID: pill.activeAgentSessionID, agentModeRunID: pill.activeRunID, messages: initial.anchor.messages
+        ))
+        XCTAssertEqual(pill.pillLabel, "Oracle")
+        let sibling = oracle.sessions[2]
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: sibling.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID, generation: 2
+        ))
+        let choice = try XCTUnwrap(pill.resolvedPresentation(sibling, for: request, expected: initial, currentGeneration: 2))
+        let selected = try XCTUnwrap(pill.presentedSession(for: choice))
+        XCTAssertEqual(pill.laneButtons(for: selected.id).lanes.map(\.id), group.members.map(\.chatID))
+        XCTAssertFalse(choice.actionPolicy(currentSessionID: selected.id).allowsMutatingActions)
+    }
+
+    func testPillCountsTheLatestRosterButOffersOnlyLanesFromTheSameRunAndGroup() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        let buttons = pill.laneButtons(for: group.members[0].chatID)
+        let original = oracle.sessions[1]
+        XCTAssertEqual(buttons.lanes.map(\.id), group.members.map(\.chatID))
+        for field in [\ChatSession.workspaceID, \.composeTabID, \.agentModeSessionID, \.agentModeRunID] {
+            oracle.sessions[1] = original
+            oracle.sessions[1][keyPath: field] = UUID()
+            XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1", "Oracle 3"], "\(field)")
+        }
+        oracle.sessions[1] = original
+        oracle.sessions[1].oracleGroup = .init(groupID: group.groupID, members: group.members.reversed())
+        XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1", "Oracle 3"])
+        XCTAssertEqual(pill.pillLabel, "Oracles · 3")
+        oracle.sessions[0].agentModeSessionID = UUID()
+        XCTAssertTrue(buttons.lanes.isEmpty)
+
+        var single = original
+        single.oracleGroup = nil
+        single.savedAt = .distantFuture
+        oracle.sessions[1] = single
+        XCTAssertEqual(pill.pillLabel, "Oracle")
+        XCTAssertTrue(pill.laneButtons(for: single.id).lanes.isEmpty)
+        single.workspaceID = nil
+        oracle.sessions[1] = single
+        let legacy = AgentOraclePill.PopoverPresentation(anchor: single, isExplicit: false, route: .standard)
+        XCTAssertEqual(pill.presentedSession(for: legacy)?.id, single.id)
+
+        oracle.sessions[0].agentModeSessionID = original.agentModeSessionID
+        oracle.sessions[0].agentModeRunID = nil
+        XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1"])
+        oracle.sessions[0].agentModeSessionID = nil
+        oracle.sessions[2].agentModeRunID = nil
+        XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1"])
+        oracle.sessions[2].agentModeSessionID = nil
+        XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1", "Oracle 3"])
+    }
+
+    func testDiscardingSessionsRetiresOnlyFullySavedInactiveTurns() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (_, group) = installGroup(in: fixture)
+        let turn = UUID()
+        oracle.latestOracleTurnIDs[group.groupID] = turn
+        var chats = oracle.sessions
+        for index in chats.indices {
+            chats[index].agentModeSessionID = nil
+            chats[index].agentModeRunID = nil
+            chats[index].oracleLaneOutcome = .init(turnID: turn, status: .completed, message: nil, answerMessageID: nil)
+            chats[index].fileURL = try await oracle.chatData.saveChatSession(chats[index], for: fixture.workspace)
+        }
+        oracle.sessions = chats
+
+        oracle.answeringOracleLanes[group.groupID] = []
+        await oracle.loadSessionsFromWorkspace()
+        XCTAssertEqual(oracle.latestOracleTurnIDs[group.groupID], turn)
+
+        oracle.answeringOracleLanes[group.groupID] = nil
+        let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chats[1].id })
+        oracle.sessions[index].oracleLaneOutcome = nil
+        await oracle.loadSessionsFromWorkspace()
+        XCTAssertEqual(oracle.latestOracleTurnIDs[group.groupID], turn)
+
+        let otherWriter = ChatDataService()
+        let newer = UUID()
+        for var chat in chats {
+            chat.oracleLaneOutcome = .init(turnID: newer, status: .completed, message: nil, answerMessageID: nil)
+            _ = try await otherWriter.saveChatSession(chat, for: fixture.workspace)
+        }
+        await oracle.loadSessionsFromWorkspace()
+        let primary = try XCTUnwrap(oracle.sessions.first { $0.id == chats[0].id })
+        XCTAssertEqual(oracle.latestOracleLaneOutcome(for: primary)?.turnID, newer)
+    }
+
+    func testRestartRequiresAgreementAndUsesTheAnswerModelRatherThanALaterMessage() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        let buttons = pill.laneButtons(for: group.members[0].chatID)
+        let turn = UUID()
+        let answer = oracle.sessions[0].messages[0]
+        oracle.sessions[0].messages.append(StoredMessage(isUser: false, rawText: "later", sequenceIndex: 1, modelName: "later"))
+        oracle.sessions[0].oracleLaneOutcome = .init(turnID: turn, status: .completed, message: nil, answerMessageID: answer.id)
+        oracle.sessions[1].oracleLaneOutcome = .init(turnID: turn, status: .failed, message: "offline", answerMessageID: UUID())
+        XCTAssertEqual(buttons.lanes.map(\.status), Array(repeating: "No result saved", count: 3))
+        oracle.sessions[2].oracleLaneOutcome = .init(turnID: UUID(), status: .cancelled, message: nil, answerMessageID: nil)
+        XCTAssertEqual(buttons.lanes.map(\.status), Array(repeating: "No result saved", count: 3))
+        XCTAssertEqual(buttons.lanes.first?.model, AIModel.gpt54.displayName)
+        oracle.sessions[2].oracleLaneOutcome = .init(turnID: turn, status: .cancelled, message: nil, answerMessageID: nil)
+        XCTAssertEqual(buttons.lanes.map(\.status), ["completed", "failed: offline", "cancelled"])
+        XCTAssertEqual(buttons.lanes.map(\.model), ["answered", "model 2", "model 3"])
+        oracle.sessions[0] = oracle.sessions[0].listStub()
+        XCTAssertEqual(buttons.lanes.first?.model, AIModel.gpt54.displayName)
+    }
+
+    func testLanesWaitForTheirSiblingsAndTheFinalSaveBeforeShowingResults() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        let ids = group.members.map(\.chatID)
+        let buttons = pill.laneButtons(for: ids[0])
+        oracle.pinOracleGroup(group)
+        for id in ids {
+            await oracle.ensureSessionMessagesLoaded(id)
+        }
+        oracle.sessions[1].oracleLaneOutcome = .init(turnID: UUID(), status: .completed, message: nil, answerMessageID: nil)
+        let firstFinished = expectation(description: "Only the last lane is answering")
+        let observation = oracle.$answeringOracleLanes.first { $0[group.groupID] == [ids[2]] }.sink { _ in firstFinished.fulfill() }
+        defer { observation.cancel() }
+        let gate = AsyncStream<Void>.makeStream()
+        let task = Task {
+            try await oracle.runOracleGroup(membership: group, turnID: UUID()) { member, started in
+                if member.chatID == ids[2] {
+                    for await _ in gate.stream {}
+                }
+                if member.chatID != ids[1] {
+                    let message = try XCTUnwrap(oracle.messagesSnapshot(for: member.chatID).first)
+                    await started(message.id)
+                }
+                return "answer"
+            }
+        }
+        await fulfillment(of: [firstFinished], timeout: 5)
+        let chosen = AgentOraclePill.PopoverPresentation(anchor: oracle.sessions[1], isExplicit: true, route: .standard)
+        XCTAssertEqual(pill.presentedSession(for: chosen)?.id, ids[1])
+        let waiting = "Settled · awaiting group"
+        XCTAssertEqual(buttons.lanes.map(\.status), [waiting, waiting, "answering"])
+        gate.continuation.finish()
+        let turn = try await task.value
+        _ = await oracle.settleOracleGroup(turn, notify: { _ in }) { snapshot in
+            XCTAssertEqual(buttons.lanes.map(\.status), [waiting, waiting, waiting])
+            return fixture.storageRoot.appendingPathComponent(snapshot.id.uuidString)
+        }
+        XCTAssertEqual(buttons.lanes.map(\.status), ["completed", "No result saved", "completed"])
+        XCTAssertEqual(pill.presentedSession(for: chosen)?.id, ids[1])
+    }
+
+    func testLanesCancelledBeforeStartingAreNotAnsweringDuringSettlement() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        oracle.pinOracleGroup(group)
+        let task = Task { @MainActor in
+            try await oracle.runOracleGroup(membership: group, turnID: UUID()) { _, _ in
+                XCTFail("A cancelled lane started")
+                return nil
+            }
+        }
+        task.cancel()
+        let turn = try await task.value
+        let buttons = pill.laneButtons(for: group.members[0].chatID)
+        XCTAssertEqual(buttons.lanes.map(\.status), Array(repeating: "Settled · awaiting group", count: 3))
+        _ = await oracle.settleOracleGroup(turn, notify: { _ in })
+        XCTAssertEqual(buttons.lanes.map(\.status), Array(repeating: "No result saved", count: 3))
     }
 
     func testLatestLaneOpensThePrimaryEvenWhenOnlyItsSiblingIsStreaming() {
@@ -390,6 +690,42 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             )?.id,
             staleCompleted.id
         )
+    }
+
+    func testExactLinkRestoresOnlyMatchingLaneHeadersPastTheHistoryLimit() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        let previousLimit = UserDefaults.standard.object(forKey: "chatHistoryLimit")
+        defer { UserDefaults.standard.set(previousLimit, forKey: "chatHistoryLimit") }
+        UserDefaults.standard.set(ChatHistoryLimit.fifty.rawValue, forKey: "chatHistoryLimit")
+        let turn = UUID()
+        var chats = oracle.sessions
+        for index in chats.indices {
+            chats[index].oracleLaneOutcome = .init(turnID: turn, status: .completed, message: nil, answerMessageID: chats[index].messages[0].id)
+            let url = try await oracle.chatData.saveChatSession(chats[index], for: fixture.workspace)
+            try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: url.path)
+        }
+        for _ in 0 ..< ChatHistoryLimit.fifty.rawValue {
+            _ = try await oracle.chatData.saveChatSession(ChatSession(composeTabID: fixture.tabID), for: fixture.workspace)
+        }
+        await oracle.loadSessionsFromWorkspace()
+        XCTAssertFalse(oracle.sessions.contains { $0.oracleGroup == group })
+        let linked = chats[1]
+        let target = await oracle.resolveExactSessionForPopover(chatID: linked.shortID, workspaceID: fixture.workspace.id, tabID: fixture.tabID)
+        XCTAssertEqual(target?.messages.map(\.id), linked.messages.map(\.id))
+        let buttons = pill.laneButtons(for: linked.id)
+        XCTAssertEqual(buttons.lanes.map(\.id), chats.map(\.id))
+        XCTAssertEqual(buttons.lanes.map(\.status), ["completed", "completed", "completed"])
+        XCTAssertEqual(oracle.sessions.filter(\.isListStub).filter { $0.oracleGroup == group }.count, 2)
+
+        await oracle.loadSessionsFromWorkspace()
+        chats[0].agentModeRunID = UUID()
+        _ = try await oracle.chatData.saveChatSession(chats[0], for: fixture.workspace)
+        _ = await oracle.resolveExactSessionForPopover(chatID: linked.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID)
+        XCTAssertFalse(oracle.sessions.contains { $0.id == chats[0].id })
+        XCTAssertEqual(buttons.lanes.map(\.id), [linked.id, chats[2].id])
     }
 
     func testExactPersistedResolutionHydratesAndRegistersUUIDAndShortID() async throws {
@@ -602,6 +938,148 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
         XCTAssertNil(wrongWorkspace)
     }
+
+    #if DEBUG
+        private func installStreams(in fixture: Fixture, models: [AIModel]) -> [AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] {
+            fixture.composition.apiSettingsViewModel.isOpenAIKeyValid = true
+            let streams = models.map { _ in AsyncThrowingStream<ChatStreamOutput, Error>.makeStream() }
+            fixture.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, model in
+                let index = try XCTUnwrap(models.firstIndex { $0.rawValue == model.rawValue })
+                return (UUID(), streams[index].stream)
+            }
+            return streams.map(\.continuation)
+        }
+
+        func testOpenEditCannotInterruptANewQuery() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.cleanup() }
+            let oracle = fixture.oracleViewModel
+            let (_, group) = installGroup(in: fixture)
+            let primary = group.members[0].chatID
+            let question = StoredMessage(isUser: true, rawText: "Original")
+            oracle.sessions[0].messages = [question]
+            await oracle.switchToSession(primary)
+            let edit = MessageBubble.Edit(sessionID: primary, messageID: question.id, text: "Replacement")
+            let model = AIModel.openaiCustom(name: "Streaming")
+            let streams = installStreams(in: fixture, models: [model])
+            defer { streams.forEach { $0.finish() } }
+            await oracle.sendMessage("Next", sessionID: primary, overrideModel: model)
+            let query = try XCTUnwrap(oracle.activeQueryId(for: primary))
+            await edit.submit(to: oracle, policy: .standard)
+            XCTAssertEqual(oracle.activeQueryId(for: primary), query)
+            XCTAssertEqual(oracle.messagesSnapshot(for: primary).first?.id, question.id)
+            await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+            await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+        }
+
+        func testStopLeavesTheSiblingAndTheNextQueryAnswering() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.cleanup() }
+            let oracle = fixture.oracleViewModel
+            let (laterRun, group) = installGroup(in: fixture)
+            let primary = oracle.sessions[0]
+            let selected = oracle.sessions[1]
+            let pill = AgentOraclePill(
+                oracleViewModel: oracle, windowID: 1, currentTabID: fixture.tabID,
+                activeAgentSessionID: selected.agentModeSessionID, activeRunID: selected.agentModeRunID
+            )
+            let choice = AgentOraclePill.PopoverPresentation(anchor: selected, isExplicit: false, route: .standard)
+            oracle.currentSessionID = primary.id
+            let models = group.members.map { AIModel.openaiCustom(name: $0.modelRaw) }
+            let streams = installStreams(in: fixture, models: models)
+            defer { streams.forEach { $0.finish() } }
+
+            let continued = XCTestExpectation(description: "The primary received another word after Stop")
+            await oracle.sendMessage("Question", sessionID: primary.id, overrideModel: models[0]) { _, _ in continued.fulfill() }
+            await oracle.sendMessage("Question", sessionID: selected.id, overrideModel: models[1])
+            XCTAssertEqual(oracle.streamingSessions, [primary.id, selected.id])
+            XCTAssertNil(laterRun.stopAction(for: choice))
+            XCTAssertNil(pill.stopAction(for: .init(anchor: selected, isExplicit: true, route: .generatedAnswerReadOnly)))
+            let stop = try XCTUnwrap(pill.stopAction(for: choice))
+            await stop()
+            XCTAssertNil(pill.stopAction(for: choice))
+            XCTAssertEqual(oracle.streamingSessions, [primary.id])
+            streams[0].yield(ChatStreamOutput(text: "Still answering", reasoning: nil, tokens: ChatTokenInfo()))
+            await fulfillment(of: [continued], timeout: 5)
+            XCTAssertEqual(oracle.messagesSnapshot(for: primary.id).last?.content, "Still answering")
+
+            await oracle.sendMessage("Next", sessionID: selected.id, overrideModel: models[2])
+            let replacement = try XCTUnwrap(oracle.activeQueryId(for: selected.id))
+            await stop()
+            XCTAssertEqual(oracle.activeQueryId(for: selected.id), replacement)
+            await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+        }
+
+        /// Detached token estimates can publish while the test is waiting for a word.
+        @TaskLocal private static var inStream = false
+
+        func testStreamDeltasNotifyOnlyTheAddressedTranscript() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.cleanup() }
+            let oracle = fixture.oracleViewModel
+            let chats = (0 ..< 3).map {
+                ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Chat \($0)", messages: [])
+            }
+            oracle.sessions = chats
+            oracle.currentSessionID = chats[0].id
+            let models = chats.map { AIModel.openaiCustom(name: $0.name) }
+            let streams = installStreams(in: fixture, models: models)
+            defer { streams.forEach { $0.finish() } }
+
+            var progress: XCTestExpectation?
+            await Self.$inStream.withValue(true) {
+                for i in chats.indices {
+                    await oracle.sendMessage("Question", sessionID: chats[i].id, overrideModel: models[i]) { _, _ in
+                        XCTAssertTrue(Self.inStream)
+                        progress?.fulfill()
+                    }
+                }
+            }
+
+            func deliver(_ i: Int, text: String, reasoning: String? = nil) async {
+                let delivered = expectation(description: "Chat \(i) applied the delta")
+                progress = delivered
+                streams[i].yield(ChatStreamOutput(text: text, reasoning: reasoning, tokens: ChatTokenInfo()))
+                await fulfillment(of: [delivered], timeout: 5)
+            }
+            for i in chats.indices {
+                await deliver(i, text: "Start")
+            }
+            XCTAssertEqual(oracle.streamingSessions, Set(chats.map(\.id)))
+
+            var subscriptions = Set<AnyCancellable>()
+            var global = 0
+            var counts = [0, 0, 0]
+            oracle.objectWillChange.sink {
+                if Self.inStream {
+                    global += 1
+                }
+            }.store(in: &subscriptions)
+            for i in chats.indices {
+                oracle.transcriptChanges(for: chats[i].id).sink { _ in counts[i] += 1 }.store(in: &subscriptions)
+            }
+
+            for i in [0, 1] {
+                for reasoning in [false, true] {
+                    counts = [0, 0, 0]
+                    global = 0
+                    await deliver(i, text: reasoning ? "" : " word", reasoning: reasoning ? "thought" : nil)
+                    XCTAssertEqual(global, 0)
+                    XCTAssertEqual(counts, i == 0 ? [1, 0, 0] : [0, 1, 0])
+                    let message = try XCTUnwrap(oracle.messagesSnapshot(for: chats[i].id).last)
+                    XCTAssertEqual(message.content, "Start word")
+                    if i == 0 {
+                        XCTAssertEqual(oracle.messages.last, message)
+                    }
+                    XCTAssertFalse(message.isFinalized)
+                    if reasoning {
+                        XCTAssertEqual(oracle.bindingForReasoningContent(of: message.id).wrappedValue, "thought")
+                    }
+                }
+            }
+            await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+        }
+    #endif
 
     private static var nextFixtureWindowID = -1200
 

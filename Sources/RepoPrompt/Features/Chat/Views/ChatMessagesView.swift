@@ -9,6 +9,12 @@ enum ChatTranscriptActionPolicy: Equatable {
         self == .standard
     }
 
+    @MainActor
+    func allowsEdit(in sessionID: UUID?, oracle: OracleViewModel) -> Bool {
+        guard allowsMutatingActions, let sessionID, sessionID == oracle.currentSessionID else { return false }
+        return !oracle.isSessionStreaming(sessionID)
+    }
+
     /// Whether this transcript displays provider token accounting.
     var showsTokenUsage: Bool {
         self == .standard
@@ -36,14 +42,13 @@ struct ChatMessagesView: View {
     /// Controls which message actions this transcript presentation exposes.
     let actionPolicy: ChatTranscriptActionPolicy
 
-    private let contentAnimationDuration: Double = 0.2
+    @State private var transcriptRevision = 0
 
     /// Tracks if we're near the bottom of the scrollable area.
-    @State private var isNearBottom = false
+    @State private var isNearBottom = true
 
     @State private var didChatChange = false
 
-    @State private var scrollDebounceWorkItem: DispatchWorkItem? = nil
     @State private var scrollWorkGate = WorkItemGate()
 
     @State private var loadingSessionID: UUID?
@@ -84,7 +89,6 @@ struct ChatMessagesView: View {
 
     private var renderedMessages: [AIChatMessage] {
         guard let sessionIDOverride else { return viewModel.messages }
-        _ = viewModel.messageStoreRevision
         return viewModel.messagesSnapshot(for: sessionIDOverride)
     }
 
@@ -93,6 +97,8 @@ struct ChatMessagesView: View {
     }
 
     var body: some View {
+        let _ = transcriptRevision
+        let messages = renderedMessages
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 versionedScrollableContent(proxy: proxy)
@@ -110,7 +116,6 @@ struct ChatMessagesView: View {
                                 .resizable()
                                 .frame(width: 30, height: 30)
                                 .foregroundColor(.accentColor)
-                                .transition(.scale)
                         }
                         .buttonStyle(SmallRoundButtonStyle())
                         .hoverTooltip("Scroll to bottom")
@@ -125,9 +130,14 @@ struct ChatMessagesView: View {
                     sessionSwitchOverlay(for: loadingSessionID)
                 }
             }
-            .animation(.easeInOut, value: shouldShowScrollToBottomButton)
+            .onReceive(viewModel.transcriptChanges(for: renderedSessionID)) { id in
+                // The old subscription can outlive a switch of the current chat.
+                guard id == renderedSessionID else { return }
+                transcriptRevision &+= 1
+            }
             .onAppear {
                 if autoScrollOnAppear {
+                    setAutoScrollEnabled(isRenderedSessionStreaming)
                     // Scroll to the bottom immediately with no animation
                     scrollToBottom(proxy, true, false)
                 }
@@ -141,11 +151,12 @@ struct ChatMessagesView: View {
                 pinOverrideSession(sessionIDOverride)
                 loadingSessionID = sessionIDOverride
                 _ = await viewModel.ensureSessionMessagesLoaded(sessionIDOverride)
-                if loadingSessionID == sessionIDOverride {
+                if !Task.isCancelled, loadingSessionID == sessionIDOverride {
                     loadingSessionID = nil
                 }
             }
             .onDisappear {
+                scrollWorkGate.cancel()
                 loadingSessionID = nil
                 releasePinnedOverrideSession()
             }
@@ -155,7 +166,7 @@ struct ChatMessagesView: View {
             }
 
             // Whenever the message list changes, if auto-scroll is enabled, scroll down.
-            .onChange(of: renderedMessages) { _, _ in
+            .onChange(of: messages) { _, _ in
                 if autoScrollEnabled || didChatChange {
                     scrollToBottom(proxy, didChatChange, !didChatChange) // no animation on restore
                     didChatChange = false
@@ -175,8 +186,12 @@ struct ChatMessagesView: View {
 
             // If the session changes, we reset layout, re-enable auto-scroll (if allowed), and scroll down.
             .onChange(of: renderedSessionID) { _, _ in
-                didChatChange = true
+                scrollWorkGate.cancel()
                 refreshToken = UUID() // force view refresh
+                didChatChange = messages.isEmpty
+                if !messages.isEmpty {
+                    scrollToBottom(proxy, true, false)
+                }
                 if isRenderedSessionStreaming {
                     setAutoScrollEnabled(true)
                 }
@@ -199,9 +214,25 @@ struct ChatMessagesView: View {
                     txn.disablesAnimations = true
                 }
             }
+            .onScrollGeometryChange(for: Bool?.self) { geometry in
+                let gap = geometry.contentSize.height - geometry.visibleRect.maxY
+                if gap <= 24 {
+                    return true
+                }
+                if gap > 60 {
+                    return false
+                }
+                return nil
+            } action: { _, near in
+                // Keep the previous state between thresholds as the last line wraps.
+                if let near {
+                    isNearBottom = near
+                }
+            }
             .onScrollPhaseChange { _, newPhase in
                 if newPhase == .interacting {
-                    // User manually scrolled => disable auto-scroll
+                    scrollWorkGate.cancel()
+                    didChatChange = false
                     setAutoScrollEnabled(false)
                 }
             }
@@ -234,10 +265,10 @@ struct ChatMessagesView: View {
                     message: message,
                     viewModel: viewModel,
                     isLatestMessage: message.id == renderedMessages.last?.id,
-                    actionPolicy: actionPolicy
+                    actionPolicy: actionPolicy,
+                    sessionID: renderedSessionID
                 )
                 .id(message.id)
-                .animation(.default, value: message.revisionCount)
             }
             bottomTarget
             versionedBottomSentinel
@@ -256,16 +287,13 @@ struct ChatMessagesView: View {
 
     // MARK: - Versioned Bottom Sentinel
 
-    /// Tracks proximity to bottom. Uses `.onScrollVisibilityChange` on macOS 15+; else fallback.
+    /// macOS 14 uses the scroll target's visibility because it lacks scroll geometry.
     @ViewBuilder
     private var versionedBottomSentinel: some View {
         if #available(macOS 15.0, *) {
             Color.clear
                 .frame(height: 1)
                 .id("bottomSentinel")
-                .onScrollVisibilityChange { visible in
-                    isNearBottom = visible
-                }
         } else {
             Color.clear
                 .frame(height: 1)
@@ -325,21 +353,17 @@ struct ChatMessagesView: View {
 
     /// Scrolls to the "bottomTarget" with an animation.
     private func scrollToBottom(_ proxy: ScrollViewProxy, _ didChange: Bool, _ animate: Bool = true) {
-        // Cancel any pending scroll work.
-        scrollDebounceWorkItem?.cancel()
-        scrollWorkGate.cancel()
-
         let delay = didChange ? 0 : 0.2
 
         // Schedule the scroll call with a short delay.
         if animate {
-            scrollDebounceWorkItem = scrollWorkGate.schedule(after: delay) {
+            scrollWorkGate.schedule(after: delay) {
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo("bottomSentinel", anchor: .bottom)
                 }
             }
         } else {
-            scrollDebounceWorkItem = scrollWorkGate.schedule(after: delay) {
+            scrollWorkGate.schedule(after: delay) {
                 proxy.scrollTo("bottomSentinel", anchor: .bottom)
             }
         }

@@ -231,6 +231,7 @@ extension OracleViewModel {
             unpinSession(member.chatID, unload: unload)
         }
         Self.runningOracleGroupIDs.remove(membership.groupID)
+        answeringOracleLanes[membership.groupID] = nil
     }
 
     /// Only this request's queries can be stopped. A lane may already be answering a later message.
@@ -274,6 +275,15 @@ extension OracleViewModel {
     ) async throws -> OracleGroupTurn {
         let queries = OracleGroupQueries()
         latestOracleTurnIDs[membership.groupID] = turnID
+        answeringOracleLanes[membership.groupID] = Set(membership.members.map(\.chatID))
+
+        @MainActor func runLane(_ member: OracleGroupMembership.Member) async throws -> String? {
+            defer { answeringOracleLanes[membership.groupID]?.remove(member.chatID) }
+            return try await operation(member) { queryID in
+                await queries.register(queryID, in: member.chatID, oracle: self)
+            }
+        }
+
         let lanes = membership.members.enumerated().map { index, member in
             let chat = sessions.first { $0.id == member.chatID }
             let providerID = AIModel.fromModelName(member.modelRaw).map { model in
@@ -290,15 +300,14 @@ extension OracleViewModel {
         do {
             let result = try await withTaskCancellationHandler {
                 try await OracleGroupCoordinator.run(groupID: membership.groupID, lanes: lanes) { lane in
-                    let member = membership.members[lane.laneIndex]
-                    return try await operation(member) { queryID in
-                        await queries.register(queryID, in: member.chatID, oracle: self)
-                    }
+                    try await runLane(membership.members[lane.laneIndex])
                 }
             } onCancel: {
                 Task { @MainActor in await queries.stop(in: self) }
             }
             if Task.isCancelled {
+                // The coordinator skips runLane for lanes cancelled before they start.
+                answeringOracleLanes[membership.groupID] = []
                 await queries.stop(in: self)
             }
             return OracleGroupTurn(membership: membership, turnID: turnID, queryIDs: queries.ids, result: result)
@@ -357,10 +366,13 @@ extension OracleViewModel {
         if let latest = latestOracleTurnIDs[group.groupID] {
             return latest == outcome.turnID ? outcome : nil
         }
-        let agreed = group.members.allSatisfy { member in
-            sessions.contains { $0.id == member.chatID && $0.oracleGroup == group && $0.oracleLaneOutcome?.turnID == outcome.turnID }
+        return allLanesSaved(outcome.turnID, for: session, group: group) ? outcome : nil
+    }
+
+    func allLanesSaved(_ turnID: UUID, for anchor: ChatSession, group: OracleGroupMembership) -> Bool {
+        group.members.allSatisfy { member in
+            sessions.contains { $0.id == member.chatID && $0.sharesOracleGroup(with: anchor) && $0.oracleLaneOutcome?.turnID == turnID }
         }
-        return agreed ? outcome : nil
     }
 
     func settleOracleGroup(
