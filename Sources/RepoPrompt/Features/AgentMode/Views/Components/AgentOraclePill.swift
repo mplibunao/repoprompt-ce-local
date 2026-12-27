@@ -324,14 +324,9 @@ struct AgentOraclePill: View {
 
     @ViewBuilder
     private func oraclePopoverContent(_ presentation: PopoverPresentation) -> some View {
-        // Popover dimensions scale so chat messages don't feel cramped at
-        // Larger/Extra Large. Width gets a tighter cap than height because the
-        // popover is anchored to the composer and we don't want it to spill
-        // beyond the window edges; the chat transcript area takes the rest.
+        // Keep the popover size independent of line wrapping in the streaming answer.
         let popoverWidth = fontPreset.scaledClamped(800, max: 1040)
-        let transcriptMinHeight = fontPreset.scaledClamped(350, max: 460)
-        let transcriptIdealHeight = fontPreset.scaledClamped(500, max: 660)
-        let transcriptMaxHeight = fontPreset.scaledClamped(600, max: 780)
+        let popoverHeight = fontPreset.scaledClamped(580, max: 760)
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("Oracle")
@@ -357,11 +352,12 @@ struct AgentOraclePill: View {
                 sessionIDOverride: presentation.sessionID,
                 actionPolicy: presentation.actionPolicy
             )
-            .frame(minHeight: transcriptMinHeight, idealHeight: transcriptIdealHeight, maxHeight: transcriptMaxHeight)
+            .id(presentation.sessionID)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .padding(14)
-        .frame(width: popoverWidth)
+        .frame(width: popoverWidth, height: popoverHeight)
     }
 
     private func reconcilePresentedSession() {

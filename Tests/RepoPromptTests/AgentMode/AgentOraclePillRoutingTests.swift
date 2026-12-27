@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 @testable import RepoPromptApp
 import XCTest
@@ -602,6 +603,83 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
         XCTAssertNil(wrongWorkspace)
     }
+
+    #if DEBUG
+        /// Detached token estimates can publish while the test is waiting for a word.
+        @TaskLocal private static var inStream = false
+
+        func testStreamDeltasNotifyOnlyTheAddressedTranscript() async throws {
+            let fixture = try await makeFixture()
+            defer { fixture.cleanup() }
+            let oracle = fixture.oracleViewModel
+            fixture.composition.apiSettingsViewModel.isOpenAIKeyValid = true
+            let chats = (0 ..< 3).map {
+                ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Chat \($0)", messages: [])
+            }
+            oracle.sessions = chats
+            oracle.currentSessionID = chats[0].id
+            let models = chats.map { AIModel.openaiCustom(name: $0.name) }
+            let streams = chats.map { _ in AsyncThrowingStream<ChatStreamOutput, Error>.makeStream() }
+            defer { streams.forEach { $0.continuation.finish() } }
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, model in
+                let index = try XCTUnwrap(models.firstIndex { $0.rawValue == model.rawValue })
+                return (UUID(), streams[index].stream)
+            }
+
+            var progress: XCTestExpectation?
+            await Self.$inStream.withValue(true) {
+                for i in chats.indices {
+                    await oracle.sendMessage("Question", sessionID: chats[i].id, overrideModel: models[i]) { _, _ in
+                        XCTAssertTrue(Self.inStream)
+                        progress?.fulfill()
+                    }
+                }
+            }
+
+            func deliver(_ i: Int, text: String, reasoning: String? = nil) async {
+                let delivered = expectation(description: "Chat \(i) applied the delta")
+                progress = delivered
+                streams[i].continuation.yield(ChatStreamOutput(text: text, reasoning: reasoning, tokens: ChatTokenInfo()))
+                await fulfillment(of: [delivered], timeout: 5)
+            }
+            for i in chats.indices {
+                await deliver(i, text: "Start")
+            }
+            XCTAssertEqual(oracle.streamingSessions, Set(chats.map(\.id)))
+
+            var subscriptions = Set<AnyCancellable>()
+            var global = 0
+            var counts = [0, 0, 0]
+            oracle.objectWillChange.sink {
+                if Self.inStream {
+                    global += 1
+                }
+            }.store(in: &subscriptions)
+            for i in chats.indices {
+                oracle.transcriptChanges(for: chats[i].id).sink { _ in counts[i] += 1 }.store(in: &subscriptions)
+            }
+
+            for i in [0, 1] {
+                for reasoning in [false, true] {
+                    counts = [0, 0, 0]
+                    global = 0
+                    await deliver(i, text: reasoning ? "" : " word", reasoning: reasoning ? "thought" : nil)
+                    XCTAssertEqual(global, 0)
+                    XCTAssertEqual(counts, i == 0 ? [1, 0, 0] : [0, 1, 0])
+                    let message = try XCTUnwrap(oracle.messagesSnapshot(for: chats[i].id).last)
+                    XCTAssertEqual(message.content, "Start word")
+                    if i == 0 {
+                        XCTAssertEqual(oracle.messages.last, message)
+                    }
+                    XCTAssertFalse(message.isFinalized)
+                    if reasoning {
+                        XCTAssertEqual(oracle.bindingForReasoningContent(of: message.id).wrappedValue, "thought")
+                    }
+                }
+            }
+            await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+        }
+    #endif
 
     private static var nextFixtureWindowID = -1200
 

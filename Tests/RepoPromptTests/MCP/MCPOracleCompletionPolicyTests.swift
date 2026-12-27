@@ -537,7 +537,7 @@ import XCTest
                 let listed = try await fixture.savedAnswer("Listed answer")
                 oracle.sessions.append(listed.listStub())
                 let newer = UUID()
-                let next = oracle.$messageStoreRevision.dropFirst().first().sink { _ in
+                let next = oracle.transcriptChanges(for: listed.id).first().sink { _ in
                     if rebind {
                         manager.setActiveChatSessionID(newer, forTabID: fixture.tabID)
                     } else {
