@@ -6,7 +6,7 @@ I want to reopen and continue Oracle chats saved under either workspace name. Th
 |---|---|---|
 | 1. List chats without deleting files | done | Keep older Oracle chats on disk when listing workspace history |
 | 2. Save each chat in its original folder | done | Save Oracle chats in the folder I opened them from |
-| 3. Restore and open the requested conversation | parked | #498 |
+| 3. Restore and open the requested conversation | done | Restore the requested Oracle chat even when the list omits it |
 | 4. Continue the original group | parked | #498 |
 
 ## 1. List chats without deleting files
@@ -50,6 +50,12 @@ On `679ebf268` I reopened a workspace with 60 newer chats on another tab. The li
 
 Creating the blank chat also forced a save of the chat I was leaving. I ran a temporary test with a question and an answer on `0ad48fb53`. The text matched, but both message timestamps, the save time and the file bytes changed. I repeated the test after the tab fix and the file matched byte for byte.
 
+## 3. Restore and open the requested conversation
+
+If the list misses the chat bound to the tab, I look up its UUID before choosing another chat. I also load the saved answer when I open a link or send a follow-up by ID. Reading the log alone leaves the list and selection unchanged. After waiting for disk I check the tab, workspace and request again. I keep any newer selection. Switching tabs cancels a display request but lets a background lookup finish.
+
+With the source from `0e8caad57`, four tests failed nine checks. Restore skipped the chat beyond the first 50, a late result changed the binding, the generated answer was blank and the log missed the chat. Separate runs caught a cancelled popover lookup registering the chat and a follow-up that refused an unlisted chat. In the race tests I reproduced a send after an owner change, a stale selection replacing a newer one and a background read failing on a tab switch. All 162 tests passed across nine suites after the fixes.
+
 ## Remaining work
 
-I split #498 after listing and saving because those changes alone added 307 source lines. I still need to restore a bound chat missing from the list, open answers found only on disk and recheck every lane together before a follow-up. #556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.
+I still need to recheck every lane together before a follow-up. #556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.

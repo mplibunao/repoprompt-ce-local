@@ -413,6 +413,238 @@ import XCTest
             XCTAssertEqual(second.messages.last?.rawText, "Edited")
         }
 
+        func testRestoreFindsTheBindingChosenAfterListing() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "restore-bound")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            let workspace = try XCTUnwrap(manager.activeWorkspace)
+            var earlier = workspace
+            earlier.name = "Earlier"
+            let answer = StoredMessage(isUser: false, rawText: "Earlier answer", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: workspace.id, composeTabID: fixture.tabID, messages: [answer])
+            let file = try await oracle.chatData.saveChatSession(chat, for: earlier)
+            try FileManager.default.setAttributes([.modificationDate: Date.distantPast], ofItemAtPath: file.path)
+            for _ in 0 ..< 50 {
+                let distractor = StoredMessage(isUser: false, rawText: "Newer answer", sequenceIndex: 0)
+                let newer = ChatSession(workspaceID: workspace.id, composeTabID: fixture.tabID, messages: [distractor])
+                _ = try await oracle.chatData.saveChatSession(newer, for: earlier)
+            }
+            let files = try await oracle.chatData.listChatSessions(for: workspace)
+            XCTAssertEqual(files.count, 50)
+            XCTAssertFalse(files.contains(file))
+            manager.setActiveChatSessionID(chat.id, forTabID: fixture.tabID)
+
+            let restored = await oracle.ensureActiveSessionForCurrentTab()
+            XCTAssertEqual(restored, chat.id)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Earlier answer"])
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), chat.id)
+        }
+
+        func testRestoreDiscardsAReadAfterChangingTabs() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "restore-stale")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            let prompts = fixture.window.promptManager
+            let other = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Other")
+            var workspace = try XCTUnwrap(manager.activeWorkspace)
+            workspace.activeComposeTabID = try XCTUnwrap(other).id
+            let chat = ChatSession(workspaceID: workspace.id, composeTabID: fixture.tabID)
+            _ = try await oracle.autosaveSession(chat)
+            manager.setActiveChatSessionID(chat.id, forTabID: fixture.tabID)
+
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            let restore = Task.immediate { @MainActor in await oracle.ensureActiveSessionForCurrentTab() }
+            prompts.loadComposeTabsFromWorkspace(workspace)
+            let restored = await restore.value
+            XCTAssertNil(restored)
+            XCTAssertEqual(prompts.activeComposeTabID, other?.id)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), chat.id)
+            XCTAssertFalse(oracle.sessions.contains { $0.id == chat.id })
+        }
+
+        func testExplicitSendRefusesAnOwnerChangeDuringLookup() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "changed-owner")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            var chat = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID)
+            chat.fileURL = try await oracle.autosaveSession(chat)
+            let binding = manager.activeChatSessionID(forTabID: fixture.tabID)
+            let submissions = TransportSubmissions()
+            oracle.setOraclePostPackagingTransportOverrideForTesting { message, _ in
+                submissions.messages.append(message)
+                throw UnexpectedTransportSubmission()
+            }
+
+            let send = Task.immediate { @MainActor [chat] in
+                try await oracle.tool_chatSend(
+                    args: ["chat_id": .string(chat.id.uuidString), "message": .string("Continue")],
+                    promptVM: fixture.window.promptManager, completionPolicy: .contextBuilderStrict,
+                    selected: .init(model: fixture.model, mcpControlInfo: nil, chatPresetID: nil)
+                )
+            }
+            chat.agentModeSessionID = UUID()
+            oracle.sessions.append(chat)
+            let result = await send.result
+            XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is ChatToolError) }
+            XCTAssertEqual(oracle.resolveSession(id: chat.shortID), chat)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), binding)
+            XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
+            XCTAssertTrue(submissions.messages.isEmpty)
+        }
+
+        func testConcurrentRegistrationCannotReplaceANewerBinding() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "changed-binding")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            for listed in [false, true] {
+                let answer = StoredMessage(isUser: false, rawText: "Earlier", sequenceIndex: 0)
+                var chat = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, messages: [answer])
+                chat.fileURL = try await oracle.autosaveSession(chat)
+                if listed {
+                    oracle.sessions.append(chat.listStub())
+                }
+                let lookup = Task.immediate { @MainActor [chat] in
+                    try await oracle.locateOrCreateChat(chat.id.uuidString, tabID: fixture.tabID, activateInUI: false)
+                }
+                if !listed {
+                    oracle.refreshOracleChat(chat)
+                }
+                let newer = UUID()
+                manager.setActiveChatSessionID(newer, forTabID: fixture.tabID)
+                let result = await lookup.result
+                XCTAssertThrowsError(try result.get())
+                XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), newer)
+            }
+        }
+
+        func testGeneratedAnswerOpensAnUnlistedChat() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "generated-answer")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let answer = StoredMessage(isUser: false, rawText: "Generated answer", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, messages: [answer])
+            _ = try await oracle.autosaveSession(chat)
+
+            let distractor = StoredMessage(isUser: false, rawText: "Listed answer", sequenceIndex: 0)
+            var listed = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, messages: [distractor])
+            listed.fileURL = try await oracle.autosaveSession(listed)
+            oracle.sessions.append(listed.listStub())
+            let next = oracle.$messageStoreRevision.dropFirst().first().sink { _ in
+                oracle.selectSession(byShortID: chat.shortID)
+            }
+            defer { next.cancel() }
+            oracle.selectSession(byShortID: listed.shortID)
+            let opened = await MCPWindowTestSupport.waitUntil(timeout: .seconds(3)) { oracle.currentSessionID == chat.id }
+            XCTAssertTrue(opened)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Generated answer"])
+
+            let older = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID)
+            _ = try await oracle.autosaveSession(older)
+            oracle.selectSession(byShortID: older.shortID)
+            oracle.selectSession(byShortID: chat.shortID)
+            let loaded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(3)) { oracle.resolveSession(id: older.shortID) != nil }
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(oracle.currentSessionID, chat.id)
+            XCTAssertEqual(fixture.window.workspaceManager.activeChatSessionID(forTabID: fixture.tabID), chat.id)
+        }
+
+        func testGeneratedStubCannotReplaceANewerBinding() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "generated-stub")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let manager = fixture.window.workspaceManager
+            let answer = StoredMessage(isUser: false, rawText: "Earlier", sequenceIndex: 0)
+            var chat = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, messages: [answer])
+            chat.fileURL = try await oracle.autosaveSession(chat)
+            oracle.sessions.append(chat.listStub())
+            let newer = UUID()
+            let next = oracle.$messageStoreRevision.dropFirst().first().sink { _ in
+                manager.setActiveChatSessionID(newer, forTabID: fixture.tabID)
+            }
+            defer { next.cancel() }
+            oracle.selectSession(byShortID: chat.shortID)
+            let loaded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(3)) { !oracle.messagesSnapshot(for: chat.id).isEmpty }
+            XCTAssertTrue(loaded)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), newer)
+            XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
+        }
+
+        func testBackgroundLookupCanFinishAfterSwitchingTabs() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the read synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "background-lookup")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let prompts = fixture.window.promptManager
+            let other = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Other")
+            var workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            workspace.activeComposeTabID = try XCTUnwrap(other).id
+            let chat = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID)
+            _ = try await oracle.autosaveSession(chat)
+            let lookup = Task.immediate { @MainActor in
+                try await oracle.locateOrCreateChat(chat.id.uuidString, tabID: fixture.tabID, activateInUI: false)
+            }
+            prompts.loadComposeTabsFromWorkspace(workspace)
+            let opened = try await lookup.value
+            XCTAssertEqual(opened, chat.id)
+            XCTAssertEqual(prompts.activeComposeTabID, other?.id)
+        }
+
+        func testExplicitAgentLogAndFollowUpFindAnUnlistedChat() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unlisted-agent")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let server = fixture.window.mcpServer
+            let agents = fixture.window.agentModeViewModel
+            let owner = UUID()
+            let session = await agents.ensureSessionReady(tabID: fixture.tabID)
+            _ = agents.test_installPersistentSessionBinding(sessionID: owner, on: session)
+            await startAgentRun(fixture.runID, in: fixture)
+
+            let answer = StoredMessage(isUser: false, rawText: "Earlier answer", sequenceIndex: 0)
+            let chat = ChatSession(
+                workspaceID: fixture.workspaceID,
+                composeTabID: fixture.tabID,
+                agentModeSessionID: owner,
+                agentModeRunID: fixture.runID,
+                messages: [answer]
+            )
+            _ = try await oracle.autosaveSession(chat)
+            let args: [String: Value] = ["chat_id": .string(chat.shortID)]
+            do {
+                _ = try await oracle.tool_oracleChatLog(args: args, tabID: fixture.tabID, agentModeSessionID: owner, agentModeRunID: UUID())
+                XCTFail("A sibling run read the answer")
+            } catch {
+                XCTAssertTrue("\(error)".contains("different Agent Mode owner"))
+            }
+            let log = try? await oracle.tool_oracleChatLog(args: args, tabID: fixture.tabID, agentModeSessionID: owner, agentModeRunID: fixture.runID)
+            XCTAssertEqual(log?["messages"]?.arrayValue?.first?.objectValue?["text"]?.stringValue, "Earlier answer")
+            XCTAssertNil(oracle.resolveSession(id: chat.shortID))
+
+            server.setOracleChatSendOverrideForTesting { args, _, context, _ in
+                let id = try await oracle.locateOrCreateChat(
+                    args["chat_id"]?.stringValue,
+                    tabID: context?.tabID,
+                    activateInUI: false,
+                    agentModeSessionID: context?.agentModeSessionID,
+                    agentModeRunID: context?.agentModeRunID
+                )
+                XCTAssertEqual(id, chat.id)
+                return ["chat_id": .string(chat.shortID), "response": .string("ok")]
+            }
+            defer { server.setOracleChatSendOverrideForTesting(nil) }
+            _ = try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+                try await server.executeAskOracleForTesting(args: ["message": .string("Continue"), "chat_id": .string(chat.shortID)])
+            }
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).map(\.content), ["Earlier answer"])
+            XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
+        }
+
         func testTabSwitchKeepsTheLoadedTranscriptUntilDisplay() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "switch-unload")
             addTeardownBlock { await fixture.cleanup() }
