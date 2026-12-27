@@ -616,8 +616,11 @@ struct AgentOraclePill: View {
         }
 
         guard var choice = expected, let anchor = presentedSession(for: choice) else { return nil }
+        let candidates = oracleViewModel.sessions.filter { choice.accepts($0) }
+        guard let failed = AgentOraclePillLogic.session(matchingChatID: request.chatID, in: candidates) else { return nil }
         let lanes = laneButtons(for: anchor.id).lanes
-        guard let failed = lanes.first(where: { $0.id.uuidString == request.chatID }) else { return nil }
+        let failedLane = lanes.first { $0.id == failed.id }
+        guard failedLane != nil || anchor.oracleGroup == nil else { return nil }
         if !choice.isExplicit, failed.id == anchor.id {
             for lane in lanes where lane.id != failed.id {
                 guard request.generation == currentGeneration(), !Task.isCancelled else { return nil }
@@ -627,7 +630,7 @@ struct AgentOraclePill: View {
             }
         }
         guard request.generation == currentGeneration(), !Task.isCancelled, history == oracleViewModel.workspaceChatSessionLoadGeneration else { return nil }
-        choice.loadError = "Couldn't load the chat with \(failed.model) (\(failed.name))."
+        choice.loadError = failedLane.map { "Couldn't load the chat with \($0.model) (\($0.name))." } ?? "Couldn't load this chat."
         return choice
     }
 

@@ -456,6 +456,14 @@ final class AgentOraclePillRoutingTests: XCTestCase {
 
         let stale = await pill.loadPresentation(for: missing, expected: current, currentGeneration: 4)
         XCTAssertNil(stale)
+
+        let link = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: first.anchor.shortID, workspaceID: fixture.workspace.id, tabID: fixture.tabID, generation: 4
+        ))
+        let target = AgentOraclePill.PopoverPresentation(anchor: first.anchor, isExplicit: true, route: .standard)
+        let linked = await pill.loadPresentation(for: link, expected: target, currentGeneration: 4)
+        XCTAssertEqual(linked?.anchor.id, first.anchor.id)
+        XCTAssertEqual(linked?.loadError, opened?.loadError)
     }
 
     func testOpenEditCannotRewriteTheForkOrReadOnlyHistory() async throws {
