@@ -122,6 +122,7 @@ final class ClaudeAgentModeCoordinator {
         let scheduleSave: @MainActor (_ session: AgentTabSession) -> Void
         let stageClaudeResumeRecoveryHandoff: @MainActor (_ session: AgentTabSession) async -> Void
         let prependPendingHandoff: @MainActor (_ text: String, _ session: AgentTabSession) -> String
+        let didSendHandoff: @MainActor (_ session: AgentTabSession) -> Void
         /// Handles a turn Claude Code started by itself. Returns true when an attempt adopted it,
         /// another start will take it, or the work stopped without adoption. Returns false when no
         /// run can own it and the coordinator must stop that work.
@@ -139,7 +140,8 @@ final class ClaudeAgentModeCoordinator {
                 requestUIRefresh: { _, _ in },
                 scheduleSave: { _ in },
                 stageClaudeResumeRecoveryHandoff: { _ in },
-                prependPendingHandoff: { text, _ in text }
+                prependPendingHandoff: { text, _ in text },
+                didSendHandoff: { _ in }
             )
         }
     }
@@ -1984,6 +1986,7 @@ final class ClaudeAgentModeCoordinator {
     ) async -> NativeSendOutcome {
         do {
             let outboundText = hostCapabilities.prependPendingHandoff(text, session)
+            let handoff = session.pendingHandoff
             let instructions = agentModeInstructionInjection(for: session)
             let providerBoundText = providerBoundUserMessage(outboundText, instructions: instructions)
             // The attempt reads nothing until the input's ID is recorded, so a completion that
@@ -2003,6 +2006,10 @@ final class ClaudeAgentModeCoordinator {
                     await controller.shutdown()
                 }
                 return .superseded
+            }
+            // Registering this turn lets a steer stage its own handoff before the runner resumes.
+            if handoff.isStaged(in: outboundText), handoff == session.pendingHandoff {
+                hostCapabilities.didSendHandoff(session)
             }
             session.acceptClaudeHostTurn(turnID, supersedes: delivery == .standard)
             return .sent

@@ -625,6 +625,14 @@ extension AgentModeViewModel {
             return !payload.isEmpty
         }
 
+        func isStaged(in text: String) -> Bool {
+            guard isStagedForSend,
+                  let payload = payload?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !payload.isEmpty
+            else { return false }
+            return text.hasPrefix(payload)
+        }
+
         mutating func clearAfterSend() {
             payload = nil
             createdAt = nil

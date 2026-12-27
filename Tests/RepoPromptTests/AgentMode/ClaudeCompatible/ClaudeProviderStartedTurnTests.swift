@@ -2557,9 +2557,22 @@ import XCTest
         /// after it doesn't carry the handoff again.
         func testHandoffOfAnOvertakenSteerGoesWithTheNextMessageOnce() async throws {
             let fixture = makeFixture()
+            fixture.setPermission(.fullAccess)
+            let firstOutcome = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(firstOutcome)
+            fixture.session.test_beforeClaudeInitialSendOutcome = { await firstOutcome.wait() }
             let sendHold = try await fixture.sendFirstMessageHoldingLaterSends().sendHold
-            fixture.session.pendingHandoff = .init(payload: "handoff", createdAt: Date(), sourceItemID: nil)
+            try await startupTestEventually { firstOutcome.isWaiting }
+            // The steer restarts Claude with the new permission setting. Both resume attempts fail.
+            fixture.setPermission(.requireApproval)
+            fixture.claude.failingStarts = [.processNotRunning, .initializationFailed("no conversation found")]
             let (steerRow, steerFlush) = try await fixture.submitSteerUntilItsSendHolds("steer", at: sendHold)
+
+            // The first input is registered, but only the steer carries the handoff.
+            let handoff = try XCTUnwrap(fixture.session.pendingHandoff.payload)
+            XCTAssertTrue(fixture.session.pendingHandoff.isStagedForSend)
+            firstOutcome.release()
+            try await startupTestEventually { fixture.session.activeRunLiveness?.stage == .running }
             XCTAssertTrue(fixture.session.pendingHandoff.isStagedForSend)
             let stop = Task { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
             fixture.cleanup.join(stop)
@@ -2582,7 +2595,7 @@ import XCTest
             try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(fixture.session.runID))
             let nextText = try XCTUnwrap(fixture.claude.sentMessages.last)
             XCTAssertTrue(nextText.contains("next message"), nextText)
-            XCTAssertTrue(nextText.contains("handoff"), nextText)
+            XCTAssertTrue(nextText.contains(handoff), nextText)
             let runtime = try fixture.runtime()
             let nextTurn = try XCTUnwrap(fixture.claude.sentTurnIDs.last)
             try await fixture.awaitNextPublication {
@@ -2593,7 +2606,7 @@ import XCTest
 
             let afterText = try XCTUnwrap(fixture.claude.sentMessages.last)
             XCTAssertTrue(afterText.contains("message after"), afterText)
-            XCTAssertFalse(afterText.contains("handoff"), afterText)
+            XCTAssertFalse(afterText.contains(handoff), afterText)
         }
 
         /// A run whose MCP route can't be acquired ends as cancelled while a steer sent through

@@ -232,10 +232,12 @@ final class ClaudeIntegratedAgentModeRunner {
                         outcome: providerInitializationOutcome
                     )
 
+                    #if DEBUG
+                        await session.test_beforeClaudeInitialSendOutcome?()
+                    #endif
                     switch sendOutcome {
                     case .sent:
                         didSendToProvider = true
-                        self.hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
                     case .failed, .targetLost:
                         // A retry can fail before the first send. Finish its release before publishing
                         // the failure, while the next message can't yet reuse this process run.
