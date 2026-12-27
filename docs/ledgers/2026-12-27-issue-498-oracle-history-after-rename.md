@@ -71,6 +71,12 @@ A delete rebuilds and rechecks its location, as a write does. I use the workspac
 
 On `6f78da706`, `testQueuedSaveUsesCurrentWorkspaceStorage` failed its destination check and `testDeleteRequiresTheSelectedChat` failed its file contents check. I paused the file queue to change storage while a save waited. With the fix I read the chat from the new location. In the delete test I confirmed the file matched byte for byte after a refused delete. All 168 tests passed across nine suites.
 
+## Share the Oracle restore and follow-up test fixtures
+
+I combined the two tab switch cases and the two generated answer cases. I open the same saved answer by short ID and UUID in the popover test. I reset the binding before each generated answer case. The restore test now loads the workspace and shows a newer answer before I bind the tab to the earlier one.
+
+The first run timed out in `testCancelledPackagingTurnCannotStopItsReplacement` while I waited for the first question to finish packaging. It passed alongside five related tests. I then ran all nine suites again and all 166 tests passed.
+
 ## Limits
 
 #556 covers sending after a failed load on other paths. If I save the same chat from two windows, I keep only the last save.

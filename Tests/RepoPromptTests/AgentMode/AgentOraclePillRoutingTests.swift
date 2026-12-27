@@ -430,31 +430,17 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertNil(result)
         XCTAssertNil(oracle.resolveSession(id: persisted.shortID))
 
-        let byShortID = await fixture.oracleViewModel.resolveExactSessionForPopover(
-            chatID: persisted.shortID,
-            workspaceID: fixture.workspace.id,
-            tabID: fixture.tabID
-        )
-        XCTAssertEqual(byShortID?.id, persisted.id)
-        XCTAssertEqual(
-            fixture.oracleViewModel.sessions.first(where: { $0.id == persisted.id })?.messages.count,
-            1
-        )
-        XCTAssertEqual(oracle.messagesSnapshot(for: persisted.id).first?.content, "persisted")
-
-        fixture.oracleViewModel.sessions = [distractor]
-        let byUUID = await fixture.oracleViewModel.resolveExactSessionForPopover(
-            chatID: persisted.id.uuidString.lowercased(),
-            workspaceID: fixture.workspace.id,
-            tabID: fixture.tabID
-        )
-        XCTAssertEqual(byUUID?.id, persisted.id)
-        XCTAssertEqual(oracle.messagesSnapshot(for: persisted.id).map(\.content), ["persisted"])
-        XCTAssertEqual(oracle.currentSessionID, distractor.id)
-        XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), distractor.id)
-        XCTAssertEqual(oracle.retrieveDraftText(for: distractor.id), "Draft")
-        XCTAssertEqual(manager.composeTab(with: fixture.tabID)?.selection, tab.selection)
-        XCTAssertTrue(fixture.oracleViewModel.sessions.contains(where: { $0.id == persisted.id }))
+        for id in [persisted.shortID, persisted.id.uuidString.lowercased()] {
+            oracle.sessions = [distractor]
+            let opened = await oracle.resolveExactSessionForPopover(chatID: id, workspaceID: fixture.workspace.id, tabID: fixture.tabID)
+            XCTAssertEqual(opened?.id, persisted.id, id)
+            XCTAssertEqual(oracle.resolveSession(id: id)?.messages.map(\.rawText), ["persisted"], id)
+            XCTAssertEqual(oracle.messagesSnapshot(for: persisted.id).map(\.content), ["persisted"], id)
+            XCTAssertEqual(oracle.currentSessionID, distractor.id)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), distractor.id)
+            XCTAssertEqual(oracle.retrieveDraftText(for: distractor.id), "Draft")
+            XCTAssertEqual(manager.composeTab(with: fixture.tabID)?.selection, tab.selection)
+        }
 
         let collidingShortID = "shared-oracle-chat"
         let persistedCollision = ChatSession(
