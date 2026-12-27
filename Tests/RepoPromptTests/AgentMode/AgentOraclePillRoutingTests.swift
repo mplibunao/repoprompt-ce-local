@@ -277,14 +277,12 @@ final class AgentOraclePillRoutingTests: XCTestCase {
     }
 
     func testTranscriptActionPolicyMatchesPopoverPresentation() {
-        XCTAssertEqual(
-            AgentOraclePillLogic.transcriptActionPolicy(for: .standard),
-            .standard
-        )
-        XCTAssertEqual(
-            AgentOraclePillLogic.transcriptActionPolicy(for: .generatedAnswerReadOnly),
-            .nonMutating
-        )
+        let single = ChatSession()
+        let ordinary = AgentOraclePill.PopoverPresentation(anchor: single, isExplicit: false, route: .standard)
+        let generated = AgentOraclePill.PopoverPresentation(anchor: single, isExplicit: true, route: .generatedAnswerReadOnly)
+        XCTAssertEqual(ordinary.actionPolicy(currentSessionID: nil), .standard)
+        XCTAssertEqual(ordinary.actionPolicy(currentSessionID: UUID()), .standard)
+        XCTAssertEqual(generated.actionPolicy(currentSessionID: single.id), .nonMutating)
     }
 
     func testExactInMemoryResolutionUsesUUIDOrShortIDInsteadOfLatestSession() async throws {
@@ -333,6 +331,22 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(fixture.oracleViewModel.messagesSnapshot(for: exact.id).count, 1)
     }
 
+    func testExactRouteCannotOpenAnotherAgentsGroupWithoutAnActiveOwner() throws {
+        let workspace = UUID()
+        let tab = UUID()
+        let group = OracleGroupMembership(groupID: UUID(), members: [UUID(), UUID()].map { .init(chatID: $0, modelRaw: "model") })
+        let foreign = ChatSession(
+            id: group.members[0].chatID, workspaceID: workspace, composeTabID: tab,
+            agentModeSessionID: UUID(), agentModeRunID: UUID(), oracleGroup: group
+        )
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: foreign.shortID, workspaceID: workspace, tabID: tab, generation: 1, presentation: .generatedAnswerReadOnly
+        ))
+        XCTAssertFalse(AgentOraclePillLogic.shouldPresent(
+            session: foreign, for: request, currentGeneration: 1, currentWorkspaceID: workspace, currentTabID: tab
+        ))
+    }
+
     func testUnownedTabDoesNotOfferAnotherAgentsGroup() {
         let group = OracleGroupMembership(groupID: UUID(), members: [UUID(), UUID()].map { .init(chatID: $0, modelRaw: "model") })
         let foreign = ChatSession(id: group.members[0].chatID, agentModeSessionID: UUID(), agentModeRunID: UUID(), oracleGroup: group)
@@ -361,6 +375,53 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         return (pill, group)
     }
 
+    func testLaneChoiceKeepsTheRouteAndOnlyTheCurrentChatCanMutate() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, _) = installGroup(in: fixture)
+        let primary = oracle.sessions[0]
+        let sibling = oracle.sessions[1]
+        oracle.currentSessionID = primary.id
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: sibling.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID, generation: 2
+        ))
+        let initial = AgentOraclePill.PopoverPresentation(anchor: primary, isExplicit: true, route: .standard)
+        let choice = try XCTUnwrap(pill.resolvedPresentation(sibling, for: request, expected: initial, currentGeneration: 2))
+        XCTAssertEqual(pill.presentedSession(for: choice)?.id, sibling.id)
+        XCTAssertFalse(choice.actionPolicy(currentSessionID: oracle.currentSessionID).allowsMutatingActions)
+        XCTAssertTrue(choice.actionPolicy(currentSessionID: sibling.id).allowsMutatingActions)
+        XCTAssertNil(pill.resolvedPresentation(sibling, for: request, expected: initial, currentGeneration: 3))
+        oracle.sessions[1].agentModeRunID = UUID()
+        XCTAssertNil(pill.resolvedPresentation(oracle.sessions[1], for: request, expected: initial, currentGeneration: 2))
+        XCTAssertNil(pill.presentedSession(for: choice))
+    }
+
+    func testGeneratedAnswerKeepsItsUnownedLanesWhenAnAgentAnswers() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        for i in oracle.sessions.indices {
+            oracle.sessions[i].agentModeSessionID = nil
+            oracle.sessions[i].agentModeRunID = nil
+        }
+        let initial = AgentOraclePill.PopoverPresentation(anchor: oracle.sessions[0], isExplicit: true, route: .generatedAnswerReadOnly)
+        oracle.sessions.append(ChatSession(
+            workspaceID: fixture.workspace.id, composeTabID: fixture.tabID,
+            agentModeSessionID: pill.activeAgentSessionID, agentModeRunID: pill.activeRunID, messages: initial.anchor.messages
+        ))
+        XCTAssertEqual(pill.pillLabel, "Oracle")
+        let sibling = oracle.sessions[2]
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: sibling.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID, generation: 2
+        ))
+        let choice = try XCTUnwrap(pill.resolvedPresentation(sibling, for: request, expected: initial, currentGeneration: 2))
+        let selected = try XCTUnwrap(pill.presentedSession(for: choice))
+        XCTAssertEqual(pill.laneButtons(for: selected.id).lanes.map(\.id), group.members.map(\.chatID))
+        XCTAssertFalse(choice.actionPolicy(currentSessionID: selected.id).allowsMutatingActions)
+    }
+
     func testPillCountsTheLatestRosterButOffersOnlyLanesFromTheSameRunAndGroup() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
@@ -387,6 +448,10 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         oracle.sessions[1] = single
         XCTAssertEqual(pill.pillLabel, "Oracle")
         XCTAssertTrue(pill.laneButtons(for: single.id).lanes.isEmpty)
+        single.workspaceID = nil
+        oracle.sessions[1] = single
+        let legacy = AgentOraclePill.PopoverPresentation(anchor: single, isExplicit: false, route: .standard)
+        XCTAssertEqual(pill.presentedSession(for: legacy)?.id, single.id)
 
         oracle.sessions[0].agentModeSessionID = original.agentModeSessionID
         oracle.sessions[0].agentModeRunID = nil
@@ -449,6 +514,8 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             }
         }
         await fulfillment(of: [firstFinished], timeout: 5)
+        let chosen = AgentOraclePill.PopoverPresentation(anchor: oracle.sessions[1], isExplicit: true, route: .standard)
+        XCTAssertEqual(pill.presentedSession(for: chosen)?.id, ids[1])
         let waiting = "Settled · awaiting group"
         XCTAssertEqual(buttons.lanes.map(\.status), [waiting, waiting, "answering"])
         gate.continuation.finish()
@@ -458,6 +525,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             return fixture.storageRoot.appendingPathComponent(snapshot.id.uuidString)
         }
         XCTAssertEqual(buttons.lanes.map(\.status), ["completed", "No result saved", "completed"])
+        XCTAssertEqual(pill.presentedSession(for: chosen)?.id, ids[1])
     }
 
     func testLanesCancelledBeforeStartingAreNotAnsweringDuringSettlement() async throws {
