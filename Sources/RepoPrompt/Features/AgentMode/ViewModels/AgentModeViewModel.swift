@@ -15992,6 +15992,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 bindingTransitionGeneration: 0,
                 sourceItemsRevision: 0,
                 persistenceMutationGeneration: 0,
+                unsentMessage: nil,
                 saveRequestGeneration: 0
             )
         }
@@ -16003,6 +16004,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             bindingTransitionGeneration: session.bindingTransitionGeneration,
             sourceItemsRevision: session.sourceItemsRevision,
             persistenceMutationGeneration: session.persistenceMutationGeneration,
+            unsentMessage: session.unsentMessage,
             saveRequestGeneration: session.saveRequestGeneration
         )
     }

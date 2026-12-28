@@ -1540,7 +1540,8 @@
 
         /// A chat that couldn't be loaded is archived as it is: archiving doesn't wait for another
         /// load of it, and the file stays as it was. The file can't take an unsent message either, so
-        /// the archive is refused while there is one.
+        /// the archive is refused while there is one, also if it was typed while the archive waited for
+        /// another chat.
         func testArchivingAChatThatCouldNotBeLoadedLeavesItsFile() async throws {
             try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
                 let viewModel = fixture.viewModel
@@ -1568,6 +1569,31 @@
                     held.session.pendingImageAttachments = []
                     held.session.pendingTaggedFileAttachments = []
                 }
+
+                // The archive goes through the chats by tab ID, so this one comes last.
+                let otherTabID = try XCTUnwrap(UUID(uuidString: "FFFFFFFF-FFFF-4FFF-BFFF-FFFFFFFFFFFF"))
+                let manager = fixture.window.workspaceManager
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                manager.workspaces[index].composeTabs.append(ComposeTabState(id: otherTabID, name: "Other"))
+                fixture.prompt.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                    manager.workspaces[index].composeTabs,
+                    activeComposeTabID: tabID
+                )
+                let other = viewModel.session(for: otherTabID)
+                other.appendItem(.user("Not saved yet", sequenceIndex: other.nextSequenceIndex))
+                other.isDirty = true
+                let writes = PreparationGate()
+                defer { writes.open() }
+                holdSaves(of: viewModel, at: writes)
+                let archive = Task { await fixture.prompt.stashComposeTabs(withIDs: [tabID, otherTabID]) }
+                try await waitUntil("the archive saves the other chat") { writes.entryCount == 1 }
+                viewModel.storeEditorDraftText(for: tabID, "Typed during the archive")
+                writes.open()
+                let refused = await archive.value
+                XCTAssertEqual(refused.removedComposeTabIDs, [])
+                XCTAssertEqual(refused.rejections.count, 1)
+                XCTAssertEqual(viewModel.sessions[tabID]?.draftText, "Typed during the archive")
+                viewModel.storeEditorDraftText(for: tabID, "")
 
                 let report = await fixture.prompt.stashTab(tabID)
 
