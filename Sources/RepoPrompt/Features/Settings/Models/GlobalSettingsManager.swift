@@ -490,6 +490,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         AgentModelsSettingsProfile(
             planningModelRaw: scalarPreferences.modelSelection?.planningModel,
             additionalOracleModelRaws: scalarPreferences.modelSelection?.additionalOracleModels,
+            additionalOraclesEnabled: scalarPreferences.modelSelection?.additionalOraclesEnabled ?? true,
             preferredComposeModelRaw: scalarPreferences.modelSelection?.preferredComposeModel,
             syncChatModelWithOracle: resolvedSyncChatModelWithOracleFromCurrentPreferences(),
             contextBuilderAgentRaw: globalDefaults.discoverAgentRaw,
@@ -510,6 +511,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         var modelSelection = scalarPreferences.modelSelection ?? GlobalScalarPreferences.ModelSelectionSettings()
         modelSelection.planningModel = normalized.planningModelRaw
         modelSelection.additionalOracleModels = normalized.additionalOracleModelRaws
+        modelSelection.additionalOraclesEnabled = normalized.additionalOraclesEnabled
         modelSelection.preferredComposeModel = normalized.preferredComposeModelRaw
         modelSelection.syncChatModelWithOracle = normalized.syncChatModelWithOracle
         scalarPreferences.modelSelection = modelSelection
@@ -1136,6 +1138,12 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
     }
 
+    func setAdditionalOraclesEnabled(_ enabled: Bool) {
+        var profile = globalAgentModelsProfile()
+        profile.additionalOraclesEnabled = enabled
+        setGlobalAgentModelsProfile(profile, contextBuilderWriteIntent: .preserveExistingOwnership)
+    }
+
     func planningModelRaw() -> String? {
         scalarPreferences.modelSelection?.planningModel
     }
@@ -1265,6 +1273,12 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         updateMCPScalar(commit: commit) { settings in
             settings.showModelPresets = enabled
         }
+    }
+
+    /// While presets apply, a preset picks the one Oracle that answers an agent's new question.
+    func presetsSilenceAdditionalOracles(of profile: AgentModelsSettingsProfile, presets: [ModelPreset]) -> Bool {
+        !profile.askedAdditionalOracleModelRaws.isEmpty
+            && mcpShowModelPresets() && !mcpTemporarilyDisablePresets() && !presets.isEmpty
     }
 
     func mcpTemporarilyDisablePresets() -> Bool {
@@ -2191,6 +2205,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         var normalized = AgentModelsSettingsProfile(
             planningModelRaw: profile.planningModelRaw,
             additionalOracleModelRaws: profile.additionalOracleModelRaws,
+            additionalOraclesEnabled: profile.additionalOraclesEnabled,
             preferredComposeModelRaw: profile.preferredComposeModelRaw,
             syncChatModelWithOracle: profile.syncChatModelWithOracle,
             contextBuilderAgentRaw: profile.contextBuilderAgentRaw,
@@ -2255,6 +2270,7 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         return [
             "planning=\(profile.planningModelRaw ?? "nil")",
             "additionalOracles=\(profile.additionalOracleModelRaws?.joined(separator: ",") ?? "nil")",
+            "additionalOraclesEnabled=\(profile.additionalOraclesEnabled)",
             "compose=\(profile.preferredComposeModelRaw ?? "nil")",
             "sync=\(profile.syncChatModelWithOracle)",
             "contextBuilder=\(profile.contextBuilderAgentRaw ?? "nil"):\(contextBuilderModelRaw ?? "nil")",

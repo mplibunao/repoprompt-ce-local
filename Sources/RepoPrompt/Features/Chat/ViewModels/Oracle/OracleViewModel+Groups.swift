@@ -56,7 +56,9 @@ extension OracleViewModel {
         } else {
             let profile = start ? oracleGroupProfile(workspaceID: tabContext?.workspaceID ?? workspaceManager.activeWorkspaceID) : nil
             let configured = profile?.additionalOracleModelRaws ?? []
-            let extra = try OracleRosterContract.selectAdditionalOracles(requested, from: configured)
+            let extra = try OracleRosterContract.selectAdditionalOracles(
+                requested, from: configured, enabled: profile?.additionalOraclesEnabled ?? true
+            )
             let selection = try await selectModel(
                 modelParam: args["model"]?.stringValue, mode: Self.oracleMode(args),
                 allPresets: ModelPresetsManager.shared.allPresets(), promptVM: promptVM,

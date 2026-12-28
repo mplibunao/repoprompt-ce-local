@@ -889,6 +889,30 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             }
         }
 
+        func testSwitchedOffOraclesLeaveAPersonsPlanAndReviewToThePrimary() async throws {
+            let (window, session, store) = try await makeGroup()
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+            let oracle = window.oracleViewModel
+            var asked: [AIModel] = []
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] _, model in
+                asked.append(model)
+                return (UUID(), output("Answer"))
+            }
+            var profile = store.effectiveAgentModelsProfile(workspaceID: workspace)
+            profile.additionalOraclesEnabled = false
+            store.setWorkspaceAgentModelsProfile(workspaceID: workspace, profile: profile)
+
+            for mode in [HeadlessMode.plan, .review] {
+                asked.removeAll()
+                window.contextBuilderAgentViewModel.startBackgroundPlanGeneration(tabID: session.tabID, oracleViewModel: oracle, mode: mode)
+                await session.backgroundPlanTask?.value
+                XCTAssertNil(session.backgroundPlanError)
+                XCTAssertEqual(session.backgroundPlanResponseText, "Answer")
+                XCTAssertEqual(asked, [.gpt61SolHigh])
+            }
+            XCTAssertFalse(oracle.sessions.contains { $0.oracleGroup != nil })
+        }
+
         func testUIReplacementLeavesTheNextTurnAloneAndPublishesOnlyTheNewFallback() async throws {
             let (window, session, store) = try await makeGroup()
             let oracle = window.oracleViewModel

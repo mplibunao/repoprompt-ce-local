@@ -836,8 +836,17 @@ class PromptViewModel: ObservableObject {
         return .workspace(workspaceID)
     }
 
-    private func currentAgentModelsProfile() -> AgentModelsSettingsProfile {
+    func currentAgentModelsProfile() -> AgentModelsSettingsProfile {
         settingsManager.effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
+    }
+
+    var additionalOraclesEnabled: Bool {
+        get { currentAgentModelsProfile().additionalOraclesEnabled }
+        set {
+            var profile = currentAgentModelsProfile()
+            profile.additionalOraclesEnabled = newValue
+            persistCurrentAgentModelsProfile(profile)
+        }
     }
 
     private func persistCurrentAgentModelsProfile(

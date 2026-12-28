@@ -319,7 +319,7 @@ Context Builder `ask_user` calls without an explicit timeout use the Question Ti
 Agent Models settings cover the controls shown on Settings → Agent Models:
 
 - Oracle model (`planningModelRaw`)
-- Additional Oracles (`additionalOracleModelRaws`)
+- Additional Oracles (`additionalOracleModelRaws`) and their switch (`additionalOraclesEnabled`)
 - Built-in Chat model (`preferredComposeModelRaw`)
 - Oracle ↔ Built-in Chat sync toggle
 - Context Builder agent/model
@@ -333,6 +333,12 @@ A saved list keeps its order and duplicates, even if it already exceeds that lim
 Changing the primary or syncing it with Built-in Chat leaves the list alone.
 Missing models show their saved identifiers. Only additional Oracles can be removed.
 
+`additionalOraclesEnabled` is on when the field is missing. While it's off, a new Oracle
+conversation asks only the primary model, and a request that names additional Oracles fails.
+The list stays, and a conversation that already has several Oracles keeps asking all of
+them. The field doesn't change the schema version: a build without it ignores the field and
+drops it the next time it saves, so a nonempty list answers again.
+
 ### Global profile
 
 The global Agent Models profile is not a separate JSON blob. It is projected from existing durable fields:
@@ -341,6 +347,7 @@ The global Agent Models profile is not a separate JSON blob. It is projected fro
 | --- | --- |
 | `planningModelRaw` | `scalarPreferences.modelSelection.planningModel` |
 | `additionalOracleModelRaws` | `scalarPreferences.modelSelection.additionalOracleModels` |
+| `additionalOraclesEnabled` | `scalarPreferences.modelSelection.additionalOraclesEnabled` |
 | `preferredComposeModelRaw` | `scalarPreferences.modelSelection.preferredComposeModel` |
 | `syncChatModelWithOracle` | `scalarPreferences.modelSelection.syncChatModelWithOracle` |
 | `contextBuilderAgentRaw` | `globalDefaults.discoverAgentRaw` |
@@ -429,6 +436,7 @@ The MCP `app_settings` surface remains global for model-related keys such as:
 
 - `models.planning_model`
 - `models.additional_oracle_models`
+- `models.additional_oracles_enabled`
 - `models.preferred_compose_model`
 - `context_builder.agent`
 - `context_builder.model`

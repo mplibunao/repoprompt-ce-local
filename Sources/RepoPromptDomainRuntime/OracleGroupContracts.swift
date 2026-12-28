@@ -44,7 +44,18 @@ package enum OracleRosterContract {
         }
     }
 
-    package static func selectAdditionalOracles(_ requested: [String]?, from configured: [String]) throws -> [String] {
+    /// The switch in Settings turns the whole list off, so a request can't name any of it.
+    package static func selectAdditionalOracles(
+        _ requested: [String]?, from configured: [String], enabled: Bool
+    ) throws -> [String] {
+        guard enabled else {
+            if requested?.isEmpty == false {
+                throw MCPError.invalidParams(
+                    "The additional Oracles are switched off in Settings (Agent Models). Omit additional_oracles or pass [] to ask only the primary Oracle."
+                )
+            }
+            return []
+        }
         guard let requested else { return configured }
         var selected = Set<String>()
         for id in requested {

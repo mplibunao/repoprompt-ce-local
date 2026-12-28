@@ -557,18 +557,20 @@ import XCTest
                 let id = fixture.contextA.workspaceID
                 var profile = settings.effectiveAgentModelsProfile(workspaceID: id)
                 profile.additionalOracleModelRaws = [AIModel.gpt5.rawValue]
-                settings.setWorkspaceAgentModelsProfile(workspaceID: id, profile: profile)
                 fixture.contextA.window.apiSettingsViewModel.isOpenAIKeyValid = true
                 manager.presets = [ModelPreset(name: "Plan", model: .gpt54)]
                 settings.setMCPTemporarilyDisablePresets(false, commit: false)
-                let cases: [(String?, [String], Bool, String)] = [
-                    ("plan", ["unknown"], false, "Valid IDs (counts): \(AIModel.gpt5.rawValue) (1)"),
-                    ("clarify", [], false, "additional_oracles requires a response_type"),
-                    (nil, [], false, "additional_oracles requires a response_type"),
-                    ("plan", [AIModel.gpt5.rawValue], true, "A Model Preset chooses one Oracle")
+                let cases: [(mode: String?, ids: [String], usePreset: Bool, enabled: Bool, expected: String)] = [
+                    ("plan", ["unknown"], false, true, "Valid IDs (counts): \(AIModel.gpt5.rawValue) (1)"),
+                    ("clarify", [], false, true, "additional_oracles requires a response_type"),
+                    (nil, [], false, true, "additional_oracles requires a response_type"),
+                    ("plan", [AIModel.gpt5.rawValue], true, true, "A Model Preset chooses one Oracle"),
+                    ("plan", [AIModel.gpt5.rawValue], false, false, "switched off in Settings")
                 ]
-                for (mode, ids, usePreset, expected) in cases {
+                for (mode, ids, usePreset, enabled, expected) in cases {
                     settings.setMCPShowModelPresets(usePreset, commit: false)
+                    profile.additionalOraclesEnabled = enabled
+                    settings.setWorkspaceAgentModelsProfile(workspaceID: id, profile: profile)
                     var args: [String: Any] = ["instructions": "Check this.", "additional_oracles": ids]
                     args["response_type"] = mode
                     let result = try await endpoint.callTool(name: MCPWindowToolName.contextBuilder, arguments: args)
@@ -636,7 +638,13 @@ import XCTest
                     sends.append((model, message.conversationMessages.map { Data($0.content.utf8) }))
                     return (UUID(), Self.completedOracleStream("Done."))
                 }
-                for choice in [[AIModel.gpt54], []] {
+                let cases: [(choice: [AIModel]?, enabled: Bool, asked: [AIModel])] = [
+                    ([.gpt54], true, [.gpt61SolHigh, .gpt54]),
+                    ([], true, [.gpt61SolHigh]),
+                    // Without a choice, the settings are read after the provider check, so the changed primary answers.
+                    (nil, false, [.gpt5])
+                ]
+                for (choice, enabled, asked) in cases {
                     settings.setMCPShowModelPresets(false, commit: false)
                     sends.removeAll()
                     _ = try await endpoint.callTool(name: MCPWindowToolName.manageSelection, arguments: [
@@ -647,18 +655,19 @@ import XCTest
                         changed.planningModelRaw = AIModel.gpt5.rawValue
                         changed.additionalOracleModelRaws = [AIModel.gpt61SolHigh.rawValue]
                         settings.setWorkspaceAgentModelsProfile(workspaceID: context.workspaceID, profile: changed)
-                        settings.setMCPShowModelPresets(true, commit: false)
+                        settings.setMCPShowModelPresets(choice != nil, commit: false)
                     }
                     var profile = settings.effectiveAgentModelsProfile(workspaceID: context.workspaceID)
                     profile.planningModelRaw = AIModel.gpt61SolHigh.rawValue
                     profile.additionalOracleModelRaws = [AIModel.gpt5.rawValue, AIModel.gpt54.rawValue]
+                    profile.additionalOraclesEnabled = enabled
                     settings.setWorkspaceAgentModelsProfile(workspaceID: context.workspaceID, profile: profile)
-                    let result = try await endpoint.callTool(name: MCPWindowToolName.contextBuilder, arguments: [
-                        "instructions": prompt, "response_type": "plan", "additional_oracles": choice.map(\.rawValue)
-                    ], timeoutSeconds: 30)
+                    var args: [String: Any] = ["instructions": prompt, "response_type": "plan"]
+                    args["additional_oracles"] = choice?.map(\.rawValue)
+                    let result = try await endpoint.callTool(name: MCPWindowToolName.contextBuilder, arguments: args, timeoutSeconds: 30)
                     XCTAssertFalse(result.rawJSON.contains("\"isError\":true"), result.rawJSON)
-                    XCTAssertEqual(sends.map(\.0.rawValue).sorted(), ([.gpt61SolHigh] + choice).map(\.rawValue).sorted())
-                    if choice.isEmpty {
+                    XCTAssertEqual(sends.map(\.0.rawValue).sorted(), asked.map(\.rawValue).sorted())
+                    if asked.count == 1 {
                         XCTAssertEqual(sends.first?.1, [Data("<user_instructions>\n\(prompt)\n</user_instructions>".utf8)])
                     }
                 }

@@ -1701,30 +1701,10 @@ import XCTest
 
         func testAdditionalOraclesChooseAndKeepConfiguredLanes() async throws {
             for tool in [MCPWindowToolName.oracleSend, MCPWindowToolName.askOracle] {
-                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: tool)
-                addTeardownBlock { await fixture.cleanup() }
-                let turns = makeTurnDriver(for: fixture)
-                if tool == MCPWindowToolName.askOracle {
-                    let agents = fixture.window.agentModeViewModel
-                    let owner = UUID()
-                    let session = await agents.ensureSessionReady(tabID: fixture.tabID)
-                    _ = agents.test_installPersistentSessionBinding(sessionID: owner, on: session)
-                    fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID]?.activeAgentSessionID = owner
-                    await startAgentRun(fixture.runID, in: fixture)
-                }
+                let (fixture, turns) = try await makeAnsweringOracles(for: tool)
                 let first = AIModel.openaiCustom(name: "first").rawValue
                 let last = AIModel.openaiCustom(name: "last").rawValue
                 fixture.configureRoster([first, "missing", first, last])
-                let oracle = fixture.window.oracleViewModel
-                oracle.setOracleTurnObserverForTesting(nil)
-                oracle.setOraclePostPackagingTransportOverrideForTesting { [submissions = turns.submissions] message, _ in
-                    submissions.messages.append(message)
-                    let stream = OracleControlledStream()
-                    let opened = await stream.makeStream()
-                    await stream.yield(ChatStreamOutput(text: "Answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
-                    await stream.finish()
-                    return opened
-                }
 
                 var args: [String: Value] = ["message": .string("Ask"), "new_chat": .bool(true), "additional_oracles": .array([])]
                 let outcome = try await turns.outcome(of: turns.call(args, through: tool))
@@ -1755,6 +1735,38 @@ import XCTest
                 let call = turns.call(["message": .string("All"), "new_chat": .bool(true), "additional_oracles": .null], through: tool)
                 let all = try await turns.outcome(of: call)
                 XCTAssertEqual(try all.get().decode(OracleGroupResult.self)?.oracleResults.map(\.modelID), [fixture.model.rawValue, first, last])
+            }
+        }
+
+        func testSwitchedOffOraclesLeaveNewConversationsToThePrimaryAndKeepGroups() async throws {
+            for tool in [MCPWindowToolName.oracleSend, MCPWindowToolName.askOracle] {
+                let (fixture, turns) = try await makeAnsweringOracles(for: tool)
+                let extra = AIModel.openaiCustom(name: "extra").rawValue
+                // Not the window's own Oracle model, which answers only if the profile has no list.
+                let primary = AIModel.openaiCustom(name: "primary").rawValue
+                XCTAssertNotEqual(fixture.window.promptManager.planningModelName, primary)
+                fixture.configureRoster([extra], primary: primary)
+                let started = try await turns.outcome(of: turns.call(["message": .string("Ask"), "new_chat": .bool(true)], through: tool)).get()
+                let group = try XCTUnwrap(started.decode(OracleGroupResult.self), tool)
+
+                fixture.configureRoster([extra], primary: primary, enabled: false)
+                let followUp = turns.call(["message": .string("Again"), "chat_id": .string(group.primary.chatID)], through: tool)
+                let continued = try await turns.outcome(of: followUp).get()
+                XCTAssertEqual(continued.decode(OracleGroupResult.self)?.oracleResults.map(\.modelID), [primary, extra], tool)
+
+                for choice in [Value.null, .array([])] {
+                    turns.submissions.models.removeAll()
+                    let args: [String: Value] = ["message": .string("New"), "new_chat": .bool(true), "additional_oracles": choice]
+                    let single = try await turns.outcome(of: turns.call(args, through: tool)).get()
+                    XCTAssertEqual(single.objectValue?["response"]?.stringValue, "Answer", tool)
+                    XCTAssertNil(single.objectValue?["oracle_count"], tool)
+                    XCTAssertEqual(turns.submissions.models, [primary], tool)
+                }
+
+                let named: [String: Value] = ["message": .string("Named"), "new_chat": .bool(true), "additional_oracles": .array([.string(extra)])]
+                let refused = try await turns.outcome(of: turns.call(named, through: tool))
+                XCTAssertThrowsError(try refused.get()) { XCTAssertTrue("\($0)".contains("switched off in Settings"), "\($0)") }
+                XCTAssertEqual(turns.submissions.models, [primary], "\(tool): the refused call sent nothing")
             }
         }
 
@@ -1849,6 +1861,11 @@ import XCTest
             let result = try await turns.outcome(of: call)
             XCTAssertThrowsError(try result.get()) { XCTAssertTrue("\($0)".contains("Model Preset"), "\($0)") }
             XCTAssertTrue(turns.submissions.messages.isEmpty)
+
+            // Turning presets off wouldn't bring them back.
+            fixture.configureRoster([fixture.model.rawValue], enabled: false)
+            let off = try await turns.outcome(of: turns.call(["op": .string("models")], through: MCPWindowToolName.oracleUtils)).get()
+            XCTAssertTrue(off.stringValue?.contains("Additional Oracles (switched off in Settings):") == true, "\(off)")
         }
 
         func testAdditionalOraclesListedWithAvailabilityBesideModelChoices() async throws {
@@ -1863,6 +1880,10 @@ import XCTest
             XCTAssertTrue(models.contains("current_chat_model"))
             XCTAssertTrue(models.contains("\(id) (2): available"), models)
             XCTAssertTrue(models.contains("codex_cli_unknown (1): unavailable"), models)
+
+            fixture.configureRoster([id], enabled: false)
+            let off = try await turns.outcome(of: turns.call(["op": .string("models")], through: MCPWindowToolName.oracleUtils)).get()
+            XCTAssertTrue(off.stringValue?.contains("Additional Oracles (switched off in Settings):\n- \(id) (1): unavailable") == true, "\(off)")
 
             fixture.configureRoster([id], primary: "")
             let blank = turns.call(["op": .string("models")], through: MCPWindowToolName.oracleUtils)
@@ -3332,6 +3353,33 @@ import XCTest
 
         private static let replacementChunks = ["The replacement ", "answers in full."]
 
+        /// A window whose Oracles answer at once when the tool asks them. `ask_oracle` needs an agent's run.
+        private func makeAnsweringOracles(for tool: String) async throws -> (MCPOracleCompletionPolicyFixture, OracleTurnDriver) {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: tool)
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            if tool == MCPWindowToolName.askOracle {
+                let agents = fixture.window.agentModeViewModel
+                let owner = UUID()
+                let session = await agents.ensureSessionReady(tabID: fixture.tabID)
+                _ = agents.test_installPersistentSessionBinding(sessionID: owner, on: session)
+                fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID]?.activeAgentSessionID = owner
+                await startAgentRun(fixture.runID, in: fixture)
+            }
+            let oracle = fixture.window.oracleViewModel
+            oracle.setOracleTurnObserverForTesting(nil)
+            oracle.setOraclePostPackagingTransportOverrideForTesting { [submissions = turns.submissions] message, model in
+                submissions.messages.append(message)
+                submissions.models.append(model.rawValue)
+                let stream = OracleControlledStream()
+                let opened = await stream.makeStream()
+                await stream.yield(ChatStreamOutput(text: "Answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                await stream.finish()
+                return opened
+            }
+            return (fixture, turns)
+        }
+
         private func makeTurnDriver(for fixture: MCPOracleCompletionPolicyFixture) -> OracleTurnDriver {
             let driver = OracleTurnDriver(fixture: fixture)
             // Runs before the fixture's cleanup, so a failed test leaves no turn held and no caller waiting.
@@ -3413,6 +3461,7 @@ import XCTest
     @MainActor
     private final class TransportSubmissions {
         var messages: [AIMessage] = []
+        var models: [String] = []
     }
 
     private struct UnexpectedTransportSubmission: Error {}
@@ -3796,11 +3845,12 @@ import XCTest
             return sibling
         }
 
-        func configureRoster(_ extra: [String], primary: String? = nil) {
+        func configureRoster(_ extra: [String], primary: String? = nil, enabled: Bool = true) {
             var profile = GlobalSettingsStore.shared.globalAgentModelsProfile()
             profile.syncChatModelWithOracle = false
             profile.planningModelRaw = primary ?? model.rawValue
             profile.additionalOracleModelRaws = extra
+            profile.additionalOraclesEnabled = enabled
             window.oracleViewModel.oracleProfileForTesting = profile
         }
 

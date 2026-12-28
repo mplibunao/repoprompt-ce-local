@@ -202,6 +202,8 @@ enum ContextBuilderSettingsWriteIntent {
 struct AgentModelsSettingsProfile: Codable, Equatable {
     var planningModelRaw: String?
     var additionalOracleModelRaws: [String]?
+    /// Off keeps the list, and a new conversation asks only the primary Oracle.
+    var additionalOraclesEnabled: Bool
     var preferredComposeModelRaw: String?
     var syncChatModelWithOracle: Bool
     var contextBuilderAgentRaw: String?
@@ -219,6 +221,7 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
     init(
         planningModelRaw: String? = nil,
         additionalOracleModelRaws: [String]? = nil,
+        additionalOraclesEnabled: Bool = true,
         preferredComposeModelRaw: String? = nil,
         syncChatModelWithOracle: Bool = false,
         contextBuilderAgentRaw: String? = nil,
@@ -230,6 +233,7 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
     ) {
         self.planningModelRaw = Self.normalizedChatModelRaw(planningModelRaw)
         self.additionalOracleModelRaws = Self.normalizedOracleRoster(additionalOracleModelRaws)
+        self.additionalOraclesEnabled = additionalOraclesEnabled
         self.preferredComposeModelRaw = Self.normalizedChatModelRaw(preferredComposeModelRaw)
         self.syncChatModelWithOracle = syncChatModelWithOracle
         self.contextBuilderAgentRaw = Self.normalizedAgentRaw(contextBuilderAgentRaw)
@@ -251,6 +255,7 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case planningModelRaw
         case additionalOracleModelRaws
+        case additionalOraclesEnabled
         case preferredComposeModelRaw
         case syncChatModelWithOracle
         case contextBuilderAgentRaw
@@ -275,6 +280,7 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
         additionalOracleModelRaws = Self.normalizedOracleRoster(
             try? container.decodeIfPresent([String].self, forKey: .additionalOracleModelRaws)
         )
+        additionalOraclesEnabled = try container.decodeIfPresent(Bool.self, forKey: .additionalOraclesEnabled) ?? true
         preferredComposeModelRaw = try Self.normalizedChatModelRaw(
             container.decodeIfPresent(String.self, forKey: .preferredComposeModelRaw)
         )
@@ -303,6 +309,11 @@ struct AgentModelsSettingsProfile: Codable, Equatable {
             ),
             modelsByAgent: contextBuilderModelsByAgent
         )
+    }
+
+    /// The additional Oracles that a new conversation asks.
+    var askedAdditionalOracleModelRaws: [String] {
+        additionalOraclesEnabled ? additionalOracleModelRaws ?? [] : []
     }
 
     func replacingContextBuilderModel(_ modelRaw: String?, for agentRaw: String?) -> AgentModelsSettingsProfile {
@@ -713,17 +724,20 @@ struct GlobalScalarPreferences: Codable, Equatable {
         var preferredComposeModel: String?
         var planningModel: String?
         var additionalOracleModels: [String]?
+        var additionalOraclesEnabled: Bool?
         var syncChatModelWithOracle: Bool?
 
         init(
             preferredComposeModel: String? = nil,
             planningModel: String? = nil,
             additionalOracleModels: [String]? = nil,
+            additionalOraclesEnabled: Bool? = nil,
             syncChatModelWithOracle: Bool? = nil
         ) {
             self.preferredComposeModel = preferredComposeModel
             self.planningModel = planningModel
             self.additionalOracleModels = AgentModelsSettingsProfile.normalizedOracleRoster(additionalOracleModels)
+            self.additionalOraclesEnabled = additionalOraclesEnabled
             self.syncChatModelWithOracle = syncChatModelWithOracle
         }
 
@@ -731,6 +745,7 @@ struct GlobalScalarPreferences: Codable, Equatable {
             case preferredComposeModel
             case planningModel
             case additionalOracleModels
+            case additionalOraclesEnabled
             case syncChatModelWithOracle
         }
 
@@ -741,6 +756,7 @@ struct GlobalScalarPreferences: Codable, Equatable {
                 planningModel: container.decodeIfPresent(String.self, forKey: .planningModel),
                 // A malformed roster decodes as nil, as on `AgentModelsSettingsProfile`.
                 additionalOracleModels: try? container.decodeIfPresent([String].self, forKey: .additionalOracleModels),
+                additionalOraclesEnabled: container.decodeIfPresent(Bool.self, forKey: .additionalOraclesEnabled),
                 syncChatModelWithOracle: container.decodeIfPresent(Bool.self, forKey: .syncChatModelWithOracle)
             )
         }

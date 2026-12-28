@@ -309,7 +309,7 @@ struct ContextBuilderOracleRoster {
 
     init(profile: AgentModelsSettingsProfile) {
         primary = profile.planningModelRaw
-        additional = profile.additionalOracleModelRaws ?? []
+        additional = profile.askedAdditionalOracleModelRaws
         selection = nil
     }
 
