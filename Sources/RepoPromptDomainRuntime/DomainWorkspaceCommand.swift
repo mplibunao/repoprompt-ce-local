@@ -30,8 +30,7 @@ package enum DomainWorkspaceCommand: Codable, Equatable, Sendable {
     )
 }
 
-/// Opt-in command behavior for mutations that must never replay their captured bytes over a
-/// concurrent durable winner.
+/// Opt-in command behavior for mutations that must fail when something else has changed the file.
 package enum DomainWorkspaceConflictRecoveryPolicy: String, Codable, Equatable, Sendable {
     case failClosed
 }
