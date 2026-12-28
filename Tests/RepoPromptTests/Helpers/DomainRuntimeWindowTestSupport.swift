@@ -158,4 +158,19 @@ import XCTest
             XCTAssertEqual(result, .switched, file: file, line: line)
         }
     }
+
+    /// Reports one session that needs confirmation, so a manual switch waits at its dialog.
+    @MainActor
+    final class ConfirmationRequiringSwitchSessionProvider: WorkspaceSwitchSessionProvider {
+        func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
+            [WorkspaceSwitchSessionItem(
+                id: "admission-test",
+                count: 1,
+                singularLabel: "test session",
+                pluralLabel: "test sessions"
+            )]
+        }
+
+        func cancelSwitchSessions() async {}
+    }
 #endif

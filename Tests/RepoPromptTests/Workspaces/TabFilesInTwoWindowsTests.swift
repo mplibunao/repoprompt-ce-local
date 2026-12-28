@@ -4,7 +4,8 @@ import RepoPromptDomainRuntime
 import XCTest
 
 #if DEBUG
-    /// Two windows show the same tab of a workspace, and each has a file view of its own.
+    /// Two windows show the same tab of a workspace. Each has a file view of its own, which has to follow the
+    /// other window's saves. Otherwise the next snapshot stores the older files again.
     @MainActor
     final class TabFilesInTwoWindowsTests: XCTestCase {
         /// Loading several files doesn't keep their stored order. That isn't a change, so a window must not save it
@@ -39,6 +40,97 @@ import XCTest
             try await waitUntil("the second window to take the third file in") {
                 Set(stage.storedTab(stage.tabs[0], in: stage.second)?.selection.selectedPaths ?? []) == Set(added)
             }
+        }
+
+        func testATabClosedInOneWindowLeavesTheNextTabItsFilesInTheOther() async throws {
+            let stage = try await makeStage()
+            _ = await stage.first.promptManager.closeComposeTab(stage.tabs[0].id)
+            try await save(stage.first)
+            try await waitUntil("the second window to show the next tab's files") {
+                shownFiles(in: stage.second) == [stage.files[1]]
+            }
+            XCTAssertEqual(stage.second.promptManager.currentComposeTabs.map(\.id), [stage.tabs[1].id])
+            try await typeAndSave(in: stage.second, tab: stage.tabs[1], of: stage)
+            try await assertFiles([stage.files[1]], ofTab: stage.tabs[1], in: stage)
+        }
+
+        func testFilesChangedInOneWindowAreShownInTheOtherUnlessItChangedThemToo() async throws {
+            for changesBoth in [false, true] {
+                let stage = try await makeStage()
+                if changesBoth {
+                    try await select([stage.files[2]], in: stage.second, of: stage)
+                }
+                try await select([stage.files[1]], in: stage.first, of: stage)
+                XCTAssertTrue(stage.first.promptManager.renameComposeTab(stage.tabs[0].id, to: "Renamed"))
+                try await save(stage.first)
+                try await waitUntil("the second window to take the save in, both changed: \(changesBoth)") {
+                    stage.storedTab(stage.tabs[0], in: stage.second)?.name == "Renamed"
+                }
+                let expected = [stage.files[changesBoth ? 2 : 1]]
+                try await waitUntil("the second window to show \(expected), both changed: \(changesBoth)") {
+                    shownFiles(in: stage.second) == expected
+                }
+                try await typeAndSave(in: stage.second, tab: stage.tabs[0], of: stage)
+                try await assertFiles(expected, ofTab: stage.tabs[0], in: stage)
+            }
+        }
+
+        func testTypingAndSelectingLoadsNothingAgainInTheSameWindow() async throws {
+            let stage = try await makeStage()
+            let manager = stage.first.workspaceManager
+            var loads = 0
+            manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { _ in loads += 1 }
+            defer { manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting(nil) }
+            let mirrors = stage.first.selectionCoordinator.selectionMirrorDebugSnapshot().workersCreated
+            for file in [stage.files[1], stage.files[2]] {
+                try await select([file], in: stage.first, of: stage)
+                try await typeAndSave(in: stage.first, tab: stage.tabs[0], of: stage)
+                try await waitUntil("the second window to show \(file)") { shownFiles(in: stage.second) == [file] }
+                // The second window can have something to save after it has shown the files.
+                try await save(stage.second)
+                try await save(stage.first)
+            }
+            // The first window has handled all of the second one's saves once it has this name.
+            XCTAssertTrue(stage.second.promptManager.renameComposeTab(stage.tabs[0].id, to: "Renamed"))
+            try await save(stage.second)
+            try await waitUntil("the first window to take the name in") {
+                stage.storedTab(stage.tabs[0], in: stage.first)?.name == "Renamed"
+            }
+            XCTAssertEqual(loads, 0)
+            XCTAssertEqual(stage.first.selectionCoordinator.selectionMirrorDebugSnapshot().workersCreated, mirrors)
+        }
+
+        func testFilesAddedInTwoStepsReachTheOtherWindow() async throws {
+            let stage = try await makeStage()
+            for count in [6, 8] {
+                let files = Array(stage.files.prefix(count))
+                try await select(files, in: stage.first, of: stage)
+                try await save(stage.first)
+                try await waitUntil("the second window to show \(count) files") {
+                    Set(shownFiles(in: stage.second)) == Set(files)
+                }
+                try await typeAndSave(in: stage.second, tab: stage.tabs[0], of: stage)
+                try await assertFiles(files, ofTab: stage.tabs[0], in: stage)
+            }
+        }
+
+        func testATabClosedElsewhereDuringACanceledWorkspaceSwitchGivesWayToTheNextOne() async throws {
+            let stage = try await makeStage()
+            let manager = stage.second.workspaceManager
+            manager.registerSwitchSessionProvider(ConfirmationRequiringSwitchSessionProvider())
+            let other = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
+            let workspaceSwitch = Task { await manager.requestWorkspaceSwitch(to: other, reason: "test") }
+            try await waitUntil("the question before the switch") { manager.pendingSwitchConfirmation != nil }
+            _ = await stage.first.promptManager.closeComposeTab(stage.tabs[0].id)
+            try await save(stage.first)
+            try await waitUntil("the second window to take the save in") { stage.storedTab(stage.tabs[0], in: stage.second) == nil }
+            try manager.resolveSwitchConfirmation(id: XCTUnwrap(manager.pendingSwitchConfirmation).id, allow: false)
+            _ = await workspaceSwitch.value
+            try await waitUntil("the second window to show the next tab's files") {
+                shownFiles(in: stage.second) == [stage.files[1]]
+            }
+            try await typeAndSave(in: stage.second, tab: stage.tabs[1], of: stage)
+            try await assertFiles([stage.files[1]], ofTab: stage.tabs[1], in: stage)
         }
 
         // MARK: - Helpers
@@ -90,6 +182,14 @@ import XCTest
             )
         }
 
+        /// Selects files in the first tab, which is in front, and waits until the tab has them.
+        private func select(_ files: [String], in window: WindowState, of stage: Stage) async throws {
+            await window.workspaceFilesViewModel.selectFiles(withPaths: files)
+            try await waitUntil("the tab to store \(files.count) files") {
+                Set(stage.storedTab(stage.tabs[0], in: window)?.selection.selectedPaths ?? []) == Set(files)
+            }
+        }
+
         private func shownFiles(in window: WindowState) -> [String] {
             window.workspaceFilesViewModel.selectedFiles.map(\.fullPath)
         }
@@ -104,6 +204,17 @@ import XCTest
 
         private func save(_ window: WindowState) async throws {
             try await waitForACleanVersion(window.workspaceManager)
+        }
+
+        private func assertFiles(_ files: [String], ofTab tab: ComposeTabState, in stage: Stage) async throws {
+            for (name, window) in [("first", stage.first), ("second", stage.second)] {
+                try await waitUntil("\(files) in the \(name) window") {
+                    Set(stage.storedTab(tab, in: window)?.selection.selectedPaths ?? []) == Set(files)
+                        && Set(shownFiles(in: window)) == Set(files)
+                }
+            }
+            let saved = try savedWorkspace(at: stage.fileURL).composeTabs.first { $0.id == tab.id }
+            XCTAssertEqual(saved.map { Set($0.selection.selectedPaths) }, Set(files))
         }
 
         private func waitUntil(_ description: String, _ condition: @MainActor () async -> Bool) async throws {
