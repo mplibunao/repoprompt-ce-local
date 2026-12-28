@@ -2137,6 +2137,32 @@
             }
         }
 
+        // MARK: - Two windows
+
+        /// Another window reads a chat only once a write of it has ended, or its next save would put the
+        /// old content back.
+        func testAWindowReadsAChatAfterAnotherWindowsWrite() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                _ = try await loadSavedChat(fixture)
+                let writes = PreparationGate()
+                defer { writes.open() }
+                holdSaves(of: fixture.viewModel, at: writes)
+                fixture.viewModel.storeEditorDraftText(for: fixture.tabID, "Typed in window 1")
+                let save = Task { await fixture.viewModel.flushSave(for: fixture.tabID) }
+                try await waitUntil("window 1 writes the chat") { writes.entryCount == 1 }
+
+                await withSecondWindow(fixture) { second in
+                    let load = Task { await second.agentModeViewModel.ensureSessionReady(tabID: fixture.tabID) }
+                    // Gives the load time to finish, which it must not do while the write is held.
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                    writes.open()
+                    await save.value
+                    let session = await load.value
+                    XCTAssertEqual(session.draftText, "Typed in window 1")
+                }
+            }
+        }
+
         // MARK: - Scenario steps
 
         private func loadSavedChat(_ fixture: SavedTabFixture) async throws -> HeldActivation {
