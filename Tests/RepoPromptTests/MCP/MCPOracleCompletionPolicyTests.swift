@@ -600,6 +600,63 @@ import XCTest
             XCTAssertEqual(oracle.currentSessionID, displayed)
         }
 
+        /// A workspace switch leaves every pin to its holder. An earlier call that ends after the switch
+        /// releases only its own, so the next call on the same chat can still read its answer.
+        func testPinsFromBeforeAWorkspaceSwitchLeaveTheNextAnswerReadable() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "pins-across-workspaces")
+            addTeardownBlock { await fixture.cleanup() }
+            let manager = fixture.window.workspaceManager
+            let prompts = fixture.window.promptManager
+            let oracle = fixture.window.oracleViewModel
+            let home = try XCTUnwrap(manager.activeWorkspace)
+            let chat = try await fixture.savedAnswer()
+            let opened = try await fixture.savedAnswer()
+            oracle.sessions += [chat, opened.listStub()]
+            let turns = makeTurnDriver(for: fixture)
+            let earlier = try await turns.start("Earlier question", in: chat.id)
+
+            // The window leaves while it is still opening another chat, which is pinned meanwhile.
+            let opening = Task { await oracle.switchToSession(opened.id) }
+            for _ in 0 ..< 1000 where oracle.sessionSwitchInProgressID != opened.id {
+                await Task.yield()
+            }
+            XCTAssertEqual(oracle.sessionSwitchInProgressID, opened.id)
+            await oracle.loadSessionsFromWorkspace()
+            await opening.value
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(opened.id))
+            let other = manager.createWorkspace(name: "Other", repoPaths: [], ephemeral: true)
+            for workspace in [other, home] {
+                await manager.switchWorkspace(to: workspace, saveState: false, reason: "pins")
+                await oracle.loadSessionsFromWorkspace()
+            }
+
+            // The current chat and the two shown last can't be unloaded, so show others in another tab.
+            let background = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Background")
+            try await prompts.switchComposeTab(XCTUnwrap(background).id)
+            for name in ["Shown 1", "Shown 2", "Shown 3"] {
+                await oracle.startNewChatSession(name: name, reuseBlankSession: false)
+            }
+
+            let later = try await turns.start("Later question", in: chat.id)
+            turns.release(earlier.queryID)
+            _ = try await turns.outcome(of: earlier.call)
+            // Another chat's call ends once the answer is finished and before its caller has read it.
+            _ = oracle.addMessageLifecycleActivityObserver(for: later.queryID) { event in
+                guard event.kind == .finalizationCompleted else { return }
+                let unrelated = UUID()
+                oracle.pinSession(unrelated)
+                oracle.unpinSession(unrelated)
+            }
+            try await turns.submit(later, to: fixture.stream)
+            await fixture.stream.yield(ChatStreamOutput(text: "Later answer", reasoning: nil, tokens: ChatTokenInfo()))
+            await fixture.stream.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+            await fixture.stream.finish()
+
+            let reply = try await turns.outcome(of: later.call).get()
+            XCTAssertEqual(reply.objectValue?["response"]?.stringValue, "Later answer")
+            XCTAssertFalse(oracle.isSessionPinnedForTesting(chat.id))
+        }
+
         func testExplicitAgentLogAndFollowUpFindAnUnlistedChat() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unlisted-agent")
             addTeardownBlock { await fixture.cleanup() }
