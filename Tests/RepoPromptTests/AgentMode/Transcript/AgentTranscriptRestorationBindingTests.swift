@@ -10,8 +10,8 @@
     /// saved rows, which state the pane shows, and Retry after a load that failed. Several start the
     /// load from a workspace switch while the prompt doesn't show a tab, then select the tab. They also
     /// cover the saved Auto Edit setting, which the session and the approval store share. The last group
-    /// covers how MCP callers resume and list saved chats, and what they and archiving do with a chat
-    /// that isn't loaded.
+    /// covers how MCP callers resume, list and clean up saved chats, and what they and archiving do with
+    /// a chat that isn't loaded.
     @MainActor
     final class AgentTranscriptRestorationBindingTests: XCTestCase {
         private static let waitTimeout: TimeInterval = 5
@@ -1215,6 +1215,106 @@
             }
         }
 
+        /// Deleting a chat's file refuses every later save, so `cleanup_sessions` leaves a chat alone
+        /// while any window runs it or is about to, or another window has it open, even if that window
+        /// opens it during the cleanup. A closing window still finishes its runs, but nobody can continue
+        /// an idle chat there.
+        func testMCPCleanupLeavesChatsThatAnotherWindowUses() async throws {
+            try await withSavedTabFixture { fixture in
+                let running = UUID()
+                let runningAndOpenHere = UUID()
+                let aboutToStartHere = UUID()
+                let idle = UUID()
+                let openedDuringCleanup = UUID()
+                let unused = UUID()
+                let chats = [running, runningAndOpenHere, aboutToStartHere, idle, openedDuringCleanup, unused]
+                var files: [UUID: URL] = [:]
+                for sessionID in chats {
+                    files[sessionID] = try await AgentSessionDataService.shared.saveAgentSession(
+                        AgentSession(
+                            id: sessionID,
+                            workspaceID: fixture.workspace.id,
+                            composeTabID: UUID(),
+                            name: "Started by MCP",
+                            lastRunState: AgentSessionRunState.completed.rawValue,
+                            isMCPOriginated: true
+                        ),
+                        for: fixture.workspace
+                    )
+                }
+                @MainActor @discardableResult
+                func openChat(
+                    _ sessionID: UUID,
+                    in window: WindowState,
+                    runState: AgentSessionRunState = .idle
+                ) -> AgentModeViewModel.TabSession {
+                    let session = window.agentModeViewModel.session(for: UUID())
+                    session.testInstallPersistentSessionBinding(sessionID: sessionID)
+                    session.isMCPOriginated = true
+                    session.runState = runState
+                    return session
+                }
+                let startupTicket = try XCTUnwrap(openChat(aboutToStartHere, in: fixture.window).installStartupTicketIfAbsent())
+                defer { startupTicket.resolve(.cancelled) }
+
+                await withSecondWindow(fixture) { second in
+                    openChat(running, in: second, runState: .running)
+                    openChat(runningAndOpenHere, in: second, runState: .running)
+                    openChat(runningAndOpenHere, in: fixture.window)
+                    openChat(idle, in: second)
+                    let live = AgentManageMCPToolService.CleanupDependencies.live
+                    let service = makeAgentManageService(fixture.window, cleanupDependencies: .init(
+                        loadPersistedMetadata: live.loadPersistedMetadata,
+                        loadPersistedSession: { sessionID, workspace in
+                            let session = try await live.loadPersistedSession(sessionID, workspace)
+                            if sessionID == openedDuringCleanup {
+                                openChat(openedDuringCleanup, in: second)
+                            }
+                            return session
+                        },
+                        deleteOpenSession: live.deleteOpenSession,
+                        deletePersistedSession: live.deletePersistedSession,
+                        finalizePersistedReferences: live.finalizePersistedReferences,
+                        checkCancellation: live.checkCancellation
+                    ))
+                    // The reason for each chat the cleanup skipped, and "deleted" for the others.
+                    func cleanUp(_ sessionIDs: [UUID]) async throws -> [UUID: String] {
+                        let reply = try await service.execute(args: [
+                            "op": .string("cleanup_sessions"),
+                            "session_ids": .array(sessionIDs.map { .string($0.uuidString) })
+                        ])
+                        var outcomes: [UUID: String] = [:]
+                        for key in ["skipped_sessions", "deleted_sessions"] {
+                            for entry in try XCTUnwrap(reply.objectValue?[key]?.arrayValue).compactMap(\.objectValue) {
+                                let id = try XCTUnwrap(entry["session_id"]?.stringValue.flatMap(UUID.init(uuidString:)))
+                                outcomes[id] = entry["reason"]?.stringValue ?? "deleted"
+                            }
+                        }
+                        return outcomes
+                    }
+                    func remainingFiles() -> Set<UUID> {
+                        Set(files.filter { FileManager.default.fileExists(atPath: $0.value.path) }.keys)
+                    }
+
+                    let whileOpen = try await cleanUp(chats)
+                    XCTAssertEqual(whileOpen, [
+                        running: "skipped_active",
+                        runningAndOpenHere: "skipped_active",
+                        aboutToStartHere: "skipped_active",
+                        idle: "open_in_another_window",
+                        openedDuringCleanup: "open_in_another_window",
+                        unused: "deleted"
+                    ])
+                    XCTAssertEqual(remainingFiles(), [running, runningAndOpenHere, aboutToStartHere, idle, openedDuringCleanup])
+
+                    WindowStatesManager.shared.unregisterWindowState(second)
+                    let whileClosing = try await cleanUp([running, idle])
+                    XCTAssertEqual(whileClosing, [running: "skipped_active", idle: "deleted"])
+                    XCTAssertEqual(remainingFiles(), [running, runningAndOpenHere, aboutToStartHere, openedDuringCleanup])
+                }
+            }
+        }
+
         /// An MCP caller that resumes a chat whose file can't be read gets the reason, not a tab
         /// that holds none of the chat. The tab made for the resume goes away again and the file
         /// stays as it was. The file is matched to a tab by the tab ID it was saved under, and the
@@ -2063,7 +2163,10 @@
             )
         }
 
-        private func makeAgentManageService(_ window: WindowState) -> AgentManageMCPToolService {
+        private func makeAgentManageService(
+            _ window: WindowState,
+            cleanupDependencies: AgentManageMCPToolService.CleanupDependencies = .live
+        ) -> AgentManageMCPToolService {
             AgentManageMCPToolService(
                 toolName: MCPWindowToolName.agentManage,
                 captureRequestMetadata: {
@@ -2077,7 +2180,8 @@
                 resolveSpawnSourceTabID: { _ in nil },
                 resolveSpawnParentSessionID: { _, _ in nil },
                 bindCurrentRequestToTab: { _, _ in },
-                restrictDiscoveryToRoleLabels: { _ in false }
+                restrictDiscoveryToRoleLabels: { _ in false },
+                cleanupDependencies: cleanupDependencies
             )
         }
 
