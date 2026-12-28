@@ -99,6 +99,8 @@ actor ChatDataService {
     }
 
     private static let fileSaveQueue = DispatchQueue(label: "com.repoprompt.chatDataServiceFileSaveQueue")
+    /// Chats that a window deleted, so that no save still waiting brings one back. Only used on `fileSaveQueue`.
+    private nonisolated(unsafe) static var deletedChatIDs: Set<UUID> = []
 
     #if DEBUG
         private static let workspaceRootOverride = ChatWorkspaceRootOverride()
@@ -123,13 +125,16 @@ actor ChatDataService {
             (continuation: CheckedContinuation<Void, Error>) in
             Self.fileSaveQueue.async {
                 do {
+                    Self.deletedChatIDs.insert(session.id)
                     let workspace = try currentWorkspace()
                     let location = try Self.location(for: workspace)
                     if let error = location.lookupError {
                         throw error
                     }
                     let root = workspace.customStoragePath ?? Self.workspaceRootURL()
-                    guard session.workspaceID == workspace.id, let url = session.fileURL,
+                    // A first save can have written the file after this copy was made.
+                    guard session.workspaceID == workspace.id,
+                          let url = try session.fileURL ?? location.selectedFiles(id: session.id)[session.id],
                           MCPFilesystemPathContainment.resolvesStrictlyInside(url, root: root),
                           try Self.read(url, in: location, stub: true).id == session.id
                     else { throw CocoaError(.fileWriteUnknown) }
@@ -355,13 +360,18 @@ actor ChatDataService {
 
     // MARK: - Public API
 
-    /// Save a ChatSession for a given workspace, returning the file URL on success.
+    /// Merges a chat into its file, which can hold newer changes from another window, and returns the file URL.
+    /// With `onlyDetails`, it saves only the name, tab and owner, and leaves a chat without a file to its first save.
+    ///
+    /// It runs on the caller's actor until the write is queued. A window's saves then stay in the order they were made.
     func saveChatSession(
         _ session: ChatSession,
         for original: WorkspaceModel,
-        currentWorkspace: (@Sendable () throws -> WorkspaceModel)? = nil
+        currentWorkspace: (@Sendable () throws -> WorkspaceModel)? = nil,
+        onlyDetails: Bool = false,
+        isolation: isolated (any Actor)? = #isolation
     ) async throws -> URL {
-        guard !session.isListStub, session.workspaceID == nil || session.workspaceID == original.id else {
+        guard session.fileURL != nil || !session.isListStub, session.workspaceID == nil || session.workspaceID == original.id else {
             throw CocoaError(.fileWriteUnknown)
         }
         return try await withCheckedThrowingContinuation { continuation in
@@ -390,34 +400,24 @@ actor ChatDataService {
                     if session.fileURL == nil, let existing = try location.selectedFiles(id: session.id)[session.id], existing != url {
                         throw CocoaError(.fileWriteFileExists)
                     }
-                    if try WorkspaceSessionLocation.entry(url, mode_t(S_IFREG)) != nil {
-                        _ = try Self.read(url, in: location, stub: true)
-                        if session.messageCount != nil {
-                            try Self.requireLoadedMessages(in: session, from: url)
-                        }
-                    }
+                    let file = try WorkspaceSessionLocation.entry(url, mode_t(S_IFREG)) == nil ? nil : Self.read(url, in: location)
+                    guard file != nil || !onlyDetails else { return url }
+                    guard file != nil || !Self.deletedChatIDs.contains(session.id) else { throw CocoaError(.fileNoSuchFile) }
                     if try WorkspaceSessionLocation.entry(folder, mode_t(S_IFDIR)) == nil {
                         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
                     }
-                    var copy = session
+                    var copy = try session.fileRecord.merge(session, into: file, onlyDetails: onlyDetails)
                     copy.workspaceID = workspace.id
                     copy.fileURL = url
-                    copy.savedAt = Date()
                     copy.messageCount = nil
-                    try JSONEncoder().encode(copy).write(to: url, options: .atomic)
+                    if copy != file {
+                        copy.savedAt = onlyDetails ? copy.savedAt : Date()
+                        try JSONEncoder().encode(copy).write(to: url, options: .atomic)
+                    }
+                    session.fileRecord.update(from: session, includingMessages: !onlyDetails)
                     return url
                 })
             }
-        }
-    }
-
-    /// Messages added to a listed chat don't include the ones in its file, and saving them would erase those.
-    private static func requireLoadedMessages(in session: ChatSession, from url: URL) throws {
-        let header = try JSONDecoder().decode(ChatSessionHeader.self, from: Data(contentsOf: url, options: .mappedIfSafe))
-        guard let saved = header.messages,
-              saved.isEmpty || !Set(saved.map(\.id)).isDisjoint(with: session.messages.map(\.id))
-        else {
-            throw ChatDataError.saveFailed(CocoaError(.fileWriteUnknown))
         }
     }
 
@@ -533,6 +533,7 @@ actor ChatDataService {
                 guard session.workspaceID == location.workspaceID else { throw CocoaError(.fileReadCorruptFile) }
             }
             session.fileURL = fileURL
+            session.fileRecord.update(from: session, includingMessages: !stub)
             return session
         } catch {
             throw ChatDataError.loadFailed(error)

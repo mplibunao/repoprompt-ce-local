@@ -126,32 +126,163 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         assertUnchanged(originals + [(twin, bytes)])
     }
 
-    func testSaveRefusesToReplaceMessagesThatWereNeverLoaded() async throws {
+    func testSaveKeepsMessagesThatWereNeverLoaded() async throws {
         let service = ChatDataService()
         let workspace = WorkspaceModel(name: "Unread", repoPaths: [])
         var chat = ChatSession(workspaceID: workspace.id, messages: [StoredMessage(isUser: true, rawText: "Earlier", sequenceIndex: 0)])
         let url = try await service.saveChatSession(chat, for: workspace)
         // Earlier builds could write the count from before the first message.
         chat.messageCount = 0
-        let original = try JSONEncoder().encode(chat)
-        try original.write(to: url)
-        let later = StoredMessage(isUser: true, rawText: "Later", sequenceIndex: 0)
+        try JSONEncoder().encode(chat).write(to: url)
 
         var listed = try await service.loadChatSession(id: chat.id, for: workspace, stub: true)
         XCTAssertEqual(listed.effectiveMessageCount, 1)
+        listed.messages = [StoredMessage(isUser: true, rawText: "Later", sequenceIndex: 0)]
+        _ = try await service.saveChatSession(listed, for: workspace)
+        let saved = try await service.loadChatSession(from: url)
+        XCTAssertEqual(saved.messages.map(\.rawText), ["Earlier", "Later"])
+        XCTAssertEqual(saved.messages.map(\.sequenceIndex), [0, 1])
+    }
+
+    func testSavesFromTwoWindowsKeepBothWindowsChanges() async throws {
+        let workspace = WorkspaceModel(name: "Two windows", repoPaths: [])
+        let firstWindow = ChatDataService()
+        let secondWindow = ChatDataService()
+        let messages = ["Question", "Answer", "Unwanted"].enumerated().map { index, text in
+            StoredMessage(isUser: index == 0, rawText: text, sequenceIndex: index)
+        }
+        let url = try await firstWindow.saveChatSession(ChatSession(name: "Original", messages: messages), for: workspace)
+        var first = try await firstWindow.loadChatSession(from: url, for: workspace)
+        var second = try await secondWindow.loadChatSession(from: url, for: workspace)
+
+        let ids = (tab: UUID(), agentSession: UUID(), agentRun: UUID())
+        first.name = "Renamed"
+        first.messages.removeLast()
+        first.fileRecord.markRemoved([messages[2].id])
+        first.messages.append(StoredMessage(isUser: true, rawText: "From the first window", sequenceIndex: 3))
+        second.messages[1] = StoredMessage(id: messages[1].id, isUser: false, rawText: "Edited answer", sequenceIndex: 1)
+        second.messages.append(StoredMessage(isUser: true, rawText: "From the second window", sequenceIndex: 3))
+        second.composeTabID = ids.tab
+        second.agentModeSessionID = ids.agentSession
+        second.agentModeRunID = ids.agentRun
+        for (window, chat) in [(firstWindow, first), (secondWindow, second)] {
+            _ = try await window.saveChatSession(chat, for: workspace)
+        }
+
+        // Neither window has anything new now, so neither may take what the other one saved for a change of its own.
+        for (label, window, chat) in [("first window", firstWindow, first), ("second window", secondWindow, second)] {
+            _ = try await window.saveChatSession(chat, for: workspace)
+            let saved = try await window.loadChatSession(from: url)
+            XCTAssertEqual(saved.name, "Renamed", label)
+            XCTAssertEqual(saved.composeTabID, ids.tab, label)
+            XCTAssertEqual(saved.agentModeSessionID, ids.agentSession, label)
+            XCTAssertEqual(saved.agentModeRunID, ids.agentRun, label)
+            XCTAssertEqual(
+                saved.messages.map(\.rawText),
+                ["Question", "Edited answer", "From the first window", "From the second window"],
+                label
+            )
+            XCTAssertEqual(saved.messages.map(\.sequenceIndex), [0, 1, 3, 4], label)
+        }
+    }
+
+    @MainActor
+    func testQueuedSavesOfOneWindowEndWithItsLatestCopy() async throws {
+        guard #available(macOS 26, *) else { throw XCTSkip("Queueing the saves synchronously requires Task.immediate") }
+        let service = ChatDataService()
+        let workspace = WorkspaceModel(name: "Queued saves", repoPaths: [])
+        let answer = StoredMessage(isUser: false, rawText: "Answer", sequenceIndex: 0)
+        let url = try await service.saveChatSession(ChatSession(messages: [answer]), for: workspace)
+        var earlier = try await service.loadChatSession(from: url, for: workspace)
+        var later = earlier
+        let removed = StoredMessage(isUser: true, rawText: "Removed again", sequenceIndex: 1)
+        earlier.messages = [StoredMessage(id: answer.id, isUser: false, rawText: "Half an answer", sequenceIndex: 0), removed]
+        later.name = "Renamed"
+        later.messages = [StoredMessage(id: answer.id, isUser: false, rawText: "Whole answer", sequenceIndex: 0)]
+
+        // The later save has the higher priority, so nothing but the order of the calls can keep it last.
+        let saves = ChatDataService.test_withFileSavesPaused { [earlier, later] in
+            let first = Task.immediate(priority: .background) { @MainActor in try await service.saveChatSession(earlier, for: workspace) }
+            later.fileRecord.markRemoved([removed.id])
+            let second = Task.immediate(priority: .high) { @MainActor in try await service.saveChatSession(later, for: workspace) }
+            return [first, second]
+        }
+        for save in saves {
+            _ = try await save.value
+        }
+        let saved = try await service.loadChatSession(from: url)
+        XCTAssertEqual(saved.name, "Renamed")
+        XCTAssertEqual(saved.messages.map(\.rawText), ["Whole answer"])
+    }
+
+    func testSaveWithoutChangesLeavesTheFileAsItIs() async throws {
+        let service = ChatDataService()
+        let workspace = WorkspaceModel(name: "Unchanged", repoPaths: [])
+        // Chats from a headless run store an empty list of paths, and an open chat has none.
+        let message = StoredMessage(isUser: true, rawText: "Question", sequenceIndex: 0, allowedFilePaths: [])
+        let url = try await service.saveChatSession(ChatSession(messages: [message]), for: workspace)
+        let original = try Data(contentsOf: url)
+        var opened = try await service.loadChatSession(from: url, for: workspace)
+        opened.messages = await OracleViewModel.storedMessages(from: opened.messages.map(OracleViewModel.parseSingleRawMessage))
+        XCTAssertNil(opened.messages[0].allowedFilePaths)
+
+        _ = try await service.saveChatSession(opened, for: workspace)
+        XCTAssertEqual(try Data(contentsOf: url), original)
+    }
+
+    func testWaitingSaveDoesNotBringBackADeletedChat() async throws {
+        let service = ChatDataService()
+        let otherWindow = ChatDataService()
+        let workspace = WorkspaceModel(name: "Deleted", repoPaths: [])
+        let folder = try createChatsFolder(for: workspace)
+        let cases: [(label: String, isSaved: Bool, knowsFile: Bool)] = [
+            ("with a known file", true, true),
+            ("before its first save", false, false),
+            ("after a first save that hasn't reported its file yet", true, false)
+        ]
+        for (label, isSaved, knowsFile) in cases {
+            var chat = ChatSession(workspaceID: workspace.id, messages: [StoredMessage(isUser: true, rawText: "Question")])
+            let url = folder.appendingPathComponent("ChatSession-\(chat.id.uuidString).json")
+            var otherCopy = chat
+            if isSaved {
+                _ = try await service.saveChatSession(chat, for: workspace)
+                otherCopy = try await otherWindow.loadChatSession(from: url, for: workspace)
+            }
+            if knowsFile {
+                chat = try await service.loadChatSession(from: url, for: workspace)
+            }
+
+            // A chat without a file has nothing to delete, so an error is fine. Only the file counts.
+            try? await service.deleteChatSessionFile(chat, currentWorkspace: { workspace })
+            _ = try? await service.saveChatSession(chat, for: workspace)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "Deleted \(label), saved by the same window")
+            _ = try? await otherWindow.saveChatSession(otherCopy, for: workspace)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: url.path), "Deleted \(label), saved by the other window")
+        }
+    }
+
+    func testOnlyALoadedChatIsWrittenAgainWhenItsFileIsGone() async throws {
+        let service = ChatDataService()
+        let workspace = WorkspaceModel(name: "Lost file", repoPaths: [])
+        let chat = ChatSession(workspaceID: workspace.id, messages: [StoredMessage(isUser: true, rawText: "Earlier", sequenceIndex: 0)])
+        let url = try await service.saveChatSession(chat, for: workspace)
+        let later = StoredMessage(isUser: true, rawText: "Later", sequenceIndex: 1)
+        var listed = try await service.loadChatSession(id: chat.id, for: workspace, stub: true)
         listed.messages = [later]
+        // A background chat gets its count back after a save, while its messages stay in memory.
+        var loaded = try await service.loadChatSession(from: url, for: workspace).listStub()
+        loaded.messages = chat.messages + [later]
+        try FileManager.default.removeItem(at: url)
+
         do {
             _ = try await service.saveChatSession(listed, for: workspace)
-            XCTFail("Saved a new message over a transcript that was never loaded")
+            XCTFail("Wrote a chat without the messages it never loaded")
         } catch {}
-        XCTAssertEqual(try Data(contentsOf: url), original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
 
-        // Editing the first question of a loaded chat replaces every earlier message.
-        var loaded = try await service.loadChatSession(id: chat.id, for: workspace)
-        loaded.messages = [later]
         _ = try await service.saveChatSession(loaded, for: workspace)
         let saved = try await service.loadChatSession(from: url)
-        XCTAssertEqual(saved.messages.map(\.rawText), ["Later"])
+        XCTAssertEqual(saved.messages.map(\.rawText), ["Earlier", "Later"])
     }
 
     func testNewChatPlacementWithMultipleOrNoWorkspaceDocuments() async throws {

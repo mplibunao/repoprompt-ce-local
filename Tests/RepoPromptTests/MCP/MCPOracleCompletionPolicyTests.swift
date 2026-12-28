@@ -907,16 +907,185 @@ import XCTest
             XCTAssertNotEqual(replacement, deleted.id)
         }
 
-        func testBlankTabLeavesTheFileOfAnUneditedChatUnchanged() async throws {
-            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unedited-chat")
+        func testBlankTabOrForkLeavesTheFileOfAnUneditedChatUnchanged() async throws {
+            for forks in [false, true] {
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unedited-chat")
+                addTeardownBlock { await fixture.cleanup() }
+                let oracle = fixture.window.oracleViewModel
+                let chat = try await openOldChat(in: fixture)
+                let file = try XCTUnwrap(chat.fileURL)
+                // Another window picks another model, so its file is newer than the chat in this window.
+                let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+                let otherWindow = ChatDataService()
+                var otherCopy = try await otherWindow.loadChatSession(from: file, for: workspace)
+                otherCopy.preferredAIModel = "another-model"
+                _ = try await otherWindow.saveChatSession(otherCopy, for: workspace)
+                let original = try Data(contentsOf: file)
+
+                if forks {
+                    await oracle.forkChatSession(from: chat.messages[1].id)
+                    await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                } else {
+                    try await openBlankTab(in: fixture)
+                }
+                XCTAssertNotEqual(oracle.currentSessionID, chat.id, "fork: \(forks)")
+                XCTAssertEqual(try Data(contentsOf: file), original, "fork: \(forks)")
+            }
+        }
+
+        func testForkSavesAnOriginalWhoseFirstSaveFailed() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "fork-unsaved")
             addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            // The first chat after a workspace switch isn't saved when it's left for the first time.
+            await oracle.loadSessionsFromWorkspace()
+            let original = try XCTUnwrap(oracle.currentSessionID)
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            let folder = try WorkspaceSessionLocation(workspace, root: fixture.storageRoot, family: "Chats").primary
+            try FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data().write(to: folder)
+            // An unavailable model adds a question and its error without waiting for a provider.
+            fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+            _ = await oracle.sendMessage("Question", sessionID: original, overrideModel: .gpt5)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            XCTAssertNil(oracle.sessions.first { $0.id == original }?.fileURL, "A file in place of the folder makes the save fail")
+            try FileManager.default.removeItem(at: folder)
+
+            let messages = oracle.messagesSnapshot(for: original)
+            try await oracle.forkChatSession(from: XCTUnwrap(messages.first).id)
+            XCTAssertNotEqual(oracle.currentSessionID, original)
+            let saved = try await savedMessages(of: original, in: fixture)
+            XCTAssertEqual(saved.map(\.rawText), messages.map(\.content))
+            XCTAssertEqual(saved.count, 2)
+        }
+
+        func testRenameChangesOnlyTheNameInTheFile() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "rename-only")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            oracle.renameSession(id: fixture.sessionID, newName: "Blank")
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let blank = try await oracle.chatData.findSession(for: workspace, id: fixture.sessionID.uuidString)
+            XCTAssertNil(blank, "A chat without a file waits for its first save")
+
             let chat = try await openOldChat(in: fixture)
             let file = try XCTUnwrap(chat.fileURL)
-            let original = try Data(contentsOf: file)
+            oracle.renameSession(id: chat.id, newName: "Renamed")
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let renamed = try await oracle.chatData.loadChatSession(from: file)
+            XCTAssertEqual(renamed.name, "Renamed")
+            XCTAssertEqual(renamed.savedAt, chat.savedAt)
 
+            // The chat's row still has the old answer while the save with the new one is waiting.
+            oracle.updateMessage(withId: chat.messages[1].id) { $0.updateContent("Edited answer") }
+            oracle.autosaveChatHistory(for: chat.id)
+            oracle.renameSession(id: chat.id, newName: "Renamed again")
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let saved = try await oracle.chatData.loadChatSession(from: file)
+            XCTAssertEqual(saved.name, "Renamed again")
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Question", "Edited answer"])
+        }
+
+        func testRemovingAMessageKeepsATurnFromAnotherWindow() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "remove-message")
+            addTeardownBlock { await fixture.cleanup() }
+            let chat = try await openOldChat(in: fixture)
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            let otherWindow = ChatDataService()
+            var otherCopy = try await otherWindow.loadChatSession(from: XCTUnwrap(chat.fileURL), for: workspace)
+            otherCopy.messages.append(StoredMessage(isUser: true, rawText: "From another window", sequenceIndex: 2))
+            _ = try await otherWindow.saveChatSession(otherCopy, for: workspace)
+
+            await fixture.window.oracleViewModel.removeMessage(chat.messages[1].id)
+            let saved = try await savedMessages(of: chat.id, in: fixture)
+            XCTAssertEqual(saved.map(\.rawText), ["Question", "From another window"])
+        }
+
+        func testReopeningABackgroundChatDoesNotUndoAnotherWindowsChanges() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "reopened-chat")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let chat = try await openOldChat(in: fixture)
             try await openBlankTab(in: fixture)
-            XCTAssertNotEqual(fixture.window.oracleViewModel.currentSessionID, chat.id)
-            XCTAssertEqual(try Data(contentsOf: file), original)
+            // An unavailable model adds a question and its error without waiting for a provider.
+            fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+            _ = await oracle.sendMessage("In the background", sessionID: chat.id, overrideModel: .gpt5)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let listed = try XCTUnwrap(oracle.sessions.first { $0.id == chat.id })
+            XCTAssertTrue(listed.isListStub)
+            XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).count, 4, "The messages are still in memory")
+
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            let otherWindow = ChatDataService()
+            var otherCopy = try await otherWindow.loadChatSession(from: XCTUnwrap(chat.fileURL), for: workspace)
+            otherCopy.name = "First name"
+            otherCopy.messages[1] = StoredMessage(id: chat.messages[1].id, isUser: false, rawText: "Edited answer", sequenceIndex: 1)
+            _ = try await otherWindow.saveChatSession(otherCopy, for: workspace)
+            let reopened = await oracle.ensureSessionLoadedForBackground(listed)
+            XCTAssertEqual(reopened?.messages.map(\.rawText).prefix(2), ["Question", "Answer"], "The live messages win over the file")
+            otherCopy.name = "Second name"
+            _ = try await otherWindow.saveChatSession(otherCopy, for: workspace)
+
+            _ = await oracle.sendMessage("Another one", sessionID: chat.id, overrideModel: .gpt5)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let saved = try await oracle.chatData.loadChatSession(from: XCTUnwrap(chat.fileURL))
+            XCTAssertEqual(saved.name, "Second name")
+            XCTAssertEqual(saved.messages.filter(\.isUser).map(\.rawText), ["Question", "In the background", "Another one"])
+            XCTAssertEqual(saved.messages[1].rawText, "Edited answer")
+        }
+
+        func testRenameOrNewTabDuringTheFirstSaveOfABackgroundChatKeepsItsMessages() async throws {
+            for renames in [true, false] {
+                let label = renames ? "rename" : "new tab"
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "first-save")
+                addTeardownBlock { await fixture.cleanup() }
+                let oracle = fixture.window.oracleViewModel
+                // A chat whose tab is closed gets a new one.
+                let created = await oracle.startNewChatSession(
+                    tabID: renames ? fixture.tabID : UUID(), activateInUI: false, setActiveForTab: false, reuseBlankSession: false
+                )
+                let id = try XCTUnwrap(created, label)
+                // An unavailable model adds a question and its error without waiting for a provider.
+                fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+                let resumeSaves = try await holdFileSaves(in: fixture)
+                defer { resumeSaves.signal() }
+                _ = await oracle.sendMessage("Question", sessionID: id, overrideModel: .gpt5)
+                let listed = try XCTUnwrap(oracle.sessions.first { $0.id == id }, label)
+                XCTAssertNil(listed.fileURL, "\(label): the first save is still waiting")
+
+                if renames {
+                    oracle.renameSession(id: id, newName: "Renamed")
+                } else {
+                    let tab = await oracle.ensureTabForSession(listed)
+                    XCTAssertNotEqual(try XCTUnwrap(tab), listed.composeTabID)
+                }
+                let changed = try XCTUnwrap(oracle.sessions.first { $0.id == id }, label)
+                resumeSaves.signal()
+                await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                let row = try XCTUnwrap(oracle.sessions.first { $0.id == id }, label)
+                XCTAssertEqual(row.effectiveMessageCount, 2, "\(label): a chat that counts as empty can be reused for a new one")
+                let saved = try await oracle.chatData.loadChatSession(from: XCTUnwrap(row.fileURL, label))
+                XCTAssertEqual(saved.messages.map(\.rawText), oracle.messagesSnapshot(for: id).map(\.content), label)
+                XCTAssertEqual(saved.messages.count, 2, label)
+                XCTAssertEqual(saved.name, changed.name, label)
+                XCTAssertEqual(saved.composeTabID, changed.composeTabID, label)
+            }
+        }
+
+        func testDeletingAChatDuringItsFirstSaveLeavesNoFile() async throws {
+            guard #available(macOS 26, *) else { throw XCTSkip("Starting the save synchronously requires Task.immediate") }
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "delete-first-save")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let answer = StoredMessage(isUser: false, rawText: "Answer", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: fixture.workspaceID, messages: [answer])
+            oracle.sessions.append(chat)
+
+            let save = Task.immediate { @MainActor in try await oracle.autosaveSession(chat) }
+            await oracle.deleteSession(chat)
+            let file = try await save.value
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         }
 
         func testLeavingAChatWhoseFileIsMissingWritesItAgain() async throws {
@@ -2969,6 +3138,22 @@ import XCTest
             await oracle.switchToSession(chat.id)
             XCTAssertEqual(oracle.messages.map(\.content), ["Question", "Answer"])
             return chat
+        }
+
+        /// Holds the queue that writes the chat files until the semaphore is signalled, for ten seconds at most.
+        private func holdFileSaves(in fixture: MCPOracleCompletionPolicyFixture) async throws -> DispatchSemaphore {
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            let resume = DispatchSemaphore(value: 0)
+            let holding = expectation(description: "The file queue is held")
+            Task {
+                _ = try? await ChatDataService().saveChatSession(ChatSession(), for: workspace, currentWorkspace: {
+                    holding.fulfill()
+                    _ = resume.wait(timeout: .now() + 10)
+                    throw CocoaError(.userCancelled)
+                })
+            }
+            await fulfillment(of: [holding], timeout: 10)
+            return resume
         }
 
         private func openBlankTab(in fixture: MCPOracleCompletionPolicyFixture) async throws {

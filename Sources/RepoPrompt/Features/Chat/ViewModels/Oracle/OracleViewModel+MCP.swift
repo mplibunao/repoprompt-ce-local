@@ -913,7 +913,7 @@ extension OracleViewModel {
         let sessionToSave = sessions[index]
         scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
             guard let self else { return }
-            _ = try? await autosaveSession(sessionToSave)
+            _ = try? await autosaveSession(sessionToSave, onlyDetails: true)
         }
     }
 

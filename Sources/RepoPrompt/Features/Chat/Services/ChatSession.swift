@@ -80,6 +80,7 @@ struct ChatSession: Codable, Identifiable, Equatable {
 
     var oracleGroup: OracleGroupMembership?
     var oracleLaneOutcome: OracleLaneOutcome?
+    var fileRecord = ChatFileRecord()
 
     /// Creates a short ID from name and UUID
     static func makeShortID(name: String, uuid: UUID) -> String {

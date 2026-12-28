@@ -84,7 +84,7 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
         // lands it exactly while the drain is suspended.
         var resent = seeded.session
         resent.messages = seeded.session.messages.filter(\.isUser)
-        let resentURL = try await fixture.oracleViewModel.chatData.saveChatSession(resent, for: fixture.workspace)
+        let resentURL = try resent.replaceFile()
         fixture.oracleViewModel.scheduleTrackedAutosave(for: seeded.session) {
             await fixture.oracleViewModel.loadChatSession(from: resentURL)
         }
@@ -109,10 +109,7 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
         let seeded = try await fixture.seedFinalizedExchange()
-        var resent = seeded.session
-        resent.messages = seeded.session.messages.filter(\.isUser)
-        let resentURL = try await fixture.oracleViewModel.chatData.saveChatSession(resent, for: fixture.workspace)
-        var resendLanded = false
+        var removed = false
 
         do {
             try await fixture.oracleViewModel.persistContextBuilderTimeoutResponse(
@@ -120,12 +117,12 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
                 queryID: seeded.answerID,
                 sessionID: seeded.session.id,
                 saveSession: { session in
-                    // The resend lands once, while the first save is suspended; the stale snapshot
-                    // is then written over it, which is the state the guard must detect. The
-                    // awaited repair that follows must not be disturbed again.
-                    if !resendLanded {
-                        resendLanded = true
-                        await fixture.oracleViewModel.loadChatSession(from: resentURL)
+                    // The user removes the answer once, while the first save is suspended. That save
+                    // still has the answer, which is the state the guard must detect. The awaited
+                    // repair that follows must not be disturbed again.
+                    if !removed {
+                        removed = true
+                        await fixture.oracleViewModel.removeMessage(seeded.answerID)
                     }
                     return try await fixture.oracleViewModel.chatData.saveChatSession(session, for: fixture.workspace)
                 }
@@ -137,16 +134,15 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
 
         let live = try XCTUnwrap(fixture.oracleViewModel.sessions.first(where: { $0.id == seeded.session.id }))
         XCTAssertFalse(live.messages.contains(where: { $0.rawText.contains("partial answer") }))
+        let onDisk = try await fixture.oracleViewModel.chatData.loadChatSession(from: XCTUnwrap(live.fileURL))
+        XCTAssertEqual(onDisk.messages.map(\.rawText), ["question"])
     }
 
     func testATurnAddedWhileSavingSurvivesInTheTranscript() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
         let seeded = try await fixture.seedFinalizedExchange()
-        let extendedURL = try await fixture.oracleViewModel.chatData.saveChatSession(
-            seeded.session.addingTurn(afterAnswer: seeded.answerID),
-            for: fixture.workspace
-        )
+        let extendedURL = try seeded.session.addingTurn(afterAnswer: seeded.answerID).replaceFile()
         var turnLanded = false
 
         try await fixture.oracleViewModel.persistContextBuilderTimeoutResponse(
@@ -180,10 +176,7 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
         let seeded = try await fixture.seedFinalizedExchange()
-        let extendedURL = try await fixture.oracleViewModel.chatData.saveChatSession(
-            seeded.session.addingTurn(afterAnswer: seeded.answerID),
-            for: fixture.workspace
-        )
+        let extendedURL = try seeded.session.addingTurn(afterAnswer: seeded.answerID).replaceFile()
         let decoy = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Decoy")
         var saveCount = 0
 
@@ -220,11 +213,12 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
             defer { fixture.cleanup() }
             let oracle = fixture.oracleViewModel
             let seeded = try await fixture.seedFinalizedExchange()
+            let questionID = try XCTUnwrap(seeded.session.messages.first?.id)
             var changed = seeded.session.addingTurn(afterAnswer: seeded.answerID)
             if answerRemoved {
                 changed.messages = seeded.session.messages.filter(\.isUser)
             }
-            let url = try await oracle.chatData.saveChatSession(changed, for: fixture.workspace)
+            let url = try changed.replaceFile()
             var saveCount = 0
 
             do {
@@ -234,9 +228,10 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
                     sessionID: seeded.session.id,
                     saveSession: { session in
                         saveCount += 1
-                        // The first save writes the chat from before the change, and the save that repairs it fails.
+                        // The first save writes the chat from before the edit, and the save that repairs it fails.
                         guard saveCount == 1 else { throw CocoaError(.fileWriteOutOfSpace) }
                         await oracle.loadChatSession(from: url)
+                        oracle.updateMessage(withId: questionID) { $0.updateContent("edited question") }
                         return try await oracle.chatData.saveChatSession(session, for: fixture.workspace)
                     }
                 )
@@ -245,7 +240,7 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
                 XCTAssertEqual(error.code, .fileWriteOutOfSpace)
             }
             let outdated = try await oracle.chatData.loadChatSession(from: url)
-            XCTAssertEqual(outdated.messages.map(\.id), seeded.session.messages.map(\.id), "answer removed: \(answerRemoved)")
+            XCTAssertEqual(outdated.messages.first?.rawText, "question", "answer removed: \(answerRemoved)")
 
             let prompts = fixture.composition.promptManager
             let blank = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Blank")
@@ -253,7 +248,7 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
             await oracle.ensureActiveSessionForCurrentTab()
             await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
             let saved = try await oracle.chatData.loadChatSession(from: url)
-            XCTAssertEqual(saved.messages.map(\.id), changed.messages.map(\.id), "answer removed: \(answerRemoved)")
+            XCTAssertEqual(saved.messages.first?.rawText, "edited question", "answer removed: \(answerRemoved)")
         }
     }
 
@@ -371,6 +366,13 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
 }
 
 private extension ChatSession {
+    /// Plays another window. A copy saved through the app would be merged into the file instead.
+    func replaceFile() throws -> URL {
+        let url = try XCTUnwrap(fileURL)
+        try JSONEncoder().encode(self).write(to: url)
+        return url
+    }
+
     /// Loading a copy of the chat stands in for the live store gaining a turn, so the copy carries the
     /// marked answer the way the live store already does at that point.
     func addingTurn(afterAnswer answerID: UUID) -> ChatSession {
