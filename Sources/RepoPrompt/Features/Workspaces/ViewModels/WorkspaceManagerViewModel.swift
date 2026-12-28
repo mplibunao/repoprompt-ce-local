@@ -914,8 +914,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// The document this window's copy of each workspace comes from. Its version and digest are kept here,
     /// because a refused write moves `domainWorkspaceRevisionsByID` and `domainWorkspaceDigestsByID` too.
     private var baseDocumentByID: [UUID: (workspace: WorkspaceModel, version: DocumentVersion, digest: String)] = [:]
-    /// The text this window last put into each `(other window)` tab, by that tab's ID.
-    private var copyTexts: [UUID: String] = [:]
+    /// What this window's version of a tab comes from when the base can lack the tab, by tab ID.
+    private var tabOrigins: [UUID: ComposeTabState] = [:]
     private var domainWorkingCommitTasks: [UUID: Task<Void, Never>] = [:]
     private var pendingDefaultWorkspaceCreationTask: Task<Void, Never>?
     private var awaitInitialDomainWorkspaceProjection: (@MainActor () async -> Void)?
@@ -5986,7 +5986,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         baseDocumentByID[workspaceID] = (document, version, digest)
         guard let base, let local, !local.isEphemeral,
-              let merged = WorkspaceDocumentMerge.merge(base: base.workspace, local: local, incoming: document, copyTexts: &copyTexts)
+              let merged = WorkspaceDocumentMerge.merge(base: base.workspace, local: local, incoming: document, origins: &tabOrigins)
         else { return (document, false, false) }
         // A change to a document this window sent has moved the version already.
         return (merged.workspace, true, merged.keepsOwnChanges && base.digest != digest)
@@ -6159,7 +6159,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         showPrompt(of: tab, in: workspace.id)
     }
 
-    /// Stores typed text in the tab it was typed into. It writes nothing but the prompt, so it is
+    /// Stores typed text in the tab it was typed into. It writes nothing but the prompt and its date, so it is
     /// safe while the tab's other updates are suspended.
     func storePendingPromptEdit() {
         guard let text = pendingPromptEdit else { return }
@@ -6170,6 +6170,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         else { return }
         if workspaces[index].composeTabs[tabIndex].promptText != text {
             workspaces[index].composeTabs[tabIndex].promptText = text
+            workspaces[index].composeTabs[tabIndex].lastModified = Date()
             storedPromptEditHandler?(text, editorTab)
         }
         bumpStateVersion(for: editorTab.workspaceID)
@@ -9962,7 +9963,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         // A projection keeps this window's changes, and the attempt must not be one of them. If the runtime has
         // accepted it, the runtime's document brings it back.
         func withoutAttempt(_ workspace: WorkspaceModel) -> WorkspaceModel {
-            WorkspaceDocumentMerge.merge(base: attempted, local: workspace, incoming: original, copyTexts: &copyTexts)?.workspace ?? workspace
+            WorkspaceDocumentMerge.merge(base: attempted, local: workspace, incoming: original, origins: &tabOrigins)?.workspace ?? workspace
         }
         sentDocuments.removeAll { $0.workspace == attempted }
         if let index = workspaceIndex(for: attempted.id) {

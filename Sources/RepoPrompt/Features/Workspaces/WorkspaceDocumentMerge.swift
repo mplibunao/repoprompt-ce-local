@@ -7,13 +7,14 @@ enum WorkspaceDocumentMerge {
     /// a value, this window's stays, and another prompt goes into a copy of its tab. `keepsOwnChanges` says
     /// whether the result still has something to save.
     ///
-    /// `copyTexts` has the text this window last put into each copy tab, by the copy's ID. Returns nil when
-    /// a document lists a tab or a preset twice, because the two can't be told apart.
+    /// `origins` has, by tab ID, what this window's version of a tab comes from when the base can lack that
+    /// tab: a copy as this window last wrote it, or a tab as it was before the other side closed it. Returns nil
+    /// when a document lists a tab or a preset twice, because the two can't be told apart.
     static func merge(
         base: WorkspaceModel,
         local: WorkspaceModel,
         incoming: WorkspaceModel,
-        copyTexts: inout [UUID: String]
+        origins: inout [UUID: ComposeTabState]
     ) -> (workspace: WorkspaceModel, keepsOwnChanges: Bool)? {
         let documents = [base, local, incoming]
         guard documents.allSatisfy({ isUnique(allTabs(of: $0)) && isUnique($0.presets) }) else { return nil }
@@ -32,16 +33,30 @@ enum WorkspaceDocumentMerge {
             result.activePresetID = result.presets.first { $0.id == incoming.activePresetID }?.id
         }
 
+        let texts = documents.map { Dictionary(uniqueKeysWithValues: allTabs(of: $0).map { ($0.id, $0.promptText) }) }
+        for tab in allTabs(of: base) where texts[1][tab.id] != nil && texts[2][tab.id] == nil {
+            origins[tab.id] = tab
+        }
         var conflicts: [(tab: ComposeTabState, previousText: String)] = []
         let tabs = mergedList(documents.map(allTabs), isWorthKeeping: hasOwnContent) { base, local, incoming in
-            if ![base.promptText, local.promptText, ""].contains(incoming.promptText), local.promptText != base.promptText {
-                conflicts.append((incoming, base.promptText))
+            // Two windows can add the same tab, such as the copy of one source tab. Without a known origin, both
+            // texts count as new. They also do if the other document still has the original text in another tab,
+            // because then nobody has typed over it.
+            var origin = base ?? origins[local.id] ?? incoming
+            if base == nil, origins[local.id] == nil || texts[2].contains(where: { $0.key != local.id && $0.value == origin.promptText }) {
+                origin.promptText = ""
             }
-            return mergedTab(base: base, local: local, incoming: incoming)
+            if ![origin.promptText, local.promptText, ""].contains(incoming.promptText), local.promptText != origin.promptText {
+                conflicts.append((incoming, origin.promptText))
+            }
+            return mergedTab(base: origin, local: local, incoming: incoming)
         }
         place(tabs, in: &result, documents: documents)
         for conflict in conflicts {
-            putCopy(of: conflict.tab, previousText: conflict.previousText, into: &result, copyTexts: &copyTexts)
+            // A copy with the text that the source tab had before is outdated. If both sides still have that text
+            // in a tab, maybe nobody has typed over it, and it stays.
+            let isOutdated = texts[1...].contains { !$0.values.contains(conflict.previousText) }
+            putCopy(of: conflict.tab, replacing: isOutdated ? conflict.previousText : nil, into: &result, origins: &origins)
         }
 
         // The selected tab, the workspace's copies of its prompt and prompt list, and the time of use don't
@@ -91,7 +106,7 @@ enum WorkspaceDocumentMerge {
     private static func mergedList<Item: Identifiable>(
         _ documents: [[Item]],
         isWorthKeeping: (_ item: Item, _ base: Item) -> Bool,
-        merged: (_ base: Item, _ local: Item, _ incoming: Item) -> Item
+        merged: (_ base: Item?, _ local: Item, _ incoming: Item) -> Item
     ) -> [Item] {
         let byID = documents.map { Dictionary($0.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }) }
         let isReordered = documents[1].map(\.id).filter { byID[0][$0] != nil }
@@ -104,7 +119,7 @@ enum WorkspaceDocumentMerge {
         return ids.compactMap { id in
             let base = byID[0][id]
             switch (byID[1][id], byID[2][id]) {
-            case let (local?, incoming?): return merged(base ?? incoming, local, incoming)
+            case let (local?, incoming?): return merged(base, local, incoming)
             case let (item?, nil), let (nil, item?): return base.map { isWorthKeeping(item, $0) } ?? true ? item : nil
             case (nil, nil): return nil
             }
@@ -174,13 +189,13 @@ enum WorkspaceDocumentMerge {
         }
     }
 
-    /// Puts another window's text for a tab into that tab's copy. A copy that somebody edited stays as it is,
-    /// and the text goes into the next one.
+    /// Puts another window's text for a tab into that tab's copy. It replaces only `outdatedText`, and only if this
+    /// window put that text there and nobody has edited the copy since. Otherwise the text goes into the next copy.
     private static func putCopy(
         of tab: ComposeTabState,
-        previousText: String,
+        replacing outdatedText: String?,
         into workspace: inout WorkspaceModel,
-        copyTexts: inout [UUID: String]
+        origins: inout [UUID: ComposeTabState]
     ) {
         for number in 1... {
             let id = copyID(of: tab.id, number: number)
@@ -189,9 +204,11 @@ enum WorkspaceDocumentMerge {
                 if text == tab.promptText {
                     return
                 }
-                guard text == copyTexts[id] || text == previousText else { continue }
+                guard text == outdatedText, let own = origins[id], own.promptText == text,
+                      own.lastModified == workspace.composeTabs[index].lastModified else { continue }
                 workspace.composeTabs[index].promptText = tab.promptText
                 workspace.composeTabs[index].lastModified = tab.lastModified
+                origins[id] = workspace.composeTabs[index]
             } else if workspace.stashedTabs.contains(where: { $0.tab.id == id }) {
                 continue
             } else {
@@ -204,8 +221,8 @@ enum WorkspaceDocumentMerge {
                 let source = workspace.composeTabs.firstIndex { $0.id == tab.id }
                 let index = source.map { $0 + number } ?? workspace.composeTabs.count
                 workspace.composeTabs.insert(copy, at: min(index, workspace.composeTabs.count))
+                origins[id] = copy
             }
-            copyTexts[id] = tab.promptText
             return
         }
     }
