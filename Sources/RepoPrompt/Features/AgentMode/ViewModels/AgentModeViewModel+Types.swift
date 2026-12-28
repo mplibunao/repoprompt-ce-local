@@ -137,6 +137,7 @@ extension AgentModeViewModel {
         let bindingTransitionGeneration: UInt64
         let sourceItemsRevision: Int
         let persistenceMutationGeneration: UInt64
+        let unsentMessage: AgentUnsentMessage?
         let saveRequestGeneration: UInt64
     }
 

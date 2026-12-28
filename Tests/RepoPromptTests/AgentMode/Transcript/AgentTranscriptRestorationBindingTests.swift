@@ -1539,7 +1539,9 @@
         }
 
         /// A chat that couldn't be loaded is archived as it is: archiving doesn't wait for another
-        /// load of it, and the file stays as it was.
+        /// load of it, and the file stays as it was. The file can't take an unsent message either, so
+        /// the archive is refused while there is one, also if it was typed while the archive waited for
+        /// another chat.
         func testArchivingAChatThatCouldNotBeLoadedLeavesItsFile() async throws {
             try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
                 let viewModel = fixture.viewModel
@@ -1547,7 +1549,51 @@
                 let held = try await activateSelectedTabAndFailLoad(fixture)
                 viewModel.renameSession(tabID: tabID, to: "Renamed after the failed load")
                 XCTAssertTrue(held.session.isDirty, "Precondition: the rename isn't saved.")
-                viewModel.storeEditorDraftText(for: tabID, "Typed after the failed load")
+
+                let image = AgentImageAttachment(source: .url("https://example.invalid/unsent.png"))
+                let file = AgentTaggedFileAttachment(relativePath: "Sources/Tagged.swift", displayName: "Tagged.swift")
+                let unsent: [(label: String, stage: () -> Void)] = [
+                    ("text", { viewModel.storeEditorDraftText(for: tabID, "Typed after the failed load") }),
+                    ("an image", { held.session.pendingImageAttachments = [image] }),
+                    ("a tagged file", { held.session.pendingTaggedFileAttachments = [file] })
+                ]
+                for (label, stage) in unsent {
+                    stage()
+                    let message = held.session.unsentMessage
+                    let refused = await fixture.prompt.stashTab(tabID)
+                    XCTAssertEqual(refused.rejections.map(\.message), [AgentModeViewModel.TabSession.savedChatLoadFailedMessage], label)
+                    XCTAssertEqual(refused.removedComposeTabIDs, [], label)
+                    XCTAssertTrue(viewModel.sessions[tabID] === held.session, label)
+                    XCTAssertEqual(held.session.unsentMessage, message, label)
+                    viewModel.storeEditorDraftText(for: tabID, "")
+                    held.session.pendingImageAttachments = []
+                    held.session.pendingTaggedFileAttachments = []
+                }
+
+                // The archive goes through the chats by tab ID, so this one comes last.
+                let otherTabID = try XCTUnwrap(UUID(uuidString: "FFFFFFFF-FFFF-4FFF-BFFF-FFFFFFFFFFFF"))
+                let manager = fixture.window.workspaceManager
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                manager.workspaces[index].composeTabs.append(ComposeTabState(id: otherTabID, name: "Other"))
+                fixture.prompt.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                    manager.workspaces[index].composeTabs,
+                    activeComposeTabID: tabID
+                )
+                let other = viewModel.session(for: otherTabID)
+                other.appendItem(.user("Not saved yet", sequenceIndex: other.nextSequenceIndex))
+                other.isDirty = true
+                let writes = PreparationGate()
+                defer { writes.open() }
+                holdSaves(of: viewModel, at: writes)
+                let archive = Task { await fixture.prompt.stashComposeTabs(withIDs: [tabID, otherTabID]) }
+                try await waitUntil("the archive saves the other chat") { writes.entryCount == 1 }
+                viewModel.storeEditorDraftText(for: tabID, "Typed during the archive")
+                writes.open()
+                let refused = await archive.value
+                XCTAssertEqual(refused.removedComposeTabIDs, [])
+                XCTAssertEqual(refused.rejections.count, 1)
+                XCTAssertEqual(viewModel.sessions[tabID]?.draftText, "Typed during the archive")
+                viewModel.storeEditorDraftText(for: tabID, "")
 
                 let report = await fixture.prompt.stashTab(tabID)
 
@@ -1555,7 +1601,105 @@
                 XCTAssertEqual(report.removedComposeTabIDs, [tabID], "The chat was archived.")
                 XCTAssertEqual(fixture.gate.entryCount, 1, "Archiving started no other load.")
                 XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes)
-                XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), "Typed after the failed load", "The file can't take the text, so the tab keeps it.")
+            }
+        }
+
+        // MARK: - Archive list
+
+        /// A new chat has no rows, so only an unsent message tells the archive to list it, as it lists a
+        /// chat with messages. That has to hold at once, and after a relaunch that rebuilds the index
+        /// from the chats' files.
+        func testArchiveListsANewChatOnlyWithAnUnsentMessage() async throws {
+            typealias Stage = (_ viewModel: AgentModeViewModel, _ tabID: UUID, _ imageURL: URL) -> Void
+            let cases: [(label: String, isListed: Bool, stage: Stage)] = [
+                ("text", true, { viewModel, tabID, _ in viewModel.storeEditorDraftText(for: tabID, "Not sent yet") }),
+                ("an image", true, { viewModel, tabID, imageURL in viewModel.attachImages(tabID: tabID, urls: [imageURL]) }),
+                ("a tagged file", true, { viewModel, tabID, _ in
+                    viewModel.addPendingTaggedFile(tabID: tabID, relativePath: "Sources/Tagged.swift")
+                }),
+                ("only a workflow", false, { viewModel, _, _ in viewModel.selectWorkflow(AgentWorkflow.review.definition) }),
+                ("nothing", false, { _, _, _ in })
+            ]
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                _ = try await loadSavedChat(fixture)
+                let viewModel = fixture.viewModel
+                let imageURL = fixture.rootURL.appendingPathComponent("unsent.png")
+                try Data("unsent".utf8).write(to: imageURL)
+                var imageCopies: [String] = []
+                defer { imageCopies.forEach { try? FileManager.default.removeItem(atPath: $0) } }
+                var labels: [UUID: String] = [:]
+                for testCase in cases {
+                    let newTabID = await viewModel.createAndActivateSessionTab()
+                    let tabID = try XCTUnwrap(newTabID, testCase.label)
+                    testCase.stage(viewModel, tabID, imageURL)
+                    imageCopies += viewModel.session(for: tabID).pendingImageAttachments.compactMap { image in
+                        guard case let .localFile(path) = image.source else { return nil }
+                        return path
+                    }
+                    let archived = await fixture.prompt.stashTab(tabID)
+                    XCTAssertEqual(archived.removedComposeTabIDs, [tabID], "Precondition: the chat with \(testCase.label) was archived.")
+                    labels[tabID] = testCase.label
+                }
+                XCTAssertEqual(imageCopies.count, 1, "Precondition: the image is attached.")
+                _ = await fixture.prompt.stashTab(fixture.tabID)
+                labels[fixture.tabID] = "messages"
+
+                let expected = cases.filter(\.isListed).map(\.label) + ["messages"]
+                @MainActor func assertArchive(of window: WindowState, _ moment: String) throws {
+                    let archivedTabs = try XCTUnwrap(window.workspaceManager.activeWorkspace).stashedTabs
+                    XCTAssertEqual(archivedTabs.count, labels.count, "Precondition: every chat is archived \(moment).")
+                    let listed = window.agentModeViewModel.filteredArchivedSessionTabs(archivedTabs)
+                    XCTAssertEqual(listed.map { labels[$0.tab.id] }, expected, moment)
+                    for stashed in listed {
+                        let found = window.agentModeViewModel.filteredArchivedSessionTabs(archivedTabs, searchText: stashed.tab.name)
+                        XCTAssertTrue(found.contains { $0.id == stashed.id }, "Search finds \(stashed.tab.name) \(moment)")
+                    }
+                }
+                try assertArchive(of: fixture.window, "at once")
+
+                try await withWindowAfterIndexRebuild(fixture) { second in
+                    try assertArchive(of: second, "after a relaunch")
+                    let tabID = try XCTUnwrap(labels.first { $0.value == "text" }?.key)
+                    _ = await second.promptManager.restoreStashedComposeTab(containingTabID: tabID)
+                    let reopened = await second.agentModeViewModel.ensureSessionReady(tabID: tabID)
+                    XCTAssertEqual(second.agentModeViewModel.mergeDraftForEditor(tabID: tabID, editorText: nil), "Not sent yet")
+                    XCTAssertTrue(reopened.items.isEmpty, "Nothing was sent.")
+                }
+            }
+        }
+
+        /// The index has no entry for a file the app can't read. The archive lists the chat under its
+        /// tab's name, and opening it from the sidebar or the navigation list shows that it failed to load.
+        func testArchiveListsAChatWhoseFileCannotBeRead() async throws {
+            for opensFromSidebar in [true, false] {
+                let label = opensFromSidebar ? "from the sidebar" : "from the navigation list"
+                try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                    let tabID = fixture.tabID
+                    _ = try await activateSelectedTabAndFailLoad(fixture)
+                    let archived = await fixture.prompt.stashTab(tabID)
+                    XCTAssertEqual(archived.removedComposeTabIDs, [tabID], "Precondition: the chat was archived.")
+
+                    try await withWindowAfterIndexRebuild(fixture) { second in
+                        let viewModel = second.agentModeViewModel
+                        let archivedTabs = try XCTUnwrap(second.workspaceManager.activeWorkspace).stashedTabs
+                        XCTAssertEqual(viewModel.filteredArchivedSessionTabs(archivedTabs, searchText: "Saved").map(\.tab.id), [tabID], label)
+
+                        if opensFromSidebar {
+                            try await second.promptManager.unstashTab(XCTUnwrap(archivedTabs.first).id)
+                        } else {
+                            let items = AgentNavigationHUDSnapshotBuilder.allAgentsSnapshot(currentWindow: second).items
+                            let item = try XCTUnwrap(items.first { $0.isArchived && $0.tabID == tabID }, label)
+                            await AgentNavigationHUDViewModel().select(item, currentWindow: second)
+                        }
+                        let workspace = try XCTUnwrap(second.workspaceManager.activeWorkspace)
+                        XCTAssertTrue(workspace.composeTabs.contains { $0.id == tabID }, "The chat's tab opened \(label).")
+                        XCTAssertEqual(workspace.stashedTabs, [], "The chat left the archive \(label).")
+                        XCTAssertEqual(second.promptManager.activeComposeTabID, tabID, label)
+                        let reopened = await viewModel.ensureSessionReady(tabID: tabID)
+                        XCTAssertTrue(reopened.hasCurrentRestorationFailure, label)
+                    }
+                    XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes, label)
+                }
             }
         }
 
@@ -2138,6 +2282,29 @@
             await second.tearDown()
             await second.workspaceFilesViewModel.stopFileWatchers()
             WindowStatesManager.shared.unregisterWindowState(second)
+        }
+
+        /// Opens the fixture's workspace, with the tabs archived since, in another window. The window
+        /// reads an index that is rebuilt from the chats' files.
+        private func withWindowAfterIndexRebuild(
+            _ fixture: SavedTabFixture,
+            _ body: (WindowState) async throws -> Void
+        ) async throws {
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            let folder = fixture.savedFileURL.deletingLastPathComponent()
+            await AgentSessionDataService.shared.test_clearMetadataIndexCache(forAgentSessionsFolder: folder)
+            try FileManager.default.removeItem(at: folder.appendingPathComponent("AgentSessionIndex.json"))
+            await withSecondWindow(fixture) { second in
+                second.workspaceManager.workspaces = [workspace]
+                second.workspaceManager.activeWorkspace = workspace
+                second.promptManager.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                    workspace.composeTabs,
+                    activeComposeTabID: workspace.activeComposeTabID
+                )
+                await second.agentModeViewModel.handleWorkspaceSwitch(workspace)
+                await second.agentModeViewModel.test_waitForSessionListCacheRefresh()
+                try await body(second)
+            }
         }
 
         private struct HeldActivation {

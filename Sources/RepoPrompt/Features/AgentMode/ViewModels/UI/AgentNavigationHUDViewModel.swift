@@ -139,12 +139,20 @@ final class AgentNavigationHUDViewModel: ObservableObject {
         }
 
         dismiss()
-        _ = await AppDeepLinkRouter.shared.route(agentSession: AgentSessionDeepLinkRoute(
+        let result = await AppDeepLinkRouter.shared.route(agentSession: AgentSessionDeepLinkRoute(
             windowID: item.windowID,
             workspaceID: item.workspaceID,
             tabID: item.tabID,
             sessionID: item.sessionID
         ))
+        // A link refuses a chat that can't be read. Open its tab as the sidebar does, which shows why.
+        // A tab that isn't linked to the chat would open empty, so it stays in the archive.
+        if result == .sessionUnavailable, item.isArchived, item.windowID == currentWindow.windowID,
+           currentWindow.workspaceManager.activeAgentSessionID(forTabID: item.tabID, inWorkspaceID: item.workspaceID)
+           == item.sessionID
+        {
+            _ = await currentWindow.promptManager.restoreStashedComposeTab(containingTabID: item.tabID)
+        }
     }
 
     private func refreshSnapshot(mode: AgentNavigationHUDMode, currentWindow: WindowState) {

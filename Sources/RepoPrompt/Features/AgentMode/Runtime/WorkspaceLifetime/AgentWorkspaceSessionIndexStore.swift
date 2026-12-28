@@ -91,6 +91,10 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         }
     }
 
+    /// The chats whose files the last index rebuild couldn't read. An entry for the same chat wins.
+    /// Not published: the refresh that sets them ends by marking the list ready, which redraws it.
+    var unreadableSessionIDs: Set<UUID> = []
+
     // MARK: - Owner / epoch state
 
     private(set) var sessionIndexActivationEpoch: UInt64 = 0
@@ -225,6 +229,7 @@ final class AgentWorkspaceSessionIndexStore: ObservableObject {
         sessionIndexLocalUpserts.removeAll()
         sessionIndexLocalRemovals.removeAll()
         sessionIndex.removeAll()
+        unreadableSessionIDs.removeAll()
         sessionListSortDates.removeAll()
         sessionListCacheReady = false
         if let workspace {
