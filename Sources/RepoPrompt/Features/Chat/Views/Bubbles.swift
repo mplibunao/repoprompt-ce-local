@@ -294,25 +294,38 @@ struct MessageBubble: View {
     @State private var isHoveringEdit = false // Add state for edit button hover
 
     @State private var draft: Edit?
+    @State private var isSubmitting = false
 
     struct Edit {
         let sessionID: UUID?
         let messageID: UUID
         var text: String
+        var wasSubmitted = false
 
         @MainActor
-        func submit(to oracle: OracleViewModel, policy: ChatTranscriptActionPolicy) async {
+        func canSubmit(to oracle: OracleViewModel, policy: ChatTranscriptActionPolicy) -> Bool {
             // Fork copies message IDs, so the message alone can't identify the chat being edited.
-            guard policy.allowsEdit(in: sessionID, oracle: oracle),
-                  !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-            await oracle.editAndResendMessage(messageId: messageID, newContent: text)
+            policy.allowsEdit(in: sessionID, oracle: oracle) && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        /// Returns the chat that got the edit, or nil if the edit is still pending.
+        @MainActor
+        @discardableResult
+        func submit(to oracle: OracleViewModel, policy: ChatTranscriptActionPolicy) async -> UUID? {
+            guard canSubmit(to: oracle, policy: policy) else { return nil }
+            return await oracle.editAndResendMessage(messageId: messageID, newContent: text)
         }
     }
 
     private func submitEdit() {
+        guard let edit = draft, !isSubmitting else { return }
+        isSubmitting = true
+        draft?.wasSubmitted = true
         Task {
-            await draft?.submit(to: viewModel, policy: actionPolicy)
-            draft = nil
+            if await edit.submit(to: viewModel, policy: actionPolicy) != nil {
+                draft = nil
+            }
+            isSubmitting = false
         }
     }
 
@@ -335,7 +348,10 @@ struct MessageBubble: View {
         }
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
         .onChange(of: actionPolicy.allowsEdit(in: sessionID, oracle: viewModel) ? sessionID : nil) { _, _ in
-            draft = nil
+            // A submitted edit stays open until it's sent or canceled.
+            if draft?.wasSubmitted != true {
+                draft = nil
+            }
         }
     }
 
@@ -383,9 +399,11 @@ struct MessageBubble: View {
                             }
                             .buttonStyle(CustomButtonStyle())
                             .keyboardShortcut(.return, modifiers: .command)
-                            .disabled(edit.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(!edit.canSubmit(to: viewModel, policy: actionPolicy))
                         }
                     }
+                    // A successful send closes the editor, so nothing may change in it meanwhile.
+                    .disabled(isSubmitting)
                 } else {
                     // Normal view mode
                     CollapsibleUserMessage(text: message.content)
@@ -423,7 +441,7 @@ struct MessageBubble: View {
 
                     if actionPolicy.allowsMutatingActions, let sessionID {
                         if sessionID == viewModel.currentSessionID {
-                            EditButtonOverlay(isHoveringEdit: $isHoveringEdit, isDisabled: viewModel.isSessionStreaming(sessionID)) {
+                            EditButtonOverlay(isHoveringEdit: $isHoveringEdit, isDisabled: isSubmitting || viewModel.isSessionStreaming(sessionID)) {
                                 draft = Edit(sessionID: sessionID, messageID: message.id, text: message.content)
                             }
                         }
