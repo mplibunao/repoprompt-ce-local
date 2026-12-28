@@ -3307,18 +3307,21 @@ class OracleViewModel: ObservableObject {
         }
     }
 
+    /// Fork copies message IDs, so the message alone can't identify the chat to change.
     @MainActor
-    func removeMessage(_ messageId: UUID) async {
+    func removeMessage(_ messageId: UUID, from sessionID: UUID) async {
+        guard messageStore[sessionID]?.contains(where: { $0.id == messageId }) == true else { return }
         // If removing the last AI message, skip partial parse,
         // because the user wants to discard it entirely:
-        guard let sessionID = sessionIDByMessageId[messageId] ?? currentSessionID else { return }
         if let last = messageStore[sessionID]?.last, last.id == messageId, !last.isUser {
             await cancelAIResponse(in: sessionID, skipPartialParseAndSave: true)
         }
         withSessionMessages(sessionID) { msgs in
             msgs.removeAll { $0.id == messageId }
         }
-        sessionIDByMessageId.removeValue(forKey: messageId)
+        if sessionIDByMessageId[messageId] == sessionID {
+            sessionIDByMessageId.removeValue(forKey: messageId)
+        }
 
         // if no more AI messages exist, reset the current query ID:
         if runStateBySession[sessionID]?.activeQueryId == messageId {

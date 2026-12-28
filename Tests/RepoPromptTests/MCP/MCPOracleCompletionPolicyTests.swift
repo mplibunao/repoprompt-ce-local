@@ -992,9 +992,41 @@ import XCTest
             otherCopy.messages.append(StoredMessage(isUser: true, rawText: "From another window", sequenceIndex: 2))
             _ = try await otherWindow.saveChatSession(otherCopy, for: workspace)
 
-            await fixture.window.oracleViewModel.removeMessage(chat.messages[1].id)
+            await fixture.window.oracleViewModel.removeMessage(chat.messages[1].id, from: chat.id)
             let saved = try await savedMessages(of: chat.id, in: fixture)
             XCTAssertEqual(saved.map(\.rawText), ["Question", "From another window"])
+        }
+
+        func testDeletingACopiedMessageChangesOnlyTheChatThatShowsIt() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "delete-after-fork")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let original = try await openOldChat(in: fixture)
+            let question = original.messages[0].id
+            let answer = original.messages[1].id
+            await oracle.forkChatSession(from: answer)
+            let fork = try XCTUnwrap(oracle.currentSessionID)
+            XCTAssertNotEqual(fork, original.id)
+
+            // The popover still shows the original, but the fork was the last to load the copied messages.
+            await oracle.removeMessage(question, from: original.id)
+            XCTAssertEqual(oracle.messagesSnapshot(for: original.id).map(\.content), ["Answer"])
+            XCTAssertEqual(oracle.messagesSnapshot(for: fork).map(\.content), ["Question", "Answer"])
+
+            // As after a relaunch, both chats come from their files. This time the original loads last.
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            await oracle.loadSessionsFromWorkspace()
+            await oracle.switchToSession(fork)
+            await oracle.switchToSession(original.id)
+            XCTAssertEqual(oracle.messagesSnapshot(for: fork).map(\.id), [question, answer], "The fork is still in memory")
+            await oracle.removeMessage(answer, from: fork)
+            XCTAssertEqual(oracle.messagesSnapshot(for: original.id).map(\.content), ["Answer"])
+            XCTAssertEqual(oracle.messagesSnapshot(for: fork).map(\.content), ["Question"])
+
+            let savedOriginal = try await savedMessages(of: original.id, in: fixture)
+            let savedFork = try await savedMessages(of: fork, in: fixture)
+            XCTAssertEqual(savedOriginal.map(\.rawText), ["Answer"])
+            XCTAssertEqual(savedFork.map(\.rawText), ["Question"])
         }
 
         func testReopeningABackgroundChatDoesNotUndoAnotherWindowsChanges() async throws {
@@ -1120,7 +1152,7 @@ import XCTest
                 } else if deletesQuestion {
                     let question = try XCTUnwrap(oracle.messagesSnapshot(for: chat.id).last, label)
                     XCTAssertEqual(question.content, "Unanswered")
-                    await oracle.removeMessage(question.id)
+                    await oracle.removeMessage(question.id, from: chat.id)
                 } else {
                     prompts.selectedPromptIDsForChat = []
                     oracle.autosaveChatHistory()
@@ -2232,7 +2264,7 @@ import XCTest
             let result = await oracle.settleOracleGroup(turn, saveSession: { chat in
                 let url = try await oracle.autosaveSession(chat)
                 if chat.id == id, let answerID = chat.oracleLaneOutcome?.answerMessageID {
-                    await oracle.removeMessage(answerID)
+                    await oracle.removeMessage(answerID, from: id)
                 }
                 return url
             })
