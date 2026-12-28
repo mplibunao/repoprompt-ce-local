@@ -445,10 +445,11 @@ long-running agent processes and their MCP descendants are gone and a new run st
 the quit, start a Codex agent that calls `get_file_tree` with type `roots` and then runs
 `sleep 300` through its shell. Once the `sleep` process exists, record the production app's
 process ID and every descendant. After the quit, every recorded process must be gone. After the
-relaunch, a fresh Codex session's roots query must complete. The sleeping agent's session still
-shows `running` after the relaunch, with an expired handle and no processes. That marker isn't
-a failure. Run this arm last. MP's go for the promotion covers this quit when production is
-idle apart from this arm's own sleeping agent (`AGENTS.md`, "Commit preflight"); a release
+relaunch, a fresh Codex session's roots query must complete. There,
+`agent_manage` `list_sessions` shows the sleeping agent's session as `cancelled`, its handle has
+expired and it has no processes. If the session still shows `running`, the arm has failed. Run
+this arm last. MP's go for the promotion covers this quit when production is idle apart from this
+arm's own sleeping agent (`AGENTS.md`, "Commit preflight"); a release
 candidate quits the debug app, which needs no approval.
 
 ## KeyboardShortcuts resource lookup workaround
