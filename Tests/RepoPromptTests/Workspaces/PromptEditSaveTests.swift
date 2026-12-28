@@ -914,6 +914,43 @@ import XCTest
             }
         }
 
+        /// This window has no edit of its own, so another window's text doesn't move its version. A save starts over
+        /// only once. The second text is only in the journal, so this window must save again.
+        func testASaveDoesNotUndoATextThatArrivesBeforeItIsSent() async throws {
+            for arrivals in [1, 2] {
+                try await runQuitRow("arrivals: \(arrivals)") { row in
+                    // Opening the workspace moves the version too, which would start the save over by itself.
+                    try await waitUntil("the window to link a chat") { row.storedTab(row.first)?.activeChatSessionID != nil }
+                    try await typeAndSettle("typed", in: row)
+                    try await waitForACleanVersion(row.manager)
+                    row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { workspaceID, _, remainingRetryCount in
+                        guard workspaceID == row.workspace.id, remainingRetryCount == 1 || arrivals == 2 else { return }
+                        do {
+                            try await self.saveElsewhere(row, thenShow: "retries left: \(remainingRetryCount)", writesFile: remainingRetryCount == 1) {
+                                $0.composeTabs[1].promptText = "there, \(remainingRetryCount)"
+                            }
+                        } catch {
+                            XCTFail("\(row.label): \(error)")
+                        }
+                    }
+                    row.manager.saveWorkspaceManually()
+                    await row.manager.waitForSaves()
+                    await finishQueuedMainWork()
+                    XCTAssertEqual(row.manager.pendingWorkspaceSwitchBlockedNotice?.message, arrivals == 1 ? nil : """
+                    "\(row.workspace.name)" changed while it was being saved. Your edits are still in this window. \
+                    Save the workspace again.
+                    """, row.label)
+                    XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs.map(\.promptText), ["typed", "there, 1"], row.label)
+                    let texts = ["typed", arrivals == 2 ? "there, 0" : "there, 1"]
+                    let runtimes = try await runtimeWorkspace(row.workspace.id, in: row.stage.runtime).model
+                    XCTAssertEqual(runtimes.composeTabs.map(\.promptText), texts, "\(row.label): the runtime")
+                    row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+                    _ = await row.manager.pollAndSaveStateWithOutcomeAsync()
+                    XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs.map(\.promptText), texts, "\(row.label): the next save")
+                }
+            }
+        }
+
         /// Another window's document arrives without the folder, before this window has saved it.
         func testAFolderAddedHereSurvivesAnotherWritersSave() async throws {
             try await runQuitRow("a folder added here") { row in
@@ -1575,23 +1612,25 @@ import XCTest
             XCTAssertTrue(manager.updateComposeTabStoredOnly(tab, inWorkspaceID: row.workspace.id), row.label)
         }
 
-        /// Another writer changes the runtime's newest document and saves it. With `marker` it also
+        /// Another writer changes the runtime's newest document and saves it, or only commits it to the journal
+        /// if `writesFile` is false. With `marker` it also
         /// gives the workspace's search text that value, and this waits until the window has it.
         private func saveElsewhere(
             _ row: Row,
             thenShow marker: String? = nil,
+            writesFile: Bool = true,
             _ change: (inout WorkspaceModel) -> Void
         ) async throws {
             let newest = try await runtimeWorkspace(row.workspace.id, in: row.stage.runtime)
             var workspace = newest.model
             change(&workspace)
             workspace.lastSearchQuery = marker ?? workspace.lastSearchQuery
-            let outcome = try await otherWriter(on: row.stage.runtime).save(
-                workspace,
-                fileURL: row.fileURL,
-                expectedWorkspaceRevision: newest.snapshot.revisions.workingRevision,
-                expectedContentDigest: nil
-            )
+            let (writer, revision) = (otherWriter(on: row.stage.runtime), newest.snapshot.revisions.workingRevision)
+            let outcome = if writesFile {
+                try await writer.save(workspace, fileURL: row.fileURL, expectedWorkspaceRevision: revision, expectedContentDigest: nil)
+            } else {
+                try await writer.replaceWorking(workspace, fileURL: row.fileURL, expectedWorkspaceRevision: revision)
+            }
             XCTAssertEqual(outcome.disposition, .applied, row.label)
             guard let marker else { return }
             try await waitUntil("the window to get the other writer's \(marker)") {
