@@ -1351,6 +1351,48 @@ import XCTest
             }
         }
 
+        /// A turn Claude Code reports no usage for is saved with the app's estimate of its input. A
+        /// steer counts there once when it's delivered, and not at all when it's refused.
+        func testOnlyADeliveredSteerCountsOnceInTheTurnsEstimatedInput() async throws {
+            let cases: [(label: String, steeringSupport: NativeAgentRuntimeSteeringSupport, failure: NativeAgentRuntimeControllerError?)] = [
+                ("written during the reply", .duringReply, nil),
+                ("written after an interrupt", .interruptOnly, nil),
+                ("refused", .duringReply, .processNotRunning)
+            ]
+            for testCase in cases {
+                let fixture = makeFixture()
+                let sendHold = try await fixture.sendFirstMessageHoldingLaterSends(steeringSupport: testCase.steeringSupport).sendHold
+                fixture.claude.failingSends = testCase.failure.map { [$0] } ?? []
+                let before = try XCTUnwrap(fixture.session.activeNonCodexTurnTokenAccumulator, testCase.label).estimatedUserInputTokens
+
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "steer", tabID: fixture.tabID), .submitted, testCase.label)
+                // The flush hasn't run yet, so the steer's estimate is still queued.
+                let steerRow = try XCTUnwrap(fixture.userRowIDs.last, testCase.label)
+                let queued = try XCTUnwrap(
+                    fixture.session.pendingNonCodexUserInputTokenQueue.first { $0.submissionID == steerRow },
+                    testCase.label
+                ).tokens
+                XCTAssertGreaterThan(queued, 0, testCase.label)
+                try await startupTestEventually { sendHold.isWaiting }
+                let flush = try XCTUnwrap(fixture.session.claudeSteeringFlush?.task, testCase.label)
+                sendHold.release()
+                try await startupTestJoin(flush)
+
+                let expected = testCase.failure == nil ? before + queued : before
+                XCTAssertEqual(fixture.claude.sentMessages.count, testCase.failure == nil ? 2 : 1, testCase.label)
+                XCTAssertEqual(fixture.session.activeNonCodexTurnTokenAccumulator?.estimatedUserInputTokens, expected, testCase.label)
+
+                let runtime = try fixture.runtime()
+                try await fixture.awaitNextPublication {
+                    for turnID in fixture.claude.sentTurnIDs {
+                        await fixture.answer(turnID, with: "answer", on: runtime)
+                    }
+                }
+                let saved = fixture.session.providerTokenUsageByTurn.map(\.estimatedUserInputTokens)
+                XCTAssertEqual(saved.reduce(0, +), expected, testCase.label)
+            }
+        }
+
         // MARK: - Unsent steers
 
         /// A steer that isn't sent comes back whole: its text, as it was typed, goes above what was
