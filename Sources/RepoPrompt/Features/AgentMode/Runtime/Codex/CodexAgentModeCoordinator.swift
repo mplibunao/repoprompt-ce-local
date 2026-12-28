@@ -3817,6 +3817,31 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         viewModel?.scheduleSave(for: session.tabID)
     }
 
+    /// Returns every message that Codex doesn't have, because the chat is about to be dropped. Those
+    /// still on their way are newer than the queue, so they go back first and end up below it. The
+    /// errors about `agent_run` messages come last, or one could pass for the reply to a queued message.
+    func returnMessagesBeforeDrop(_ session: AgentTabSession) {
+        let hadRows = !session.items.isEmpty
+        // The run can still end by itself, and must not delete an image that goes back here.
+        session.attachmentTurnState = .idle
+        session.codexDispatchSerialGate.takeMessagesBeforeDrop()
+        if !session.codexFallbackQueue.isEmpty || session.codexFallbackDispatchInFlight != nil {
+            abandonCodexFallbackQueue(
+                session: session,
+                reason: "Codex queued follow-up was cancelled with the active run."
+            )
+        }
+        session.codexDispatchSerialGate.reportAllStoppedSteers()
+        // The archive doesn't list a chat without rows, and the message box would be out of reach.
+        if hadRows, session.items.isEmpty, let unsent = session.unsentMessage {
+            session.appendItem(.unsentMessageNote(
+                text: unsent.text,
+                fileNames: unsent.images.map(\.displayName) + unsent.taggedFiles.map(\.relativePath),
+                sequenceIndex: session.nextSequenceIndex
+            ))
+        }
+    }
+
     /// Returns every typed entry in one step, in the order they were queued, above newer typing. The
     /// attachments of all entries go with them.
     private func returnQueuedCodexFallbacksToComposer(
@@ -4531,7 +4556,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         items.contains { item in
             switch item.kind {
             case .assistant, .assistantInline, .toolCall, .toolResult, .system, .error, .thinking:
-                true
+                !item.isUnsentMessageNote
             case .user:
                 false
             }
@@ -7519,7 +7544,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         let control = session.mcpControlContext
 
         func ownsAttempt() -> Bool {
-            session.activeRunAttemptID == runAttemptIDAtSendEntry && delivery?.matches(session) != false
+            session.activeRunAttemptID == runAttemptIDAtSendEntry
+                && delivery?.matches(session) != false && delivery?.state != .returned
                 && ownershipAtSendEntry.map { session.isCurrentRunAttemptForCurrentBinding($0) } != false
         }
 

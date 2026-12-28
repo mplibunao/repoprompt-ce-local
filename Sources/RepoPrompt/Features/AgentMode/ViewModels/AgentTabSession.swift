@@ -438,6 +438,8 @@ final class AgentTabSession: ObservableObject {
         private var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
 
         private var stopHandlers: [UInt64: () -> Void] = [:]
+        /// Handlers of the sends that answer a stop themselves, until those sends have ended.
+        private var claimedHandlers: [UInt64: () -> Void] = [:]
         private var preparingTicket: UInt64?
         private var stoppedSteerReports: [UInt64: [() -> Void]] = [:]
 
@@ -450,11 +452,16 @@ final class AgentTabSession: ObservableObject {
             }
         }
 
+        /// From here on the send answers a stop itself. Returns false if its message was already taken.
         func claimSubmission(_ ticket: UInt64) -> Bool {
-            stopHandlers.removeValue(forKey: ticket) != nil
+            guard let handler = stopHandlers.removeValue(forKey: ticket) else { return false }
+            claimedHandlers[ticket] = handler
+            return true
         }
 
-        func stopWaitingSubmissions(excluding startup: AgentRunStartupTicket?) -> [() -> Void] {
+        /// Returns the ticket whose steer reports the caller makes after the stop, or nil if a send in
+        /// progress makes them when it ends.
+        func stopWaitingSubmissions(excluding startup: AgentRunStartupTicket?) -> UInt64? {
             // Each restored draft goes above the previous one. Claim them before waking any task.
             let head = servingTicket
             for ticket in stopHandlers.keys.sorted(by: >) where ticket >= head && !cancelledTickets.contains(ticket) {
@@ -465,7 +472,22 @@ final class AgentTabSession: ObservableObject {
                 }
             }
             // With no send in progress, let the caller withdraw queued drafts before adding errors.
-            return servingTicket != head ? takeStoppedSteers(after: head) : []
+            return servingTicket != head ? head : nil
+        }
+
+        /// Takes every message that is still on its way, because the chat is about to be dropped. A stop
+        /// leaves some of them to their sends, which could only return them after the drop. The send being
+        /// served still ends its own turn.
+        func takeMessagesBeforeDrop() {
+            let handlers = stopHandlers.merging(claimedHandlers) { handler, _ in handler }
+            stopHandlers.removeAll()
+            claimedHandlers.removeAll()
+            for (ticket, handler) in handlers.sorted(by: { $0.key > $1.key }) {
+                handler()
+                if ticket != servingTicket {
+                    cancel(ticket)
+                }
+            }
         }
 
         /// An error inserted before the held send withdraws would count as its reply and keep it saved.
@@ -473,9 +495,13 @@ final class AgentTabSession: ObservableObject {
             stoppedSteerReports[servingTicket, default: []].append(report)
         }
 
-        private func takeStoppedSteers(after ticket: UInt64) -> [() -> Void] {
+        func reportStoppedSteers(after ticket: UInt64) {
             // Replace the oldest request first so a later error can't count as its reply.
-            (stoppedSteerReports.removeValue(forKey: ticket) ?? []).reversed()
+            (stoppedSteerReports.removeValue(forKey: ticket) ?? []).reversed().forEach { $0() }
+        }
+
+        func reportAllStoppedSteers() {
+            stoppedSteerReports.keys.sorted().forEach { reportStoppedSteers(after: $0) }
         }
 
         func issueTicket() -> UInt64 {
@@ -502,7 +528,8 @@ final class AgentTabSession: ObservableObject {
         }
 
         func finish(_ ticket: UInt64) {
-            takeStoppedSteers(after: ticket).forEach { $0() }
+            reportStoppedSteers(after: ticket)
+            claimedHandlers.removeValue(forKey: ticket)
             cancel(ticket)
         }
 
@@ -561,7 +588,8 @@ final class AgentTabSession: ObservableObject {
             lhs.queueID == rhs.queueID
         }
 
-        enum State { case unsent, uncertain, accepted, queued }
+        /// A `returned` message is back with its sender, so its send must not write it any more.
+        enum State { case unsent, uncertain, accepted, queued, returned }
         var state = State.unsent
         var chat: AgentModeViewModel.PersistentBindingTransitionToken
         private weak var viewModel: AgentModeViewModel?

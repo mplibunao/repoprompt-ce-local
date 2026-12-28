@@ -1632,8 +1632,12 @@ final class AgentModeRunService {
     }
 
     /// Returns the steers and follow-ups that no agent has yet, also the follow-up whose own start no
-    /// runner has taken, because the run ends or the chat is dropped. Codex has queues of its own.
-    func returnWaitingMessages(session: AgentTabSession) {
+    /// runner has taken, because the run ends or the chat is dropped. Codex has queues of its own. A
+    /// stop returns those around the end of the run, so only a drop returns them here.
+    func returnWaitingMessages(session: AgentTabSession, beforeDrop: Bool = false) {
+        if beforeDrop, session.selectedAgent == .codexExec {
+            dependencies.codexCoordinator.returnMessagesBeforeDrop(session)
+        }
         if let followUp = session.startupTicket?.takeFollowUp() {
             session.pendingInstructions.insert(followUp, at: 0)
         }
