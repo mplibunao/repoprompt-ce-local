@@ -52,9 +52,20 @@ struct CursorACPControllerModelDiscoveryClient: CursorACPModelDiscoveryClient {
         }
 
         let controller = try controllerFactory(provider, request)
+        let (catalogs, catalog) = AsyncThrowingStream.makeStream(of: ACPDiscoveredSessionModels.self)
+        Task {
+            do {
+                _ = try await controller.bootstrap()
+                try await catalog.yield(controller.cursorAvailableModelCatalog())
+                catalog.finish()
+            } catch {
+                catalog.finish(throwing: error)
+            }
+        }
         do {
-            _ = try await controller.bootstrap()
-            let snapshot = try await controller.cursorAvailableModelCatalog()
+            // A request to Cursor outlasts a cancelled task. This wait doesn't, so a cancelled check
+            // goes straight to the shutdown, which ends the request and the process.
+            guard let snapshot = try await catalogs.first(where: { _ in true }) else { throw CancellationError() }
             await controller.shutdown()
             return snapshot
         } catch {
@@ -86,6 +97,8 @@ actor CursorACPModelPollingService {
 
     private var pollingTask: Task<Void, Never>?
     private var inFlightRefresh: Task<Bool, Never>?
+    /// The running checks. Each ends only when its Cursor process has.
+    private var checks: [UUID: Task<ACPDiscoveredSessionModels?, Error>] = [:]
     private var continuations: [UUID: AsyncStream<Snapshot>.Continuation] = [:]
     #if DEBUG
         private var testRefreshNowInFlightJoinObservers: [UUID: AsyncStream<Void>.Continuation] = [:]
@@ -124,7 +137,7 @@ actor CursorACPModelPollingService {
     func discoverOnce(workspacePath: String?) async throws -> Snapshot? {
         guard !isShutdown else { return nil }
         preferredWorkspacePath = normalizedWorkspacePath(workspacePath)
-        guard let discovered = try await client.discoverModels(workspacePath: preferredWorkspacePath) else {
+        guard let discovered = try await runCheck(workspacePath: preferredWorkspacePath) else {
             return nil
         }
         applyRefreshResult(discovered)
@@ -177,7 +190,9 @@ actor CursorACPModelPollingService {
         return await performRefresh()
     }
 
-    func shutdown(finishSubscribers: Bool = true) async {
+    /// Cancels the running checks and waits until their Cursor processes have ended. The quit waits for
+    /// this, so at `limit` it goes on without a check that is stuck.
+    func shutdown(finishSubscribers: Bool = true, limit: Duration = .seconds(2)) async {
         isShutdown = true
         pollingTask?.cancel()
         pollingTask = nil
@@ -197,6 +212,32 @@ actor CursorACPModelPollingService {
                 continuation.finish()
             }
         }
+
+        let running = Array(checks.values)
+        guard !running.isEmpty else { return }
+        running.forEach { $0.cancel() }
+        let (ended, end) = AsyncStream.makeStream(of: Void.self)
+        Task {
+            for check in running {
+                _ = await check.result
+            }
+            end.finish()
+        }
+        let timer = Task {
+            try? await Task.sleep(for: limit)
+            end.finish()
+        }
+        for await _ in ended {}
+        timer.cancel()
+    }
+
+    private func runCheck(workspacePath: String?) async throws -> ACPDiscoveredSessionModels? {
+        guard !isShutdown else { throw CancellationError() }
+        let id = UUID()
+        let check = Task { [client] in try await client.discoverModels(workspacePath: workspacePath) }
+        checks[id] = check
+        defer { checks[id] = nil }
+        return try await withTaskCancellationHandler { try await check.value } onCancel: { check.cancel() }
     }
 
     private func startPollingIfNeeded() {
@@ -247,7 +288,7 @@ actor CursorACPModelPollingService {
         let task = Task<Bool, Never> { [weak self, workspacePath] in
             guard let self else { return false }
             do {
-                let discovered = try await client.discoverModels(workspacePath: workspacePath)
+                let discovered = try await runCheck(workspacePath: workspacePath)
                 guard !Task.isCancelled else { return false }
                 if let discovered {
                     await applyRefreshResult(discovered)

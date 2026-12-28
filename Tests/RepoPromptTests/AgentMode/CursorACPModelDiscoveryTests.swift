@@ -57,12 +57,75 @@ final class CursorACPModelDiscoveryTests: XCTestCase {
         }
     }
 
+    /// Cursor here answers neither the model request, the end of its input, nor SIGTERM.
+    func testShutdownEndsTheCursorProcessOfARunningCheck() async throws {
+        // The app sets this when it quits. It shortens the wait between SIGTERM and SIGKILL.
+        ProcessTermination.beginAppTerminationFastPath()
+        defer { ProcessTermination.resetAppTerminationFastPath() }
+
+        let checks: [(name: String, run: @Sendable (CursorACPModelPollingService) async -> Void)] = [
+            ("model polling", { _ = await $0.refreshNow(workspacePath: nil) }),
+            ("Test Connection", { _ = try? await $0.discoverOnce(workspacePath: nil) })
+        ]
+        for check in checks {
+            let workspace = try makeTestDirectory(name: "CursorACPModelPollingShutdownTests")
+            let pidFile = workspace.appendingPathComponent("pid")
+            let provider = try CursorDiscoveryFakeProvider(
+                commandPath: makeServerScript(in: workspace).path,
+                environment: ["ACP_STUCK_PID_FILE": pidFile.path]
+            )
+            let service = CursorACPModelPollingService(
+                client: CursorACPControllerModelDiscoveryClient(providerFactory: { _, _ in provider })
+            )
+            let running = Task { await check.run(service) }
+            let pid = try await cursorPID(in: pidFile)
+
+            await service.shutdown()
+
+            let ended = kill(pid, 0) == -1 && errno == ESRCH
+            XCTAssertTrue(ended, "\(check.name): Cursor was still running after the shutdown")
+            if !ended {
+                kill(pid, SIGKILL)
+            }
+            await running.value
+        }
+    }
+
+    func testShutdownGoesOnWithoutAStuckCheckAtItsLimit() async {
+        let client = StuckDiscoveryClient()
+        let service = CursorACPModelPollingService(client: client)
+        let running = Task { await service.refreshNow(workspacePath: nil) }
+        await fulfillment(of: [client.started], timeout: 10)
+
+        let returned = expectation(description: "shutdown returned while the check was stuck")
+        Task {
+            await service.shutdown(limit: .milliseconds(10))
+            returned.fulfill()
+        }
+        await fulfillment(of: [returned], timeout: 10)
+
+        await client.release()
+        _ = await running.value
+    }
+
+    private func cursorPID(in file: URL) async throws -> pid_t {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(20))
+        while ContinuousClock.now < deadline {
+            if let text = try? String(contentsOf: file, encoding: .utf8), let pid = pid_t(text) {
+                return pid
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        return try XCTUnwrap(nil as pid_t?, "Cursor never received the model request")
+    }
+
     private func makeServerScript(in directory: URL) throws -> URL {
         let scriptURL = directory.appendingPathComponent("cursor_discovery_server.py")
         let script = #"""
         #!/usr/bin/env python3
         import json
         import os
+        import signal
         import sys
 
         config_options = [
@@ -136,6 +199,14 @@ final class CursorACPModelDiscoveryTests: XCTestCase {
             elif method == "cursor/list_available_models":
                 if os.environ.get("ACP_HANG_DISCOVERY") == "1":
                     continue
+                pid_file = os.environ.get("ACP_STUCK_PID_FILE")
+                if pid_file:
+                    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                    with open(pid_file + ".new", "w") as file:
+                        file.write(str(os.getpid()))
+                    os.rename(pid_file + ".new", pid_file)
+                    while True:
+                        signal.pause()
                 result = {"models": available_models}
             elif method == "session/set_config_option":
                 result = {"configOptions": config_options}
@@ -146,6 +217,25 @@ final class CursorACPModelDiscoveryTests: XCTestCase {
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
         return scriptURL
+    }
+}
+
+/// A check that ignores its cancellation.
+private actor StuckDiscoveryClient: CursorACPModelDiscoveryClient {
+    nonisolated let started = XCTestExpectation(description: "check started")
+    private var stuck: CheckedContinuation<Void, Never>?
+
+    func discoverModels(workspacePath _: String?) async throws -> ACPDiscoveredSessionModels? {
+        await withCheckedContinuation { continuation in
+            stuck = continuation
+            started.fulfill()
+        }
+        return nil
+    }
+
+    func release() {
+        stuck?.resume()
+        stuck = nil
     }
 }
 

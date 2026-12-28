@@ -461,6 +461,8 @@ actor ACPAgentSessionController {
         log("Launching ACP transport")
         diagnose(.phaseStarted("launch"))
         let environment = await resolvedEnvironment()
+        // A shutdown during that wait found no process to stop, so none may start now.
+        guard state == .launching else { throw ControllerError.transportClosed }
         try Self.preflightInjectedMCPServers(in: sessionConfiguration, environment: environment)
         let workingDirectory = CommandPathResolver.expandPath(
             launchConfiguration.workingDirectory ?? FileManager.default.temporaryDirectory.path,
@@ -1963,7 +1965,8 @@ actor ACPAgentSessionController {
         method: String,
         params: [String: Any]
     ) async throws -> RequestResponse {
-        guard process != nil else { throw ControllerError.processNotRunning }
+        // While the controller closes, `process` is still set, but nothing would answer or fail the request.
+        guard process != nil, state != .closing else { throw ControllerError.processNotRunning }
 
         let requestID = JSONRPCID.int(nextRequestID)
         nextRequestID += 1
