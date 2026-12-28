@@ -122,7 +122,7 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
                     // repair that follows must not be disturbed again.
                     if !removed {
                         removed = true
-                        await fixture.oracleViewModel.removeMessage(seeded.answerID)
+                        await fixture.oracleViewModel.removeMessage(seeded.answerID, from: seeded.session.id)
                     }
                     return try await fixture.oracleViewModel.chatData.saveChatSession(session, for: fixture.workspace)
                 }

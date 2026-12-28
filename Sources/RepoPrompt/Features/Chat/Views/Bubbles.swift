@@ -421,8 +421,8 @@ struct MessageBubble: View {
                         showingDeleteConfirmation: $showingDeleteConfirmation
                     )
 
-                    if actionPolicy.allowsMutatingActions {
-                        if let sessionID, sessionID == viewModel.currentSessionID {
+                    if actionPolicy.allowsMutatingActions, let sessionID {
+                        if sessionID == viewModel.currentSessionID {
                             EditButtonOverlay(isHoveringEdit: $isHoveringEdit, isDisabled: viewModel.isSessionStreaming(sessionID)) {
                                 draft = Edit(sessionID: sessionID, messageID: message.id, text: message.content)
                             }
@@ -430,6 +430,7 @@ struct MessageBubble: View {
 
                         DeleteButtonOverlay(
                             message: message,
+                            sessionID: sessionID,
                             viewModel: viewModel,
                             isHoveringDelete: $isHoveringDelete,
                             showingConfirmation: $showingDeleteConfirmation
@@ -486,7 +487,7 @@ struct MessageBubble: View {
                         showingDeleteConfirmation: $showingDeleteConfirmation
                     )
 
-                    if actionPolicy.allowsMutatingActions {
+                    if actionPolicy.allowsMutatingActions, let sessionID {
                         ForkButtonOverlay(
                             message: message,
                             viewModel: viewModel,
@@ -495,6 +496,7 @@ struct MessageBubble: View {
 
                         DeleteButtonOverlay(
                             message: message,
+                            sessionID: sessionID,
                             viewModel: viewModel,
                             isHoveringDelete: $isHoveringDelete,
                             showingConfirmation: $showingDeleteConfirmation
@@ -595,6 +597,7 @@ private struct EditButtonOverlay: View {
 
 private struct DeleteButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID
     @ObservedObject var viewModel: OracleViewModel
     @Binding var isHoveringDelete: Bool
     @Binding var showingConfirmation: Bool
@@ -607,7 +610,7 @@ private struct DeleteButtonOverlay: View {
                 Button(action: {
                     let id = message.id
                     Task {
-                        await viewModel.removeMessage(id)
+                        await viewModel.removeMessage(id, from: sessionID)
                     }
                 }) {
                     Image(systemName: "checkmark")
