@@ -592,23 +592,19 @@ import XCTest
                         store("between", in: row.second, of: row)
                         row.manager.pollAndSaveState()
                     }
-                    let newest = await row.stage.runtime.workspaceStore.canonicalWorkspaceSnapshot(row.workspace.id)
-                    let snapshot = try XCTUnwrap(newest)
-                    var theirs = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                        documentBytes: snapshot.document.documentBytes,
-                        fileURL: row.fileURL
-                    )
+                    let newest = try await runtimeWorkspace(row.workspace.id, in: row.stage.runtime)
+                    var theirs = newest.model
                     XCTAssertEqual(theirs.composeTabs[1].promptText, "between", "\(row.label): the runtime's document")
                     if hearsItsEcho {
                         try await waitUntil("the window to handle its echo") {
-                            row.manager.debugDomainAuthorityBaseline(for: row.workspace.id).digest == snapshot.document.contentDigest
+                            row.manager.debugDomainAuthorityBaseline(for: row.workspace.id).digest == newest.snapshot.document.contentDigest
                         }
                         store("Second", in: row.second, of: row)
                         theirs.composeTabs[1].name = "arrived"
                         _ = try await otherWriter(on: row.stage.runtime).replaceWorking(
                             theirs,
                             fileURL: row.fileURL,
-                            expectedWorkspaceRevision: snapshot.revisions.workingRevision
+                            expectedWorkspaceRevision: newest.snapshot.revisions.workingRevision
                         )
                         try await waitUntil("the other writer's change") { row.storedTab(row.second)?.name == "arrived" }
                     } else {
@@ -1291,18 +1287,14 @@ import XCTest
             thenShow marker: String? = nil,
             _ change: (inout WorkspaceModel) -> Void
         ) async throws {
-            let newest = await row.stage.runtime.workspaceStore.canonicalWorkspaceSnapshot(row.workspace.id)
-            let snapshot = try XCTUnwrap(newest)
-            var workspace = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                documentBytes: snapshot.document.documentBytes,
-                fileURL: row.fileURL
-            )
+            let newest = try await runtimeWorkspace(row.workspace.id, in: row.stage.runtime)
+            var workspace = newest.model
             change(&workspace)
             workspace.lastSearchQuery = marker ?? workspace.lastSearchQuery
             let outcome = try await otherWriter(on: row.stage.runtime).save(
                 workspace,
                 fileURL: row.fileURL,
-                expectedWorkspaceRevision: snapshot.revisions.workingRevision,
+                expectedWorkspaceRevision: newest.snapshot.revisions.workingRevision,
                 expectedContentDigest: nil
             )
             XCTAssertEqual(outcome.disposition, .applied, row.label)

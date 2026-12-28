@@ -737,19 +737,6 @@ import XCTest
             XCTAssertEqual(outcome.disposition, .applied, "the working commit")
         }
 
-        private func runtimeWorkspace(
-            _ workspaceID: UUID,
-            in runtime: MCPDomainRuntime
-        ) async throws -> (model: WorkspaceModel, snapshot: DomainWorkspaceSnapshot) {
-            let answer = await runtime.workspaceStore.canonicalWorkspaceSnapshot(workspaceID)
-            let snapshot = try XCTUnwrap(answer, "the runtime's document")
-            let model = try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                documentBytes: snapshot.document.documentBytes,
-                fileURL: snapshot.document.fileURL
-            )
-            return (model, snapshot)
-        }
-
         /// Replaces a workspace's file the way another program does.
         private func replaceFile(at fileURL: URL, activeTabPrompt: String) throws {
             var replaced = try savedWorkspace(at: fileURL)

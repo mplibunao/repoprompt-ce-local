@@ -10,8 +10,9 @@ The runtime (`DomainWorkspaceContextAuthority`) holds the saved workspaces for t
 | --- | --- | --- | --- |
 | 1. Merge two changed copies of a workspace | done | Review #493: keep other windows' changes | `feat(workspace): merge two changed copies of a workspace` |
 | 2. Use the merge wherever a window takes a version from the runtime | done | Review #493: keep other windows' changes | `fix(workspace): keep the changes of other windows` |
+| 3. Separate refactor pass | done | Refactor pass: #493 and #528 | `test(workspace): share the helper that reads the runtime's document` |
 
-I wrote both items myself. The session reviewed them until it had no more findings, and edited nothing. The request limited the budget to one agent and no Context Builder run.
+I wrote items 1 and 2 myself. The review session read them until it had no more findings, and edited nothing. I made the edits of item 3 that the refactor session proposed. The request limited the budget to one agent at a time and no Context Builder run.
 
 ## 1. Merge two changed copies of a workspace
 
@@ -41,3 +42,9 @@ I wrote both items myself. The session reviewed them until it had no more findin
 - Known and left: if a creation in another window, a delayed list reload, and two saves of this window overlap within milliseconds, an older version can count as newer. The reviewer doesn't expect it in practice, and closing it needs a new field in the runtime's snapshots.
 - Deferred: #489, a save that's already running can overwrite another window's change when this window has nothing unsaved. It can also remove a tab that was just pinned or edited there. #488, a window can record a newer revision without its content. #522, the sidebar can show an old tab name until the next save.
 - Deferred: #528, a window that switches to a workspace can show the file by itself. This change must go into the same release candidate as the fix for it. The merge would take what differs in an outdated file for changes of this window and write it over newer ones.
+
+## 3. Separate refactor pass
+
+- Decision: an agent that hadn't seen the change looked at #493 and #528 together. In `PromptEditSaveTests`, `testGoingBackDuringASaveStaysAnEdit` and the helper `saveElsewhere` repeated the steps that read the runtime's version of a workspace. Both now use `runtimeWorkspace`, which moved from `WindowLaunchRestoreTests` into the shared test helpers. The app's code stays the same. Source: refactor pass.
+- Rejected: dropping `workspaceID` from the entries of `sentDocuments`, the window's list of what it has sent to the runtime, although the `workspace` in each entry has the same ID. It would mean editing `forgetDocuments`, `forgetOlderDocuments`, and older test code, which this change doesn't touch.
+- Evidence: with this commit, all 188 tests in the nine suites of item 2, `DebugProfilePersistenceIsolationTests`, and `WorkspaceSwitchPresentationTests` pass. The app and `repoprompt-mcp` build. Formatting and lint are clean.
