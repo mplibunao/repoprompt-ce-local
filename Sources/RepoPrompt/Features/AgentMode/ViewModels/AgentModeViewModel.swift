@@ -2301,6 +2301,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             },
             prependPendingHandoff: { [weak self] text, session in
                 self?.prependPendingHandoffIfNeeded(text, session: session) ?? text
+            },
+            didSendHandoff: { [weak self] session in
+                self?.recordPendingHandoffSendOutcome(for: session, didSend: true)
             }
         )
         capabilities.adoptProviderTurn = { [weak self] session, listener, turnID in

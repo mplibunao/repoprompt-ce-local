@@ -1116,6 +1116,9 @@ final class AgentTabSession: ObservableObject {
     /// the first message's prompt fails that message. The expected and accepted sets don't show it,
     /// because both are empty again once an adopted turn has been answered.
     var claudeAttemptHasRegisteredTurn = false
+    #if DEBUG
+        var test_beforeClaudeInitialSendOutcome: (@MainActor () async -> Void)?
+    #endif
     /// The lease of the chat's last Claude run start. Replacement processes and turns Claude Code starts itself use it.
     var claudeBootstrapLease: MCPBootstrapLease?
     /// The connection policy that `attemptID`'s latest replacement process got.

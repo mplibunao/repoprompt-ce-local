@@ -1266,7 +1266,7 @@ final class AgentModeRunService {
                     // Whoever took the head put back a handoff staged by then. Preparing the text
                     // may have staged it since, and nothing was sent, so the next message carries
                     // it. A handoff another message staged meanwhile stays with that message.
-                    if Self.textCarriesStagedHandoff(augmentedSteeringText, session: session) {
+                    if session.pendingHandoff.isStaged(in: augmentedSteeringText) {
                         hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
                     }
                     continue
@@ -1318,7 +1318,6 @@ final class AgentModeRunService {
                 let unsent: (reason: ClaudeUnsentSteerReason, composerMessage: String)
                 switch sendOutcome {
                 case .sent:
-                    hooks.providerInput.recordPendingHandoffSendOutcome(session, true)
                     await hooks.continuation.signalMCPInstructionDelivered(session)
                     continue
                 case let .failed(message):
@@ -1399,15 +1398,6 @@ final class AgentModeRunService {
         session.claudeSteeringFlush = .init(id: flushID, attemptID: runAttemptID, task: task)
 
         return true
-    }
-
-    /// Whether `text` starts with the staged pending handoff, as preparing a message's text puts it.
-    private static func textCarriesStagedHandoff(_ text: String, session: AgentTabSession) -> Bool {
-        guard session.pendingHandoff.isStagedForSend,
-              let payload = session.pendingHandoff.payload?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !payload.isEmpty
-        else { return false }
-        return text.hasPrefix(payload)
     }
 
     /// Waits, before an interrupt, for RepoPrompt's MCP tools and the run's child `agent_run`
