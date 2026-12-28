@@ -750,6 +750,14 @@ private enum AppSettingsMCPRegistry {
             candidateProvider: aiModelRawCandidates
         ),
         boolSetting(
+            key: "models.additional_oracles_enabled",
+            group: "models",
+            label: "Ask the Additional Oracles",
+            description: "Whether the additional Oracles answer new conversations. Off keeps the list in models.additional_oracle_models. This changes the global Agent Models profile. Workspaces with their own profile keep their own switch.",
+            read: { .bool($0.globalAgentModelsProfile().additionalOraclesEnabled) },
+            write: { try $0.setAdditionalOraclesEnabled(requiredBool(from: $1)) }
+        ),
+        boolSetting(
             key: "models.sync_chat_model_with_oracle",
             group: "models",
             label: "Sync Built-in Chat with Oracle",

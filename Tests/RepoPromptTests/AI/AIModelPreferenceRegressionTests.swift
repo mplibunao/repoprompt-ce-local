@@ -407,6 +407,24 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
         XCTAssertEqual(store.preferredComposeModelRaw(), chat.rawValue)
     }
 
+    @MainActor
+    func testPopoverSwitchChangesOnlyTheShownWorkspacesOwnProfile() throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: temp) }
+        let store = try makeIsolatedStore(temp.appendingPathComponent("Settings/globalSettings.json"))
+        let workspace = UUID()
+        store.setWorkspaceAgentModelsProfile(workspaceID: workspace, profile: .init(additionalOracleModelRaws: ["first", "second"]))
+        let prompt = makePrompt(store: store, models: [])
+        prompt.fileManager.setCurrentWorkspaceID(workspace)
+
+        prompt.additionalOraclesEnabled = false
+        XCTAssertFalse(prompt.additionalOraclesEnabled)
+        XCTAssertTrue(store.globalAgentModelsProfile().additionalOraclesEnabled)
+        let profile = store.workspaceAgentModelsProfile(for: workspace)
+        XCTAssertEqual(profile?.additionalOraclesEnabled, false)
+        XCTAssertEqual(profile?.additionalOracleModelRaws, ["first", "second"])
+    }
+
     // MARK: - Restricted model fallback
 
     @MainActor

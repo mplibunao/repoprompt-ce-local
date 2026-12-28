@@ -81,6 +81,10 @@ struct ModelPresetsSettingsView: View {
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 300)
 
+            oracleNote
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 300)
+
             Button(action: {
                 // Create default preset from current chat model
                 let defaultPreset = ModelPreset.fromCurrentChatModel(modelRawString: promptViewModel.newChatModelRaw)
@@ -95,6 +99,17 @@ struct ModelPresetsSettingsView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    @ViewBuilder
+    private var oracleNote: some View {
+        // Hidden presets choose no model, so the additional Oracles do answer.
+        if !presetsTemporarilyDisabled {
+            Text("A preset asks one Oracle. While \"Use Oracle Model Presets for MCP\" is on and a preset exists, the additional Oracles from Agent Models don't answer agents.")
+                .font(FontScalePreset.current.captionFont)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
     private var presetsContent: some View {
         VStack(alignment: .leading, spacing: 16) {
             // Header with description
@@ -102,6 +117,7 @@ struct ModelPresetsSettingsView: View {
                 Text("Define custom model configurations for different use cases")
                     .font(FontScalePreset.current.font)
                     .foregroundColor(.secondary)
+                oracleNote
             }
 
             // Toolbar

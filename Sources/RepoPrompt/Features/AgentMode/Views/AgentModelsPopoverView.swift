@@ -169,7 +169,8 @@ struct AgentModelsPopoverView: View {
     // MARK: - Oracle Plan Model
 
     private var oraclePlanModelSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let profile = promptViewModel.currentAgentModelsProfile()
+        return VStack(alignment: .leading, spacing: 6) {
             Text("Oracle / Plan Model")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
                 .foregroundColor(.secondary)
@@ -182,6 +183,18 @@ struct AgentModelsPopoverView: View {
                 isInGeneralSettings: false,
                 destination: .planningModel(promptVM: promptViewModel)
             )
+
+            if let additional = profile.additionalOracleModelRaws {
+                Toggle("Ask the additional Oracles (\(additional.count))", isOn: $promptViewModel.additionalOraclesEnabled)
+                    .toggleStyle(.checkbox)
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+            }
+
+            if GlobalSettingsStore.shared.presetsSilenceAdditionalOracles(of: profile, presets: ModelPresetsManager.shared.presets) {
+                Text("A Model Preset is on, so only one Oracle answers agents.")
+                    .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
+                    .foregroundColor(.orange)
+            }
 
             Text("Used by ask_oracle, oracle_send, and context_builder plan/review.")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 10))

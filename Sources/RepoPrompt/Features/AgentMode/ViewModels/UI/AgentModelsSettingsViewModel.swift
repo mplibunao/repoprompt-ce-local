@@ -351,6 +351,15 @@ final class AgentModelsSettingsViewModel: ObservableObject {
         profileSnapshot.additionalOracleModelRaws ?? []
     }
 
+    var additionalOraclesEnabled: Bool {
+        get { profileSnapshot.additionalOraclesEnabled }
+        set {
+            updateSelectedProfile(reason: "agent_models.additional_oracles_toggle") { profile in
+                profile.additionalOraclesEnabled = newValue
+            }
+        }
+    }
+
     var canAddOracle: Bool {
         profileSnapshot.planningModelRaw != nil && additionalOracleModelRaws.count < OracleRosterContract.maximumAdditionalCount
     }

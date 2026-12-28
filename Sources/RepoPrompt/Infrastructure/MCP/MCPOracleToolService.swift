@@ -496,9 +496,11 @@ struct MCPOracleToolService {
             lines.append("- \(model.id): \(model.name) — modes: \(modesText)\(descText)")
         }
         if !additional.isEmpty {
-            lines.append(usingPresets ? "Additional Oracles (unavailable with Model Presets):" : "Additional Oracles (ID and count):")
+            let enabled = profile.additionalOraclesEnabled
+            let note = enabled ? (usingPresets ? "unavailable with Model Presets" : "ID and count") : "switched off in Settings"
+            lines.append("Additional Oracles (\(note)):")
             for choice in OracleRosterContract.choices(in: additional) {
-                let available = !usingPresets && !missingPrimary && configuredOracleModel(choice.id) != nil
+                let available = enabled && !usingPresets && !missingPrimary && configuredOracleModel(choice.id) != nil
                 lines.append("- \(choice.label): \(available ? "available" : "unavailable")")
             }
         }

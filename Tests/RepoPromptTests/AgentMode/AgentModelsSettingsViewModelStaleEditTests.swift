@@ -274,6 +274,45 @@ final class AgentModelsSettingsViewModelStaleEditTests: XCTestCase {
         XCTAssertEqual(viewModel.additionalOracleModelRaws, ["fresh"])
     }
 
+    func testSwitchingOraclesOffChangesOnlyTheSelectedProfileAndKeepsItsList() throws {
+        let fixture = try makeFixture()
+        fixture.store.setAdditionalOracleModelRaws(["a", "b"])
+        let global = fixture.store.globalAgentModelsProfile()
+        let workspaceID = UUID()
+        let viewModel = makeViewModel(fixture: fixture, workspaceID: workspaceID)
+        viewModel.setInheritanceMode(.useWorkspaceOverrides)
+        viewModel.additionalOraclesEnabled = false
+
+        let workspace = try XCTUnwrap(fixture.store.workspaceAgentModelsProfile(for: workspaceID))
+        XCTAssertFalse(workspace.additionalOraclesEnabled)
+        XCTAssertEqual(workspace.additionalOracleModelRaws, ["a", "b"])
+        XCTAssertEqual(fixture.store.globalAgentModelsProfile(), global)
+        XCTAssertFalse(viewModel.additionalOraclesEnabled)
+        viewModel.setInheritanceMode(.useGlobalSettings)
+        XCTAssertTrue(viewModel.additionalOraclesEnabled)
+    }
+
+    func testPresetHintShowsOnlyWhilePresetsKeepOraclesFromAnswering() throws {
+        let store = try makeFixture().store
+        let preset = ModelPreset(name: "One", model: .gpt5)
+        func shows(_ presets: [ModelPreset]) -> Bool {
+            store.presetsSilenceAdditionalOracles(of: store.globalAgentModelsProfile(), presets: presets)
+        }
+        store.setMCPShowModelPresets(true)
+        XCTAssertFalse(shows([preset]), "no additional Oracle")
+        store.setAdditionalOracleModelRaws(["a"])
+        XCTAssertTrue(shows([preset]))
+        XCTAssertFalse(shows([]), "no preset")
+        store.setMCPTemporarilyDisablePresets(true)
+        XCTAssertFalse(shows([preset]), "presets hidden by the Setup Wizard")
+        store.setMCPTemporarilyDisablePresets(false)
+        store.setMCPShowModelPresets(false)
+        XCTAssertFalse(shows([preset]), "presets off")
+        store.setMCPShowModelPresets(true)
+        store.setAdditionalOraclesEnabled(false)
+        XCTAssertFalse(shows([preset]), "additional Oracles off")
+    }
+
     func testAddRequiresAPrimaryAndStopsAtFiveOracles() throws {
         let fixture = try makeFixture()
         fixture.store.setAdditionalOracleModelRaws(["a", "b", "a"])

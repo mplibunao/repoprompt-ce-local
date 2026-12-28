@@ -2154,7 +2154,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         _ requested: [String], workspaceID: UUID, mode: HeadlessMode, oracle: OracleViewModel
     ) async throws -> OracleViewModel.ModelSelectionResult {
         let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID)
-        let selected = try OracleRosterContract.selectAdditionalOracles(requested, from: profile.additionalOracleModelRaws ?? [])
+        let selected = try OracleRosterContract.selectAdditionalOracles(
+            requested, from: profile.additionalOracleModelRaws ?? [], enabled: profile.additionalOraclesEnabled
+        )
         return try await oracle.resolveMCPFollowUpModel(
             mode: mode.mcpModeName, primary: profile.planningModelRaw ?? "", additional: selected
         )
@@ -6069,9 +6071,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         _ profile: AgentModelsSettingsProfile, mode: HeadlessMode, oracle: OracleViewModel
     ) async throws -> OracleViewModel.ModelSelectionResult {
         let primary = profile.planningModelRaw ?? ""
-        if let extra = profile.additionalOracleModelRaws, !extra.isEmpty,
-           !primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        {
+        let extra = profile.askedAdditionalOracleModelRaws
+        if !extra.isEmpty, !primary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return try await oracle.selectModel(
                 modelParam: nil, mode: mode.mcpModeName, allPresets: [], promptVM: promptManager,
                 planningModelRawOverride: primary, additionalOracleModels: extra

@@ -739,6 +739,14 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             XCTAssertEqual(reload().globalAgentModelsProfile().additionalOracleModelRaws, ids)
             XCTAssertEqual(reload().effectiveAgentModelsProfile(workspaceID: workspace).additionalOracleModelRaws, local)
 
+            let toggle = "models.additional_oracles_enabled"
+            let on = try await service.handleForTesting(["op": .string("get"), "key": .string(toggle)])
+            XCTAssertEqual(on.objectValue?["values"]?.objectValue?[toggle], .bool(true))
+            _ = try await service.handleForTesting(["op": .string("set"), "key": .string(toggle), "value": .bool(false)])
+            XCTAssertFalse(reload().globalAgentModelsProfile().additionalOraclesEnabled)
+            XCTAssertEqual(reload().globalAgentModelsProfile().additionalOracleModelRaws, ids)
+            XCTAssertTrue(reload().effectiveAgentModelsProfile(workspaceID: workspace).additionalOraclesEnabled)
+
             let before = try Data(contentsOf: file)
             let invalid: [Value] = [
                 .null, .string("codex_custom_a"), .array([.string(" ")]), .array([.int(1)]),

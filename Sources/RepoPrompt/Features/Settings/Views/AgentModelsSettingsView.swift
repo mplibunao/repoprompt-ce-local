@@ -32,6 +32,8 @@ struct AgentModelsSettingsView: View {
     var onNavigate: ((SettingsTab) -> Void)?
 
     @StateObject private var viewModel: AgentModelsSettingsViewModel
+    @ObservedObject private var globalSettings = GlobalSettingsStore.shared
+    @ObservedObject private var presetsManager = ModelPresetsManager.shared
     @State private var showAdvanced: Bool = false
     @State private var showSettingsPopover: Bool = false
     @State private var showCopyWorkspaceToGlobalConfirmation: Bool = false
@@ -382,6 +384,29 @@ struct AgentModelsSettingsView: View {
                     .foregroundColor(.secondary)
             }
 
+            Toggle(isOn: $viewModel.additionalOraclesEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Ask the additional Oracles")
+                        .font(.callout)
+                    Text("When on, each one answers every new Oracle conversation, so usage grows with each Oracle you add, and the reply waits for the slowest. When off, new conversations ask only one Oracle. The list stays, and a conversation that already has several Oracles keeps asking all of them.")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .toggleStyle(.switch)
+
+            if globalSettings.presetsSilenceAdditionalOracles(of: viewModel.profileSnapshot, presets: presetsManager.presets) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundColor(.orange)
+                    Text("Model Presets are on, and a preset asks one Oracle. The additional Oracles don't answer agents until you turn off \"Use Oracle Model Presets for MCP\" or delete every preset.")
+                        .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(.caption)
+            }
+
             ForEach(viewModel.additionalOracleModelRaws.indices, id: \.self) { index in
                 let destination = viewModel.additionalOracleModelDestination(at: index)
                 HStack(spacing: 12) {
@@ -406,11 +431,6 @@ struct AgentModelsSettingsView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(!viewModel.canAddOracle)
-
-            Text("Each additional Oracle answers every new Oracle request, so usage grows with each one you add. A request that uses a Model Preset asks one Oracle. The reply waits for the slowest Oracle.")
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

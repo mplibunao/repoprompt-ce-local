@@ -857,6 +857,36 @@ final class GlobalSettingsPersistenceSafetyTests: XCTestCase {
         )
     }
 
+    /// The switch keeps its list and its value in both scopes, also through a write of the whole profile. An older
+    /// build can still open the file.
+    func testSwitchedOffOraclesStayOffWithoutRaisingTheSchemaVersion() throws {
+        let roster = ["x-ai/grok-code"]
+        let workspaceID = UUID()
+        let store = try makeStore()
+        store.setAdditionalOracleModelRaws(roster)
+        store.setWorkspaceAgentModelsInheritanceMode(workspaceID: workspaceID, mode: .useWorkspaceOverrides)
+        let version = try readJSONObject()["schemaVersion"] as? Int
+
+        store.setAdditionalOraclesEnabled(false)
+        let reopened = try makeStore()
+        XCTAssertEqual(reopened.workspaceAgentModelsProfile(for: workspaceID)?.additionalOraclesEnabled, true)
+        reopened.setGlobalAgentModelsProfile(
+            reopened.globalAgentModelsProfile().replacingContextBuilderModel("anthropic/claude-sonnet", for: "openCode"),
+            contextBuilderWriteIntent: .userInitiated
+        )
+        var workspace = try XCTUnwrap(reopened.workspaceAgentModelsProfile(for: workspaceID))
+        workspace.additionalOraclesEnabled = false
+        reopened.setWorkspaceAgentModelsProfile(workspaceID: workspaceID, profile: workspace)
+
+        let saved = try makeStore()
+        for profile in try [saved.globalAgentModelsProfile(), XCTUnwrap(saved.workspaceAgentModelsProfile(for: workspaceID))] {
+            XCTAssertFalse(profile.additionalOraclesEnabled)
+            XCTAssertEqual(profile.additionalOracleModelRaws, roster)
+        }
+        XCTAssertEqual(try readJSONObject()["schemaVersion"] as? Int, version)
+        XCTAssertTrue(try JSONDecoder().decode(AgentModelsSettingsProfile.self, from: Data("{}".utf8)).additionalOraclesEnabled)
+    }
+
     /// A roster that isn't a list of strings blocks the file with its bytes unchanged, so it is
     /// never read as "no roster" and overwritten. The compatible import keeps everything else.
     func testMalformedOracleRosterBlocksWithBytesUnchanged() throws {
