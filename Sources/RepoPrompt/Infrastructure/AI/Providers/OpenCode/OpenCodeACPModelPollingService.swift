@@ -66,22 +66,15 @@ struct OpenCodeACPControllerModelDiscoveryClient: OpenCodeACPModelDiscoveryClien
         // catalog must be read from the controller's own verified snapshot — reading the
         // registry here would return stale/empty data and silently drop the model list.
         // The disposable controller is shut down on success, failure, and cancellation.
-        do {
+        return try await controller.runThenShutDown { controller in
             _ = try await controller.bootstrap()
-            guard let catalog = await controller.currentDiscoveredSessionModels() else {
-                await controller.shutdown()
-                return nil
-            }
+            guard let catalog = await controller.currentDiscoveredSessionModels() else { return nil }
 
             var parameterState: OpenCodeACPModelParameterState?
             if let modelRaw {
                 parameterState = await Self.probeParameters(for: modelRaw, controller: controller)
             }
-            await controller.shutdown()
             return OpenCodeACPModelDiscoveryResult(catalog: catalog, parameterState: parameterState)
-        } catch {
-            await controller.shutdown()
-            throw error
         }
     }
 
@@ -266,6 +259,7 @@ actor OpenCodeACPModelPollingService {
     private var jobsByKey: [JobKey: JobEntry] = [:]
     private var activeKey: JobKey?
     private var activeTask: Task<Void, Never>?
+    private let checks = ACPModelCheckRunner()
 
     /// Periodic refresh: ticks at `intervalNanos` while any catalog subscriber exists (the
     /// sole periodic-refresh driver) and coalesces due catalog refreshes through the shared
@@ -506,6 +500,7 @@ actor OpenCodeACPModelPollingService {
             }
             observation.subscribers.removeAll()
         }
+        await checks.shutdown()
     }
 
     // MARK: - Catalog internals
@@ -716,6 +711,7 @@ actor OpenCodeACPModelPollingService {
         queuedKeys.removeFirst()
         activeKey = key
         let client = client
+        let checks = checks
         let wireModel = key.wireModelRaw
         let workspace = key.workspacePath
         let deadlineNanos = jobDeadlineNanos
@@ -727,12 +723,14 @@ actor OpenCodeACPModelPollingService {
             // the client (including its shutdown `await`).
             let result: Result<OpenCodeACPModelDiscoveryResult?, Error>
             do {
-                let value = try await Self.runBoundedJob(
-                    client: client,
-                    workspacePath: workspace,
-                    modelRaw: wireModel,
-                    deadlineNanos: deadlineNanos
-                )
+                let value = try await checks.run {
+                    try await Self.runBoundedJob(
+                        client: client,
+                        workspacePath: workspace,
+                        modelRaw: wireModel,
+                        deadlineNanos: deadlineNanos
+                    )
+                }
                 result = .success(value)
             } catch {
                 result = .failure(error)

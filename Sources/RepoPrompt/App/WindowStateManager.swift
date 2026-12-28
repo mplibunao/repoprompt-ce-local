@@ -1301,9 +1301,11 @@ class WindowStatesManager: ObservableObject {
         }
         // Stop dedicated CLI model polling so background refreshes cannot race shutdown.
         await CodexModelPollingService.shared.shutdown()
-        await OpenCodeACPModelPollingService.shared.shutdown()
-        await CursorACPModelPollingService.shared.shutdown()
-        await GrokBuildACPModelPollingService.shared.shutdown()
+        // Each waits for its running check, up to a limit. They wait together, so the quit waits for one limit at most.
+        async let openCode: Void = OpenCodeACPModelPollingService.shared.shutdown()
+        async let cursor: Void = CursorACPModelPollingService.shared.shutdown()
+        async let grokBuild: Void = GrokBuildACPModelPollingService.shared.shutdown()
+        _ = await (openCode, cursor, grokBuild)
     }
 
     private func deduplicatedWindows(_ windows: [WindowState]) -> [WindowState] {
