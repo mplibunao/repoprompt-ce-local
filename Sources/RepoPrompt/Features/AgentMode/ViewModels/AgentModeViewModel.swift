@@ -804,6 +804,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var tabDraftText: [UUID: String] = [:]
+    /// What the editors held for sessions that were dropped with all of it in their files, by tab ID.
+    var editorTextOfDroppedTabs: [UUID: String] = [:]
     private var cancellables = Set<AnyCancellable>()
     private let listeners = ListenerRegistry()
     private var isAgentModeActive = false
@@ -4446,7 +4448,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func prepareSessionForWindowClose(_ session: TabSession) async {
         flushStreamedText(session)
         removePendingUIRefresh(for: session.tabID)
-        cancelPersistedLoad(for: session)
+        if !session.hasEditsWaitingForLoad {
+            cancelPersistedLoad(for: session)
+        }
         // cancelEphemeralRuntimeState() cancels and nils agentTask before the
         // graceful cancelAgentRun() path below. This ordering is safe because
         // cancelAgentRun → runService.cancelRun only uses agentTask for a
@@ -4468,10 +4472,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await session.disposeProviderIfPresent()
         await codexCoordinator.shutdownCodexSession(session)
         await claudeCoordinator.shutdownClaudeSession(session)
-        // What was typed or changed while the chat was loading can only be saved with the loaded chat.
-        if session.needsSave, !session.isSavedChatLoaded, !session.hasCurrentRestorationFailure {
-            await loadSessionFromDisk(for: session)
-        }
+        await loadBeforeDrop(session)
         writeBeforeDrop(session)
         let sessionID = boundSessionID(for: session.tabID)
         await cleanupMCPRunRoutingIfPresent(
@@ -4674,6 +4675,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let draft = tabDraftText.removeValue(forKey: tabID) {
             newSession.draftText = draft
         }
+        newSession.editorTextInFile = editorTextOfDroppedTabs.removeValue(forKey: tabID)
         configureMCPStateObservation(for: newSession)
         return newSession
     }
@@ -14881,7 +14883,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
         flushStreamedText(session)
         removePendingUIRefresh(for: session.tabID)
-        cancelPersistedLoad(for: session)
+        if !session.hasEditsWaitingForLoad {
+            cancelPersistedLoad(for: session)
+        }
         // cancelEphemeralRuntimeState() cancels and nils agentTask before the
         // graceful cancelAgentRun() call in handleWorkspaceSwitch. See
         // prepareSessionForWindowClose for why this ordering is safe.
@@ -15068,6 +15072,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         for session in sessions.values where session.runState.isActive {
             await cancelAgentRun(tabID: session.tabID)
         }
+        for session in sessions.values {
+            await loadBeforeDrop(session)
+        }
+        // Another switch can have come during the waits. It drops these sessions itself, and the ones
+        // that are here now can already belong to its workspace.
+        guard sessionIndexStore.isWorkspaceActivationCurrent(owner, workspace: workspace) else { return }
         // Ownership-transfer slice: from finalize through scheduleBackgroundCleanup
         // this must stay one uninterrupted main-actor region with no await, so a
         // successor can never install or observe state on a discarded session
@@ -16512,12 +16522,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #endif
     }
 
+    private func loadBeforeDrop(_ session: TabSession) async {
+        guard session.hasEditsWaitingForLoad else { return }
+        await loadSessionFromDisk(for: session)
+    }
+
     /// Copies a chat whose session is about to be dropped or to get another chat, and writes the copy
     /// in the background, if it has unsaved changes. Its delayed save would no longer find the chat.
     /// The write comes after one that is still running for the chat, and a load of the chat waits for it.
     /// Messages that still wait go back to the message box first, so that the copy has them there.
     private func writeBeforeDrop(_ session: TabSession) {
         runService.returnWaitingMessages(session: session, beforeDrop: true)
+        defer {
+            // Without a copy in the file, the text that the editor stores again is the only one.
+            editorTextOfDroppedTabs[session.tabID] = session.unsentMessage == session.savedUnsentMessage ? session.editorText : nil
+        }
         // `needsSave` compares the composer with the file from before a running save, and that save
         // may be writing other text.
         let saveIsRunning = session.activeAgentSessionID.map { saveInFlightSessionIDs.contains($0) } ?? false
@@ -16531,6 +16550,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return
         }
         let (chat, itemCount) = makeChatToSave(session, sessionID: sessionID, in: workspace)
+        session.savedUnsentMessage = chat.unsentMessage
+        session.isDirty = false
         _ = savedChats.write(sessionID: sessionID) { [agentSessionSaver] in
             do {
                 _ = try await agentSessionSaver(chat, workspace, itemCount)
@@ -16556,9 +16577,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async -> Result<Void, AgentSessionPersistenceFailure> {
         guard let capturedSession = sessions[tabID] else { return .success(()) }
         let capturedBinding = capturedSession.persistentSessionBindingIdentity
-        if waitsForLoadOfEditedChat, capturedSession.needsSave, !capturedSession.isSavedChatLoaded,
-           capturedSession.persistedLoadTask != nil || !capturedSession.hasCurrentRestorationFailure
-        {
+        if waitsForLoadOfEditedChat, capturedSession.hasEditsWaitingForLoad {
             await loadSessionFromDisk(for: capturedSession)
         }
 
