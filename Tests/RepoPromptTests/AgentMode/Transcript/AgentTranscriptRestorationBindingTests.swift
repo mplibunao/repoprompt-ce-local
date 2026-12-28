@@ -10,7 +10,8 @@
     /// saved rows, which state the pane shows, and Retry after a load that failed. Several start the
     /// load from a workspace switch while the prompt doesn't show a tab, then select the tab. They also
     /// cover the saved Auto Edit setting, which the session and the approval store share. The last group
-    /// covers what MCP callers and archiving do with a chat that isn't loaded.
+    /// covers how MCP callers resume and list saved chats, and what they and archiving do with a chat
+    /// that isn't loaded.
     @MainActor
     final class AgentTranscriptRestorationBindingTests: XCTestCase {
         private static let waitTimeout: TimeInterval = 5
@@ -687,7 +688,8 @@
                 await waitForActivations(1, in: fixture, description: "first window loads the sibling")
                 XCTAssertEqual(held.session.persistedSourceFileURL, fixture.savedFileURL)
 
-                await withSecondWindow(fixture) { model in
+                await withSecondWindow(fixture) { second in
+                    let model = second.agentModeViewModel
                     let tab = fixture.tabID
                     let session = await model.ensureSessionReady(tabID: tab)
                     XCTAssertEqual(session.persistedSourceFileURL, fixture.savedFileURL)
@@ -987,19 +989,7 @@
             try await withSavedTabFixture(selectsTab: true, linksTab: false) { fixture in
                 let viewModel = fixture.viewModel
                 let tabID = fixture.tabID
-                viewModel.upsertSessionIndex(
-                    sessionID: fixture.sessionID,
-                    tabID: tabID,
-                    name: "Saved session",
-                    lastUserMessageAt: nil,
-                    savedAt: Date(),
-                    lastRunStateRaw: nil,
-                    itemCount: 1,
-                    agentKindRaw: nil,
-                    agentModelRaw: nil,
-                    agentReasoningEffortRaw: nil,
-                    autoEditEnabled: false
-                )
+                indexSavedChat(fixture.sessionID, tabID: tabID, name: "Saved session", in: viewModel)
                 XCTAssertEqual(viewModel.boundSessionID(for: tabID), fixture.sessionID, "Precondition: the sidebar index names the chat.")
                 let session = viewModel.session(for: tabID)
                 XCTAssertNil(session.activeAgentSessionID, "Precondition: the tab has no link.")
@@ -1099,6 +1089,131 @@
         }
 
         // MARK: - MCP and archiving
+
+        /// A saved chat that an MCP caller resumes in a new tab keeps its name in the reply, in the
+        /// tab, and in the file after the next save. The name comes from the file: the sidebar index
+        /// can list the chat under the name of a tab that isn't linked to it.
+        func testMCPResumeOfASavedChatInANewTabKeepsItsName() async throws {
+            try await withSavedTabFixture(linksTab: false) { fixture in
+                let viewModel = fixture.viewModel
+                fixture.gate.open()
+                indexSavedChat(fixture.sessionID, tabID: fixture.tabID, name: "Saved", in: viewModel)
+
+                let reply = try await makeAgentManageService(fixture.window).execute(args: [
+                    "op": .string("resume_session"),
+                    "session_id": .string(fixture.sessionID.uuidString)
+                ])
+
+                XCTAssertEqual(reply.objectValue?["name"], .string("Saved session"))
+                let resumed = try XCTUnwrap(viewModel.mcpControlledSession(sessionID: fixture.sessionID))
+                XCTAssertNotEqual(resumed.tabID, fixture.tabID, "Precondition: the resume made a tab.")
+                XCTAssertEqual(fixture.window.workspaceManager.composeTab(with: resumed.tabID)?.name, "Saved session")
+                resumed.isDirty = true
+                await viewModel.flushSave(for: resumed.tabID)
+                XCTAssertFalse(resumed.isDirty, "Precondition: the save reached the file.")
+                try await assertFileHoldsSavedRow(fixture, named: "Saved session")
+                await viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
+            }
+        }
+
+        /// A link that opens another chat in the tab writes the replaced chat in the background. A
+        /// resume of that chat waits for the write before it takes the name, or the next save would
+        /// bring the old name back.
+        func testMCPResumeDuringTheChatsLastWriteTakesTheWrittenName() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let writes = PreparationGate()
+                defer { writes.open() }
+                _ = try await loadSavedChat(fixture)
+                let linkedChat = AgentSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Linked")
+                    .withItems([.user("Sent in the linked chat")])
+                _ = try await AgentSessionDataService.shared.saveAgentSession(linkedChat, for: fixture.workspace)
+                holdSaves(of: viewModel, at: writes)
+                viewModel.renameSession(tabID: fixture.tabID, to: "Renamed just before")
+                let linked = await viewModel.activateRoutedAgentSession(
+                    tabID: fixture.tabID,
+                    sessionID: linkedChat.id,
+                    workspace: fixture.workspace
+                )
+                XCTAssertEqual(linked, .ready, "Precondition: the link opened the other chat.")
+                try await waitUntil("the write starts") { writes.entryCount > 0 }
+
+                let service = makeAgentManageService(fixture.window)
+                let resuming = Task {
+                    try await service.execute(args: [
+                        "op": .string("resume_session"),
+                        "session_id": .string(fixture.sessionID.uuidString)
+                    ])
+                }
+                for _ in 0 ..< 200 {
+                    await Task.yield()
+                }
+                writes.open()
+
+                let reply = try await resuming.value
+                XCTAssertEqual(reply.objectValue?["name"], .string("Renamed just before"))
+                await viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
+            }
+        }
+
+        /// No agent process outlives the app, so after a relaunch `list_sessions` reports a chat that
+        /// was saved during a run as idle, before anyone opens it. While another window runs the
+        /// chat, it's listed with that run's state, even when the asked window has it open but idle.
+        func testMCPListShowsASavedRunAsActiveOnlyWhileAWindowRunsIt() async throws {
+            try await withSavedTabFixture { fixture in
+                let savedOnly = UUID()
+                let savedAndIndexed = UUID()
+                for sessionID in [savedOnly, savedAndIndexed] {
+                    _ = try await AgentSessionDataService.shared.saveAgentSession(
+                        AgentSession(
+                            id: sessionID,
+                            workspaceID: fixture.workspace.id,
+                            composeTabID: UUID(),
+                            name: "Saved while running",
+                            lastRunState: AgentSessionRunState.running.rawValue
+                        ),
+                        for: fixture.workspace
+                    )
+                }
+                indexSavedChat(savedAndIndexed, tabID: UUID(), name: "Saved while running", lastRunState: .running, in: fixture.viewModel)
+                let service = makeAgentManageService(fixture.window)
+                func listedStates(filter: String? = nil) async throws -> [String: String] {
+                    var args: [String: Value] = ["op": .string("list_sessions")]
+                    args["state"] = filter.map(Value.string)
+                    let reply = try await service.execute(args: args)
+                    let sessions = try XCTUnwrap(reply.objectValue?["sessions"]?.arrayValue).compactMap(\.objectValue)
+                    return Dictionary(uniqueKeysWithValues: sessions.compactMap { session in
+                        guard let id = session["session_id"]?.stringValue else { return nil }
+                        return (id, session["state"]?.stringValue ?? "none")
+                    })
+                }
+
+                let afterRelaunch = try await listedStates()
+                XCTAssertEqual(afterRelaunch, [
+                    fixture.sessionID.uuidString: "completed",
+                    savedOnly.uuidString: "idle",
+                    savedAndIndexed.uuidString: "idle"
+                ])
+                let runningAfterRelaunch = try await listedStates(filter: "running")
+                XCTAssertEqual(runningAfterRelaunch, [:])
+
+                await withSecondWindow(fixture) { second in
+                    for sessionID in [savedOnly, savedAndIndexed] {
+                        let session = second.agentModeViewModel.session(for: UUID())
+                        session.testInstallPersistentSessionBinding(sessionID: sessionID)
+                        session.runState = .running
+                    }
+                    let bothRunning = [savedOnly.uuidString: "running", savedAndIndexed.uuidString: "running"]
+                    let runningElsewhere = try await listedStates(filter: "running")
+                    XCTAssertEqual(runningElsewhere, bothRunning)
+
+                    let idleHere = fixture.viewModel.session(for: UUID())
+                    idleHere.testInstallPersistentSessionBinding(sessionID: savedOnly)
+                    let runningElsewhereAndOpenHere = try await listedStates(filter: "running")
+                    XCTAssertEqual(runningElsewhereAndOpenHere, bothRunning)
+                }
+            }
+        }
 
         /// An MCP caller that resumes a chat whose file can't be read gets the reason, not a tab
         /// that holds none of the chat. The tab made for the resume goes away again and the file
@@ -1268,22 +1383,7 @@
         func testMCPTranscriptReadsOfAChatThatCouldNotBeLoadedRefuse() async throws {
             try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
                 let held = try await activateSelectedTabAndFailLoad(fixture)
-                let window = fixture.window
-                let service = AgentManageMCPToolService(
-                    toolName: MCPWindowToolName.agentManage,
-                    captureRequestMetadata: {
-                        MCPServerViewModel.RequestMetadata(
-                            connectionID: UUID(),
-                            clientName: "agent-transcript-restoration-tests",
-                            windowID: window.windowID
-                        )
-                    },
-                    requireTargetWindow: { window },
-                    resolveSpawnSourceTabID: { _ in nil },
-                    resolveSpawnParentSessionID: { _, _ in nil },
-                    bindCurrentRequestToTab: { _, _ in },
-                    restrictDiscoveryToRoleLabels: { _ in false }
-                )
+                let service = makeAgentManageService(fixture.window)
 
                 for op in ["get_log", "extract_handoff"] {
                     await assertRefused(AgentModeViewModel.TabSession.savedChatLoadFailedMessage, op) {
@@ -1462,7 +1562,8 @@
 
                 try await closeWindow(fixture)
 
-                await withSecondWindow(fixture) { model in
+                await withSecondWindow(fixture) { second in
+                    let model = second.agentModeViewModel
                     let reopened = await model.ensureSessionReady(tabID: fixture.tabID)
                     XCTAssertEqual(reopened.draftText, "Returned follow-up")
                     XCTAssertEqual(reopened.pendingTaggedFileAttachments.map(\.relativePath), [taggedFile.relativePath])
@@ -1838,7 +1939,7 @@
         /// Opens another window on the fixture's workspace and tab for `body`, then closes it.
         private func withSecondWindow(
             _ fixture: SavedTabFixture,
-            _ body: (AgentModeViewModel) async throws -> Void
+            _ body: (WindowState) async throws -> Void
         ) async {
             let previous = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
@@ -1853,7 +1954,7 @@
                 activeComposeTabID: fixture.tabID
             )
             do {
-                try await body(second.agentModeViewModel)
+                try await body(second)
             } catch {
                 XCTFail("Using the second window failed: \(error)")
             }
@@ -1959,6 +2060,47 @@
                 forceAutoEditEnabled: false,
                 autoEditEnabledBeforeOverride: session.autoEditEnabled,
                 taskLabelKind: nil
+            )
+        }
+
+        private func makeAgentManageService(_ window: WindowState) -> AgentManageMCPToolService {
+            AgentManageMCPToolService(
+                toolName: MCPWindowToolName.agentManage,
+                captureRequestMetadata: {
+                    MCPServerViewModel.RequestMetadata(
+                        connectionID: UUID(),
+                        clientName: "agent-transcript-restoration-tests",
+                        windowID: window.windowID
+                    )
+                },
+                requireTargetWindow: { window },
+                resolveSpawnSourceTabID: { _ in nil },
+                resolveSpawnParentSessionID: { _, _ in nil },
+                bindCurrentRequestToTab: { _, _ in },
+                restrictDiscoveryToRoleLabels: { _ in false }
+            )
+        }
+
+        /// Lists a chat in the window's sidebar index under `name`, for `tabID`.
+        private func indexSavedChat(
+            _ sessionID: UUID,
+            tabID: UUID,
+            name: String,
+            lastRunState: AgentSessionRunState? = nil,
+            in viewModel: AgentModeViewModel
+        ) {
+            viewModel.upsertSessionIndex(
+                sessionID: sessionID,
+                tabID: tabID,
+                name: name,
+                lastUserMessageAt: nil,
+                savedAt: Date(),
+                lastRunStateRaw: lastRunState?.rawValue,
+                itemCount: 1,
+                agentKindRaw: nil,
+                agentModelRaw: nil,
+                agentReasoningEffortRaw: nil,
+                autoEditEnabled: false
             )
         }
 
