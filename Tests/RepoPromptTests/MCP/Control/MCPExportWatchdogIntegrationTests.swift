@@ -1290,10 +1290,9 @@ import XCTest
             try await withLeasedFixture { fixture, endpoint in
                 let context = fixture.contextA
                 let manager = context.window.workspaceManager
+                let server = context.window.mcpServer
                 let editor = context.window.promptManager
-                let otherTabID = UUID()
 
-                try Self.appendBackgroundTab(otherTabID, to: context)
                 try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
                 XCTAssertEqual(manager.workspace(withID: context.workspaceID)?.activeComposeTabID, context.tabID)
                 let stored = try await endpoint.callTool(
@@ -1301,26 +1300,24 @@ import XCTest
                     arguments: ["op": "set", "text": "stored prompt"]
                 )
                 XCTAssertFalse(stored.rawJSON.contains("\"isError\":true"), stored.rawJSON)
-                // Until both reads finish, the editor's edit is in neither the stored tab nor the
-                // connection's copy of it.
-                try await Self.withActiveTabPublicationHeld(context, applyingTabID: otherTabID) {
-                    editor.promptText = "unstored edit"
-                    manager.publishActiveComposeTabSnapshot(commitToMemory: true, touchModified: false)
-                    XCTAssertEqual(
-                        context.window.mcpServer.tabContextByConnectionID[endpoint.connectionID]?.promptText,
-                        "stored prompt"
-                    )
 
-                    let read = try await Self.promptGetText(endpoint)
-                    XCTAssertEqual(read, "unstored edit")
-                    let snapshot = try await endpoint.callTool(
-                        name: MCPWindowToolName.workspaceContext,
-                        arguments: ["include": ["prompt"], "_rawJSON": true]
-                    )
-                    XCTAssertEqual(try Self.toolResultObject(snapshot)["prompt"] as? String, "unstored edit")
-                    XCTAssertEqual(manager.composeTab(with: context.tabID)?.promptText, "stored prompt")
-                    XCTAssertEqual(editor.promptText, "unstored edit")
-                }
+                // Nothing suspends between the edit and these checks, so the app can't store the edit first.
+                editor.promptText = "unstored edit"
+                let bound = try XCTUnwrap(server.tabContextByConnectionID[endpoint.connectionID])
+                let refreshed = try server.refreshingPromptText(in: bound, toolName: MCPWindowToolName.prompt)
+                XCTAssertEqual(refreshed.promptText, "unstored edit")
+                XCTAssertEqual(bound.promptText, "stored prompt")
+                XCTAssertEqual(manager.composeTab(with: context.tabID)?.promptText, "stored prompt")
+
+                // The app may store the edit during these calls. The answers have the same text either way.
+                let read = try await Self.promptGetText(endpoint)
+                XCTAssertEqual(read, "unstored edit")
+                let snapshot = try await endpoint.callTool(
+                    name: MCPWindowToolName.workspaceContext,
+                    arguments: ["include": ["prompt"], "_rawJSON": true]
+                )
+                XCTAssertEqual(try Self.toolResultObject(snapshot)["prompt"] as? String, "unstored edit")
+                XCTAssertEqual(editor.promptText, "unstored edit")
             }
         }
 
