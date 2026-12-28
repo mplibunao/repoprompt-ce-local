@@ -997,6 +997,47 @@ import XCTest
             XCTAssertEqual(saved.map(\.rawText), ["Question", "From another window"])
         }
 
+        func testDeletingAMessageDoesNotRedirectTheAgentsNextQuestion() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "delete-keeps-place")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let (agentID, runID) = (UUID(), UUID())
+            func change(_ message: StoredMessage, in chat: ChatSession) async {
+                oracle.updateMessage(withId: message.id) { $0.updateContent("New text") }
+                oracle.autosaveChatHistory(for: chat.id)
+                await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            }
+            func nextQuestionsChat() async throws -> UUID? {
+                try await oracle.oracleContinuation(
+                    nil, tabID: fixture.tabID, activateInUI: false, agentModeSessionID: agentID, agentModeRunID: runID
+                )?.id
+            }
+
+            let older = try await openOldChat(in: fixture, agentID: agentID, runID: runID)
+            // The popover pins the chat it shows.
+            oracle.pinSession(older.id)
+            defer { oracle.unpinSession(older.id) }
+            let newer = try await openOldChat(in: fixture, agentID: agentID, runID: runID)
+            await change(newer.messages[1], in: newer)
+            // While a chat of the user is in front, the agent's question goes to the agent's newest chat.
+            let front = try await openOldChat(in: fixture)
+            await oracle.removeMessage(older.messages[1].id, from: older.id)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            var next = try await nextQuestionsChat()
+            XCTAssertEqual(next, newer.id, "After the delete")
+
+            await oracle.loadSessionsFromWorkspace()
+            await oracle.switchToSession(older.id)
+            XCTAssertEqual(oracle.messages.map(\.content), ["Question"])
+            await oracle.switchToSession(front.id)
+            next = try await nextQuestionsChat()
+            XCTAssertEqual(next, newer.id, "After the chat was opened again")
+
+            await change(older.messages[0], in: older)
+            next = try await nextQuestionsChat()
+            XCTAssertEqual(next, older.id, "After a change to a message")
+        }
+
         func testDeletingACopiedMessageChangesOnlyTheChatThatShowsIt() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "delete-after-fork")
             addTeardownBlock { await fixture.cleanup() }
@@ -2532,6 +2573,39 @@ import XCTest
             XCTAssertNil(saved.oracleLaneOutcome)
         }
 
+        func testGroupsLastSaveMovesItsPlaceAndKeepsADeletedQuestionDeleted() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-remove-question")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let id = group.members[0].chatID
+            oracle.pinSession(id)
+            defer { oracle.unpinSession(id) }
+            let call = turns.run(group)
+            for member in group.members {
+                try await turns.answer(member.chatID, "Answered")
+            }
+            let turn = try await call.value
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let answered = try await turns.readChat(id)
+
+            _ = await oracle.settleOracleGroup(turn, saveSession: { chat in
+                let url = try await oracle.autosaveSession(chat)
+                if chat.id == id {
+                    await oracle.removeMessage(chat.messages[0].id, from: id)
+                }
+                return url
+            })
+            let row = try XCTUnwrap(oracle.sessions.first { $0.id == id })
+            XCTAssertEqual(row.messages.map(\.rawText), ["Answered"])
+            let saved = try await turns.readChat(id)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Answered"])
+            // The popover lists a group at the time of its first chat, and the last answer can come from another one.
+            XCTAssertGreaterThan(row.savedAt, answered.savedAt)
+            XCTAssertGreaterThan(saved.savedAt, answered.savedAt)
+        }
+
         func testGroupReportsARefusedSaveWithoutLosingTheAnswer() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-save")
             addTeardownBlock { await fixture.cleanup() }
@@ -3507,8 +3581,7 @@ import XCTest
             }
         }
 
-        /// Opens a chat that was last saved long ago. A save through the app would replace `savedAt`,
-        /// so the dates are written straight to the file.
+        /// Opens a chat that was last saved long ago.
         private func openOldChat(
             in fixture: MCPOracleCompletionPolicyFixture, agentID: UUID? = nil, runID: UUID? = nil
         ) async throws -> ChatSession {
@@ -3532,7 +3605,6 @@ import XCTest
             )
             let file = try await oracle.autosaveSession(chat)
             chat.fileURL = file
-            try JSONEncoder().encode(chat).write(to: file)
             oracle.sessions.append(chat.listStub())
             await oracle.switchToSession(chat.id)
             XCTAssertEqual(oracle.messages.map(\.content), ["Question", "Answer"])

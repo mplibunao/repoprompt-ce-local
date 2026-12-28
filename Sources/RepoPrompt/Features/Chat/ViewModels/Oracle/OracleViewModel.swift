@@ -2706,7 +2706,7 @@ class OracleViewModel: ObservableObject {
             // The agent's popover offers the fork. Without a run ID, the agent's next question never continues it.
             agentModeSessionID: originalSession.agentModeSessionID,
             name: newName,
-            savedAt: Date(), // Will be updated on save
+            savedAt: Date(),
             fileURL: nil, // New session, no file yet
             messages: messagesToCopy,
             selectedFilePaths: originalSession.selectedFilePaths, // Or maybe capture current selection? Decide based on desired UX
@@ -3216,7 +3216,8 @@ class OracleViewModel: ObservableObject {
 
         // A file can hold an empty list of paths where a save writes none, so both sides are built the same way.
         let storedMessages = Self.storedMessages(from: liveMessages)
-        let messagesUnchanged = storedMessages == Self.storedMessages(from: session.messages.map(Self.parseSingleRawMessage))
+        let rowMessages = Self.storedMessages(from: session.messages.map(Self.parseSingleRawMessage))
+        let messagesUnchanged = storedMessages == rowMessages
         // A file can go missing while its chat is open.
         let lacksFile = !liveMessages.isEmpty && !oracleChatStillExists(session)
 
@@ -3279,7 +3280,10 @@ class OracleViewModel: ObservableObject {
         // ------------------------------------------------------------------
         var sessionCopy = session
         sessionCopy.messages = storedMessages
-        sessionCopy.savedAt = Date()
+        // An agent's next question goes to its chat with the newest time, so only a question or an answer moves it.
+        if !storedMessages.allSatisfy(rowMessages.contains) {
+            sessionCopy.savedAt = Date()
+        }
         sessionCopy.selectedFilePaths = sessionSelectedFilePaths
         sessionCopy.selectedPromptIDs = sessionSelectedPromptIDs
         sessionCopy.preferredAIModel = selectedModelName

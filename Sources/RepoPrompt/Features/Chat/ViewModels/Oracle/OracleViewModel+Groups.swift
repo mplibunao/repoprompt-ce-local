@@ -446,6 +446,7 @@ extension OracleViewModel {
             }
         }
         sessions[index].oracleLaneOutcome = outcome
+        let rowMessages = sessions[index].messages
         var snapshot = sessions[index]
         // A later question can already be streaming. Keep its placeholder out of the saved transcript.
         let hasPendingTurn = isSessionStreaming(chatID) && messages.last?.id == activeQueryId(for: chatID)
@@ -466,9 +467,10 @@ extension OracleViewModel {
                 return false
             }
             sessions[settled].fileURL = url
-            if sessions[settled].savedAt <= snapshot.savedAt {
+            sessions[settled].savedAt = max(sessions[settled].savedAt, snapshot.savedAt)
+            // A delete or a new question during the save has already changed the row.
+            if sessions[settled].messages == rowMessages {
                 sessions[settled].messages = snapshot.messages
-                sessions[settled].savedAt = snapshot.savedAt
             }
             return true
         } catch {
