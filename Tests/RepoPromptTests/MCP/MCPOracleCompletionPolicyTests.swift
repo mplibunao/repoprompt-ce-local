@@ -395,7 +395,7 @@ import XCTest
             let chat = ChatSession(workspaceID: fixture.workspaceID, messages: [answer])
             oracle.refreshOracleChat(chat)
             oracle.currentSessionID = chat.id
-            oracle.autosaveChatHistory(force: true)
+            oracle.autosaveChatHistory(for: chat.id, force: true)
             oracle.updateMessage(withId: answer.id) { $0.updateContent("Edited") }
             let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chat.id })
             // An overlapping save publishes the same text the user has just reverted to.
@@ -864,7 +864,7 @@ import XCTest
             XCTAssertTrue(oracle.messagesSnapshot(for: chat.id).isEmpty)
             XCTAssertEqual(try Data(contentsOf: url), damaged)
 
-            // A rename during the first save can leave the count from before the first message.
+            // Another window can save the first message after this window listed the chat.
             let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chat.id })
             oracle.sessions[index].messageCount = 0
             try original.write(to: url)

@@ -63,8 +63,8 @@ struct ChatSession: Codable, Identifiable, Equatable {
     var savedAt: Date
     var fileURL: URL?
     var messages: [StoredMessage]
-    /// Set only on a chat listed without its messages, and kept when a new message is added to it.
-    /// A save uses it to tell such a chat from a loaded one, so a full decode leaves it nil.
+    /// Set on a chat listed without its messages, and on a row that changed during its save. A new message doesn't clear it.
+    /// If the file is gone, a save uses it to recognize a chat that was never loaded, so a full decode leaves it nil.
     var messageCount: Int?
     var selectedFilePaths: [String]
     var selectedPromptIDs: [UUID]

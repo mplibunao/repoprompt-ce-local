@@ -1988,7 +1988,7 @@ class OracleViewModel: ObservableObject {
     }
 
     /// Deletes the given session from disk and memory, mimicking the old logic.
-    /// 1) If it has a file URL, we remove the file from disk via `chatData`.
+    /// 1) Remove its file from disk via `chatData`, even if the session has no file URL yet.
     /// 2) Animate removal from `sessions`.
     /// 3) If this was the current session, switch to another or create a new one.
     @MainActor
@@ -3144,9 +3144,9 @@ class OracleViewModel: ObservableObject {
 
     /// Update the current session’s data from in-memory `messages` & tasks, then save to disk.
     @MainActor
-    func autosaveChatHistory(force: Bool = false) {
+    func autosaveChatHistory() {
         guard let currentSessionID else { return }
-        autosaveChatHistory(for: currentSessionID, force: force)
+        autosaveChatHistory(for: currentSessionID)
     }
 
     @MainActor

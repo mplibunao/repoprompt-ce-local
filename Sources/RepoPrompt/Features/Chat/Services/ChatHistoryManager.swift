@@ -7,7 +7,6 @@ enum ChatDataError: Error {
     case invalidFilename(String)
     case decodingFailed(Error)
     case loadFailed(Error)
-    case saveFailed(Error)
 }
 
 /// Lightweight metadata for chat session listing
