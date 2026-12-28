@@ -583,6 +583,143 @@ final class DomainWorkspaceStorageBoundaryTests: XCTestCase {
         XCTAssertTrue(snapshot.workspaces.isEmpty)
     }
 
+    /// Before the runtime takes a second edit, it checks that nobody has merged the workspace into another one.
+    /// Without a file, only the journal can show that.
+    func testUnsavedEditsAreSavedWithoutTheirFileButNotOverAMergedWorkspace() async throws {
+        let mark = ["consolidatedIntoWorkspaceID": UUID().uuidString]
+        enum Change { case delete, replace([String: String], isReadable: Bool = true), lock(folderIsGone: Bool) }
+        let rows: [(label: String, change: Change, secondEdit: [String: String], savedName: String)] = [
+            ("no file", .delete, [:], "second edit"),
+            ("no file, and an edit that marks the workspace as merged", .delete, mark, "first edit"),
+            ("another workspace's file", .replace(["id": UUID().uuidString]), [:], "in the file"),
+            ("another workspace's file that can't be read", .replace(["id": UUID().uuidString], isReadable: false), [:], "in the file"),
+            ("a file that is marked as merged", .replace(mark), [:], "in the file"),
+            // Nobody knows what such a file holds, so only the first edit is saved when it can be read again.
+            ("a folder without permission", .lock(folderIsGone: false), [:], "first edit"),
+            ("a folder that is gone from a place nobody can write to", .lock(folderIsGone: true), [:], "first edit")
+        ]
+        for row in rows {
+            let fixture = try BoundaryFixture.make()
+            defer { fixture.remove() }
+            // The shipped app has no boundary. With one, a folder without permission is refused earlier.
+            let runtime = MCPDomainRuntime(configuration: fixture.configuration(enforcing: false))
+            try await runtime.start()
+            let (created, fileURL) = try await fixture.createInRootWorkspace(in: runtime, name: "created")
+            let original = try XCTUnwrap(created.workspace?.document)
+            func document(_ name: String, _ changes: [String: String] = [:]) throws -> DomainWorkspaceDocument {
+                var object = try XCTUnwrap(JSONSerialization.jsonObject(with: original.documentBytes) as? [String: Any])
+                object["name"] = name
+                object.merge(changes) { _, new in new }
+                return try DomainWorkspaceDocument.decode(documentBytes: JSONSerialization.data(withJSONObject: object), fileURL: fileURL)
+            }
+            func execute(_ command: DomainWorkspaceCommand) async -> DomainCommandOutcome {
+                await runtime.workspaceStore.execute(DomainWorkspaceCommandEnvelope(
+                    operationID: UUID(),
+                    origin: .standalone,
+                    command: command
+                ))
+            }
+            let first = try await execute(.replaceWorkingDocument(document("first edit")))
+            XCTAssertEqual(first.disposition, .applied, "\(row.label): \(first.diagnostic ?? "")")
+            let folder = fileURL.deletingLastPathComponent()
+            var locked: URL?
+            defer { locked.map { chmod($0.path, 0o755) } }
+            switch row.change {
+            case .delete:
+                try FileManager.default.removeItem(at: folder)
+            case let .replace(changes, isReadable):
+                try document("in the file", changes).documentBytes.write(to: fileURL)
+                if !isReadable {
+                    locked = fileURL
+                    chmod(fileURL.path, 0)
+                }
+            case let .lock(folderIsGone):
+                if folderIsGone {
+                    try FileManager.default.removeItem(at: folder)
+                }
+                let place = folderIsGone ? folder.deletingLastPathComponent() : folder
+                locked = place
+                chmod(place.path, folderIsGone ? 0o555 : 0)
+            }
+
+            let second = try await execute(.replaceWorkingDocument(document("second edit", row.secondEdit)))
+            if let locked {
+                _ = await execute(.saveWorkspaceDocument(workspaceID: original.workspaceID))
+                chmod(locked.path, 0o755)
+            }
+            let save = await execute(.saveWorkspaceDocument(workspaceID: original.workspaceID))
+            _ = await runtime.shutdown()
+
+            let saved = try DomainWorkspaceDocument.decode(documentBytes: Data(contentsOf: fileURL), fileURL: fileURL)
+            XCTAssertEqual(
+                saved.metadata.name,
+                row.savedName,
+                "\(row.label): the edit \(second.disposition), the save \(save.disposition)"
+            )
+        }
+    }
+
+    /// A save first stores the text in the journal, and then writes the file. The missing file can come back in between.
+    func testASaveDoesNotReplaceAFileThatComesBackWhileItRuns() async throws {
+        let mark = ["consolidatedIntoWorkspaceID": UUID().uuidString]
+        for (label, change, onlyTheFileIsGone) in [
+            ("another workspace's file", ["id": UUID().uuidString], false),
+            ("a file that is marked as merged", mark, false),
+            ("a file below a folder that nobody can write to", mark, true)
+        ] {
+            var cameBackInTime = false
+            for _ in 0 ..< 20 where !cameBackInTime {
+                let fixture = try BoundaryFixture.make()
+                defer { fixture.remove() }
+                let runtime = MCPDomainRuntime(configuration: fixture.configuration(enforcing: false))
+                try await runtime.start()
+                let (created, fileURL) = try await fixture.createInRootWorkspace(in: runtime, name: "created")
+                let original = try XCTUnwrap(created.workspace?.document)
+                var object = try XCTUnwrap(JSONSerialization.jsonObject(with: original.documentBytes) as? [String: Any])
+                object.merge(change) { _, new in new }
+                let returning = fixture.root.appendingPathComponent("returning.json")
+                try JSONSerialization.data(withJSONObject: object).write(to: returning)
+                // Writing this much takes the save long enough for the other file to come first.
+                object = try XCTUnwrap(JSONSerialization.jsonObject(with: original.documentBytes) as? [String: Any])
+                object["currentPromptText"] = String(repeating: "typed ", count: 2_000_000)
+                let edited = try DomainWorkspaceDocument.decode(
+                    documentBytes: JSONSerialization.data(withJSONObject: object),
+                    fileURL: fileURL
+                )
+                func execute(_ command: DomainWorkspaceCommand) async -> DomainCommandOutcome {
+                    await runtime.workspaceStore.execute(DomainWorkspaceCommandEnvelope(
+                        operationID: UUID(),
+                        origin: .standalone,
+                        command: command
+                    ))
+                }
+                let edit = await execute(.replaceWorkingDocument(edited))
+                XCTAssertEqual(edit.disposition, .applied, "\(label): \(edit.diagnostic ?? "")")
+                let folder = fileURL.deletingLastPathComponent()
+                try FileManager.default.removeItem(at: onlyTheFileIsGone ? fileURL : folder)
+                chmod(folder.deletingLastPathComponent().path, onlyTheFileIsGone ? 0o555 : 0o755)
+                defer { chmod(folder.deletingLastPathComponent().path, 0o755) }
+
+                let comesBack = Task.detached(priority: .userInitiated) {
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    // The save writes a temporary file in the folder first.
+                    while (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.isEmpty != false,
+                          ContinuousClock.now < deadline {}
+                    // This fails if the save was faster.
+                    return link(returning.path, fileURL.path) == 0
+                }
+                _ = await execute(.saveWorkspaceDocument(workspaceID: original.workspaceID))
+                cameBackInTime = await comesBack.value
+                if cameBackInTime {
+                    _ = await execute(.saveWorkspaceDocument(workspaceID: original.workspaceID))
+                    XCTAssertEqual(try Data(contentsOf: fileURL), try Data(contentsOf: returning), label)
+                }
+                _ = await runtime.shutdown()
+            }
+            XCTAssertTrue(cameBackInTime, "\(label): the save was faster every time")
+        }
+    }
+
     func testEnforcedRuntimeWritesFormatsAnUnflaggedRuntimeReads() async throws {
         let fixture = try BoundaryFixture.make()
         defer { fixture.remove() }
