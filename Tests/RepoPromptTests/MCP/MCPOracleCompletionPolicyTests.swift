@@ -918,7 +918,7 @@ import XCTest
                 let original = try Data(contentsOf: file)
 
                 if forks {
-                    await oracle.forkChatSession(from: chat.messages[1].id)
+                    await oracle.forkChatSession(from: chat.messages[1].id, in: chat.id)
                     await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
                 } else {
                     try await openBlankTab(in: fixture)
@@ -947,7 +947,7 @@ import XCTest
             try FileManager.default.removeItem(at: folder)
 
             let messages = oracle.messagesSnapshot(for: original)
-            try await oracle.forkChatSession(from: XCTUnwrap(messages.first).id)
+            try await oracle.forkChatSession(from: XCTUnwrap(messages.first).id, in: original)
             XCTAssertNotEqual(oracle.currentSessionID, original)
             let saved = try await savedMessages(of: original, in: fixture)
             XCTAssertEqual(saved.map(\.rawText), messages.map(\.content))
@@ -1004,7 +1004,7 @@ import XCTest
             let original = try await openOldChat(in: fixture)
             let question = original.messages[0].id
             let answer = original.messages[1].id
-            await oracle.forkChatSession(from: answer)
+            await oracle.forkChatSession(from: answer, in: original.id)
             let fork = try XCTUnwrap(oracle.currentSessionID)
             XCTAssertNotEqual(fork, original.id)
 
@@ -1027,6 +1027,43 @@ import XCTest
             let savedFork = try await savedMessages(of: fork, in: fixture)
             XCTAssertEqual(savedOriginal.map(\.rawText), ["Answer"])
             XCTAssertEqual(savedFork.map(\.rawText), ["Question"])
+        }
+
+        func testForkCopiesTheChatThatShowsTheMessageNotTheActiveOne() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "fork-shown-chat")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let original = try await openOldChat(in: fixture)
+            let question = original.messages[0].id
+            let answer = original.messages[1].id
+            // The popover pins the chat it shows. It shows the original all the time, while each new fork becomes
+            // the active chat.
+            oracle.pinSession(original.id)
+            defer { oracle.unpinSession(original.id) }
+            func forkOriginal() async throws -> UUID {
+                let existing = oracle.sessions.map(\.id)
+                await oracle.forkChatSession(from: answer, in: original.id)
+                let fork = try XCTUnwrap(oracle.currentSessionID)
+                XCTAssertFalse(existing.contains(fork), "The click made no fork")
+                return fork
+            }
+
+            let first = try await forkOriginal()
+            // The active chat has the answer too, but no longer the question, and it has another name.
+            await oracle.removeMessage(question, from: first)
+            oracle.renameSession(id: first, newName: "Other")
+            let second = try await forkOriginal()
+            XCTAssertEqual(oracle.sessions.first { $0.id == second }?.name, "\(original.name) (Forked)")
+            // The active chat doesn't have the answer.
+            await oracle.removeMessage(answer, from: second)
+            let third = try await forkOriginal()
+
+            XCTAssertEqual(oracle.messagesSnapshot(for: original.id).map(\.content), ["Question", "Answer"])
+            let expected = [(first, ["Answer"]), (second, ["Question"]), (third, ["Question", "Answer"]), (original.id, ["Question", "Answer"])]
+            for (chat, contents) in expected {
+                let saved = try await savedMessages(of: chat, in: fixture)
+                XCTAssertEqual(saved.map(\.rawText), contents)
+            }
         }
 
         func testReopeningABackgroundChatDoesNotUndoAnotherWindowsChanges() async throws {
@@ -1257,7 +1294,7 @@ import XCTest
             addTeardownBlock { await fixture.cleanup() }
             let oracle = fixture.window.oracleViewModel
             let chat = try await openOldChat(in: fixture)
-            await oracle.forkChatSession(from: chat.messages[1].id)
+            await oracle.forkChatSession(from: chat.messages[1].id, in: chat.id)
             let fork = try XCTUnwrap(oracle.currentSessionID)
             XCTAssertNotEqual(fork, chat.id)
 

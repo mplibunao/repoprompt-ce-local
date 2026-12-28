@@ -2628,23 +2628,26 @@ class OracleViewModel: ObservableObject {
         return idMapping
     }
 
-    /// Forks the current chat session from the specified message ID.
+    /// Forks the chat that shows the message. Fork copies message IDs, so the message alone can't identify that chat.
     @MainActor
-    func forkChatSession(from messageId: UUID) async {
-        guard let originalSession = currentSession else {
-            print("Error: No current session to fork from.")
+    func forkChatSession(from messageId: UUID, in sessionID: UUID) async {
+        guard let originalSession = sessions.first(where: { $0.id == sessionID }) else {
+            print("Error: Could not find the chat to fork from.")
             return
         }
 
         // Find the index of the message to fork from
-        let liveMessages = messageStore[originalSession.id] ?? messages
+        let liveMessages = messagesSnapshot(for: sessionID)
         guard let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
-            print("Error: Could not find the message to fork from in the current session.")
+            print("Error: Could not find the message to fork from in its chat.")
             return
         }
 
-        // Ensure the original session is saved before forking
-        skipAutosaveCurrentSessionOnce = false // Switching to the fork saves the original's messages, even in the first chat of a workspace.
+        // If the original is the active chat, the switch below saves its messages, even in the first chat of a workspace.
+        if sessionID == currentSessionID {
+            skipAutosaveCurrentSessionOnce = false
+        }
+        // This saves only the original's name, tab and owner.
         do {
             try await autosaveSession(originalSession, onlyDetails: true)
         } catch {
@@ -3365,7 +3368,7 @@ class OracleViewModel: ObservableObject {
                 // Fork to the message BEFORE the one we're editing
                 // This way the forked chat will end right before the message we want to replace
                 let previousMessageId = liveMessages[messageIndex - 1].id
-                await forkChatSession(from: previousMessageId)
+                await forkChatSession(from: previousMessageId, in: session.id)
             }
         } else {
             // Just editing the last message - remove it so we can replace it

@@ -490,6 +490,7 @@ struct MessageBubble: View {
                     if actionPolicy.allowsMutatingActions, let sessionID {
                         ForkButtonOverlay(
                             message: message,
+                            sessionID: sessionID,
                             viewModel: viewModel,
                             isHoveringFork: $isHoveringFork
                         )
@@ -536,13 +537,14 @@ struct MessageBubble: View {
 /// Add the new ForkButtonOverlay struct
 private struct ForkButtonOverlay: View {
     let message: AIChatMessage
+    let sessionID: UUID
     @ObservedObject var viewModel: OracleViewModel
     @Binding var isHoveringFork: Bool
 
     var body: some View {
         Button(action: {
             Task {
-                await viewModel.forkChatSession(from: message.id)
+                await viewModel.forkChatSession(from: message.id, in: sessionID)
             }
         }) {
             Image(systemName: "arrow.triangle.branch") // Fork icon

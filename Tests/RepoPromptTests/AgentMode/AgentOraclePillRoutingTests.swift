@@ -477,7 +477,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         oracle.sessions[0].messages = [question, answer]
         await oracle.switchToSession(primary)
         let edit = MessageBubble.Edit(sessionID: primary, messageID: question.id, text: "Replacement")
-        await oracle.forkChatSession(from: answer.id)
+        await oracle.forkChatSession(from: answer.id, in: primary)
         let fork = try XCTUnwrap(oracle.currentSessionID)
         XCTAssertNotEqual(fork, primary)
         let ids = [question.id, answer.id]
