@@ -201,6 +201,8 @@ struct AgentOraclePill: View {
         let anchor: ChatSession
         let isExplicit: Bool
         let route: AgentOraclePopoverPresentation
+        var loadError: String?
+
         var followsTab: Bool {
             !isExplicit && anchor.oracleGroup == nil
         }
@@ -413,7 +415,7 @@ struct AgentOraclePill: View {
                 laneButtons(for: session.id)
             }
 
-            ChatMessagesView(
+            let transcript = ChatMessagesView(
                 viewModel: oracleViewModel,
                 autoScrollEnabled: $autoScrollEnabled,
                 bottomOcclusion: 0,
@@ -425,6 +427,13 @@ struct AgentOraclePill: View {
             .id(session.id)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+            if let error = presentation.loadError {
+                ErrorMessagesBubbleView(errors: [error])
+            }
+            if presentation.loadError == nil || !session.isListStub {
+                transcript
+            }
         }
         .padding(14)
         .frame(width: popoverWidth, height: popoverHeight)
@@ -589,16 +598,40 @@ struct AgentOraclePill: View {
                     oracleViewModel.unpinSession(known.id, unload: presentedPopover?.anchor.id != known.id)
                 }
             }
-            guard let target = await oracleViewModel.resolveExactSessionForPopover(
-                      chatID: request.chatID,
-                      workspaceID: request.workspaceID,
-                      tabID: request.tabID
-                  ),
-                  let choice = resolvedPresentation(
-                      target, for: request, expected: scope, currentGeneration: openRequestGeneration
-                  ) else { return }
+            guard let choice = await loadPresentation(for: request, expected: scope, currentGeneration: openRequestGeneration) else { return }
             present(choice)
         }
+    }
+
+    func loadPresentation(
+        for request: AgentOraclePillLogic.ExplicitOpenRequest, expected: PopoverPresentation?,
+        currentGeneration: @autoclosure () -> UInt64
+    ) async -> PopoverPresentation? {
+        let history = oracleViewModel.workspaceChatSessionLoadGeneration
+        func resolve(_ id: String) async -> ChatSession? {
+            await oracleViewModel.resolveExactSessionForPopover(chatID: id, workspaceID: request.workspaceID, tabID: request.tabID)
+        }
+        if let target = await resolve(request.chatID) {
+            return resolvedPresentation(target, for: request, expected: expected, currentGeneration: currentGeneration())
+        }
+
+        guard var choice = expected, let anchor = presentedSession(for: choice) else { return nil }
+        let candidates = oracleViewModel.sessions.filter { choice.accepts($0) }
+        guard let failed = AgentOraclePillLogic.session(matchingChatID: request.chatID, in: candidates) else { return nil }
+        let lanes = laneButtons(for: anchor.id).lanes
+        let failedLane = lanes.first { $0.id == failed.id }
+        guard failedLane != nil || anchor.oracleGroup == nil else { return nil }
+        if !choice.isExplicit, failed.id == anchor.id {
+            for lane in lanes where lane.id != failed.id {
+                guard request.generation == currentGeneration(), !Task.isCancelled else { return nil }
+                guard let sibling = await resolve(lane.id.uuidString), choice.accepts(sibling) else { continue }
+                choice = PopoverPresentation(anchor: sibling.listStub(), isExplicit: false, route: choice.route)
+                break
+            }
+        }
+        guard request.generation == currentGeneration(), !Task.isCancelled, history == oracleViewModel.workspaceChatSessionLoadGeneration else { return nil }
+        choice.loadError = failedLane.map { "Couldn't load the chat with \($0.model) (\($0.name))." } ?? "Couldn't load this chat."
+        return choice
     }
 
     func resolvedPresentation(

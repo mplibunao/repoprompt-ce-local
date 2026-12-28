@@ -419,6 +419,53 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertNil(pill.presentedSession(for: choice))
     }
 
+    func testUnreadableOracleChatOpensTheNextAnswerOrKeepsTheCurrentOne() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        let file = try await oracle.chatData.saveChatSession(oracle.sessions[0], for: fixture.workspace)
+        oracle.sessions[0] = oracle.sessions[0].listStub()
+        oracle.sessions[0].fileURL = file
+        try FileManager.default.removeItem(at: file)
+
+        func request(_ index: Int, generation: UInt64) -> AgentOraclePillLogic.ExplicitOpenRequest {
+            .init(
+                generation: generation,
+                workspaceID: fixture.workspace.id,
+                tabID: fixture.tabID,
+                chatID: group.members[index].chatID.uuidString,
+                presentation: .standard
+            )
+        }
+
+        let first = AgentOraclePill.PopoverPresentation(anchor: oracle.sessions[0], isExplicit: false, route: .standard)
+        let opened = await pill.loadPresentation(for: request(0, generation: 1), expected: first, currentGeneration: 1)
+        XCTAssertEqual(opened?.anchor.id, group.members[1].chatID)
+        XCTAssertEqual(oracle.messagesSnapshot(for: opened?.anchor.id).map(\.content), ["answer"])
+        XCTAssertEqual(opened?.loadError, "Couldn't load the chat with \(AIModel.gpt54.displayName) (Oracle 1).")
+
+        let current = await pill.loadPresentation(for: request(2, generation: 2), expected: opened, currentGeneration: 2)
+        XCTAssertEqual(current?.anchor.id, group.members[2].chatID)
+        XCTAssertNil(current?.loadError)
+
+        let missing = request(0, generation: 3)
+        let kept = await pill.loadPresentation(for: missing, expected: current, currentGeneration: 3)
+        XCTAssertEqual(kept?.anchor.id, group.members[2].chatID)
+        XCTAssertEqual(kept?.loadError, opened?.loadError)
+
+        let stale = await pill.loadPresentation(for: missing, expected: current, currentGeneration: 4)
+        XCTAssertNil(stale)
+
+        let link = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: first.anchor.shortID, workspaceID: fixture.workspace.id, tabID: fixture.tabID, generation: 4
+        ))
+        let target = AgentOraclePill.PopoverPresentation(anchor: first.anchor, isExplicit: true, route: .standard)
+        let linked = await pill.loadPresentation(for: link, expected: target, currentGeneration: 4)
+        XCTAssertEqual(linked?.anchor.id, first.anchor.id)
+        XCTAssertEqual(linked?.loadError, opened?.loadError)
+    }
+
     func testOpenEditCannotRewriteTheForkOrReadOnlyHistory() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
