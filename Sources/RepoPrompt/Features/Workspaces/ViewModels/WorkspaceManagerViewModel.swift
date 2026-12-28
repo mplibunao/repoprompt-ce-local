@@ -850,9 +850,10 @@ private enum WorkspaceSavePreparationDecision: Equatable {
 private func workspaceSavePreparationDecision(
     capturedStateVersion: Int,
     latestStateVersion: Int,
+    isOutdated: Bool = false,
     remainingRetryCount: Int
 ) -> WorkspaceSavePreparationDecision {
-    guard latestStateVersion != capturedStateVersion else { return .current }
+    guard isOutdated || latestStateVersion != capturedStateVersion else { return .current }
     guard remainingRetryCount > 0 else { return .exhausted }
     return .retry(nextRemainingCount: remainingRetryCount - 1)
 }
@@ -12714,6 +12715,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Read before the wait below, so an edit stored during the wait doesn't count as saved.
         let capturedStateVersion = stateVersionByWorkspaceID[workspace.id, default: 0]
+        let capturedBase = baseDigest(of: workspace.id)
         // An explicit save supersedes a queued presentation capture. Await cancellation so a
         // delayed working commit cannot land after the saved revision.
         await endWorkingCommit(of: workspace.id)
@@ -12753,6 +12755,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             throw WorkspaceDirectWriteError.ephemeralWorkspace
         }
 
+        // The last wait before the check below. A change that arrives after the check meets another revision.
+        let exists = requiresExactSnapshotAttempt ? true : await domainWorkspaceAuthorityClient.snapshot().workspaces.contains {
+            $0.document.workspaceID == workspace.id
+        }
         #if DEBUG
             await workspaceSavePreparationDidFinishHandlerForTesting?(
                 workspace.id,
@@ -12772,11 +12778,14 @@ class WorkspaceManagerViewModel: ObservableObject {
                 throw staleCleanupAttemptError
             }
         }
+        // Another window's version doesn't move this window's version if this window has no changes of its own.
+        let isOutdated = baseDigest(of: workspace.id) != capturedBase && self.workspace(withID: workspace.id) != workspace
         let latestStateVersion = stateVersionByWorkspaceID[workspace.id, default: 0]
         if let index = workspaceIndex(for: workspace.id) {
             let preparationDecision = workspaceSavePreparationDecision(
                 capturedStateVersion: capturedStateVersion,
                 latestStateVersion: latestStateVersion,
+                isOutdated: isOutdated,
                 remainingRetryCount: remainingRetryCount
             )
             if preparationDecision != .current {
@@ -12813,6 +12822,10 @@ class WorkspaceManagerViewModel: ObservableObject {
                     remainingRetryCount: nextRemainingCount
                 )
             case .exhausted:
+                // The file can lack what arrived, although this window has no edit of its own.
+                if isOutdated, domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision != nil {
+                    bumpStateVersion(for: workspace.id)
+                }
                 throw WorkspacePersistenceFailure(
                     category: .localSavePreparationRetryExhausted
                 )
@@ -12858,11 +12871,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             workingCommitted = phasedOutcome.workingCommitted
                 || (phasedOutcome.working == nil && exactExpectedRevisionState?.dirtyRevision != nil)
         } else {
-            let snapshot = await domainWorkspaceAuthorityClient.snapshot()
-            try validateConsolidationLifecycle(workspace)
-            let exists = snapshot.workspaces.contains {
-                $0.document.workspaceID == workspace.id
-            }
             outcome = if exists {
                 try await domainWorkspaceAuthorityClient.save(
                     workspace,
