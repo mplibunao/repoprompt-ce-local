@@ -3009,27 +3009,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 guard let self else { return }
                 let snapshot = await domainWorkspaceAuthorityClient.snapshot()
                 guard snapshot.isBootstrapped else { return }
-                let loaded = snapshot.workspaces.compactMap { authoritative -> WorkspaceModel? in
-                    // An unchanged document can lag this window's pending edits, so its model stays,
-                    // as it does in the presentation bridge. The document decides the retirement
-                    // marker, so a model with another marker is replaced.
-                    let document = authoritative.document
-                    if baseDigest(of: document.workspaceID) == document.contentDigest,
-                       let local = workspace(withID: document.workspaceID),
-                       local.consolidatedIntoWorkspaceID == document.metadata.consolidatedIntoWorkspaceID
-                    {
-                        return local
-                    }
-                    do {
-                        return try Self.decodeDomainWorkspaceProjection(
-                            documentBytes: document.documentBytes,
-                            fileURL: document.fileURL
-                        )
-                    } catch {
-                        reportDomainProjectionFailure(error)
-                        return nil
-                    }
-                }
+                let loaded = snapshot.workspaces.compactMap { projectedModel(of: $0.document) }
                 applyDomainWorkspaceProjection(
                     loaded,
                     fileURLsByWorkspaceID: Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
@@ -3112,6 +3092,27 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    /// The model of a document from the runtime. An unchanged document can lag this window's pending edits, so
+    /// its model stays, as it does in the presentation bridge. The document decides the retirement marker, so a
+    /// model with another marker is replaced.
+    private func projectedModel(of document: DomainWorkspaceDocument) -> WorkspaceModel? {
+        if baseDigest(of: document.workspaceID) == document.contentDigest,
+           let local = workspace(withID: document.workspaceID),
+           local.consolidatedIntoWorkspaceID == document.metadata.consolidatedIntoWorkspaceID
+        {
+            return local
+        }
+        do {
+            return try Self.decodeDomainWorkspaceProjection(
+                documentBytes: document.documentBytes,
+                fileURL: document.fileURL
+            )
+        } catch {
+            reportDomainProjectionFailure(error)
+            return nil
+        }
+    }
+
     private func postWorkspaceRepoPathsDidChange(for workspaceID: UUID) {
         NotificationCenter.default.post(
             name: .workspaceRepoPathsDidChange,
@@ -3136,17 +3137,20 @@ class WorkspaceManagerViewModel: ObservableObject {
             workspaces[latestIndex].dateModified = diskWorkspace.dateModified
             recordRepoPathBaseline(for: workspaces[latestIndex])
 
-            if activeWorkspaceID == workspaceID,
-               !Self.repoPathsEquivalent(previousRepoPaths, diskWorkspace.repoPaths)
-            {
-                if isRefreshing || isSwitchingWorkspace {
-                    pendingRepoPathSyncWorkspaceIDs.insert(workspaceID)
-                } else {
-                    await syncLoadedRootsWithWorkspace(workspaces[latestIndex])
-                }
+            if !Self.repoPathsEquivalent(previousRepoPaths, diskWorkspace.repoPaths) {
+                await syncLoadedRootsUnlessBusy(for: workspaceID)
             }
         } catch {
             print("Failed to merge workspace root paths from disk: \(error)")
+        }
+    }
+
+    private func syncLoadedRootsUnlessBusy(for workspaceID: UUID) async {
+        guard activeWorkspaceID == workspaceID, let workspace = activeWorkspace else { return }
+        if isRefreshing || isSwitchingWorkspace {
+            pendingRepoPathSyncWorkspaceIDs.insert(workspaceID)
+        } else {
+            await syncLoadedRootsWithWorkspace(workspace)
         }
     }
 
@@ -5828,6 +5832,21 @@ class WorkspaceManagerViewModel: ObservableObject {
         return true
     }
 
+    /// Replaces the list with documents from the runtime that already have this window's changes in them.
+    private func showWorkspaces(_ list: [WorkspaceModel], merged: Set<UUID>, unsaved: Set<UUID>) {
+        let lifecycleProjection = agentSessionProjectionReconciler?(list, workspaces, merged)
+        workspaces = lifecycleProjection?.workspaces ?? list
+        // The editor would keep the old text otherwise, and the next key press would store it over the new one.
+        if pendingPromptEdit == nil, let editorTab, let tab = composeTab(for: editorTab),
+           tab.promptText != promptViewModel.promptText
+        {
+            showPrompt(of: tab, in: editorTab.workspaceID)
+        }
+        for workspaceID in unsaved.union(lifecycleProjection?.protectedWorkspaceIDs ?? []) {
+            bumpStateVersion(for: workspaceID)
+        }
+    }
+
     /// Disk load may observe the older saved phase while authority already owns a newer working
     /// lifecycle transition. Authority-backed activation therefore proceeds only from a fresh,
     /// clear classification, followed by one final local projection check.
@@ -5902,19 +5921,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 invalidateDomainReadRegistration(for: workspaceID)
             }
         }
-        let lifecycleProjection = agentSessionProjectionReconciler?(
-            localProjection,
-            workspaces,
-            mergedWorkspaceIDs
-        )
-        let reconciledWorkspaces = lifecycleProjection?.workspaces ?? localProjection
-        workspaces = reconciledWorkspaces
-        // The editor would keep the old text otherwise, and the next key press would store it over the new one.
-        if pendingPromptEdit == nil, let editorTab, let tab = composeTab(for: editorTab),
-           tab.promptText != promptViewModel.promptText
-        {
-            showPrompt(of: tab, in: editorTab.workspaceID)
-        }
+        showWorkspaces(localProjection, merged: mergedWorkspaceIDs, unsaved: unsavedWorkspaceIDs)
+        let reconciledWorkspaces = workspaces
         scheduleAuthorityIncompleteRestoreClassification(
             workspaces: reconciledWorkspaces,
             fileURLsByWorkspaceID: domainWorkspaceFileURLsByID,
@@ -5954,9 +5962,6 @@ class WorkspaceManagerViewModel: ObservableObject {
                 }
                 adoptProjectedActiveWorkspaceID(fallback?.id)
             }
-        }
-        for workspaceID in unsavedWorkspaceIDs.union(lifecycleProjection?.protectedWorkspaceIDs ?? []) {
-            bumpStateVersion(for: workspaceID)
         }
         if domainWorkspaceAuthorityIssue?.kind == .projectionFailure {
             publishDomainAuthorityIssueIfChanged(nil)
