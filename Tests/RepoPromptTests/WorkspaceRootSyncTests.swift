@@ -430,6 +430,37 @@ final class WorkspaceRootSyncTests: XCTestCase {
             }
         }
 
+        /// Another window can add a folder and select a file in it. The file can only be selected here once the folder
+        /// is loaded.
+        func testAFileInANewFolderIsSelectedOnceTheFolderIsLoaded() async throws {
+            let fixture = try await makeJournalFixture(foldersInFile: 1)
+            let files = fixture.window.workspaceFilesViewModel
+            let file = fixture.folders[1] + "/new.txt"
+            try "new".write(toFile: file, atomically: true, encoding: .utf8)
+            let hold = WindowRestoreHold()
+            defer { Task { await hold.open() } }
+            await files.workspaceFileContextStore.setRootLoadWillStartHandler { _ in
+                await hold.enterAndWait(workspaceID: fixture.workspaceID)
+            }
+            let mirrors = fixture.window.selectionCoordinator.selectionMirrorDebugSnapshot().workersExited
+            try await commitWorkingDocument(of: fixture.workspaceID, in: fixture.runtime) {
+                $0.repoPaths = fixture.folders
+                $0.composeTabs[0].selection = StoredSelection(selectedPaths: [file])
+            }
+            let isTooEarly = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                await hold.workspaceID != nil
+                    && fixture.window.selectionCoordinator.selectionMirrorDebugSnapshot().workersExited > mirrors
+            }
+            XCTAssertTrue(isTooEarly, "the selection is applied while the folder waits")
+            XCTAssertEqual(files.selectedFiles.map(\.fullPath), [])
+            await hold.open()
+            await files.workspaceFileContextStore.setRootLoadWillStartHandler(nil)
+            let isSelected = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                files.selectedFiles.map(\.fullPath) == [file]
+            }
+            XCTAssertTrue(isSelected)
+        }
+
         /// A window on a saved workspace.
         @MainActor
         private struct JournalFixture {

@@ -846,7 +846,7 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             let namespace = WorkspaceExactFileNamespace.identity(roots: roots)
             let targetInput = try WorkspaceExactFileInput.parse(targetURL.path)
 
-            let hold = MCPPathContractStoreActorHold()
+            let hold = StoreActorHold()
             let tasks = MCPPathContractTaskOwner()
             let heldIngress = try await MCPPathContractHeldPeerIngress.start(store: store, peerRoot: rootRef)
             addTeardownBlock {
@@ -3241,35 +3241,6 @@ final class MCPReadMutationPathContractTests: XCTestCase {
             await store.setScopedIngressBarrierWillFlushHandler(nil)
             gate.release()
             _ = await task.value
-        }
-    }
-
-    /// Blocks the first thread that enters until `release()`; later callers return at once.
-    /// Installed as a synchronous store hook, it holds the store actor.
-    private final class MCPPathContractStoreActorHold: @unchecked Sendable {
-        private let condition = NSCondition()
-        private var entered = false
-        private var released = false
-
-        var hasEntered: Bool {
-            condition.withLock { entered }
-        }
-
-        func enterAndBlockUntilReleased() {
-            condition.lock()
-            defer { condition.unlock() }
-            guard !entered else { return }
-            entered = true
-            while !released {
-                condition.wait()
-            }
-        }
-
-        func release() {
-            condition.withLock {
-                released = true
-                condition.broadcast()
-            }
         }
     }
 

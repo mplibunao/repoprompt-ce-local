@@ -936,6 +936,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// The tab in front that isn't loaded yet. The file view may still show the files of the tab that was there
     /// before, so no snapshot of this tab reads it.
     private var tabToLoad: UUID?
+    /// The tab that the file view was last loaded for, or nil if a load is running or was cut short.
+    private var tabInFileView: UUID?
     private var tabLoadTask: Task<Void, Never>?
     private var agentAdmissionRecoveryTasks: [AgentAdmissionRecoveryKey: (
         token: UUID,
@@ -3165,6 +3167,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             pendingRepoPathSyncWorkspaceIDs.insert(workspaceID)
         } else {
             await syncLoadedRootsWithWorkspace(workspace)
+            // The tab's files in a new folder couldn't be found before.
+            if activeWorkspaceID == workspaceID, let tab = activeComposeTabContext().1 {
+                let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
+                _ = await applyStoredSelectionMirrorForReadFileAutoSelection(for: identity)
+            }
         }
     }
 
@@ -5846,6 +5853,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let isLoading = isSwitchingWorkspace || promptViewModel.isSwitchingComposeTab
         if tab.id != previousTab.id || (selectionChanged && isLoading) {
             tabToLoad = tab.id
+            tabInFileView = nil
             Task { await loadTabInFront() }
         } else if selectionChanged, tabToLoad != tab.id {
             let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
@@ -6119,8 +6127,11 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Only apply live UI state if this is the currently active tab.
         // For inactive tabs (e.g., when switching workspaces), preserve the base's stored state.
+        // A clicked tab is in front at once, but the file view still shows the tab before it. A load goes on with a
+        // token count after its files are shown, and the user can already change them then.
+        let isLoading = promptViewModel.isSwitchingComposeTab || (tabToLoad != nil && base?.id == tabToLoad)
         let hasLiveState = base?.id == promptViewModel.activeComposeTabID
-            && (tabToLoad == nil || base?.id != tabToLoad)
+            && (!isLoading || base?.id == tabInFileView)
 
         if hasLiveState {
             // Active tab: capture live state from view models unless a coordinator-driven
@@ -6482,8 +6493,15 @@ class WorkspaceManagerViewModel: ObservableObject {
         #if DEBUG
             await composeTabHeavyFileStateWillApplyHandlerForTesting?(tab.id)
         #endif
+        tabInFileView = nil
+        let load = fileManager.beginLoad()
         await fileManager.restoreExpansionState(from: tab.expandedFolders)
+        guard fileManager.isNewest(load) else { return }
         await fileManager.onActiveTabChangedHeavy(for: tab.id, selection: tab.selection)
+        // Files that weren't found stay in the stored selection at least until the load is over.
+        if fileManager.isNewest(load), fileManager.snapshotSelection().isEquivalent(to: tab.selection) {
+            tabInFileView = tab.id
+        }
         selectionCoordinator?.refreshDeferredUISelectionFence(forTabID: tab.id)
     }
 
@@ -7804,9 +7822,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     await promptViewModel.showComposeTab(tabID, in: self, workspaceIndex: index)
                 }
                 let front = activeComposeTabContext().1
-                // A click on the tab ends this load early and starts another one, which can still be running.
-                let isLoaded = front?.selection == tab?.selection && !promptViewModel.isSwitchingComposeTab
-                if tabToLoad == tabID, front?.id != tabID || isLoaded {
+                if tabToLoad == tabID, front?.id != tabID || front?.selection == tab?.selection {
                     tabToLoad = nil
                 }
             }
@@ -8385,6 +8401,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             // `takeIn` can change the tab's files, so it needs a load even if it was in front already.
             if managerProjection.activeComposeTabID == identity.tabID {
                 tabToLoad = identity.tabID
+                tabInFileView = nil
             }
         }
 
