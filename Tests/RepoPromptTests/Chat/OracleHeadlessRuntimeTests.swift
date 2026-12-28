@@ -144,18 +144,19 @@ final class OracleHeadlessRuntimeTests: XCTestCase {
 
     @MainActor
     func testStrictTerminalFailuresRemainTyped() async throws {
-        let scenarios: [(ChatStreamTerminalOutcome?, OracleContextBuilderCompletionError)] = [
-            (.incomplete(reason: "provider stopped"), .providerTerminatedIncomplete(reason: "provider stopped")),
-            (nil, .streamEndedWithoutProviderCompletion)
+        let scenarios: [(String, ChatStreamTerminalOutcome?, OracleContextBuilderCompletionError)] = [
+            ("partial", .incomplete(reason: "provider stopped"), .providerTerminatedIncomplete(reason: "provider stopped")),
+            ("partial", nil, .streamEndedWithoutProviderCompletion),
+            (oracleToolRequestReply, .completed, .toolRequestOnly)
         ]
 
-        for (terminalOutcome, expectedError) in scenarios {
+        for (text, terminalOutcome, expectedError) in scenarios {
             let tabID = UUID()
             let runtime = OracleHeadlessRuntime(
                 sendPrompt: { _, _ in
                     let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
                         continuation.yield(ChatStreamOutput(
-                            text: "partial",
+                            text: text,
                             reasoning: nil,
                             tokens: ChatTokenInfo(),
                             terminalOutcome: terminalOutcome

@@ -316,6 +316,7 @@ enum OracleResponseCompletionPolicy: Equatable {
 enum OracleMessageFinalizationOutcome: Equatable {
     case providerCompleted
     case providerTerminatedIncomplete(reason: String)
+    case toolRequestOnly
     case streamEndedWithoutProviderCompletion
     case interactiveWatchdog
     case cancelled
@@ -330,6 +331,7 @@ enum OracleContextBuilderCompletionError: LocalizedError, Equatable {
     case interactiveWatchdogFinalization
     case providerStreamFailed(message: String)
     case emptyProcessedContent
+    case toolRequestOnly
 
     var errorDescription: String? {
         switch self {
@@ -347,6 +349,8 @@ enum OracleContextBuilderCompletionError: LocalizedError, Equatable {
             message
         case .emptyProcessedContent:
             "The Context Builder query completed without a response."
+        case .toolRequestOnly:
+            "asked to run a tool instead of answering"
         }
     }
 }
@@ -1905,6 +1909,8 @@ class OracleViewModel: ObservableObject {
             return content
         case let .providerTerminatedIncomplete(reason):
             throw OracleContextBuilderCompletionError.providerTerminatedIncomplete(reason: reason)
+        case .toolRequestOnly:
+            throw OracleContextBuilderCompletionError.toolRequestOnly
         case .streamEndedWithoutProviderCompletion:
             throw OracleContextBuilderCompletionError.streamEndedWithoutProviderCompletion
         case .interactiveWatchdog:
@@ -3845,8 +3851,13 @@ class OracleViewModel: ObservableObject {
         // 1️⃣ Snapshot the final assistant text
         var finalContent = messageStore[sessionID]?.first(where: { $0.id == aiResponseId })?
             .content ?? partialBuffer
-        if case let .providerTerminatedIncomplete(reason) = outcome {
-            let error = OracleContextBuilderCompletionError.providerTerminatedIncomplete(reason: reason)
+        let outcome = outcome == .providerCompleted && ToolRequestReply.isWholeReply(finalContent) ? .toolRequestOnly : outcome
+        let error: OracleContextBuilderCompletionError? = switch outcome {
+        case let .providerTerminatedIncomplete(reason): .providerTerminatedIncomplete(reason: reason)
+        case .toolRequestOnly: .toolRequestOnly
+        default: nil
+        }
+        if let error {
             finalContent += "\n\n--\nError:\n\(error.localizedDescription)"
             withSessionMessages(sessionID) { msgs in
                 if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {

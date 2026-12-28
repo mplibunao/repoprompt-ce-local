@@ -248,6 +248,9 @@ final class OracleHeadlessRuntime {
             }
             throw ChatToolError.internalError("Request produced no content.")
         }
+        guard !ToolRequestReply.isWholeReply(trimmedResponse) else {
+            throw OracleContextBuilderCompletionError.toolRequestOnly
+        }
 
         completedSuccessfully = true
         return Output(

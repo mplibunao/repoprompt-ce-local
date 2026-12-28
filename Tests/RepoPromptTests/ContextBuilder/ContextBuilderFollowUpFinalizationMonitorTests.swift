@@ -631,18 +631,24 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         func testPrimaryFailureKeepsTheContinuationAndShowsTheFirstCompletedLane() async throws {
             let (window, session, _) = try await makeGroup()
             let oracle = window.oracleViewModel
-            oracle.setOraclePostPackagingTransportOverrideForTesting { [self] _, model in
-                (UUID(), output(model == .gpt61SolHigh ? "Primary draft" : model.displayName, completed: model != .gpt61SolHigh))
-            }
+            let failures: [(primary: String, reply: String, code: OracleLaneErrorCode, partial: String?)] = [
+                (AIModel.gpt61SolHigh.rawValue, "Primary draft", .providerFailed, "Primary draft"),
+                (AIModel.gpt61SolHigh.rawValue, oracleToolRequestReply, .providerFailed, nil),
+                ("missing-model", "", .modelUnavailable, nil)
+            ]
             for mode in [HeadlessMode.plan, .review] {
-                for unavailable in [false, true] {
-                    session.mcpRoster?.primary = unavailable ? "missing-model" : AIModel.gpt61SolHigh.rawValue
+                for failure in failures {
+                    session.mcpRoster?.primary = failure.primary
+                    oracle.setOraclePostPackagingTransportOverrideForTesting { [self] _, model in
+                        guard model == .gpt61SolHigh else { return (UUID(), output(model.displayName)) }
+                        return (UUID(), output(failure.reply, completed: failure.partial == nil))
+                    }
                     let reply = try await runMCP(window, session.tabID, mode: mode)
                     let group = try XCTUnwrap(reply.oracleGroup)
                     XCTAssertEqual(group.status, .failed)
                     XCTAssertNil(reply.response)
-                    XCTAssertEqual(group.primary.error?.code, unavailable ? .modelUnavailable : .providerFailed)
-                    XCTAssertEqual(group.primary.error?.partialResponse, unavailable ? nil : "Primary draft")
+                    XCTAssertEqual(group.primary.error?.code, failure.code)
+                    XCTAssertEqual(group.primary.error?.partialResponse, failure.partial)
                     XCTAssertEqual(reply.shortId, group.primary.chatID)
                     XCTAssertEqual(oracle.sessions.first { $0.id == reply.chatId }?.shortID, reply.shortId)
                     XCTAssertEqual(group.oracleResults.compactMap(\.response), [AIModel.gpt5.displayName, AIModel.gpt54.displayName])
