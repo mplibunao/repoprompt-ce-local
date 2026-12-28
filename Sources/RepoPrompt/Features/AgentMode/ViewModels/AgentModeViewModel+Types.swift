@@ -1071,7 +1071,6 @@ extension AgentModeViewModel {
         let tabID: UUID
         let text: String
         let message: String
-        let strategy: AgentModeRunService.DraftRestorationStrategy
     }
 
     /// Internal for cross-file AgentModeViewModel extension access after the mechanical file split.

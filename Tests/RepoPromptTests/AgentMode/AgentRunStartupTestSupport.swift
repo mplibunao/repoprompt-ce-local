@@ -301,6 +301,58 @@ import XCTest
         return session
     }
 
+    @MainActor
+    extension AgentTabSession {
+        /// Queues a follow-up typed as `text`. It has no transcript row, only `itemID` when its
+        /// estimate matters.
+        func startupTestQueueFollowUp(_ text: String, itemID: UUID? = nil) {
+            pendingInstructions.append(AgentQueuedInstruction(
+                text: text,
+                messages: [startupTestMessage(text, itemID: itemID)]
+            ))
+        }
+
+        /// A message typed as `text` in the conversation the session shows.
+        func startupTestMessage(
+            _ text: String,
+            itemID: UUID? = nil,
+            taggedFiles: [AgentTaggedFileAttachment] = []
+        ) -> AgentQueuedInstruction.Message {
+            .init(
+                optimisticUserItemID: itemID,
+                draftText: text,
+                attachments: [],
+                taggedFileAttachments: taggedFiles,
+                isFromAgentRun: false,
+                binding: persistentSessionBindingIdentity,
+                workflowSelection: nil
+            )
+        }
+    }
+
+    /// A prompt manager whose workspace is a folder under `storageRoot` with `files`, by relative path.
+    @MainActor
+    func startupTestMakePromptManager(storageRoot: URL, files: [String: String]) async throws -> PromptViewModel {
+        let root = storageRoot.appendingPathComponent("workspace-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        for (path, content) in files {
+            try content.write(to: root.appendingPathComponent(path), atomically: true, encoding: .utf8)
+        }
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let prompt = PromptViewModel(
+            fileManager: WorkspaceFilesViewModel(),
+            apiSettingsViewModel: APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                keyManager: keyManager,
+                loadStoredDataOnInit: false
+            ),
+            windowID: -1,
+            settingsManager: WindowSettingsManager(windowID: -1)
+        )
+        _ = try await prompt.workspaceFileContextStore.loadRoot(path: root.path)
+        return prompt
+    }
+
     /// What a startup test hands to fixture teardown: releases and gates it holds, the starts and
     /// tasks to join once those are released, and steps that must wait until everything has
     /// settled.

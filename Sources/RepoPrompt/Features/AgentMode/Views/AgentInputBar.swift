@@ -563,25 +563,7 @@ struct AgentComposerView: View, Equatable {
         .onChange(of: props.draftRestorationEvent) { _, event in
             guard let event, event.tabID == currentTabID else { return }
             isSyncingDraftFromSession = true
-            let restoredText: String
-            switch event.strategy {
-            case .replaceIfEmpty:
-                let trimmed = localInputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard trimmed.isEmpty else {
-                    isSyncingDraftFromSession = false
-                    return
-                }
-                restoredText = event.text
-            case .prependAlways:
-                let existing = localInputText.trimmingCharacters(in: .whitespacesAndNewlines)
-                if existing.isEmpty {
-                    restoredText = event.text
-                } else {
-                    restoredText = event.text + "\n" + existing
-                }
-            case .replaceAlways:
-                restoredText = actions.mergeDraft(event.tabID, localInputText)
-            }
+            let restoredText = actions.mergeDraft(event.tabID, localInputText)
             setLocalInputText(restoredText, forceRevision: true)
             actions.storeDraft(event.tabID, restoredText)
             DispatchQueue.main.async {

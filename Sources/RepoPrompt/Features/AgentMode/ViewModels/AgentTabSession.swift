@@ -233,32 +233,22 @@ final class AgentTabSession: ObservableObject {
     var pendingInstructions: [AgentQueuedInstruction] = []
     let codexSteerAckTracker = CodexSteerAckTracker()
 
-    /// Claude-only steering queue — carries draft text for restoration on cancel/failure
+    /// Claude-only steering queue — carries the whole message for restoration on cancel/failure
     struct ClaudeSteeringInstruction: Equatable, Identifiable {
         let id: UUID
         /// The Claude run this steering message was queued against.
         let targetRunID: UUID?
-        /// The Claude runner attempt this steering message was queued against.
-        let targetRunAttemptID: UUID?
         /// The text we actually send to the provider (may include workflow wrapping, etc.)
         let providerText: String
-        let attachments: [AgentImageAttachment]
-        let taggedFileAttachments: [AgentTaggedFileAttachment]
-        /// The original user-typed text to restore into the composer on failure/cancel.
-        let draftText: String
-        /// The optimistic user bubble we appended (for potential removal on failure).
-        let optimisticUserItemID: UUID?
+        let message: AgentQueuedInstruction.Message
         let createdAt: Date
-        /// Sent through `agent_run` rather than typed in the app. Its text never goes to the message
-        /// box; its caller is told when it isn't delivered.
-        let isFromAgentRun: Bool
-        /// The conversation the steer was sent in. An unsent steer goes back only while the tab still
-        /// shows it.
-        let binding: AgentPersistentSessionBindingIdentity?
-        /// The workflow the steer was sent with, for a steer typed in the app.
-        var workflowSelection: SentWorkflowSelection?
         /// Claude turn completions protected by this accepted steering instruction.
         var supersedingProtectedTurnIDs: Set<UUID> = []
+
+        /// The Claude runner attempt this steering message was queued against.
+        var targetRunAttemptID: UUID? {
+            message.targetRunAttemptID
+        }
     }
 
     /// The workflow a typed message was sent with, and `userWorkflowSelectionMutationGeneration` at
@@ -290,9 +280,9 @@ final class AgentTabSession: ObservableObject {
         /// Set right before the write, and cleared again when the send reports that it wrote
         /// nothing. While it's set, Claude Code may have the steer.
         var inputWasAttempted = false
-        /// The typed steers behind this one that the end of the run already returned. Nil until the
+        /// The typed messages that the end of the run already returned before this one. Nil until the
         /// end of the run has settled this steer.
-        var typedSteersReturnedFirst: [ClaudeSteeringInstruction]?
+        var typedMessagesReturnedFirst: [AgentQueuedInstruction.Message]?
     }
 
     /// The Claude steers being sent, by steer ID. The end of a run takes a steer whose write hasn't
@@ -305,19 +295,19 @@ final class AgentTabSession: ObservableObject {
     /// back unsent.
     var unsentClaudeSteerItemIDs: Set<UUID> {
         Set((claudeSteersBeingSent.values.map(\.steering) + pendingClaudeSteeringInstructions)
-            .compactMap(\.optimisticUserItemID))
+            .compactMap(\.message.optimisticUserItemID))
     }
 
-    /// What `agent_run` reports about messages it sent to the current or last Claude attempt that
-    /// were accepted and then not delivered, or possibly not. A new run clears them, unless it
-    /// continues the previous one for `agent_run`'s callers.
-    private(set) var claudeUndeliveredAgentRunSteerNotes: [String] = []
+    /// What `agent_run` reports about messages it sent to the current or last run that were accepted
+    /// and then not delivered, or possibly not. A new run clears them, unless it continues the
+    /// previous one for `agent_run`'s callers.
+    private(set) var undeliveredAgentRunNotes: [String] = []
 
-    /// Adds `note` once. Steers sent to one attempt can fail for different reasons, and the caller
+    /// Adds `note` once. Messages sent to one run can fail for different reasons, and the caller
     /// needs each of them.
-    func addUndeliveredAgentRunSteerNote(_ note: String) {
-        guard !claudeUndeliveredAgentRunSteerNotes.contains(note) else { return }
-        claudeUndeliveredAgentRunSteerNotes.append(note)
+    func addUndeliveredAgentRunNote(_ note: String) {
+        guard !undeliveredAgentRunNotes.contains(note) else { return }
+        undeliveredAgentRunNotes.append(note)
     }
 
     /// Error rows that say a Claude steer couldn't be sent while its attempt went on. They don't
@@ -358,12 +348,7 @@ final class AgentTabSession: ObservableObject {
         /// providers drop the cancelled prompt from provider history, so the flush
         /// re-bundles this with `providerText` after session/cancel.
         let interruptedPromptProviderText: String?
-        let attachments: [AgentImageAttachment]
-        let taggedFileAttachments: [AgentTaggedFileAttachment]
-        /// The original user-typed text to restore into the composer on failure/cancel.
-        let draftText: String
-        /// The optimistic user bubble we appended (for potential removal on failure).
-        let optimisticUserItemID: UUID?
+        let message: AgentQueuedInstruction.Message
         let createdAt: Date
     }
 
@@ -1488,13 +1473,13 @@ final class AgentTabSession: ObservableObject {
         return ticket.reservedRunID
     }
 
-    /// Drops the notes about undelivered `agent_run` steers for a run that doesn't continue the
+    /// Drops the notes about undelivered `agent_run` messages for a run that doesn't continue the
     /// one they are about. A queued follow-up, or a turn Claude Code starts by itself, does continue
     /// it: a caller waiting when a queued follow-up begins, or one that first asks after that, gets
     /// the new attempt's result, so the notes have to be in it.
-    func clearUndeliveredAgentRunSteerNotes(unlessContinuedBy epoch: AgentRunTurnEpoch?) {
+    func clearUndeliveredAgentRunNotes(unlessContinuedBy epoch: AgentRunTurnEpoch?) {
         if epoch?.transitionKind != .relatedFollowUp {
-            claudeUndeliveredAgentRunSteerNotes.removeAll()
+            undeliveredAgentRunNotes.removeAll()
         }
     }
 
@@ -1692,7 +1677,7 @@ final class AgentTabSession: ObservableObject {
                 mcpControlContext = context
             }
         }
-        clearUndeliveredAgentRunSteerNotes(unlessContinuedBy: turnEpoch)
+        clearUndeliveredAgentRunNotes(unlessContinuedBy: turnEpoch)
         let ownership = runLifecycle.beginAttempt(
             context: .init(
                 tabID: tabID,

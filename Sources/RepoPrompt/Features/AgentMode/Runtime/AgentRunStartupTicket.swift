@@ -80,6 +80,8 @@ final class AgentRunStartupTicket {
     /// that sends no user message, such as an adopted Claude provider turn, uses `.none`, so its
     /// cancellation isn't attributed to the previous message.
     var cancellationTerminalAnchor: AgentRunTerminalCommitBarrier.TerminalAnchor = .automatic
+    /// The queued follow-up this start is to deliver, until a runner has it or it goes back.
+    var followUp: AgentQueuedInstruction?
     /// The follower promoted to head after this start resolved. It carries the queued work this
     /// ticket held, so work queued behind this start answers to it from then on.
     private(set) var successor: AgentRunStartupTicket?
@@ -122,6 +124,12 @@ final class AgentRunStartupTicket {
         if phase.isResolved {
             task.cancel()
         }
+    }
+
+    /// Hands the undelivered follow-up to a caller that gives it back, so it goes back once.
+    func takeFollowUp() -> AgentQueuedInstruction? {
+        defer { followUp = nil }
+        return followUp
     }
 
     func attachDispatchGateTicket(_ dispatchGateTicket: UInt64) {
@@ -200,6 +208,7 @@ final class AgentRunStartupTicket {
     @discardableResult
     func bindOwnership(_ ownership: AgentRunOwnership, runID: UUID?) -> Bool {
         guard self.ownership == nil else { return false }
+        followUp = nil
         self.ownership = ownership
         boundRunID = runID
         return true

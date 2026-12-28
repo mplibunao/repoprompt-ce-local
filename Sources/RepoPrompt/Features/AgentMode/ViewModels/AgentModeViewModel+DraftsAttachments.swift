@@ -11,8 +11,7 @@ extension AgentModeViewModel {
     func restoreComposerDraft(
         tabID: UUID,
         text: String,
-        message: String,
-        strategy: AgentModeRunService.DraftRestorationStrategy
+        message: String
     ) {
         // Also update session draft so it persists across tab switches
         storeDraftText(for: tabID, text)
@@ -21,8 +20,7 @@ extension AgentModeViewModel {
             id: UUID(),
             tabID: tabID,
             text: text,
-            message: message,
-            strategy: strategy
+            message: message
         )
         syncComposerUIState()
     }
@@ -35,9 +33,8 @@ extension AgentModeViewModel {
     /// files are prepended only when not already pending, and the workflow is
     /// restored only when the user has not selected another one since the
     /// rejected submission. The rejected draft text is composed above any
-    /// newer typing here (with `.replaceAlways` delivery), and stays in
-    /// `returnedDraftTextNotShown` until the editor shows it, so back-to-back
-    /// rejections each restore exactly once.
+    /// newer typing here, and stays in `returnedDraftTextNotShown` until the
+    /// editor shows it, so back-to-back rejections each restore exactly once.
     func restoreRejectedManualSubmissionComposerState(
         tabID: UUID,
         session: TabSession,
@@ -91,8 +88,7 @@ extension AgentModeViewModel {
                 restoredText: draftText,
                 above: retrieveDraftText(for: tabID)
             ),
-            message: message,
-            strategy: .replaceAlways
+            message: message
         )
     }
 
@@ -104,12 +100,18 @@ extension AgentModeViewModel {
         // A chat that is only read again already holds the message, with any edits made since.
         guard let saved, saved != previous else { return }
         let wasDirty = session.isDirty
+        // The editor stores its text again when it leaves a tab whose session was dropped, so the text
+        // can already be here, or only its last lines, below a message that came back at the drop.
+        var missingText = saved.text
+        if session.draftText.hasPrefix(saved.text) {
+            missingText = ""
+        } else if !session.draftText.isEmpty, ("\n" + saved.text).hasSuffix("\n" + session.draftText) {
+            missingText = String(saved.text.dropLast(session.draftText.count + 1))
+        }
         restoreRejectedManualSubmissionComposerState(
             tabID: session.tabID,
             session: session,
-            // The editor stores its text again when it leaves a tab whose session was dropped, so
-            // the text can already be here.
-            draftText: session.draftText.hasPrefix(saved.text) ? "" : saved.text,
+            draftText: missingText,
             images: saved.images.filter { image in
                 guard case let .localFile(path) = image.source else { return true }
                 return FileManager.default.fileExists(atPath: path)

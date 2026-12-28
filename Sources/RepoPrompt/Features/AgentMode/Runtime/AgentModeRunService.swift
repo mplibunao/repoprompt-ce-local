@@ -44,17 +44,6 @@ final class AgentModeRunService {
     typealias CancellationIntent = DomainAgentRunCancellationIntent
     typealias CancellationCompletion = DomainAgentRunCancellationCompletion
 
-    /// Strategy for restoring draft text back to the composer.
-    enum DraftRestorationStrategy: Equatable {
-        /// Only restore if the composer is currently empty.
-        case replaceIfEmpty
-        /// Always prepend the restored text, even if the user has started typing.
-        case prependAlways
-        /// Merge what the editor holds into the tab's draft, which already has
-        /// the restored text, and show the result. Merging again changes nothing.
-        case replaceAlways
-    }
-
     private let dependencies: Dependencies
     private let hooks: Hooks
     private let headlessRunner: HeadlessAgentModeRunner
@@ -70,9 +59,9 @@ final class AgentModeRunService {
     /// `claudeSteeringDeliveryTimeoutSeconds`.
     static let claudeSteeringDeliveryTimeoutMessage = "Your message wasn't sent because Claude Code didn't get ready to take it in time. It's back in the message box. Send it again when the current reply ends, or stop the reply first."
 
-    /// Why Claude steers went back unsent. A steer sent through `agent_run` has no message box to go
-    /// back to, so its caller reads `agentRunNote` in the run's status text, and so does its error
-    /// row when it has one.
+    /// Why messages went back unsent. Follow-ups and ACP steers only use `runEnded`. A message sent
+    /// through `agent_run` has no message box to go back to, so its caller reads `agentRunNote` in
+    /// the run's status text, and so does its error row when it has one.
     enum ClaudeUnsentSteerReason: Equatable {
         /// Stop, a newer attempt, or the end of the run came first.
         case runEnded
@@ -152,8 +141,12 @@ final class AgentModeRunService {
             controllerFactory: dependencies.acpControllerFactory,
             idleRetirement: dependencies.acpIdleRetirement
         )
-        claudeRunner.settleSteeringBeforeTerminalCommit = { [weak self] session, attemptID in
-            self?.settleClaudeSteeringBeforeTerminalCommit(session: session, attemptID: attemptID)
+        claudeRunner.settleSteeringBeforeTerminalCommit = { [weak self] session, attemptID, returnsFollowUps in
+            self?.settleClaudeSteeringBeforeTerminalCommit(
+                session: session,
+                attemptID: attemptID,
+                returnsFollowUps: returnsFollowUps
+            )
         }
     }
 
@@ -388,7 +381,8 @@ final class AgentModeRunService {
         attachments: [AgentImageAttachment],
         targetRunID: UUID?,
         targetRunAttemptID: UUID?,
-        targetController: ACPAgentSessionController
+        targetController: ACPAgentSessionController,
+        takeSteers: @MainActor () -> Bool
     ) async -> Bool {
         let selectedAgent = session.selectedAgent
         let selectedModelString = session.selectedModelRaw == AgentModel.defaultModel.rawValue
@@ -429,7 +423,8 @@ final class AgentModeRunService {
             runRequest: runRequest,
             targetRunID: targetRunID,
             targetRunAttemptID: targetRunAttemptID,
-            targetController: targetController
+            targetController: targetController,
+            takeSteers: takeSteers
         )
         steeringDebugLog("[AgentRunSteeringWake] ACP active submit runner returned sent=\(sent) agent=\(selectedAgent.rawValue) model=\(selectedModelString ?? "default") runID=\(String(describing: targetRunID)) attempt=\(String(describing: targetRunAttemptID))")
         return sent
@@ -573,11 +568,20 @@ final class AgentModeRunService {
                     $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID
                 }))
                 guard !steeringBatch.isEmpty else { continue }
-                session.pendingACPSteeringInstructions.removeFirst(steeringBatch.count)
+                // The steers stay queued until right before the write, so whatever ends the run meanwhile
+                // returns them with the rest of the queue. Then they can't be taken, and aren't written.
+                var tookSteers = false
+                @MainActor func takeSteers() -> Bool {
+                    tookSteers = session.pendingACPSteeringInstructions.starts(with: steeringBatch) { $0.id == $1.id }
+                    if tookSteers {
+                        session.pendingACPSteeringInstructions.removeFirst(steeringBatch.count)
+                    }
+                    return tookSteers
+                }
 
                 let providerTextForSend = coalescedACPProviderText(for: steeringBatch)
                 let dequeuedUserInputTokens = steeringBatch.compactMap { steering in
-                    steering.optimisticUserItemID.flatMap(session.takeQueuedUserInputTokenEstimate(forSubmission:))
+                    steering.message.optimisticUserItemID.flatMap(session.takeQueuedUserInputTokenEstimate(forSubmission:))
                 }
                 let steeringUserInputTokens = dequeuedUserInputTokens.count == steeringBatch.count
                     ? dequeuedUserInputTokens.map(\.tokens).reduce(0, +)
@@ -586,26 +590,39 @@ final class AgentModeRunService {
 
                 let augmentedSteeringText = await hooks.providerInput.augmentUserMessageForProviderSend(
                     providerTextForSend,
-                    steeringBatch.flatMap(\.attachments),
-                    steeringBatch.flatMap(\.taggedFileAttachments),
+                    steeringBatch.flatMap(\.message.attachments),
+                    steeringBatch.flatMap(\.message.taggedFileAttachments),
                     session
                 )
                 let sent = await submitActiveACPPromptIfSupported(
                     session: session,
                     messageForRun: augmentedSteeringText,
-                    attachments: steeringBatch.flatMap(\.attachments),
+                    attachments: steeringBatch.flatMap(\.message.attachments),
                     targetRunID: runID,
                     targetRunAttemptID: runAttemptID,
-                    targetController: controller
+                    targetController: controller,
+                    takeSteers: takeSteers
                 )
                 hooks.providerInput.recordPendingHandoffSendOutcome(session, sent)
                 if sent {
                     await hooks.continuation.signalMCPInstructionDelivered(session)
+                    // The steers' own turn failed or was stopped, which ends the run. Another pass would
+                    // take that end for the one of a turn it interrupts, and the run would never end.
+                    guard await controller.hasReusableSession else {
+                        requeueQueuedACPSteeringAsFollowUp(
+                            tabID: tabID,
+                            session: session,
+                            matching: { $0.targetRunID == runID && $0.targetRunAttemptID == runAttemptID },
+                            reason: "the ACP steering turn didn't complete"
+                        )
+                        return
+                    }
                 }
                 if !sent {
                     releaseSupersedingProtectionIfUnused()
-                    session.pendingACPSteeringInstructions.insert(contentsOf: steeringBatch, at: 0)
-                    if !dequeuedUserInputTokens.isEmpty {
+                    // Steers that went back meanwhile stay out of the queue.
+                    if tookSteers || takeSteers() {
+                        session.pendingACPSteeringInstructions.insert(contentsOf: steeringBatch, at: 0)
                         session.pendingNonCodexUserInputTokenQueue.insert(contentsOf: dequeuedUserInputTokens, at: 0)
                     }
                     requeueAllQueuedACPSteeringAsFollowUp(
@@ -642,6 +659,7 @@ final class AgentModeRunService {
         message: String,
         attachments: [AgentImageAttachment]
     ) async {
+        returnWaitingMessages(session: session)
         let attachmentReservationID = session.selectedAgent == .codexExec
             ? hooks.attachments.reserveAttachmentsForTurn(attachments, session)
             : nil
@@ -811,25 +829,35 @@ final class AgentModeRunService {
         session: AgentTabSession,
         reason: String
     ) {
-        let providerText = coalescedACPProviderText(for: instructions)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !providerText.isEmpty else { return }
+        let messages = instructions.map(\.message)
         // One follow-up turn delivers all of the coalesced instructions, so it takes all of their
         // estimates.
-        let submissionIDs = instructions.compactMap(\.optimisticUserItemID)
+        let submissionIDs = messages.compactMap(\.optimisticUserItemID)
         if let target = submissionIDs.first {
             session.mergeQueuedUserInputTokenEstimates(of: submissionIDs, into: target)
         }
-        let followUp = AgentQueuedInstruction(
-            text: providerText,
-            submissionID: submissionIDs.first,
-            constituentSubmissionIDs: submissionIDs,
-            restorationDraftText: instructions
-                .map { $0.draftText.trimmingCharacters(in: .whitespacesAndNewlines) }
-                .filter { !$0.isEmpty }
-                .joined(separator: "\n")
+        queueACPFollowUp(
+            .init(text: coalescedACPProviderText(for: instructions), messages: messages),
+            session: session
         )
-        if session.runState == .completed, session.acpController != nil {
+    }
+
+    /// Queues the ACP steer `id`, which its run didn't take, as a follow-up of its own.
+    func requeueRefusedACPSteer(id: UUID, session: AgentTabSession) {
+        guard let index = session.pendingACPSteeringInstructions.firstIndex(where: { $0.id == id }) else { return }
+        let steer = session.pendingACPSteeringInstructions.remove(at: index)
+        queueACPFollowUp(.init(text: steer.providerText, messages: [steer.message]), session: session)
+    }
+
+    private func queueACPFollowUp(_ followUp: AgentQueuedInstruction, session: AgentTabSession) {
+        let canStart = session.runState == .completed && session.acpController != nil
+        // Without a run that can deliver it, or after Stop cancelled the flush that held it, the
+        // follow-up would run on its own behind some later run.
+        guard !Task.isCancelled, canStart || session.runState.isActive else {
+            returnUnsentMessages(followUp.messages, session: session, reason: .runEnded)
+            return
+        }
+        if canStart {
             session.mcpFollowUpRunPending = true
             hooks.continuation.startFollowUpRun(session, followUp, nil)
             return
@@ -992,7 +1020,7 @@ final class AgentModeRunService {
     /// Tells the user and the log that steers went back unsent because their delivery wasn't known
     /// in time. The run goes on with the message it was answering and ends on that outcome.
     private func reportClaudeSteeringDeliveryTimeout(
-        returned: [AgentTabSession.ClaudeSteeringInstruction],
+        returned: [AgentQueuedInstruction.Message],
         session: AgentTabSession,
         runID: UUID,
         runAttemptID: UUID,
@@ -1018,7 +1046,7 @@ final class AgentModeRunService {
     private func appendClaudeSteeringError(
         _ composerMessage: String,
         reason: ClaudeUnsentSteerReason,
-        returned: [AgentTabSession.ClaudeSteeringInstruction],
+        returned: [AgentQueuedInstruction.Message],
         session: AgentTabSession,
         endsAttempt: Bool = false
     ) {
@@ -1056,8 +1084,15 @@ final class AgentModeRunService {
     /// it, if the write hasn't begun. If it has, Claude Code may have the steer: it isn't returned
     /// here, and an `agent_run` caller is told that its delivery isn't known.
     ///
+    /// With `returnsFollowUps`, for an end that starts no follow-up, the rest of the session's queued
+    /// messages return in the same restoration, so all of them keep the order they were sent in.
+    ///
     /// Does nothing while another attempt is active.
-    func settleClaudeSteeringBeforeTerminalCommit(session: AgentTabSession, attemptID: UUID?) {
+    func settleClaudeSteeringBeforeTerminalCommit(
+        session: AgentTabSession,
+        attemptID: UUID?,
+        returnsFollowUps: Bool
+    ) {
         guard session.activeRunAttemptID == attemptID else { return }
         if let flush = session.claudeSteeringFlush, flush.attemptID == attemptID {
             hooks.providerInput.recordPendingHandoffSendOutcome(session, false)
@@ -1069,31 +1104,35 @@ final class AgentModeRunService {
             session.claudeSteersBeingSent[beingSent.steering.id] = nil
             session.pendingClaudeSteeringInstructions.insert(beingSent.steering, at: 0)
         }
-        let returned = returnQueuedClaudeSteers(session: session, reason: .runEnded)
+        let steers = takeQueuedClaudeSteers(session: session)
+        let returned = returnsFollowUps
+            ? returnQueuedMessages(session: session, with: steers)
+            : returnUnsentMessages(steers, session: session, reason: .runEnded)
         if let beingSent {
             session.claudeSteersBeingSent[beingSent.steering.id]?
-                .typedSteersReturnedFirst = returned.filter { !$0.isFromAgentRun }
+                .typedMessagesReturnedFirst = returned.filter { !$0.isFromAgentRun }
         }
         if let beingSent, beingSent.inputWasAttempted {
-            addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [beingSent.steering], session: session)
+            addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [beingSent.steering.message], session: session)
         }
     }
 
-    /// Adds `note` for the callers of the `agent_run` steers among `steers`, unless a newer attempt
-    /// has begun or the session shows another conversation. The session doesn't have to be live: the
-    /// run of a removed tab still publishes a result.
+    /// Adds `note` for the callers of the `agent_run` messages among `messages`, unless a newer
+    /// attempt than the one a steer was meant for has begun, or the session shows another
+    /// conversation. The session doesn't have to be live: the run of a removed tab still publishes a
+    /// result.
     private func addAgentRunNote(
         _ note: String,
-        about steers: [AgentTabSession.ClaudeSteeringInstruction],
+        about messages: [AgentQueuedInstruction.Message],
         session: AgentTabSession
     ) {
         let latestAttemptID = session.activeRunAttemptID ?? session.lastTerminalCommitRevision?.ownership.attemptID
-        guard steers.contains(where: {
+        guard messages.contains(where: {
             $0.isFromAgentRun
-                && $0.targetRunAttemptID == latestAttemptID
+                && ($0.targetRunAttemptID == nil || $0.targetRunAttemptID == latestAttemptID)
                 && $0.binding == session.persistentSessionBindingIdentity
         }) else { return }
-        session.addUndeliveredAgentRunSteerNote(note)
+        session.addUndeliveredAgentRunNote(note)
     }
 
     /// Returns the queued steers unsent when no flush is running to send them, because a queued
@@ -1156,7 +1195,7 @@ final class AgentModeRunService {
             @MainActor @discardableResult
             func returnAttemptSteers(
                 _ reason: ClaudeUnsentSteerReason
-            ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+            ) -> [AgentQueuedInstruction.Message] {
                 returnQueuedClaudeSteers(session: session, reason: reason, matching: matchesAttempt)
             }
             defer {
@@ -1258,8 +1297,8 @@ final class AgentModeRunService {
                 // returns it with the rest of the queue.
                 let augmentedSteeringText = await hooks.providerInput.augmentUserMessageForProviderSend(
                     head.providerText,
-                    head.attachments,
-                    head.taggedFileAttachments,
+                    head.message.attachments,
+                    head.message.taggedFileAttachments,
                     session
                 )
                 guard flushOwnsHead() else {
@@ -1280,7 +1319,7 @@ final class AgentModeRunService {
                 // The steer's estimate leaves the queue with it, whether it's sent or comes back. It
                 // joins the turn's total only once sent, because a result that arrives during the
                 // send saves the total, and a refused steer couldn't be taken out again.
-                let steeringTokens = steering.optimisticUserItemID
+                let steeringTokens = steering.message.optimisticUserItemID
                     .flatMap(session.takeQueuedUserInputTokenEstimate(forSubmission:))?.tokens ?? 0
                 let inputAttemptChanged: @MainActor (Bool) -> Void = {
                     session.claudeSteersBeingSent[steering.id]?.inputWasAttempted = $0
@@ -1333,16 +1372,16 @@ final class AgentModeRunService {
                     // isn't known, so its caller gets no second note. When the tab was removed, the
                     // send returns before the end of the run has settled the steer, and the note is
                     // still missing.
-                    let isSettled = sent.typedSteersReturnedFirst != nil
+                    let isSettled = sent.typedMessagesReturnedFirst != nil
                     if !inputWasAttempted {
-                        returnUnsentClaudeSteers(
-                            [steering],
+                        returnUnsentMessages(
+                            [steering.message],
                             session: session,
                             reason: isSettled ? nil : .runEnded,
-                            afterTypedSteers: sent.typedSteersReturnedFirst ?? []
+                            afterTyped: sent.typedMessagesReturnedFirst ?? []
                         )
                     } else if !isSettled {
-                        addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [steering], session: session)
+                        addAgentRunNote(Self.uncertainAgentRunSteerNote, about: [steering.message], session: session)
                     }
                     return
                 }
@@ -1447,18 +1486,27 @@ final class AgentModeRunService {
             && session.activeRunAttemptID == runAttemptID
     }
 
-    /// Takes the queued steers `shouldReturn` picks out of the queue, hands the turns they protected
-    /// back to the attempt, and returns them unsent. Returns the steers that went back.
+    /// Takes the queued steers `shouldTake` picks out of the queue and hands the turns they
+    /// protected back to the attempt.
+    private func takeQueuedClaudeSteers(
+        session: AgentTabSession,
+        matching shouldTake: (AgentTabSession.ClaudeSteeringInstruction) -> Bool = { _ in true }
+    ) -> [AgentQueuedInstruction.Message] {
+        let steers = session.pendingClaudeSteeringInstructions.filter(shouldTake)
+        releaseUnconsumedClaudeSupersedingProtection(for: steers, session: session)
+        session.pendingClaudeSteeringInstructions.removeAll(where: shouldTake)
+        return steers.map(\.message)
+    }
+
+    /// Returns the queued steers `shouldReturn` picks unsent. Returns the messages that went back.
     @discardableResult
     private func returnQueuedClaudeSteers(
         session: AgentTabSession,
         reason: ClaudeUnsentSteerReason?,
         matching shouldReturn: (AgentTabSession.ClaudeSteeringInstruction) -> Bool = { _ in true }
-    ) -> [AgentTabSession.ClaudeSteeringInstruction] {
-        let steers = session.pendingClaudeSteeringInstructions.filter(shouldReturn)
-        releaseUnconsumedClaudeSupersedingProtection(for: steers, session: session)
-        session.pendingClaudeSteeringInstructions.removeAll(where: shouldReturn)
-        return returnUnsentClaudeSteers(steers, session: session, reason: reason)
+    ) -> [AgentQueuedInstruction.Message] {
+        let steers = takeQueuedClaudeSteers(session: session, matching: shouldReturn)
+        return returnUnsentMessages(steers, session: session, reason: reason)
     }
 
     /// Returns only the leading steers of earlier attempts, so newer queued steers stay for a new
@@ -1471,36 +1519,59 @@ final class AgentModeRunService {
         guard !steers.isEmpty else { return }
         session.pendingClaudeSteeringInstructions.removeFirst(steers.count)
         releaseUnconsumedClaudeSupersedingProtection(for: steers, session: session)
-        returnUnsentClaudeSteers(steers, session: session, reason: .runEnded)
+        returnUnsentMessages(steers.map(\.message), session: session, reason: .runEnded)
     }
 
-    /// Returns Claude steers that weren't sent, given in the order they were sent. The caller leaves
-    /// out a steer whose write was attempted, because Claude Code may have read it, and releases
-    /// protection itself.
+    /// Returns every queued follow-up and ACP steer, together with `claudeSteers`, because nothing
+    /// will start or send them any more. Returns the messages that went back.
+    @discardableResult
+    func returnQueuedMessages(
+        session: AgentTabSession,
+        with claudeSteers: [AgentQueuedInstruction.Message] = []
+    ) -> [AgentQueuedInstruction.Message] {
+        let acpSteers = session.pendingACPSteeringInstructions.map(\.message)
+        let followUps = session.pendingInstructions.flatMap(\.messages)
+        session.pendingACPSteeringInstructions.removeAll()
+        session.pendingInstructions.removeAll()
+        // The flag was raised for these follow-ups. A start that owns it, or a newer start's
+        // ticket, keeps it for itself.
+        if !followUps.isEmpty, session.mcpPendingStartOwner == nil, session.unresolvedStartupTicket == nil {
+            session.mcpFollowUpRunPending = false
+        }
+        return returnUnsentMessages(claudeSteers + acpSteers + followUps, session: session, reason: .runEnded)
+    }
+
+    /// Returns steers and follow-ups that weren't sent. The caller leaves out a Claude steer whose
+    /// write was attempted, because Claude Code may have read it, and releases protection itself.
     ///
-    /// A steer goes back only while `session` is its tab's live session and shows the conversation
-    /// the steer was sent in; otherwise the message box and the chat get nothing. A steer typed in
-    /// the app returns its text above anything typed since, with its images and tagged files, in one
+    /// A message goes back only while `session` is its tab's live session and shows the conversation
+    /// it was sent in; otherwise the message box and the chat get nothing. A message typed in the app
+    /// returns its text above anything typed since, with its images and tagged files, in one
     /// restoration for all of them. One that returns alone also brings back the workflow it was sent
     /// with. Several bring back none, because a workflow wraps the whole message. That counts the
-    /// typed steers in `returnedFirst` too, which the same end of the run returned earlier. The
-    /// message box isn't saved with the chat, so the chat keeps a copy of a typed steer, marked as
-    /// not sent.
+    /// typed messages in `returnedFirst` too, which the same end of the run returned earlier. The
+    /// message box can be cleared, so the chat keeps a copy of a typed message, marked as not sent.
     ///
     /// One sent through `agent_run` stays out of the message box, and `reason` becomes the note its
-    /// caller reads, unless a newer attempt has begun. Either way its transcript row and token
-    /// estimate go, so sending it again shows one row. Returns the steers that went back.
+    /// caller reads. Either way its transcript row and token estimate go, so sending it again shows
+    /// one row. Returns the messages that went back.
     @discardableResult
-    private func returnUnsentClaudeSteers(
-        _ steers: [AgentTabSession.ClaudeSteeringInstruction],
+    func returnUnsentMessages(
+        _ messages: [AgentQueuedInstruction.Message],
         session: AgentTabSession,
         reason: ClaudeUnsentSteerReason?,
-        afterTypedSteers returnedFirst: [AgentTabSession.ClaudeSteeringInstruction] = []
-    ) -> [AgentTabSession.ClaudeSteeringInstruction] {
+        afterTyped returnedFirst: [AgentQueuedInstruction.Message] = []
+    ) -> [AgentQueuedInstruction.Message] {
         if let reason {
-            addAgentRunNote(reason.agentRunNote, about: steers, session: session)
+            addAgentRunNote(reason.agentRunNote, about: messages, session: session)
         }
-        let returned = steers.filter { hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0.binding) }
+        // Steers and follow-ups wait in separate queues, so their rows tell which was sent first.
+        func row(of message: AgentQueuedInstruction.Message) -> Int {
+            session.items.lastIndex { $0.id == message.optimisticUserItemID } ?? -1
+        }
+        let returned = messages
+            .filter { hooks.queuedWorkRecovery.isCurrentSessionBinding(session, $0.binding) }
+            .sorted { row(of: $0) < row(of: $1) }
         guard !returned.isEmpty else { return [] }
 
         let typed = returned.filter { !$0.isFromAgentRun }
@@ -1511,11 +1582,11 @@ final class AgentModeRunService {
             .joined(separator: "\n")
         var images: [AgentImageAttachment] = []
         var taggedFiles: [AgentTaggedFileAttachment] = []
-        for steer in typed {
-            for image in steer.attachments where !images.contains(where: { $0.id == image.id }) {
+        for message in typed {
+            for image in message.attachments where !images.contains(where: { $0.id == image.id }) {
                 images.append(image)
             }
-            for file in steer.taggedFileAttachments
+            for file in message.taggedFileAttachments
                 where !taggedFiles.contains(where: { $0.relativePath == file.relativePath })
             {
                 taggedFiles.append(file)
@@ -1534,23 +1605,23 @@ final class AgentModeRunService {
                 images,
                 taggedFiles,
                 returnedFirst.isEmpty && typed.count == 1 ? typed[0].workflowSelection : nil,
-                "Restored queued steering messages"
+                "Restored messages that weren't sent"
             )
         }
 
         let itemIDs = returned.compactMap(\.optimisticUserItemID)
         session.removeQueuedUserInputTokenEstimates(forSubmissions: itemIDs)
         for itemID in itemIDs {
-            // A transcript rebuild keeps a turn that no row belongs to any more, so the steer's
-            // request goes first. Only this caller may do that, because Claude Code never got the
-            // steer. Codex can have accepted a message whose row it removes.
+            // A transcript rebuild keeps a turn that no row belongs to any more, so the message's
+            // request goes first. Only this caller may do that, because no agent got the message.
+            // Codex can have accepted a message whose row it removes.
             hooks.queuedWorkRecovery.removeUnsentRequest(session, itemID)
             hooks.queuedWorkRecovery.removeUnsentUserItem(session, itemID)
         }
-        for steer in typed {
+        for message in typed {
             session.appendItem(.unsentMessageNote(
-                text: steer.draftText,
-                fileNames: steer.attachments.map(\.displayName) + steer.taggedFileAttachments.map(\.relativePath),
+                text: message.draftText,
+                fileNames: message.attachments.map(\.displayName) + message.taggedFileAttachments.map(\.relativePath),
                 sequenceIndex: session.nextSequenceIndex
             ))
         }
@@ -1560,27 +1631,18 @@ final class AgentModeRunService {
         return returned
     }
 
-    /// Returns the queued ACP steers and follow-ups once, without replaying the prompt already sent.
-    private func restoreQueuedDraftsForExecutionLocationChange(
-        tabID: UUID,
-        session: AgentTabSession,
-        strategy: DraftRestorationStrategy
-    ) {
-        let drafts = (
-            session.pendingACPSteeringInstructions.map(\.draftText)
-                + session.pendingInstructions.map(\.restorationDraftText)
-        )
-        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        .filter { !$0.isEmpty }
-        guard !drafts.isEmpty else { return }
-        let text = drafts.joined(separator: "\n")
-        let message = "Restored queued messages after changing execution location"
-        if session.selectedAgent.acpProviderID == nil {
-            // The session's other queued messages come back right after these, by the same way.
-            hooks.queuedWorkRecovery.restoreUnsentSubmissions(session, text, [], [], nil, message)
-        } else {
-            hooks.queuedWorkRecovery.restoreDraftText(tabID, text, message, strategy)
+    /// Returns the steers and follow-ups that no agent has yet, also the follow-up whose own start no
+    /// runner has taken, because the run ends or the chat is dropped. Codex has queues of its own.
+    func returnWaitingMessages(session: AgentTabSession) {
+        if let followUp = session.startupTicket?.takeFollowUp() {
+            session.pendingInstructions.insert(followUp, at: 0)
         }
+        // This also puts back a handoff the attempt's flush staged.
+        settleClaudeSteeringBeforeTerminalCommit(
+            session: session,
+            attemptID: session.activeRunAttemptID,
+            returnsFollowUps: true
+        )
     }
 
     func cancelRun(
@@ -1593,9 +1655,11 @@ final class AgentModeRunService {
         // before any suspension blocks its dispatch and withdraws its queued work, and the
         // cancellation then settles that start rather than returning early.
         let cancelledStartup = session.invalidatePendingStartup(.cancelled)
+        // Every cancellation returns what still waits, also when no run is left to settle.
+        returnWaitingMessages(session: session)
         // Work Claude Code started by itself that no attempt owns yet is withdrawn and its process
         // stopped. Before its adoption takes admission no run exists, so nothing is committed: the
-        // previous run keeps its result, and queued work stays queued for that run's boundary. An
+        // previous run keeps its result, and what was queued behind it has gone back already. An
         // adoption that took admission settles below as a cancelled start. The join also covers
         // provider work an earlier Stop withdrew, whose process may still be shutting down.
         let withdrawsProviderWork = dependencies.claudeCoordinator.hasPendingProviderAdoption(for: session)
@@ -1644,16 +1708,6 @@ final class AgentModeRunService {
         hooks.interactions.cancelPendingApplyEditsReview(session, "Run cancelled")
         hooks.interactions.cancelPendingWorktreeMergeReview(session, "Run cancelled")
 
-        // A cwd-changing cancellation restores every queued, undelivered draft once without
-        // replaying the already-delivered active prompt. Claude steers come back after it, above
-        // what the draft holds then, so they end up first.
-        if case .executionLocationChange = intent {
-            restoreQueuedDraftsForExecutionLocationChange(tabID: tabID, session: session, strategy: .prependAlways)
-        }
-        // Every cancellation returns the queued Claude steers and puts back a handoff the attempt's
-        // flush staged.
-        settleClaudeSteeringBeforeTerminalCommit(session: session, attemptID: session.activeRunAttemptID)
-
         // Cancel steering flush tasks, including one of an earlier attempt, so they don't race with
         // cleanup.
         session.claudeSteeringFlush?.task.cancel()
@@ -1663,16 +1717,10 @@ final class AgentModeRunService {
 
         let hadPendingTokenQueue = !session.pendingNonCodexUserInputTokenQueue.isEmpty
         let hadActiveTurnAccumulator = session.activeNonCodexTurnTokenAccumulator != nil
-        let hadPendingInstructions = !session.pendingInstructions.isEmpty
-            || !session.pendingClaudeSteeringInstructions.isEmpty
-            || !session.pendingACPSteeringInstructions.isEmpty
         session.pendingNonCodexUserInputTokenQueue.removeAll()
         session.activeNonCodexTurnTokenAccumulator = nil
-        session.pendingInstructions.removeAll()
-        session.pendingClaudeSteeringInstructions.removeAll()
-        session.pendingACPSteeringInstructions.removeAll()
         session.clearClaudeTurnBookkeeping()
-        if hadPendingTokenQueue || hadActiveTurnAccumulator || hadPendingInstructions {
+        if hadPendingTokenQueue || hadActiveTurnAccumulator {
             session.isDirty = true
         }
 

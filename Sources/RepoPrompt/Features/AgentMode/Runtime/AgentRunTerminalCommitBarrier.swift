@@ -205,6 +205,11 @@ final class AgentRunTerminalCommitBarrier {
             recordRejection("provider_buffers_pending", request: request)
             return nil
         }
+        let canStartFollowUp = request.terminalState == .completed && request.supportsFollowUp
+        if !canStartFollowUp {
+            // This comes before the run's last row is read, because the queued messages' rows go.
+            binding.hooks.returnQueuedMessages()
+        }
         let terminalTurnID: UUID? = switch request.terminalAnchor {
         case .automatic: binding.terminalTurnID
         case .none: nil
@@ -228,9 +233,7 @@ final class AgentRunTerminalCommitBarrier {
             binding.hooks.finalizeNonCodexTurnUsage()
         }
 
-        let queuedInstruction = request.terminalState == .completed && request.supportsFollowUp
-            ? binding.queuedFollowUp
-            : nil
+        let queuedInstruction = canStartFollowUp ? binding.queuedFollowUp : nil
         let providerSuccessor = request.terminalState == .completed
             ? request.providerSuccessor
             : nil
@@ -448,7 +451,10 @@ final class AgentRunTerminalCommitBarrier {
         }
         if returnsToComposer {
             admission?.resolve(.rejected)
-            binding.hooks.returnQueuedFollowUpsToComposer()
+            // A newer run owns whatever is queued now, and drains it itself.
+            if binding.lifecycle.activeOwnership == nil {
+                binding.hooks.returnQueuedMessages()
+            }
             return nil
         }
         guard binding.queuedFollowUp != nil else {

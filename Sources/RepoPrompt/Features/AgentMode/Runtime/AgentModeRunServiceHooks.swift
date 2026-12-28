@@ -71,7 +71,8 @@ extension AgentModeRunService {
     ///
     /// Authority: queued-work recovery projection.
     struct QueuedWorkRecoveryHooks {
-        let restoreDraftText: (_ tabID: UUID, _ text: String, _ message: String, _ strategy: DraftRestorationStrategy) -> Void
+        /// Returns the session's queued follow-ups and steers whole, because its run starts none of them.
+        let returnQueuedMessages: (_ session: AgentTabSession) -> Void
         /// Returns unsent submissions to the composer: their text above the current draft and their
         /// attachments ahead of any staged since, skipping attachments already staged. The workflow,
         /// when one is given, comes back unless the user has chosen again since the send.
@@ -267,8 +268,8 @@ extension AgentModeRunService.Hooks {
                 startFollowUpRun: { instruction, admission in
                     continuation.startFollowUpRun(session, instruction, admission)
                 },
-                returnQueuedFollowUpsToComposer: {
-                    returnQueuedFollowUpsToComposer(session)
+                returnQueuedMessages: {
+                    queuedWorkRecovery.returnQueuedMessages(session)
                 }
             ),
             validatesOwnership: { ownership, expectedRunID in
@@ -326,59 +327,5 @@ extension AgentModeRunService.Hooks {
                 session.latestRunFailureText()
             }
         )
-    }
-
-    /// Gives queued follow-ups that will not start back to the user, once their run's terminal
-    /// commit has published without a successor for them.
-    private func returnQueuedFollowUpsToComposer(_ session: AgentTabSession) {
-        // A newer run owns whatever is queued now, and drains it itself.
-        guard !session.runState.isActive else { return }
-        let returned = session.pendingInstructions
-        session.pendingInstructions.removeAll()
-        let constituentIDs = returned.flatMap(\.constituentSubmissionIDs)
-        session.removeQueuedUserInputTokenEstimates(
-            forSubmissions: Array(Set(constituentIDs + returned.compactMap(\.submissionID)))
-        )
-        // Each entry gives back what its user typed, and every submission it stands for
-        // gives back the attachments that left the composer with it; those are
-        // referenced only by the submission's unsent item, so they are taken before
-        // the item is removed.
-        let draftText = returned
-            .map { $0.restorationDraftText.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "\n")
-        var images: [AgentImageAttachment] = []
-        var taggedFiles: [AgentTaggedFileAttachment] = []
-        for itemID in constituentIDs {
-            guard let item = session.items.first(where: { $0.id == itemID }) else { continue }
-            for image in item.attachments where !images.contains(where: { $0.id == image.id }) {
-                images.append(image)
-            }
-            for file in item.taggedFileAttachments
-                where !taggedFiles.contains(where: { $0.relativePath == file.relativePath })
-            {
-                taggedFiles.append(file)
-            }
-        }
-        if !draftText.isEmpty || !images.isEmpty || !taggedFiles.isEmpty {
-            queuedWorkRecovery.restoreUnsentSubmissions(
-                session,
-                draftText,
-                images,
-                taggedFiles,
-                nil,
-                "Restored queued messages that could not start after the run ended"
-            )
-        }
-        for itemID in constituentIDs {
-            queuedWorkRecovery.removeUnsentUserItem(session, itemID)
-        }
-        // The flag was raised for these follow-ups. A start that owns it, or a newer
-        // start's ticket, keeps it for itself.
-        if session.mcpPendingStartOwner == nil, session.unresolvedStartupTicket == nil {
-            session.mcpFollowUpRunPending = false
-        }
-        bindingObservation.updateBindings(session)
-        persistence.scheduleSave(session)
     }
 }

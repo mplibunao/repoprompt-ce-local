@@ -98,12 +98,7 @@ import XCTest
                     return { fixture.session.pendingApproval = nil }
                 },
                 Protection("pending instruction") { fixture in
-                    fixture.session.pendingInstructions = [AgentQueuedInstruction(
-                        text: "queued",
-                        submissionID: nil,
-                        constituentSubmissionIDs: [],
-                        restorationDraftText: "queued"
-                    )]
+                    fixture.session.startupTestQueueFollowUp("queued")
                     return { fixture.session.pendingInstructions = [] }
                 },
                 Protection("follow-up pending") { fixture in
@@ -798,10 +793,7 @@ import XCTest
                 targetRunAttemptID: session.activeRunAttemptID,
                 providerText: "steer",
                 interruptedPromptProviderText: nil,
-                attachments: [],
-                taggedFileAttachments: [],
-                draftText: "steer",
-                optimisticUserItemID: nil,
+                message: session.startupTestMessage("steer"),
                 createdAt: Date()
             )
         }

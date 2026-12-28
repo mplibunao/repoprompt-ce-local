@@ -1050,19 +1050,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             await stopRun(session, intent: .executionLocationChange)
         }
 
-        func test_startFollowUpRun(
-            for session: TabSession,
-            initialMessage: String
-        ) async {
-            await startFollowUpRun(
-                for: session,
-                instruction: AgentQueuedInstruction(
-                    text: initialMessage,
-                    submissionID: nil,
-                    constituentSubmissionIDs: [],
-                    restorationDraftText: initialMessage
-                )
-            )?.value
+        func test_startFollowUpRun(for session: TabSession, instruction: AgentQueuedInstruction) async {
+            await startFollowUpRun(for: session, instruction: instruction)?.value
         }
 
         var test_isCursorModelPollingActive: Bool {
@@ -3216,8 +3205,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             ),
             queuedWorkRecovery: .init(
-                restoreDraftText: { [weak self] tabID, text, message, strategy in
-                    self?.restoreComposerDraft(tabID: tabID, text: text, message: message, strategy: strategy)
+                returnQueuedMessages: { [weak self] session in
+                    _ = self?.runService.returnQueuedMessages(session: session)
                 },
                 restoreUnsentSubmissions: { [weak self] session, draftText, images, taggedFiles, workflowSelection, message in
                     self?.restoreRejectedManualSubmissionComposerState(
@@ -3393,7 +3382,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Starts a queued follow-up as the head of its own start, under the admission its run's
     /// terminal commit took for it, or one taken now. A follow-up that cannot be admitted, because
     /// another start holds the session or a run is active, stays first in the queue and runs after
-    /// that work. One whose admission was withdrawn meanwhile went with that withdrawal.
+    /// that work. One whose admission was withdrawn meanwhile goes back to the user.
     @discardableResult
     private func startFollowUpRun(
         for session: TabSession,
@@ -3414,30 +3403,29 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             handleObservedMCPStateChange(for: session)
             return nil
         }
-        if let admission {
-            guard admission.isUnresolved else { return nil }
-            return launchAdmittedRun(
-                admission,
-                session: session,
-                initialMessage: instruction.text,
-                submissionID: instruction.submissionID
-            )
+        guard let ticket = admission ?? session.admitStartIfFree(submissionID: instruction.submissionID) else {
+            session.pendingInstructions.insert(instruction, at: 0)
+            session.isDirty = true
+            updateBindingsFromSession(session)
+            scheduleSave(for: session.tabID)
+            return nil
         }
-        if let task = startAdmittedRun(
+        guard ticket.isUnresolved else {
+            runService.returnUnsentMessages(instruction.messages, session: session, reason: .runEnded)
+            return nil
+        }
+        ticket.followUp = instruction
+        return launchAdmittedRun(
+            ticket,
             session: session,
             initialMessage: instruction.text,
+            attachments: instruction.attachments,
+            taggedFileAttachments: instruction.taggedFileAttachments,
             submissionID: instruction.submissionID
-        ) {
-            return task
-        }
-        session.pendingInstructions.insert(instruction, at: 0)
-        session.isDirty = true
-        updateBindingsFromSession(session)
-        scheduleSave(for: session.tabID)
-        return nil
+        )
     }
 
-    /// Starts a run no new submission is starting, such as a queued follow-up, as the head of its
+    /// Starts a run for a message that first had to stop the run before it, as the head of its
     /// own start. The run's startup ticket is installed before anything can suspend, so a start
     /// arriving meanwhile is refused instead of beginning another beside this run.
     ///
@@ -3447,8 +3435,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func startAdmittedRun(
         session: TabSession,
         initialMessage: String,
-        attachments: [AgentImageAttachment] = [],
-        taggedFileAttachments: [AgentTaggedFileAttachment] = [],
+        attachments: [AgentImageAttachment],
+        taggedFileAttachments: [AgentTaggedFileAttachment],
         submissionID: UUID?
     ) -> Task<Void, Never>? {
         guard sessions[session.tabID] === session,
@@ -3469,8 +3457,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         _ ticket: AgentRunStartupTicket,
         session: TabSession,
         initialMessage: String,
-        attachments: [AgentImageAttachment] = [],
-        taggedFileAttachments: [AgentTaggedFileAttachment] = [],
+        attachments: [AgentImageAttachment],
+        taggedFileAttachments: [AgentTaggedFileAttachment],
         submissionID: UUID?
     ) -> Task<Void, Never> {
         let tabID = session.tabID
@@ -3485,6 +3473,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 startupTicket: ticket,
                 submissionID: submissionID
             )
+            // No runner took the follow-up, and nothing else gave it back.
+            if let followUp = ticket.takeFollowUp() {
+                runService.returnUnsentMessages(followUp.messages, session: session, reason: .runEnded)
+            }
             resolveStartupTicketAfterRunServiceReturn(ticket, outcome: outcome, session: session)
         }
         ticket.attachTask(task)
@@ -6482,7 +6474,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             session.selectedWorkflow = nil
             session.returnedDraftTextNotShown = ""
             session.editorShowsReplacedChat = true
-            restoreComposerDraft(tabID: tabID, text: "", message: "", strategy: .replaceAlways)
+            restoreComposerDraft(tabID: tabID, text: "", message: "")
         }
         guard let binding = session.persistentSessionBindingIdentity else {
             return .sessionNotFound
@@ -7160,7 +7152,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             context.pendingEpochTransition = nil
         }
         session.mcpControlContext = context
-        session.clearUndeliveredAgentRunSteerNotes(unlessContinuedBy: epoch)
+        session.clearUndeliveredAgentRunNotes(unlessContinuedBy: epoch)
         guard startupStillOwnsSession else {
             await settleEpochAcceptedAfterStartupEnded(epoch, registration: registration, session: session)
             return
@@ -7281,7 +7273,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // start waits, its text stays as it is, because `agent_run` recognizes the wait by it.
         let undeliveredNotes = runStatusText == AgentRunMCPSnapshot.startupPendingStatusText
             ? []
-            : session.claudeUndeliveredAgentRunSteerNotes
+            : session.undeliveredAgentRunNotes
         let statusParts = [runStatusText].compactMap(\.self) + undeliveredNotes
         let resolvedStatusText = statusParts.isEmpty ? nil : statusParts.joined(separator: " ")
         let resolvedSessionID = context.sessionID
@@ -14975,7 +14967,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session.provider = nil
         session.acpSteeringFlushTask?.cancel()
         session.acpSteeringFlushTask = nil
-        session.pendingACPSteeringInstructions.removeAll()
         let acpController = session.acpController
         session.acpController = nil
         // Workspace switch is context-terminal for the discarded session: force
@@ -15836,6 +15827,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             if let capturedSession = capturedSessionsByTabID[tabID] ?? nil,
                sessions[tabID] === capturedSession
             {
+                if reason == .stash {
+                    writeBeforeDrop(capturedSession)
+                }
                 sessions.removeValue(forKey: tabID)
                 // A chat whose file couldn't take the text keeps it with the tab until the app quits.
                 if reason == .stash, capturedSession.needsSave {
@@ -16491,7 +16485,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Copies a chat whose session is about to be dropped or to get another chat, and writes the copy
     /// in the background, if it has unsaved changes. Its delayed save would no longer find the chat.
     /// The write comes after one that is still running for the chat, and a load of the chat waits for it.
+    /// Messages that still wait go back to the message box first, so that the copy has them there.
     private func writeBeforeDrop(_ session: TabSession) {
+        runService.returnWaitingMessages(session: session)
         // `needsSave` compares the composer with the file from before a running save, and that save
         // may be writing other text.
         let saveIsRunning = session.activeAgentSessionID.map { saveInFlightSessionIDs.contains($0) } ?? false
@@ -18417,33 +18413,34 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
             startupTicket?.attachTask(startTask)
-        } else if let route = activeProviderSteeringRoute(for: session, attachments: attachmentsToSend) {
-            let restorationWorkflowSelection = restorationSelectedWorkflow.flatMap { workflow in
+            return UserTurnSubmissionResult.submitted
+        }
+        let message = AgentQueuedInstruction.Message(
+            optimisticUserItemID: userItem.id,
+            draftText: restorationDraftText,
+            attachments: attachmentsToSend,
+            taggedFileAttachments: taggedFilesToSend,
+            isFromAgentRun: origin.isMCPDispatch,
+            binding: session.persistentSessionBindingIdentity,
+            workflowSelection: restorationSelectedWorkflow.flatMap { workflow in
                 restorationSelectedWorkflowMutationGeneration.map {
                     TabSession.SentWorkflowSelection(workflow: workflow, mutationGeneration: $0)
                 }
             }
+        )
+        if let route = activeProviderSteeringRoute(for: session, attachments: attachmentsToSend) {
             submitActiveProviderSteering(
                 route,
                 session: session,
                 origin: origin,
                 wrappedText: wrappedText,
-                attachmentsToSend: attachmentsToSend,
-                taggedFilesToSend: taggedFilesToSend,
-                trimmedText: trimmedText,
-                restorationDraftText: restorationDraftText,
-                restorationWorkflowSelection: restorationWorkflowSelection,
+                message: message,
                 userItem: userItem,
                 userInputTokenEstimate: userInputTokenEstimate
             )
         } else {
             // Shared follow-up queue for providers that consume queued instructions at the next turn boundary.
-            session.pendingInstructions.append(AgentQueuedInstruction(
-                text: wrappedText,
-                submissionID: userItem.id,
-                constituentSubmissionIDs: [userItem.id],
-                restorationDraftText: restorationDraftText
-            ))
+            session.pendingInstructions.append(AgentQueuedInstruction(text: wrappedText, messages: [message]))
         }
         return UserTurnSubmissionResult.submitted
     }
@@ -18508,11 +18505,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session: TabSession,
         origin: UserTurnSubmissionOrigin,
         wrappedText: String,
-        attachmentsToSend: [AgentImageAttachment],
-        taggedFilesToSend: [AgentTaggedFileAttachment],
-        trimmedText: String,
-        restorationDraftText: String,
-        restorationWorkflowSelection: TabSession.SentWorkflowSelection?,
+        message: AgentQueuedInstruction.Message,
         userItem: AgentChatItem,
         userInputTokenEstimate: Int
     ) {
@@ -18529,10 +18522,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 targetRunAttemptID: session.activeRunAttemptID,
                 providerText: wrappedText,
                 interruptedPromptProviderText: interruptedPromptProviderText,
-                attachments: attachmentsToSend,
-                taggedFileAttachments: taggedFilesToSend,
-                draftText: trimmedText,
-                optimisticUserItemID: userItem.id,
+                message: message,
                 createdAt: Date()
             )
             session.pendingACPSteeringInstructions.append(steering)
@@ -18544,48 +18534,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             Task { [weak self, weak session] in
                 guard let self, let session else { return }
                 let accepted = await runService.submitQueuedACPSteeringIfSupported(session: session)
-                guard !accepted,
-                      let queuedIndex = session.pendingACPSteeringInstructions.firstIndex(where: { $0.id == steering.id })
-                else {
-                    return
-                }
-                let queued = session.pendingACPSteeringInstructions.remove(at: queuedIndex)
-                let followUp = AgentQueuedInstruction(
-                    text: queued.providerText,
-                    submissionID: queued.optimisticUserItemID,
-                    constituentSubmissionIDs: queued.optimisticUserItemID.map { [$0] } ?? [],
-                    restorationDraftText: queued.draftText
-                )
-                if session.runState.isActive {
-                    session.pendingInstructions.insert(followUp, at: 0)
-                } else if session.runState == .completed, session.acpController != nil {
-                    startFollowUpRun(for: session, instruction: followUp)
-                } else {
-                    // ACP steering should never bounce back into the composer. If the
-                    // active-steering queue was rejected before the run service could take it,
-                    // preserve it as a normal provider follow-up instead.
-                    session.pendingInstructions.insert(followUp, at: 0)
-                    session.isDirty = true
-                    updateBindingsFromSession(session)
-                    scheduleSave(for: session.tabID)
+                if !accepted {
+                    runService.requeueRefusedACPSteer(id: steering.id, session: session)
                 }
             }
         case .claudeNativeInterrupt:
             // The run service's flush sends the steer, during the reply or after an interrupt, and
             // returns it when it can't be sent.
+            var message = message
+            message.targetRunAttemptID = session.activeRunAttemptID
             let steering = TabSession.ClaudeSteeringInstruction(
                 id: UUID(),
                 targetRunID: session.runID,
-                targetRunAttemptID: session.activeRunAttemptID,
                 providerText: wrappedText,
-                attachments: attachmentsToSend,
-                taggedFileAttachments: taggedFilesToSend,
-                draftText: restorationDraftText,
-                optimisticUserItemID: userItem.id,
-                createdAt: Date(),
-                isFromAgentRun: origin.isMCPDispatch,
-                binding: session.persistentSessionBindingIdentity,
-                workflowSelection: restorationWorkflowSelection
+                message: message,
+                createdAt: Date()
             )
             session.pendingClaudeSteeringInstructions.append(steering)
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(origin.isMCPDispatch)")
@@ -21252,6 +21215,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             let text = await augmentUserMessageForProviderSend(
                 queued.text,
+                attachments: queued.attachments,
+                taggedFileAttachments: queued.taggedFileAttachments,
                 agent: session.selectedAgent,
                 session: session
             )
