@@ -154,24 +154,20 @@ import XCTest
                         arguments: ["op": "set", "text": "stored prompt"]
                     )
                     XCTAssertFalse(stored.rawJSON.contains("\"isError\":true"), stored.rawJSON)
-                    // Suspended snapshot commits keep the editor's edit out of the stored tab while
-                    // the next call is in flight, as before its debounced snapshot lands.
-                    manager.setSnapshotsSuspended(true, forTabID: context.tabID)
-                    editor.promptText = "unstored edit"
-
-                    let unchanged = try await endpoint.callTool(
-                        name: MCPWindowToolName.prompt,
-                        arguments: ["op": "set", "text": "stored prompt"]
-                    )
-                    XCTAssertFalse(unchanged.rawJSON.contains("\"isError\":true"), unchanged.rawJSON)
+                    // The app stores typed text after a moment. Nothing suspends between this closure, where the
+                    // `prompt` tool sets the text, and the write, so the app can't store the edit in between.
+                    try await ServerNetworkManager.$currentConnectionID.withValue(endpoint.connectionID) {
+                        _ = try await context.window.mcpServer.updateCurrentTabContext(toolName: MCPWindowToolName.prompt) { tab in
+                            editor.promptText = "unstored edit"
+                            tab.promptText = "stored prompt"
+                        }
+                    }
                     XCTAssertEqual(manager.composeTab(with: context.tabID)?.promptText, "stored prompt")
                     XCTAssertEqual(editor.promptText, "stored prompt")
 
-                    manager.setSnapshotsSuspended(false, forTabID: context.tabID)
                     await fixture.cleanup()
                     try await fixture.assertCleanedUp()
                 } catch {
-                    manager.setSnapshotsSuspended(false, forTabID: context.tabID)
                     await fixture.cleanup()
                     throw error
                 }
@@ -520,6 +516,11 @@ import XCTest
                 // The same bound caller reads and exports that prompt, with no rebind after the run.
                 let promptAfterRun = try await Self.promptGetText(endpoint)
                 XCTAssertEqual(promptAfterRun, builderPrompt)
+                let snapshot = try await endpoint.callTool(
+                    name: MCPWindowToolName.workspaceContext,
+                    arguments: ["include": ["prompt"], "_rawJSON": true]
+                )
+                XCTAssertEqual(try Self.toolResultObject(snapshot)["prompt"] as? String, builderPrompt)
                 let exported = try await endpoint.callTool(
                     name: MCPWindowToolName.prompt,
                     arguments: [
@@ -5200,8 +5201,8 @@ import XCTest
         }
 
         /// Runs `operation` while context A's active tab neither stores nor publishes snapshots, then asserts
-        /// that none was published. Suspended snapshot commits keep editor text out of storage and out of the
-        /// save paths' publications. While `applyingTabID`, another tab, has an apply in progress, the active
+        /// that none was published. The app still stores typed text after a moment, so `operation` has to type
+        /// right before the call it tests commits. While `applyingTabID`, another tab, has an apply in progress, the active
         /// tab's snapshots aren't published, so a connection's mirror has nothing to copy.
         private static func withActiveTabPublicationHeld(
             _ context: PersistentMCPTestContext,
