@@ -215,7 +215,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         )
 
         let cases: [(name: String, sessions: [ChatSession], agent: UUID?, run: UUID?, expected: [UUID])] = [
-            ("runless precedes history", [history, runless, unowned, other], agentID, runID, [runless.id]),
+            ("runless joins history", [history, runless, unowned, other], agentID, runID, [history.id, runless.id]),
             ("foreign exact does not block unowned", [other, unowned], agentID, runID, [unowned.id]),
             ("foreign exact alone is hidden", [other], agentID, runID, []),
             ("foreign runless does not block unowned", [foreignRunless, unowned], agentID, runID, [unowned.id]),
@@ -475,6 +475,9 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let question = StoredMessage(isUser: true, rawText: "Question", sequenceIndex: 0)
         let answer = StoredMessage(isUser: false, rawText: "Answer", sequenceIndex: 1)
         oracle.sessions[0].messages = [question, answer]
+        // Without an agent, the fork becomes the active chat.
+        oracle.sessions[0].agentModeSessionID = nil
+        oracle.sessions[0].agentModeRunID = nil
         await oracle.switchToSession(primary)
         let edit = MessageBubble.Edit(sessionID: primary, messageID: question.id, text: "Replacement")
         await oracle.forkChatSession(from: answer.id, in: primary)
@@ -488,6 +491,69 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         await oracle.switchToSession(primary)
         await edit.submit(to: oracle, policy: .nonMutating)
         XCTAssertEqual(oracle.messagesSnapshot(for: primary).map(\.id), ids)
+        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+    }
+
+    func testMenuKeepsAnEmptiedChatWhileItIsShownAndOneEntryForItsGroup() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        let other = ChatSession(
+            workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, agentModeSessionID: pill.activeAgentSessionID,
+            savedAt: .distantPast, messages: oracle.sessions[0].messages
+        )
+        oracle.sessions.append(other)
+        let ids = group.members.map(\.chatID)
+        XCTAssertEqual(pill.menuSessions(showing: other).map(\.id), [ids[0], other.id])
+
+        // The primary's messages are deleted.
+        oracle.sessions[0].messages = []
+        for (shown, entry) in [(0, 0), (1, 1), (2, 1)] {
+            XCTAssertEqual(pill.menuSessions(showing: oracle.sessions[shown]).map(\.id), [ids[entry], other.id])
+        }
+    }
+
+    func testForkOfAnAgentsChatOpensInThePopoverAndJoinsItsMenu() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let (pill, group) = installGroup(in: fixture)
+        let primary = group.members[0].chatID
+        let answer = oracle.sessions[0].messages[0]
+        // The pill offers only the current run's chat.
+        let current = ChatSession(
+            workspaceID: fixture.workspace.id, composeTabID: fixture.tabID,
+            agentModeSessionID: pill.activeAgentSessionID, agentModeRunID: pill.activeRunID,
+            savedAt: .distantPast, messages: [answer]
+        )
+        oracle.sessions.append(current)
+        await oracle.switchToSession(primary)
+        var route: AgentOraclePopoverRoute?
+        let routes = NotificationCenter.default.publisher(for: .showAgentOraclePopover).sink {
+            route = AgentOraclePopoverRoute(notificationUserInfo: $0.userInfo)
+        }
+        defer { routes.cancel() }
+
+        let forked = await oracle.forkChatSession(from: answer.id, in: primary)
+        let fork = try XCTUnwrap(forked)
+        oracle.showForkInPopover(fork)
+        let opened = try XCTUnwrap(route)
+        XCTAssertEqual(opened.windowID, fixture.composition.promptManager.windowID)
+        let request = try XCTUnwrap(AgentOraclePillLogic.explicitOpenRequest(
+            chatID: opened.chatID, workspaceID: opened.workspaceID, tabID: opened.tabID, generation: 1
+        ))
+        let choice = await pill.loadPresentation(for: request, expected: nil, currentGeneration: 1)
+        XCTAssertEqual(choice.flatMap { pill.presentedSession(for: $0) }?.id, fork)
+        XCTAssertEqual(pill.menuSessions(showing: current).map(\.id), [fork, primary, current.id])
+
+        route = nil
+        oracle.sessions[0].agentModeSessionID = nil
+        oracle.sessions[0].agentModeRunID = nil
+        let unowned = await oracle.forkChatSession(from: answer.id, in: primary)
+        XCTAssertEqual(oracle.currentSessionID, unowned)
+        oracle.showForkInPopover(unowned)
+        XCTAssertNil(route)
         await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
     }
 

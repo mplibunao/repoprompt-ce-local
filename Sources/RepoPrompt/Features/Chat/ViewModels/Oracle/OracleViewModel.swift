@@ -2630,7 +2630,8 @@ class OracleViewModel: ObservableObject {
     }
 
     /// Forks the chat that shows the message and returns the new chat's ID. Fork copies message IDs, so the message
-    /// alone can't identify that chat. The fork is saved in any case, and becomes the active chat only if `mayShow` allows it.
+    /// alone can't identify that chat. The fork is saved in any case. It becomes the active chat only if `mayShow` allows
+    /// it and it doesn't belong to an agent.
     @MainActor
     @discardableResult
     func forkChatSession(from messageId: UUID, in sessionID: UUID, mayShow: () -> Bool = { true }) async -> UUID? {
@@ -2646,7 +2647,7 @@ class OracleViewModel: ObservableObject {
             return nil
         }
 
-        // If the original is the active chat, the switch below saves its messages, even in the first chat of a workspace.
+        // The next switch saves the active chat's messages, even in the first chat of a workspace.
         if sessionID == currentSessionID {
             skipAutosaveCurrentSessionOnce = false
         }
@@ -2701,6 +2702,8 @@ class OracleViewModel: ObservableObject {
             id: UUID(), // New unique ID
             workspaceID: originalSession.workspaceID,
             composeTabID: originalSession.composeTabID,
+            // The agent's popover offers the fork. Without a run ID, the agent's next question never continues it.
+            agentModeSessionID: originalSession.agentModeSessionID,
             name: newName,
             savedAt: Date(), // Will be updated on save
             fileURL: nil, // New session, no file yet
@@ -2714,6 +2717,11 @@ class OracleViewModel: ObservableObject {
         // The fork is saved even if it doesn't become the active chat.
         sessions.append(newSession)
         saveSessionRow(newSession)
+        guard newSession.agentModeSessionID == nil else {
+            // A send right after this needs the messages in memory. For the active chat, the switch loads them.
+            _ = await ensureSessionMessagesLoaded(newSession.id)
+            return newSession.id
+        }
         guard mayShow() else { return newSession.id }
         await switchToSession(newSession.id)
 
@@ -2722,6 +2730,19 @@ class OracleViewModel: ObservableObject {
             autosaveChatHistory()
         }
         return newSession.id
+    }
+
+    /// Shows the fork of an agent's chat in the tab's Oracle popover, because it isn't the active chat.
+    @MainActor
+    func showForkInPopover(_ id: UUID?) {
+        guard let chat = sessions.first(where: { $0.id == id }), chat.agentModeSessionID != nil,
+              let route = AgentOraclePopoverRoute(
+                  openContext: AgentOracleOpenContext(
+                      windowID: promptViewModel.windowID, workspaceID: chat.workspaceID, tabID: chat.composeTabID
+                  ),
+                  chatID: chat.id.uuidString
+              ) else { return }
+        NotificationCenter.default.post(name: .showAgentOraclePopover, object: nil, userInfo: route.notificationUserInfo)
     }
 
     @MainActor
@@ -3394,7 +3415,7 @@ class OracleViewModel: ObservableObject {
                 // Nothing may suspend between the last check and the send.
                 guard let fork = await forkChatSession(
                     from: previousMessageId, in: session.id, mayShow: { windowShows(session.id) }
-                ), windowShows(fork) else { return nil }
+                ), windowShows(session.agentModeSessionID == nil ? fork : session.id) else { return nil }
                 target = fork
             }
         } else {

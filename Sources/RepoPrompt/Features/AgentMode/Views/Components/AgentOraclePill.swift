@@ -104,19 +104,18 @@ enum AgentOraclePillLogic {
             if !exactRunMatches.isEmpty {
                 return exactRunMatches
             }
-
-            let sameAgentLegacyRunMatches = renderable.filter { matchesAgent($0) && $0.agentModeSessionID != nil && $0.agentModeRunID == nil }
-            if !sameAgentLegacyRunMatches.isEmpty {
-                return sameAgentLegacyRunMatches
-            }
-
-            // A new process run must not hide completed Oracle results from the same agent session.
         }
 
         if let activeAgentSessionID {
+            // A new process run must not hide completed Oracle results from the same agent session.
             let sameAgentMatches = renderable.filter { $0.agentModeSessionID == activeAgentSessionID }
             if !sameAgentMatches.isEmpty {
                 return sameAgentMatches
+            }
+        } else {
+            let legacyRunMatches = renderable.filter { $0.agentModeSessionID != nil && $0.agentModeRunID == nil }
+            if !legacyRunMatches.isEmpty {
+                return legacyRunMatches
             }
         }
 
@@ -139,11 +138,12 @@ enum AgentOraclePillLogic {
         return primaryChat(for: latest, in: sessions)
     }
 
-    private static func primaryChat(for chat: ChatSession?, in sessions: [ChatSession]) -> ChatSession? {
-        guard let group = chat?.oracleGroup, let id = group.members.first?.chatID else { return chat }
-        return sessions.first {
-            $0.id == id && $0.oracleGroup == group && $0.agentModeRunID == chat?.agentModeRunID
-        } ?? chat
+    /// The chat that stands for `chat`'s group: its primary, or the first other one if the primary has no messages left.
+    static func primaryChat(for chat: ChatSession?, in sessions: [ChatSession]) -> ChatSession? {
+        guard let group = chat?.oracleGroup else { return chat }
+        return group.members.lazy.compactMap { member in
+            sessions.first { $0.id == member.chatID && $0.oracleGroup == group && $0.agentModeRunID == chat?.agentModeRunID }
+        }.first ?? chat
     }
 
     static func reconciledPresentedSessionID(
@@ -223,6 +223,8 @@ struct AgentOraclePill: View {
 
     @State private var presentedPopover: PopoverPresentation?
     @State private var autoScrollEnabled = false
+    /// Showing another chat would discard an edit that is open in the shown one.
+    @State private var hasOpenEdit = false
     @State private var openRequestGeneration: UInt64 = 0
     @ObservedObject private var fontScale = FontScaleManager.shared
     private var fontPreset: FontScalePreset {
@@ -234,6 +236,10 @@ struct AgentOraclePill: View {
     }
 
     private var eligibleTabSessions: [ChatSession] {
+        eligibleTabSessions(runID: activeRunID)
+    }
+
+    private func eligibleTabSessions(runID: UUID?) -> [ChatSession] {
         guard let tabID = currentTabID else { return [] }
         return AgentOraclePillLogic.eligibleSessions(
             sessions: oracleViewModel.sessions(forTabID: tabID).filter {
@@ -242,8 +248,18 @@ struct AgentOraclePill: View {
             streamingSessionIDs: oracleViewModel.streamingSessions,
             liveMessageCount: { oracleViewModel.liveMessageCount(for: $0) },
             activeAgentSessionID: activeAgentSessionID,
-            activeRunID: activeRunID
+            activeRunID: runID
         )
+    }
+
+    /// The chat that the popover shows and those it can switch to, newest first. For an agent, that's every chat it owns,
+    /// because a fork has no run. A group is one entry.
+    func menuSessions(showing shown: ChatSession) -> [ChatSession] {
+        var chats = eligibleTabSessions(runID: activeAgentSessionID == nil ? activeRunID : nil)
+        if !chats.contains(where: { $0.id == shown.id }) {
+            chats.append(shown)
+        }
+        return chats.filter { AgentOraclePillLogic.primaryChat(for: $0, in: chats)?.id == $0.id }.sorted { $0.savedAt > $1.savedAt }
     }
 
     private var latestTabSession: ChatSession? {
@@ -286,6 +302,34 @@ struct AgentOraclePill: View {
             return "Latest tab chat"
         }
         return session.name
+    }
+
+    /// A menu of the tab's chats. A tab's only chat and a read-only answer get a title instead.
+    @ViewBuilder
+    private func chatMenu(_ presentation: PopoverPresentation, session: ChatSession) -> some View {
+        let chats = menuSessions(showing: session)
+        let shown = AgentOraclePillLogic.primaryChat(for: session, in: chats)?.id
+        if presentation.route == .standard, chats.count > 1 {
+            Picker("Oracle chat", selection: Binding(get: { shown }, set: { id in
+                if let chat = chats.first(where: { $0.id == id }) {
+                    openPopover(chatID: chat.id.uuidString, workspaceID: chat.workspaceID)
+                }
+            })) {
+                ForEach(chats) { chat in
+                    Text("\(chat.name) · \(chat.savedAt.formatted(.dateTime.month().day().hour().minute()))").tag(Optional(chat.id))
+                }
+            }
+            .pickerStyle(.menu)
+            .labelsHidden()
+            .controlSize(.small)
+            .disabled(hasOpenEdit)
+            .frame(maxWidth: fontPreset.scaledClamped(360, max: 480), alignment: .trailing)
+        } else {
+            Text(popoverSubtitle(session))
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
     }
 
     var pillLabel: String {
@@ -405,14 +449,12 @@ struct AgentOraclePill: View {
                     .controlSize(.small)
                 }
                 Spacer()
-                Text(popoverSubtitle(session))
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                chatMenu(presentation, session: session)
             }
 
             if session.oracleGroup != nil {
                 laneButtons(for: session.id)
+                    .disabled(hasOpenEdit)
             }
 
             let transcript = ChatMessagesView(
@@ -437,6 +479,7 @@ struct AgentOraclePill: View {
         }
         .padding(14)
         .frame(width: popoverWidth, height: popoverHeight)
+        .onPreferenceChange(OpenEditKey.self) { hasOpenEdit = $0 }
     }
 
     func laneButtons(for sessionID: UUID) -> LaneButtons {
@@ -537,6 +580,8 @@ struct AgentOraclePill: View {
         // The old transcript releases its pin before the new view's task can acquire one.
         if let choice {
             oracleViewModel.pinSession(choice.anchor.id)
+        } else {
+            hasOpenEdit = false
         }
         let previous = presentedPopover
         presentedPopover = choice
