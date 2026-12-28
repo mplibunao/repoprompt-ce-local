@@ -9,7 +9,9 @@ final class ProcessLauncherTestGuardTests: XCTestCase {
         for (command, expected) in [
             ("/missing/bin/cursor-agent", EPERM),
             ("/missing/share/claude/versions/2.1", EPERM),
-            ("/missing/bin/git", ENOENT)
+            ("/missing/.grok/downloads/grok-macos-aarch64", EPERM),
+            ("/missing/node_modules/opencode-ai/bin/opencode.exe", EPERM),
+            ("/missing/.codex/worktrees/app/bin/git", ENOENT)
         ] {
             XCTAssertThrowsError(try spawn(command), command) { error in
                 guard case let .spawnFailed(errno) = error as? ProcessLauncherError else { return XCTFail("\(command): \(error)") }

@@ -87,10 +87,12 @@ enum ProcessLauncher {
         )
 
         /// An installed CLI runs in the developer's own account, so a test may start only one that it wrote to
-        /// its temporary folder. A command can be a resolved link, such as `~/.local/share/claude/versions/2.1`,
-        /// so any folder named after a provider counts.
+        /// its temporary folder. A command can be a resolved link, such as `~/.local/share/claude/versions/2.1` or
+        /// `~/.grok/downloads/grok-macos-aarch64`, so a folder named after a provider counts, and so does a program
+        /// whose name starts with one. A folder such as `~/.codex` doesn't, because it can hold worktrees.
         private static func isInstalledProviderCLI(_ command: String) -> Bool {
-            guard command.split(separator: "/").contains(where: { providerCommands.contains(String($0)) }) else { return false }
+            let path = command.split(separator: "/")
+            guard providerCommands.contains(where: { path.contains(Substring($0)) || path.last?.hasPrefix($0) == true }) else { return false }
             let folder = URL(fileURLWithPath: command).deletingLastPathComponent().resolvingSymlinksInPath().path
             let temporaryFolder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
             return !(folder + "/").hasPrefix(temporaryFolder + "/")
