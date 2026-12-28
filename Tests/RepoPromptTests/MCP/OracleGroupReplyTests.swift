@@ -215,6 +215,23 @@ final class OracleGroupReplyTests: XCTestCase {
         }
     }
 
+    func testOracleCardOpensTheCallsChatBeforeAndAfterSaving() throws {
+        let single = ChatSendReply(chatId: UUID(), shortId: "a", mode: "chat", response: "Answer", errors: nil).toMCPValue()
+        let group = try makeReply(makeGroup(answers: [nil, "Second", "Third"])).toMCPValue()
+        let export = OracleExportFile(path: path, instruction: AgentOracleExport.instruction(path: path, oracleLaneCount: 3))
+        let short = ToolOutputFormatter.shortenedOracleGroup(value: group, export: export)
+        let openContext = AgentOracleOpenContext(windowID: 1, workspaceID: UUID(), tabID: UUID())
+        for (name, reply) in [("one Oracle", single), ("several Oracles", group), ("exported answers", short)] {
+            let live = toolResult("ask_oracle", reply)
+            let saved = try XCTUnwrap(AgentToolResultPersistencePolicy.persistedToolResultSummary(for: live))
+            let restored = AgentChatItem(kind: .toolResult, text: "", toolName: "ask_oracle", toolResultJSON: saved.resultJSON)
+            for (state, card) in [("live", live), ("restored", restored)] {
+                let userInfo = oracleToolResultPopoverUserInfo(item: card, openContext: openContext)
+                XCTAssertEqual(userInfo?["chatID"] as? String, "a", "\(name), \(state)")
+            }
+        }
+    }
+
     func testFollowUpStatusSurvivesSavingAndKeepsAnOuterFailure() throws {
         let partial = try makeReply(makeGroup())
         let failed = try makeReply(makeGroup(answers: [nil, "Answer"]))

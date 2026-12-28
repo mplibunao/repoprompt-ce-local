@@ -12,8 +12,9 @@ enum AgentOracleAuthoritativeChatIDPolicy {
     }
 
     static func extract(fromRootObject object: [String: Any]) -> String? {
-        guard !object.keys.contains("chatID"),
-              !containsChatID(in: object, excludingAuthoritativeRoot: true),
+        // Each Oracle of a group has its own chat, and the ID beside their list opens the group.
+        let otherFields = object.filter { $0.key != "chat_id" && $0.key != "oracle_results" }
+        guard !containsChatID(in: otherFields),
               let chatID = object["chat_id"] as? String
         else { return nil }
         let trimmed = chatID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -30,13 +31,10 @@ enum AgentOracleAuthoritativeChatIDPolicy {
         return !containsChatID(in: object)
     }
 
-    private static func containsChatID(in value: Any, excludingAuthoritativeRoot: Bool = false) -> Bool {
+    private static func containsChatID(in value: Any) -> Bool {
         if let dictionary = value as? [String: Any] {
             for (key, nested) in dictionary {
                 if key == "chat_id" || key == "chatID" {
-                    if excludingAuthoritativeRoot, key == "chat_id" {
-                        continue
-                    }
                     return true
                 }
                 if containsChatID(in: nested) {
