@@ -123,51 +123,55 @@ struct WorkspaceDisplayRootRefsSnapshot: Equatable {
 
 private final class WorkspaceSessionRootLifetimeClock: @unchecked Sendable {
     private let lock = NSLock()
-    private var generation: UInt64 = 0
+    /// Loads and unloads per standardized root path. An entry is never removed, because a path that
+    /// starts over at zero could make an old snapshot current again.
+    private var generationsByPath: [String: UInt64] = [:]
 
-    func advance() {
+    func advance(physicalRootPaths: [String]) {
         lock.lock()
-        generation &+= 1
+        for path in physicalRootPaths {
+            generationsByPath[path, default: 0] &+= 1
+        }
         lock.unlock()
     }
 
-    func snapshot(physicalRootPaths: [String]) -> WorkspaceSessionRootLifetimeSnapshot {
+    func snapshot(physicalRootPaths: Set<String>) -> WorkspaceSessionRootLifetimeSnapshot {
         lock.lock()
-        let capturedGeneration = generation
-        lock.unlock()
+        defer { lock.unlock() }
         return WorkspaceSessionRootLifetimeSnapshot(
             clock: self,
-            generation: capturedGeneration,
-            physicalRootPaths: physicalRootPaths
+            generationsByPath: Dictionary(uniqueKeysWithValues: physicalRootPaths.map {
+                ($0, generationsByPath[$0, default: 0])
+            })
         )
     }
 
     func performIfGenerationCurrent(
-        generation expectedGeneration: UInt64,
+        generationsByPath expectedGenerations: [String: UInt64],
         operation: () -> Void
     ) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        guard generation == expectedGeneration else { return false }
+        guard expectedGenerations.allSatisfy({ generationsByPath[$0, default: 0] == $1 }) else { return false }
         operation()
         return true
     }
 }
 
+/// Current until one of its own roots is unloaded or loaded again. Other roots don't affect it.
 struct WorkspaceSessionRootLifetimeSnapshot: @unchecked Sendable {
     fileprivate let clock: WorkspaceSessionRootLifetimeClock
-    fileprivate let generation: UInt64
-    fileprivate let physicalRootPaths: [String]
+    fileprivate let generationsByPath: [String: UInt64]
 
     func isGenerationCurrent() -> Bool {
         clock.performIfGenerationCurrent(
-            generation: generation,
+            generationsByPath: generationsByPath,
             operation: {}
         )
     }
 
     func isCurrent() async -> Bool {
-        let physicalRootPaths = physicalRootPaths
+        let physicalRootPaths = Array(generationsByPath.keys)
         let rootsExist = await Task.detached(priority: .userInitiated) {
             physicalRootPaths.allSatisfy { path in
                 var isDirectory: ObjCBool = false
@@ -182,7 +186,7 @@ struct WorkspaceSessionRootLifetimeSnapshot: @unchecked Sendable {
     @discardableResult
     func performIfGenerationCurrent(_ operation: () -> Void) -> Bool {
         clock.performIfGenerationCurrent(
-            generation: generation,
+            generationsByPath: generationsByPath,
             operation: operation
         )
     }
@@ -6096,7 +6100,7 @@ actor WorkspaceFileContextStore {
                     rootCrawlCountsByRootID[root.id] = 0
                 #endif
             }
-            sessionRootLifetimeClock.advance()
+            sessionRootLifetimeClock.advance(physicalRootPaths: pendingRoots.map(\.state.root.standardizedFullPath))
             sessionWorktreeOwnershipRecordsByToken[preparation.token] = SessionWorktreeOwnershipRecord(
                 bindingFingerprint: preparation.bindingFingerprint,
                 roots: installedRoots,
@@ -7602,7 +7606,7 @@ actor WorkspaceFileContextStore {
               }),
               rootScopeAvailability(rootScope) == .available else { return nil }
 
-        return sessionRootLifetimeClock.snapshot(physicalRootPaths: expectedPaths.sorted())
+        return sessionRootLifetimeClock.snapshot(physicalRootPaths: expectedPaths)
     }
 
     func rootScopeAvailability(_ rootScope: WorkspaceLookupRootScope) -> WorkspaceLookupRootScopeAvailability {
@@ -12297,7 +12301,7 @@ actor WorkspaceFileContextStore {
             )
         #endif
         if root.kind == .sessionWorktree {
-            sessionRootLifetimeClock.advance()
+            sessionRootLifetimeClock.advance(physicalRootPaths: [root.standardizedFullPath])
         }
         rootIDsByStandardizedPath[root.standardizedFullPath] = root.id
         rootStatesByID[root.id] = state
@@ -12546,8 +12550,8 @@ actor WorkspaceFileContextStore {
                 watcherInfrastructureFlightsByKey.removeValue(forKey: watcherKey)?.task.cancel()
             }
             publisherIngressCoordinator.closePublisherIngress(rootID: rootID)
-            if rootStatesByID[rootID]?.root.kind == .sessionWorktree {
-                sessionRootLifetimeClock.advance()
+            if let root = rootStatesByID[rootID]?.root, root.kind == .sessionWorktree {
+                sessionRootLifetimeClock.advance(physicalRootPaths: [root.standardizedFullPath])
             }
             guard let state = rootStatesByID.removeValue(forKey: rootID) else { continue }
             invalidateRootSeedSearchShadow(rootID: rootID)

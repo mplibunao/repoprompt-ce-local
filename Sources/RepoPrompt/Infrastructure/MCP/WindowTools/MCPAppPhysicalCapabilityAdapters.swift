@@ -304,7 +304,8 @@ enum MCPAppPhysicalCapabilityAdapters {
     typealias PersistResolvedTabContextSnapshot = @MainActor @Sendable (
         _ resolvedContext: MCPServerViewModel.ResolvedTabContextSnapshot,
         _ metadata: MCPServerViewModel.RequestMetadata,
-        _ mutated: Bool
+        _ mutated: Bool,
+        _ lookupContext: WorkspaceLookupContext
     ) async -> MCPServerViewModel.MCPSelectionPersistenceVerification?
     typealias MakeSelectionHintError = @MainActor @Sendable (_ paths: [String], _ operation: String, _ lookupContext: WorkspaceLookupContext) async -> String
     typealias PerformFileAction = @MainActor @Sendable (_ action: String, _ path: String, _ content: String?, _ newPath: String?, _ ifExists: String?, _ operationID: String) async throws -> MCPFileActionMutationAcknowledgement

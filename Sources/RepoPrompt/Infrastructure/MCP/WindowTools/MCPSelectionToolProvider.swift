@@ -127,6 +127,7 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
 
     private func executeManageSelection(args: [String: Value]) async throws -> ToolResultDTOs.SelectionReply {
         #if DEBUG
+            guard WorktreeStartupBenchmarkGate.shared.snapshot().enabled else { return try await executeManageSelectionWithRetry(args: args) }
             let metadata = await dependencies.context.captureRequestMetadata()
             let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
             let tag = lookupContext.bindingProjection.map(\.sessionID).flatMap {
@@ -193,6 +194,9 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         var resolvedContext = try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageSelection)
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
         try Task.checkCancellation()
+        guard (op == "clear" && mode != "codemap_only") || lookupContext != AgentWorkspaceLookupContextResolver.failClosedLookupContext else {
+            throw MCPServerViewModel.FileToolAuthorityFailure.worktreeScopeUnavailable
+        }
         let lookupRootScope = lookupContext.rootScope
         if op != "get" {
             MCPToolExecutionHandlerPhaseContext.report(.manageSelectionIngressWait)
@@ -629,7 +633,8 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
             let verification = await dependencies.selection.persistResolvedTabContextSnapshot(
                 resolvedContext,
                 metadata,
-                true
+                true,
+                lookupContext
             )
             canonicalSelection = try Self.requireCanonicalSelection(
                 verification,

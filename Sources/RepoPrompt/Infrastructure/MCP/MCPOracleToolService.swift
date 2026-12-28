@@ -609,11 +609,7 @@ struct MCPOracleToolService {
 
     private func oraclePackagingLookupContext(for context: TabContextSnapshot) async throws -> WorkspaceLookupContext {
         if let authority = context.frozenFileToolAuthority {
-            let targetWindow = try requireTargetWindow()
-            try await authority.validate(
-                workspaceManager: targetWindow.workspaceManager,
-                store: targetWindow.promptManager.workspaceFileContextStore
-            )
+            try await requireTargetWindow().mcpServer.validateStoredFileToolAuthority(authority, for: context)
             return authority.lookupContext
         }
         return try await requiredOracleLookupContext(source: context.fileToolLookupSource)

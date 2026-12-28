@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import MCP
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 #if DEBUG
@@ -537,6 +538,283 @@ import XCTest
             XCTAssertTrue(FileManager.default.fileExists(atPath: worktreeRoot.path))
         }
 
+        /// When the tab's Agent session moves to another worktree, each reader refuses its connection's stored
+        /// checkout once and then reads the session's current worktree, also after another move. The old
+        /// worktree can still be loaded for another owner, or already be gone, and the session's worktrees
+        /// can still have to be loaded from its saved state.
+        @MainActor
+        func testStoredCheckoutFollowsItsSessionToAnotherWorktree() async throws {
+            for reader in StoredCheckoutReader.allCases {
+                for (keepsOldWorktree, isLoaded) in [(true, true), (false, true), (true, false)] {
+                    let label = "\(reader), old worktree kept: \(keepsOldWorktree), session loaded: \(isLoaded)"
+                    let root = try makeTemporaryRoot()
+                    let bindings = try (0 ..< 3).map { _ in
+                        try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                    }
+                    let sessionID = UUID()
+                    let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: sessionID, bindings: [bindings[0]])
+                    let materializer = WorkspaceRootBindingProjectionMaterializer(
+                        store: fixture.window.promptManager.workspaceFileContextStore
+                    )
+                    if keepsOldWorktree {
+                        let kept = await materializer.materialize(sessionID: UUID(), bindings: [bindings[0]])
+                        XCTAssertEqual(kept?.isFullyMaterialized, true, label)
+                    }
+
+                    for binding in bindings.dropFirst() {
+                        installHydratedWorktreeBindings([binding], on: fixture.window.mcpServer)
+                        if !isLoaded {
+                            var state = AgentSessionWorktreeBindingState.unhydrated
+                            fixture.window.mcpServer.agentWorktreeBindingStateProvider = { _, _ in state }
+                            fixture.window.mcpServer.agentWorktreeBindingStateResolver = { _, _ in
+                                state = .hydrated([binding])
+                                return state
+                            }
+                        }
+                        let moved = await materializer.materialize(sessionID: sessionID, bindings: [binding])
+                        XCTAssertEqual(moved?.isFullyMaterialized, true, label)
+                        if binding == bindings[1] {
+                            let staleRead = try await worktrees(readBy: reader, in: fixture)
+                            XCTAssertNil(staleRead, label)
+                        }
+                        let read = try await worktrees(readBy: reader, in: fixture)
+                        XCTAssertEqual(read, [binding.worktreeRootPath], label)
+                    }
+                }
+            }
+        }
+
+        /// Binding again while the session is on another worktree must not leave the connection refused for
+        /// good once the session moves back.
+        @MainActor
+        func testStoredCheckoutFollowsItsSessionBackAfterAnotherBind() async throws {
+            for reader in StoredCheckoutReader.allCases {
+                let root = try makeTemporaryRoot()
+                let first = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                let second = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: [first])
+                let server = fixture.window.mcpServer
+                installHydratedWorktreeBindings([second], on: server)
+                let authority = try await server.resolveFileToolAuthority(
+                    tabID: fixture.contextID,
+                    workspaceID: fixture.workspace.id
+                )
+                server.updateBoundFileToolAuthority(
+                    connectionID: fixture.connectionID,
+                    tabID: fixture.contextID,
+                    workspaceID: fixture.workspace.id,
+                    authority: authority
+                )
+                installHydratedWorktreeBindings([first], on: server)
+
+                let staleRead = try await worktrees(readBy: reader, in: fixture)
+                XCTAssertNil(staleRead, "\(reader)")
+                let read = try await worktrees(readBy: reader, in: fixture)
+                XCTAssertEqual(read, [first.worktreeRootPath], "\(reader)")
+            }
+        }
+
+        /// A new Agent session in the tab leaves the stored checkout usable while it reads the same files: the
+        /// main checkout, or the same worktree. It's refused while the session's worktrees are unknown, or
+        /// when they list one root twice.
+        @MainActor
+        func testStoredCheckoutServesANewSessionThatReadsTheSameFiles() async throws {
+            for reader in StoredCheckoutReader.allCases {
+                for usesWorktree in [false, true] {
+                    let label = "\(reader), worktree: \(usesWorktree)"
+                    let root = try makeTemporaryRoot()
+                    let binding = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                    let bindings = usesWorktree ? [binding] : []
+                    let other = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                    let unclear: [AgentSessionWorktreeBindingState] = [.hydrated([other, binding]), .hydrated([binding, binding])]
+                    let states: [AgentSessionWorktreeBindingState] = [.hydrated(bindings), .unhydrated] + (usesWorktree ? unclear : [])
+                    for state in states {
+                        let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: bindings)
+                        Self.reassignAgentSession(of: fixture)
+                        let server = fixture.window.mcpServer
+                        server.agentWorktreeBindingStateProvider = { _, _ in state }
+                        server.agentWorktreeBindingStateResolver = { _, _ in state }
+                        let read = try await worktrees(readBy: reader, in: fixture)
+                        XCTAssertEqual(read, state == states[0] ? bindings.map(\.worktreeRootPath) : nil, "\(label), \(state)")
+                    }
+                }
+            }
+        }
+
+        /// A tab that changes while a stored or new checkout is being validated is noticed before the checkout
+        /// is used or installed. A copy stored by a new bind in the meantime stays.
+        @MainActor
+        func testTabChangeDuringValidationIsNoticed() async throws {
+            func movingTab() async throws -> (Fixture, AgentSessionWorktreeBinding, @MainActor () -> Void) {
+                let root = try makeTemporaryRoot()
+                let first = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                let second = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: [first])
+                return (fixture, first, { self.installHydratedWorktreeBindings([second], on: fixture.window.mcpServer) })
+            }
+
+            let (bind, _, moveDuringBind) = try await movingTab()
+            let authority = try await bind.window.mcpServer.resolveFileToolAuthority(
+                tabID: bind.contextID,
+                workspaceID: bind.workspace.id
+            )
+            // The bind first suspends inside the validation, so this runs there.
+            let move = Task { @MainActor in moveDuringBind() }
+            let didBind = try await bind.window.mcpServer.performIfFileToolAuthorityIsCurrent(
+                authority,
+                tabID: bind.contextID,
+                workspaceID: bind.workspace.id
+            ) { XCTFail("A bind must not store a checkout the session left") }
+            await move.value
+            XCTAssertFalse(didBind)
+
+            let (lookup, _, moveDuringLookup) = try await movingTab()
+            await assertSuperseded {
+                try await self.changing(moveDuringLookup) {
+                    _ = try await lookup.window.mcpServer.resolveFileToolAuthority(
+                        tabID: lookup.contextID,
+                        workspaceID: lookup.workspace.id
+                    )
+                }
+            }
+
+            // The connection is bound again to the session's new worktree while the old copy is validated.
+            let (rebound, first, moveDuringRebind) = try await movingTab()
+            let server = rebound.window.mcpServer
+            moveDuringRebind()
+            let newer = try await server.resolveFileToolAuthority(tabID: rebound.contextID, workspaceID: rebound.workspace.id)
+            installHydratedWorktreeBindings([first], on: server)
+            await assertSuperseded {
+                try await self.changing {
+                    moveDuringRebind()
+                    server.updateBoundFileToolAuthority(
+                        connectionID: rebound.connectionID,
+                        tabID: rebound.contextID,
+                        workspaceID: rebound.workspace.id,
+                        authority: newer
+                    )
+                } during: {
+                    _ = try await server.requiredFileToolLookupContext(from: self.metadata(for: rebound))
+                }
+            }
+            let kept = server.tabContextByConnectionID[rebound.connectionID]?.frozenFileToolAuthority
+            XCTAssertNotNil(kept)
+            XCTAssertEqual(kept?.sourceIdentity, newer.sourceIdentity)
+
+            let (closing, _, _) = try await movingTab()
+            await assertSuperseded {
+                try await self.changing {
+                    let manager = closing.window.workspaceManager
+                    for index in manager.workspaces.indices {
+                        manager.workspaces[index].composeTabs.removeAll { $0.id == closing.contextID }
+                    }
+                } during: {
+                    _ = try await closing.window.mcpServer.requiredFileToolLookupContext(from: self.metadata(for: closing))
+                }
+            }
+
+            // The new session reads the same worktree, whose folder is gone. It's told to try again, not that
+            // the previous session's worktree is missing.
+            let (missing, binding, _) = try await movingTab()
+            await assertSuperseded {
+                try await self.changing {
+                    try? FileManager.default.removeItem(atPath: binding.worktreeRootPath)
+                    Self.reassignAgentSession(of: missing)
+                } during: {
+                    _ = try await missing.window.mcpServer.requiredFileToolLookupContext(from: self.metadata(for: missing))
+                }
+            }
+        }
+
+        /// The selection saved by a tool has the workspace's paths, also when the session moves during the
+        /// call. A `manage_selection` call that starts after the move is refused once.
+        @MainActor
+        func testSelectionChangeWhileTheSessionMoves() async throws {
+            for (toolName, phase) in [
+                (MCPWindowToolName.manageSelection, nil),
+                (MCPWindowToolName.manageSelection, .manageSelectionIngressWait),
+                (MCPWindowToolName.fileActions, .fileActionsPostMutationCatalog)
+            ] as [(String, MCPToolExecutionHandlerPhase?)] {
+                let label = "\(toolName), moves at: \(phase?.rawValue ?? "the start")"
+                let root = try makeTemporaryRoot()
+                let bindings = try (0 ..< 2).map { _ in
+                    try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+                }
+                let file = root.appendingPathComponent("Selected.swift").path
+                var arguments: [String: Value] = ["op": .string("add"), "paths": .array([.string(file)])]
+                if toolName == MCPWindowToolName.fileActions {
+                    arguments = ["action": .string("create"), "path": .string(file), "content": .string("struct Selected {}")]
+                } else {
+                    for binding in bindings {
+                        try "struct Selected {}".write(
+                            toFile: binding.worktreeRootPath + "/Selected.swift", atomically: true, encoding: .utf8
+                        )
+                    }
+                }
+                let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: [bindings[0]])
+                let move = { @MainActor in self.installHydratedWorktreeBindings([bindings[1]], on: fixture.window.mcpServer) }
+                if let phase {
+                    try await changing(at: phase, move) { try await self.call(toolName, arguments, in: fixture) }
+                } else {
+                    move()
+                    await assertScopeUnavailable { try await self.call(toolName, arguments, in: fixture) }
+                    XCTAssertEqual(selection(in: fixture)?.selectedPaths, [], label)
+                    try await call(toolName, arguments, in: fixture)
+                }
+                XCTAssertEqual(selection(in: fixture)?.selectedPaths, [file], label)
+            }
+        }
+
+        /// The workspace folder can lie inside the worktree it's bound to. Its selected files and line ranges
+        /// keep their paths.
+        @MainActor
+        func testSelectionInAFolderInsideItsWorktreeKeepsItsPaths() async throws {
+            let worktree = try makeTemporaryRoot()
+            let root = worktree.appendingPathComponent("w", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try "one\ntwo\nthree".write(
+                to: worktree.appendingPathComponent("Selected.swift"), atomically: true, encoding: .utf8
+            )
+            let binding = worktreeBinding(logicalRoot: root, worktreeRoot: worktree)
+            let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: [binding])
+            let file = root.appendingPathComponent("Selected.swift").path
+            try await call(MCPWindowToolName.manageSelection, [
+                "op": .string("add"),
+                "slices": .array([.object([
+                    "path": .string("Selected.swift"),
+                    "ranges": .array([.object(["start_line": .int(1), "end_line": .int(2)])])
+                ])])
+            ], in: fixture)
+            let saved = selection(in: fixture)
+            XCTAssertEqual(saved?.selectedPaths, [file])
+            XCTAssertEqual(saved?.slices, [file: [LineRange(start: 1, end: 2)]])
+        }
+
+        /// A tab whose worktree folder is gone can still drop its whole selection. Everything that needs a file
+        /// is refused.
+        @MainActor
+        func testMissingWorktreeStillAllowsClearingTheSelection() async throws {
+            let root = try makeTemporaryRoot()
+            let binding = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+            try "struct Selected {}".write(
+                toFile: binding.worktreeRootPath + "/Selected.swift", atomically: true, encoding: .utf8
+            )
+            let file = root.appendingPathComponent("Selected.swift").path
+            let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: [binding])
+            let tool = MCPWindowToolName.manageSelection
+            try await call(tool, ["op": .string("add"), "paths": .array([.string(file)])], in: fixture)
+            XCTAssertEqual(selection(in: fixture)?.selectedPaths, [file])
+
+            try FileManager.default.removeItem(atPath: binding.worktreeRootPath)
+            await assertScopeUnavailable { try await self.call(tool, ["op": .string("get")], in: fixture) }
+            await assertScopeUnavailable {
+                try await self.call(tool, ["op": .string("clear"), "mode": .string("codemap_only")], in: fixture)
+            }
+            XCTAssertEqual(selection(in: fixture)?.selectedPaths, [file])
+            try await call(tool, ["op": .string("clear")], in: fixture)
+            XCTAssertEqual(selection(in: fixture)?.selectedPaths, [])
+        }
+
         /// A worktree scope saved with its tab restores in a new window, so reads through the tab
         /// come from the worktree with no projection left from before the save. A saved scope that
         /// doesn't decode keeps that tab and its siblings, and the tab's reads are refused rather
@@ -899,6 +1177,116 @@ import XCTest
             )
         }
 
+        /// Binds a connection to a background tab whose Agent session reads through `bindings`. The active
+        /// tab's saves can refresh its connections at any time, so it can't show what a stored checkout does.
+        @MainActor
+        private func makeBackgroundAgentConnection(
+            root: URL,
+            sessionID: UUID,
+            bindings: [AgentSessionWorktreeBinding]
+        ) async throws -> Fixture {
+            let agentTab = ComposeTabState(name: "Agent", activeAgentSessionID: sessionID)
+            let activeTab = ComposeTabState(name: "Active")
+            let fixture = try await makeFixture(
+                workspace: WorkspaceModel(
+                    name: "Authority",
+                    repoPaths: [root.path],
+                    composeTabs: [agentTab, activeTab],
+                    activeComposeTabID: activeTab.id
+                ),
+                contextID: agentTab.id
+            )
+            let previousWindows = WindowStatesManager.shared.allWindows
+            WindowStatesManager.shared.allWindows = [fixture.window]
+            addTeardownBlock { @MainActor in
+                WindowStatesManager.shared.allWindows = previousWindows
+            }
+            let server = fixture.window.mcpServer
+            installHydratedWorktreeBindings(bindings, on: server)
+            let authority = try await server.resolveFileToolAuthority(
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id
+            )
+            try server.bindTabForConnection(
+                connectionID: fixture.connectionID,
+                clientName: nil,
+                tabID: fixture.contextID,
+                workspaceID: fixture.workspace.id,
+                windowID: fixture.window.windowID,
+                frozenFileToolAuthority: authority
+            )
+            return fixture
+        }
+
+        /// Calls a window tool over the fixture's connection.
+        @MainActor
+        private func call(_ toolName: String, _ arguments: [String: Value], in fixture: Fixture) async throws {
+            let server = fixture.window.mcpServer
+            server.setRequestMetadataOverrideForTesting(metadata(for: fixture))
+            defer { server.setRequestMetadataOverrideForTesting(nil) }
+            let tools = await server.windowMCPTools
+            let tool = try XCTUnwrap(tools.first { $0.name == toolName })
+            _ = try await tool(arguments)
+        }
+
+        @MainActor
+        private func selection(in fixture: Fixture) -> StoredSelection? {
+            fixture.window.workspaceManager.composeTab(with: fixture.contextID)?.selection
+        }
+
+        /// Runs `change` when `operation` reaches `phase`: by default when it starts to validate a checkout,
+        /// after its earlier checks.
+        @MainActor
+        private func changing(
+            at phase: MCPToolExecutionHandlerPhase = .fileToolAuthorityValidation,
+            _ change: @escaping @MainActor () -> Void,
+            during operation: @MainActor () async throws -> Void
+        ) async throws {
+            MCPToolExecutionHandlerPhaseContext.setTestSink { snapshot in
+                guard snapshot.phase == phase, snapshot.transition == .started else { return }
+                MCPToolExecutionHandlerPhaseContext.setTestSink(nil)
+                MainActor.assumeIsolated { change() }
+            }
+            defer { MCPToolExecutionHandlerPhaseContext.setTestSink(nil) }
+            try await MCPToolExecutionHandlerPhaseContext.$recorder.withValue(.init(origin: .zero, now: { .zero })) {
+                try await operation()
+            }
+        }
+
+        /// The worktrees `reader` uses over the fixture's connection. Empty means the main checkout, and nil
+        /// that the call was refused.
+        @MainActor
+        private func worktrees(readBy reader: StoredCheckoutReader, in fixture: Fixture) async throws -> [String]? {
+            let server = fixture.window.mcpServer
+            var lookup: WorkspaceLookupContext?
+            switch reader {
+            case .oracle:
+                server.setOracleChatSendOverrideForTesting { _, _, context, _ in
+                    lookup = context?.packaging.lookupContext
+                    return ["chat_id": .string("stored-checkout"), "response": .string("ok")]
+                }
+                defer { server.setOracleChatSendOverrideForTesting(nil) }
+                do {
+                    _ = try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+                        try await server.executeOracleSendForTesting(args: [
+                            "message": .string("Which checkout?"),
+                            "mode": .string("chat"),
+                            "new_chat": .bool(true)
+                        ])
+                    }
+                } catch {
+                    XCTAssertEqual(error as? MCPServerViewModel.FileToolAuthorityFailure, .superseded, "\(error)")
+                }
+            case .selectionReply:
+                let context = try server.resolveTabContextSnapshot(from: metadata(for: fixture), toolName: "selection")
+                lookup = await server.lookupContext(for: context.snapshot)
+            case .selectionTool:
+                lookup = await server.resolveFileToolLookupContext(from: metadata(for: fixture))
+            }
+            guard let lookup, lookup != AgentWorkspaceLookupContextResolver.failClosedLookupContext else { return nil }
+            return lookup.bindingProjection?.physicalRootRefs.map(\.standardizedFullPath) ?? []
+        }
+
         @MainActor
         private func bindContext(
             _ contextID: UUID,
@@ -1011,11 +1399,30 @@ import XCTest
             file: StaticString = #filePath,
             line: UInt = #line
         ) async {
+            await assertRefused(as: .superseded, operation, file: file, line: line)
+        }
+
+        @MainActor
+        private func assertScopeUnavailable(
+            _ operation: @MainActor () async throws -> Void,
+            file: StaticString = #filePath,
+            line: UInt = #line
+        ) async {
+            await assertRefused(as: .worktreeScopeUnavailable, operation, file: file, line: line)
+        }
+
+        @MainActor
+        private func assertRefused(
+            as expected: MCPServerViewModel.FileToolAuthorityFailure,
+            _ operation: @MainActor () async throws -> Void,
+            file: StaticString,
+            line: UInt
+        ) async {
             do {
                 try await operation()
-                XCTFail("Expected superseded file-tool authority", file: file, line: line)
+                XCTFail("Expected \(expected)", file: file, line: line)
             } catch let failure as MCPServerViewModel.FileToolAuthorityFailure {
-                XCTAssertEqual(failure, .superseded, file: file, line: line)
+                XCTAssertEqual(failure, expected, file: file, line: line)
             } catch {
                 XCTFail("Unexpected error: \(error)", file: file, line: line)
             }
@@ -1052,6 +1459,7 @@ import XCTest
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
             let window = WindowState()
+            addTeardownBlock { @MainActor in await window.workspaceFilesViewModel.stopFileWatchers() }
             await window.workspaceManager.awaitInitialized()
             window.workspaceManager.workspaces = [workspace]
             let result = await window.workspaceManager.switchWorkspace(
@@ -1176,6 +1584,10 @@ import XCTest
         let workspace: WorkspaceModel
         let contextID: UUID
         let connectionID: UUID
+    }
+
+    private enum StoredCheckoutReader: CaseIterable {
+        case oracle, selectionReply, selectionTool
     }
 
     private enum AffinityFailure: Error {
