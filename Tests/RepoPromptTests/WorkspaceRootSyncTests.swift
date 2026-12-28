@@ -339,8 +339,8 @@ final class WorkspaceRootSyncTests: XCTestCase {
         func testASaveKeepsTheJournalsFolders() async throws {
             for (label, inFile, inJournal) in [("a removed folder", 2, 1), ("an added folder", 1, 2)] {
                 let fixture = try await makeJournalFixture(foldersInFile: inFile)
-                try await fixture.commitToJournal { $0.repoPaths = Array(fixture.folders.prefix(inJournal)) }
                 let folders = Array(fixture.folders.prefix(inJournal))
+                try await commitWorkingDocument(of: fixture.workspaceID, in: fixture.runtime) { $0.repoPaths = folders }
                 guard await fixture.lists(folders) else { return XCTFail("\(label): the window doesn't list the journal's folders") }
 
                 fixture.window.promptManager.promptText = "edited"
@@ -361,7 +361,7 @@ final class WorkspaceRootSyncTests: XCTestCase {
                     fixture.window.stopDomainWorkspacePresentationBridgeForTesting()
                 }
                 // The other window closes the tab in this window's editor too.
-                try await fixture.commitToJournal {
+                try await commitWorkingDocument(of: fixture.workspaceID, in: fixture.runtime) {
                     $0.repoPaths = fixture.folders
                     $0.composeTabs.removeFirst()
                 }
@@ -383,7 +383,7 @@ final class WorkspaceRootSyncTests: XCTestCase {
             }
         }
 
-        /// A window on a saved workspace, and a second writer that changes only the runtime's journal.
+        /// A window on a saved workspace.
         @MainActor
         private struct JournalFixture {
             let runtime: MCPDomainRuntime
@@ -391,20 +391,6 @@ final class WorkspaceRootSyncTests: XCTestCase {
             let workspaceID: UUID
             let fileURL: URL
             let folders: [String]
-            let otherWriter: DomainWorkspaceAuthorityClient
-
-            func commitToJournal(_ change: (inout WorkspaceModel) -> Void) async throws {
-                let answer = await runtime.workspaceStore.canonicalWorkspaceSnapshot(workspaceID)
-                let snapshot = try XCTUnwrap(answer)
-                var working = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
-                change(&working)
-                let outcome = try await otherWriter.replaceWorking(
-                    working,
-                    fileURL: fileURL,
-                    expectedWorkspaceRevision: snapshot.revisions.workingRevision
-                )
-                XCTAssertEqual(outcome.disposition, .applied)
-            }
 
             func lists(_ folders: [String]) async -> Bool {
                 await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
@@ -439,8 +425,7 @@ final class WorkspaceRootSyncTests: XCTestCase {
                 window: window,
                 workspaceID: workspace.id,
                 fileURL: fileURL,
-                folders: folders,
-                otherWriter: otherWriter(on: runtime)
+                folders: folders
             )
         }
     #endif

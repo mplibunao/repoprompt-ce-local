@@ -847,24 +847,6 @@ import XCTest
             )
         }
 
-        /// Commits `change` to the runtime's current document as a working document only, as
-        /// another window's capture does before its save.
-        private func commitWorkingDocument(
-            of workspaceID: UUID,
-            in runtime: MCPDomainRuntime,
-            _ change: (inout WorkspaceModel) -> Void
-        ) async throws {
-            let current = try await runtimeWorkspace(workspaceID, in: runtime)
-            var working = current.model
-            change(&working)
-            let outcome = try await otherWriter(on: runtime).replaceWorking(
-                working,
-                fileURL: current.snapshot.document.fileURL,
-                expectedWorkspaceRevision: current.snapshot.revisions.workingRevision
-            )
-            XCTAssertEqual(outcome.disposition, .applied, "the working commit")
-        }
-
         /// Replaces a workspace's file the way another program does.
         private func replaceFile(at fileURL: URL, activeTabPrompt: String) throws {
             var replaced = try savedWorkspace(at: fileURL)

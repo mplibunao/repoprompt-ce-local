@@ -10,8 +10,9 @@ The runtime (`DomainWorkspaceContextAuthority`) holds the saved workspaces for t
 | --- | --- | --- | --- |
 | 1. Move the code that more than one path needs | done | Review #528: a window never reads workspace.json | `refactor(workspace): share the steps that show a runtime document` |
 | 2. Take every document from the runtime | done | Review #528: a window never reads workspace.json | `fix(workspace): take every workspace from the runtime` |
+| 3. Separate refactor pass | done | Refactor pass: #493 and #528 | `refactor(workspace): share a test helper and tidy the switch to the runtime` |
 
-I wrote both items myself. The session reviewed them until it had no more findings that need a change, and edited nothing. The request limited the budget to one agent and no Context Builder run.
+I wrote items 1 and 2 myself. The review session read them until it had no more findings that need a change, and edited nothing. I made the edits of item 3 that the refactor session proposed. The budget was one agent at a time and no Context Builder run.
 
 ## 1. Move the code that more than one path needs
 
@@ -39,3 +40,11 @@ I wrote both items myself. The session reviewed them until it had no more findin
 - Known and left: if the periodic check and a switch find the same replaced file at the same moment, the runtime can store it twice, as two revisions with the same content. If a save finishes between the two, the outside file can replace it in the runtime until the next check.
 - Known and left: a projection that the runtime prepared before `takeIn` ran can put the older revision and digest of that workspace back into the window. The newer event is already on its way and corrects them within moments. Until then, a save of that workspace is refused as a conflict. Raising the window's projection number in `takeIn` would close the gap, but the number counts for all workspaces and `takeIn` updates only one. A change to another workspace in the refused projection could then stay missing until another window saves. Source: independent review for the gap, my own check of the code for the rest.
 - Deferred: #489, a save that's already running can overwrite another window's change when this window has nothing unsaved. A folder change that was already in the file used to be safe from this. #488, a window can record a newer revision without its content.
+
+## 3. Separate refactor pass
+
+- Decision: an agent that hadn't seen the change looked at #493 and #528 together. Item 2 had added a second version of `commitWorkingDocument` to `WorkspaceRootSyncTests`, named `commitToJournal`. It is gone. `commitWorkingDocument` moved from `WindowLaunchRestoreTests` into the shared test helpers, and both files use it. In the app's code, a comment in `reloadPresetsFromDisk` that is only true without a runtime is gone, and two expressions that were split over several lines are on one line each. Source: refactor pass.
+- Evidence: with this commit, all 195 tests in the eleven suites of item 1 and all 81 tests of the runtime pass. The app and `repoprompt-mcp` build. Formatting and lint are clean.
+- Left: with a runtime, `recordRepoPathBaseline` still stores a folder list that nobody reads. Its callers run with and without a runtime, so leaving it out needs another condition. Source: refactor pass, after a review finding.
+- Left: `saveWorkspaceToFileAsync` ignores `preserveDiskRepoPathsIfUnchangedSinceBaseline` when there is a runtime. A `WorkspaceManagerViewModel` without one still uses the parameter. Seven calls in the app and one in `WorkspaceDuplicateCleanupTests`, which has a runtime, pass `false`. Source: refactor pass, after a review finding.
+- Left: the names `mergeRepoPathsFromDisk` and `reloadPresetsFromDisk`, although neither function reads files anymore when there is a runtime. The same was already true of `reloadWorkspacesFromDisk`, so the three names stay alike. Source: refactor pass.

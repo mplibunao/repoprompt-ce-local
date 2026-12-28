@@ -112,6 +112,24 @@ import XCTest
             return (model, snapshot)
         }
 
+        /// Commits `change` to the runtime's current document as a working document only, as
+        /// another window's capture does before its save.
+        func commitWorkingDocument(
+            of workspaceID: UUID,
+            in runtime: MCPDomainRuntime,
+            _ change: (inout WorkspaceModel) -> Void
+        ) async throws {
+            let current = try await runtimeWorkspace(workspaceID, in: runtime)
+            var working = current.model
+            change(&working)
+            let outcome = try await otherWriter(on: runtime).replaceWorking(
+                working,
+                fileURL: current.snapshot.document.fileURL,
+                expectedWorkspaceRevision: current.snapshot.revisions.workingRevision
+            )
+            XCTAssertEqual(outcome.disposition, .applied, "the working commit")
+        }
+
         func switchWindow(
             _ window: WindowState,
             to workspaceID: UUID,

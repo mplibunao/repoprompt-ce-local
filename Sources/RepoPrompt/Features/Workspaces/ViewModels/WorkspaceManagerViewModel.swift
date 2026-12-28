@@ -1662,8 +1662,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         private var workspaceHydrationGenerationDidAdvanceHandlerForTesting: (@MainActor () -> Void)?
         private var workspaceRootHydrationWillSpawnHandlerForTesting: (@MainActor (UUID) async -> Void)?
         private var workspaceRootCatalogDidCaptureRootsHandlerForTesting: (@MainActor () async -> Void)?
-        private var workspaceSwitchTargetDidLoadHandlerForTesting:
-            (@MainActor () async -> Void)?
+        private var workspaceSwitchTargetDidLoadHandlerForTesting: (@MainActor () async -> Void)?
     #endif
 
     private struct WorkspaceDidSwitchListener {
@@ -3227,7 +3226,6 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     /// Reloads the presets of all workspaces. The runtime's documents bring the rest of each workspace with them.
     func reloadPresetsFromDisk() {
-        // Cancel any prior run and install a new token
         reloadPresetsTask?.cancel()
         if domainWorkspaceAuthorityClient != nil {
             reloadWorkspacesFromDisk()
@@ -12765,9 +12763,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 try await domainWorkspaceAuthorityClient.save(
                     workspace,
                     fileURL: targetURL,
-                    expectedWorkspaceRevision: domainWorkspaceRevisionsByID[
-                        workspace.id
-                    ]?.workingRevision,
+                    expectedWorkspaceRevision: domainWorkspaceRevisionsByID[workspace.id]?.workingRevision,
                     expectedContentDigest: domainWorkspaceDigestsByID[workspace.id],
                     willSend: willSend
                 )
