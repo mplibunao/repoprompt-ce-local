@@ -19838,7 +19838,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             startupTicket.markDispatching()
         }
-        guard codexFallbackContext?.delivery.matches(session) != false else { return .stale(reason: "The chat changed before dispatch.") }
+        guard codexFallbackContext?.delivery.matches(session) != false,
+              codexFallbackContext?.delivery.state != .returned
+        else { return .stale(reason: "The chat changed before dispatch.") }
         // The runner answers a stop from here on. An earlier stop has already returned the message.
         if startupTicket == nil, let dispatchTicket = codexFallbackContext?.dispatchTicket,
            !session.codexDispatchSerialGate.claimSubmission(dispatchTicket)

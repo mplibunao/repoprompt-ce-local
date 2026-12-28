@@ -82,6 +82,7 @@ final class CodexIntegratedAgentModeRunner {
                 // submission gives back only its own attachments.
                 guard session.isCurrentRunAttemptForCurrentBinding(ownership),
                       fallbackContext?.delivery.matches(session) != false,
+                      fallbackContext?.delivery.state != .returned,
                       session.matchesCodexDispatchTarget(generation: generation, threadID: thread, turnID: turn)
                 else {
                     return .stale(reason: "The Codex run changed during readiness.")

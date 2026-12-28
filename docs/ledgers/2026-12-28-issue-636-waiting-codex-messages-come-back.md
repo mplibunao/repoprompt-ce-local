@@ -5,6 +5,7 @@ Fixes #636. Builds on [#117](2026-12-28-issue-117-queued-follow-ups-arrive-whole
 | Item | Outcome | Commit |
 | --- | --- | --- |
 | Return what Codex doesn't have before a chat is dropped | done | `fix(codex): return waiting messages before a chat is dropped` |
+| Refuse a returned message where its send begins | done | `refactor(codex): refuse a returned message where its send begins` |
 
 A chat is dropped when I archive it, switch the workspace or close its window. All three copy the chat right before that, and #117 made that step return waiting messages for the other agents. Codex keeps its messages in two places of its own. A message waits behind the one that's being handed to Codex, or in a queue for Codex's next turn. The one being handed over waits too, until Codex has started.
 
@@ -21,6 +22,8 @@ A chat is dropped when I archive it, switch the workspace or close its window. A
 
 A second agent reviewed the change twice. It found that a new chat whose only messages came back would have vanished from the archive. The copy I added for that would have made Codex resume a thread without a turn. The first version of the main test also released the send too late to catch the race it was for. I fixed these and the smaller findings, apart from the limits in the pull request.
 
+A later review found nothing that blocks the change. It pointed out that the two places where a send begins relied on the missing chat or the ended start to stop a returned message, and they now check for it directly. I left out its other suggestion, about a steer that Codex refuses after the run has ended. Counting such a steer as possibly delivered would keep a window close from returning it after the chat was copied. But Stop ends the run too, and a refused steer has to come back then.
+
 I corrected one mistake myself. When a link opens another chat in the tab, a message whose start was pending would have blocked later starts there. The old chat still shows such a message as sent, as it did before.
 
 ## Evidence
@@ -29,7 +32,7 @@ I added tests with a simulated Codex, and each of them failed on the code before
 
 After an archive, the test lets the interrupted send continue before the app stops the run. Codex got nothing from it.
 
-With the change, formatting, lint, the app build and 993 of the 994 tests in the 48 affected suites passed. The main new test failed because of mistakes in the test itself. I corrected them without touching the app code, and its suite of 81 tests passed.
+With both commits on the `main` of build 86, formatting, lint, the app build and all 1021 tests in the 50 affected suites passed. An unrelated test from #274 failed in the first of two runs.
 
 I didn't write a test for two small parts. A run that ends during an archive no longer deletes the image of a returned message. The copy in an otherwise empty chat isn't taken for Codex history.
 
