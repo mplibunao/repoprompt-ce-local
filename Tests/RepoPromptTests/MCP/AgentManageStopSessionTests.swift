@@ -350,9 +350,9 @@ import XCTest
                 case .cursor:
                     try await startupTestJoin(ticket.task)
                 default:
-                    let sentBefore = claude.sentMessages.count
                     try await startupTestJoin(ticket.task)
-                    try await startupTestEventually { self.claude.sentMessages.count == sentBefore + 1 }
+                    // A stop before the send has returned would shut the process down a second time.
+                    try await startupTestEventually { self.session.claudeAttemptHasRegisteredTurn }
                     try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(session.runID))
                 }
             }
