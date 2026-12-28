@@ -112,7 +112,14 @@ struct AIModelDropdown: View {
             onOpen: beginMenuPresentationSnapshot
         ) {
             HStack(spacing: 5) {
-                Text(truncateHeadIfNeeded(displayedModelName))
+                let name = displayedModelName
+                if Self.isOracleRoster(destination.id), name == destination.currentRawValue {
+                    Text(verbatim: name)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(truncateHeadIfNeeded(name))
+                }
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundColor(.secondary)
@@ -331,6 +338,10 @@ struct AIModelDropdown: View {
         )
     }
 
+    private static func isOracleRoster(_ id: String) -> Bool {
+        id == "agentModels.oracle" || id.hasPrefix("agentModels.additionalOracle.")
+    }
+
     @MainActor
     static func displayName(
         forRawValue currentModel: String,
@@ -339,6 +350,14 @@ struct AIModelDropdown: View {
         customOpenRouterModels: [String],
         compatibleClaudeBackendDisplayName: (AIModel) -> String? = { _ in nil }
     ) -> String {
+        var selectedModel = availableModels.first { $0.rawValue == currentModel }
+        if isOracleRoster(destinationID), selectedModel == nil {
+            guard !currentModel.isEmpty else { return "Select an Oracle model" }
+            guard let resolvedRaw = AIModel.fromModelName(currentModel)?.rawValue,
+                  let offered = availableModels.first(where: { $0.rawValue == resolvedRaw }) else { return currentModel }
+            selectedModel = offered
+        }
+
         if availableModels.isEmpty {
             return "No models available"
         }
@@ -349,7 +368,7 @@ struct AIModelDropdown: View {
         }
 
         // Check available models
-        if let selectedModel = availableModels.first(where: { $0.rawValue == currentModel }) {
+        if let selectedModel {
             return compatibleClaudeBackendDisplayName(selectedModel) ?? selectedModel.displayName
         }
 

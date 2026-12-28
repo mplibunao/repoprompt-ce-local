@@ -25,6 +25,35 @@ final class AIModelPreferenceRegressionTests: XCTestCase {
     }
 
     @MainActor
+    func testOracleRosterLabelsResolveOnlyOfferedModels() {
+        let available: [AIModel] = [.codexCustom(name: "gpt-5.5-low")]
+        let missing = AIModel.codexCustom(name: "gpt-5.5-high").rawValue
+        let unknown = "legacy-provider/retired-account/retired-model"
+        let alias = "gemini-3-pro-preview"
+        let gemini = AIModel.gemini3p1ProPreview
+        let rows: [(String, [AIModel], String)] = [
+            ("", available, "Select an Oracle model"),
+            (unknown, available, unknown),
+            (missing, available, missing),
+            (missing, [], missing),
+            (alias, available, alias),
+            (alias, available + [gemini], gemini.displayName)
+        ]
+
+        for destination in ["agentModels.oracle", "agentModels.additionalOracle.0"] {
+            for (raw, models, expected) in rows {
+                let name = AIModelDropdown.displayName(
+                    forRawValue: raw,
+                    destinationID: destination,
+                    availableModels: models,
+                    customOpenRouterModels: []
+                )
+                XCTAssertEqual(name, expected, "\(destination): \(raw)")
+            }
+        }
+    }
+
+    @MainActor
     func testNonPlanningDropdownRetainsFirstAvailableFallbackForInvalidRaw() {
         let availableModels: [AIModel] = [.codexCustom(name: "gpt-5.5-low")]
 

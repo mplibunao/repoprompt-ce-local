@@ -20,6 +20,7 @@
 import Combine
 import Foundation
 import OSLog
+import RepoPromptDomainRuntime
 import SwiftUI
 
 @MainActor
@@ -323,6 +324,57 @@ final class AgentModelsSettingsViewModel: ObservableObject {
                 self?.setBuiltinChatModel(raw: rawValue)
             }
         )
+    }
+
+    func additionalOracleModelDestination(at index: Int) -> ModelDestination {
+        ModelDestination(
+            id: "agentModels.additionalOracle.\(index)",
+            getter: { [weak self] in
+                guard let self, additionalOracleModelRaws.indices.contains(index) else { return "" }
+                return additionalOracleModelRaws[index]
+            },
+            applier: { [weak self, editingScope, profileSnapshot] raw in
+                guard let self else { return }
+                // A refresh can shift a duplicate into this row while the menu is open.
+                guard self.editingScope == editingScope, self.profileSnapshot == profileSnapshot else {
+                    Self.logger.notice("Rejected stale Oracle menu pick: the editing scope or profile changed.")
+                    return
+                }
+                setAdditionalOracleModel(raw: raw, at: index)
+            }
+        )
+    }
+
+    // MARK: - Additional Oracles
+
+    var additionalOracleModelRaws: [String] {
+        profileSnapshot.additionalOracleModelRaws ?? []
+    }
+
+    var canAddOracle: Bool {
+        profileSnapshot.planningModelRaw != nil && additionalOracleModelRaws.count < OracleRosterContract.maximumAdditionalCount
+    }
+
+    func addOracle() {
+        guard canAddOracle, let primary = profileSnapshot.planningModelRaw else { return }
+        updateSelectedProfile(reason: "agent_models.add_oracle") { profile in
+            profile.additionalOracleModelRaws = (profile.additionalOracleModelRaws ?? []) + [primary]
+        }
+    }
+
+    private func setAdditionalOracleModel(raw: String, at index: Int) {
+        guard additionalOracleModelRaws.indices.contains(index),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        updateSelectedProfile(reason: "agent_models.additional_oracle") { profile in
+            profile.additionalOracleModelRaws?[index] = raw
+        }
+    }
+
+    func removeOracle(at index: Int) {
+        guard additionalOracleModelRaws.indices.contains(index) else { return }
+        updateSelectedProfile(reason: "agent_models.remove_oracle") { profile in
+            profile.additionalOracleModelRaws?.remove(at: index)
+        }
     }
 
     // MARK: - Oracle / Built-in Chat setters

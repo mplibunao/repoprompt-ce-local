@@ -353,14 +353,7 @@ struct AgentModelsSettingsView: View {
             sectionHeader(title: "Oracle Model", subtitle: "Used by ask_oracle, oracle_send, plan/review, and Context Builder analysis.")
 
             HStack(alignment: .center, spacing: 12) {
-                AIModelDropdown(
-                    promptViewModel: promptVM,
-                    showSettingsPopover: $showSettingsPopover,
-                    windowID: windowID,
-                    useBorderlessStyle: false,
-                    isInGeneralSettings: true,
-                    destination: viewModel.oracleModelDestination
-                )
+                oraclePicker(viewModel.oracleModelDestination)
 
                 Spacer(minLength: 0)
 
@@ -388,7 +381,48 @@ struct AgentModelsSettingsView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
+
+            ForEach(viewModel.additionalOracleModelRaws.indices, id: \.self) { index in
+                let destination = viewModel.additionalOracleModelDestination(at: index)
+                HStack(spacing: 12) {
+                    oraclePicker(destination)
+                        .accessibilityLabel("Oracle \(index + 2)")
+                        .accessibilityValue(destination.currentRawValue)
+
+                    Spacer(minLength: 0)
+
+                    Button("Remove") {
+                        viewModel.removeOracle(at: index)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityLabel("Remove Oracle \(index + 2)")
+                }
+            }
+
+            Button("Add Oracle") {
+                viewModel.addOracle()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!viewModel.canAddOracle)
+
+            Text("Each additional Oracle answers every new Oracle request, so usage grows with each one you add. A request that uses a Model Preset asks one Oracle. The reply waits for the slowest Oracle.")
+                .font(.caption)
+                .foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private func oraclePicker(_ destination: ModelDestination) -> some View {
+        AIModelDropdown(
+            promptViewModel: promptVM,
+            showSettingsPopover: $showSettingsPopover,
+            windowID: windowID,
+            useBorderlessStyle: false,
+            isInGeneralSettings: true,
+            destination: destination
+        )
     }
 
     // MARK: - Context Builder Row
