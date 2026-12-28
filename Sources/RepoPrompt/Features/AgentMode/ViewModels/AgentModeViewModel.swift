@@ -16616,6 +16616,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             return .success(())
         case .notRequired:
+            // An archive drops the message box, and the file of a chat that isn't loaded can't take it.
+            if waitsForLoadOfEditedChat, capturedSession.unsentMessage?.hasContent == true,
+               let message = capturedSession.savedChatNotLoadedMessage
+            {
+                return .failure(.init(operation: .save, tabID: tabID, message: message))
+            }
             return .success(())
         case let .deferred(message):
             return .failure(.init(operation: .save, tabID: tabID, message: message))

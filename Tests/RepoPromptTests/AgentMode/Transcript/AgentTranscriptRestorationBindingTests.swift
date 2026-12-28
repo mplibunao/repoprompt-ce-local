@@ -1539,7 +1539,8 @@
         }
 
         /// A chat that couldn't be loaded is archived as it is: archiving doesn't wait for another
-        /// load of it, and the file stays as it was.
+        /// load of it, and the file stays as it was. The file can't take an unsent message either, so
+        /// the archive is refused while there is one.
         func testArchivingAChatThatCouldNotBeLoadedLeavesItsFile() async throws {
             try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
                 let viewModel = fixture.viewModel
@@ -1547,7 +1548,26 @@
                 let held = try await activateSelectedTabAndFailLoad(fixture)
                 viewModel.renameSession(tabID: tabID, to: "Renamed after the failed load")
                 XCTAssertTrue(held.session.isDirty, "Precondition: the rename isn't saved.")
-                viewModel.storeEditorDraftText(for: tabID, "Typed after the failed load")
+
+                let image = AgentImageAttachment(source: .url("https://example.invalid/unsent.png"))
+                let file = AgentTaggedFileAttachment(relativePath: "Sources/Tagged.swift", displayName: "Tagged.swift")
+                let unsent: [(label: String, stage: () -> Void)] = [
+                    ("text", { viewModel.storeEditorDraftText(for: tabID, "Typed after the failed load") }),
+                    ("an image", { held.session.pendingImageAttachments = [image] }),
+                    ("a tagged file", { held.session.pendingTaggedFileAttachments = [file] })
+                ]
+                for (label, stage) in unsent {
+                    stage()
+                    let message = held.session.unsentMessage
+                    let refused = await fixture.prompt.stashTab(tabID)
+                    XCTAssertEqual(refused.rejections.map(\.message), [AgentModeViewModel.TabSession.savedChatLoadFailedMessage], label)
+                    XCTAssertEqual(refused.removedComposeTabIDs, [], label)
+                    XCTAssertTrue(viewModel.sessions[tabID] === held.session, label)
+                    XCTAssertEqual(held.session.unsentMessage, message, label)
+                    viewModel.storeEditorDraftText(for: tabID, "")
+                    held.session.pendingImageAttachments = []
+                    held.session.pendingTaggedFileAttachments = []
+                }
 
                 let report = await fixture.prompt.stashTab(tabID)
 
@@ -1555,7 +1575,6 @@
                 XCTAssertEqual(report.removedComposeTabIDs, [tabID], "The chat was archived.")
                 XCTAssertEqual(fixture.gate.entryCount, 1, "Archiving started no other load.")
                 XCTAssertEqual(try Data(contentsOf: fixture.savedFileURL), Self.unreadableFileBytes)
-                XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), "Typed after the failed load", "The file can't take the text, so the tab keeps it.")
             }
         }
 
