@@ -1088,6 +1088,50 @@ import XCTest
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         }
 
+        /// Until a save reports back, the chat's row still has the state from before it. A change back to that state
+        /// then looks like no change, although the file already has the other one.
+        func testAChangeBackToTheLastSavedChatIsSavedWhileAnotherSaveIsRunning() async throws {
+            for deletesQuestion in [true, false] {
+                let label = deletesQuestion ? "deleted question" : "deselected prompt"
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "change-back")
+                addTeardownBlock { await fixture.cleanup() }
+                let turns = makeTurnDriver(for: fixture)
+                let oracle = fixture.window.oracleViewModel
+                let prompts = fixture.window.promptManager
+                let chat = try await openOldChat(in: fixture)
+                let file = try XCTUnwrap(chat.fileURL, label)
+                let original = try Data(contentsOf: file)
+                if deletesQuestion {
+                    _ = try await turns.start("Unanswered", in: chat.id)
+                }
+
+                let resumeSaves = try await holdFileSaves(in: fixture)
+                defer { resumeSaves.signal() }
+                if deletesQuestion {
+                    await oracle.cancelAIResponse(in: chat.id)
+                } else {
+                    prompts.selectedPromptIDsForChat = [UUID()]
+                    oracle.autosaveChatHistory()
+                }
+                await Task { @MainActor in }.value // The save, which was started earlier, is in the queue now.
+                resumeSaves.signal()
+                try blockMainThread(untilContentsChangeOf: file, from: original)
+
+                if deletesQuestion {
+                    let question = try XCTUnwrap(oracle.messagesSnapshot(for: chat.id).last, label)
+                    XCTAssertEqual(question.content, "Unanswered")
+                    await oracle.removeMessage(question.id)
+                } else {
+                    prompts.selectedPromptIDsForChat = []
+                    oracle.autosaveChatHistory()
+                }
+                await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                let saved = try await oracle.chatData.loadChatSession(from: file)
+                XCTAssertEqual(saved.messages.map(\.rawText), ["Question", "Answer"], label)
+                XCTAssertEqual(saved.selectedPromptIDs, [], label)
+            }
+        }
+
         func testLeavingAChatWhoseFileIsMissingWritesItAgain() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "missing-file")
             addTeardownBlock { await fixture.cleanup() }
@@ -3154,6 +3198,15 @@ import XCTest
             }
             await fulfillment(of: [holding], timeout: 10)
             return resume
+        }
+
+        /// Waits ten seconds at most. The save that writes the file can't report back to the chat meanwhile.
+        private func blockMainThread(untilContentsChangeOf file: URL, from original: Data) throws {
+            let deadline = Date() + 10
+            while try Data(contentsOf: file) == original, Date() < deadline {
+                usleep(1000)
+            }
+            XCTAssertNotEqual(try Data(contentsOf: file), original, "The save wrote nothing")
         }
 
         private func openBlankTab(in fixture: MCPOracleCompletionPolicyFixture) async throws {

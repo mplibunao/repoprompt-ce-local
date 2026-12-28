@@ -678,6 +678,8 @@ class OracleViewModel: ObservableObject {
     private var upcomingTokenEstimateTask: Task<Void, Never>?
     private var autosaveTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
     private var staleAutosaveBaselines: Set<UUID> = []
+    /// How many autosaves of a chat haven't ended. Until then, its row can be older than its file.
+    private var runningAutosaves: [UUID: Int] = [:]
 
     /// Store Combine cancellables
     private var cancellables = Set<AnyCancellable>()
@@ -3198,6 +3200,7 @@ class OracleViewModel: ObservableObject {
         let promptIDsChanged = Set(session.selectedPromptIDs) != Set(selectedPromptIDs)
 
         let shouldSkipChangeCheck = sessionID != currentSessionID || session.isListStub || staleAutosaveBaselines.contains(sessionID)
+            || runningAutosaves[sessionID, default: 0] > 0
         let nothingChanged =
             messagesUnchanged &&
             !lacksFile &&
@@ -3250,8 +3253,10 @@ class OracleViewModel: ObservableObject {
         // 7️⃣  Persist to disk
         // ------------------------------------------------------------------
         let generation = workspaceChatSessionLoadGeneration
+        runningAutosaves[sessionID, default: 0] += 1
         scheduleTrackedAutosave(for: sessionCopy) { [weak self] in
             guard let self else { return }
+            defer { runningAutosaves[sessionID, default: 0] -= 1 }
             do {
                 let fileURL = try await autosaveSession(sessionCopy)
                 guard generation == workspaceChatSessionLoadGeneration,
