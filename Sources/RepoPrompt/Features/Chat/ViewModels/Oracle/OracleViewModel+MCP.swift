@@ -910,11 +910,7 @@ extension OracleViewModel {
         }
         guard changed else { return }
 
-        let sessionToSave = sessions[index]
-        scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-            guard let self else { return }
-            _ = try? await autosaveSession(sessionToSave, onlyDetails: true)
-        }
+        scheduleDetailsAutosave(for: sessions[index])
     }
 
     @MainActor

@@ -8,7 +8,7 @@ An Oracle chat's save must not undo something newer: a turn or a rename from ano
 | --- | --- | --- | --- |
 | 1. Leave an unchanged chat alone and keep message times | done | pair, one for the item | `fix(oracle): leave an unchanged chat alone and keep message times` |
 | 2. Merge each save into the current file | done | pair, one for the item and its fixes; pair, one for the review | `fix(oracle): merge each chat save into the current file` |
-| 3. Keep a group's later result status | done | none, written by the orchestrator; pair, one for the review | `fix(oracle): keep a group's result status from a later request`, `refactor(oracle): remove unused parts of the chat save` |
+| 3. Keep a group's later result status | done | none, written by the orchestrator; pair, one for the review | `fix(oracle): keep a group's result status from a later request`, `refactor(oracle): remove unused parts of the chat save`, `refactor(oracle): share the save of a chat's new tab or owner` |
 
 ## 1. Leave an unchanged chat alone and keep message times
 
@@ -40,6 +40,6 @@ An Oracle chat's save must not undo something newer: a turn or a rename from ano
 - Decision: the status of a group's last request joins the details that the record compares. A save keeps the file's status unless this window changed it. Source: request, after a second review of items 1 and 2.
 - Decision: an empty status counts as a value, because a new question clears the old one. Falling back to the file's status only when this window has none would still let an older window put back the status of an earlier request. Source: request.
 - Decision: a save of only the name, tab or owner leaves the status alone. During a group's answer the status is already empty in memory, but the file still has the earlier turn. Source: review finding.
-- Decision: after a separate refactor pass I removed an unused parameter and an unused error case, and corrected three comments. Behavior is the same. The pass also proposed one function for the three identical saves of a new tab or owner. I left that out, because it would take the change over its agreed size. Source: refactor findings.
+- Decision: after a separate refactor pass I removed an unused parameter and an unused error case, and corrected three comments. The three identical saves of a new tab or owner are now one function. Behavior is the same. Source: refactor findings.
 - Decision: the model, the selected files and the prompts of a chat still come from the window that saves last. Source: request.
 - Evidence: on the old sources the new test failed at both steps, after a new question and after its answers: the older window put its status back. With the change, all 175 tests passed in the six suites that cover chat history and Oracle chats.

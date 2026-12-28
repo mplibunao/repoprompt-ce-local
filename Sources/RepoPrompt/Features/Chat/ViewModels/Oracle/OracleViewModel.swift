@@ -2185,11 +2185,7 @@ class OracleViewModel: ObservableObject {
         if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
             sessions[idx].composeTabID = updatedTab.id
             refreshSessionLists()
-            let sessionToSave = sessions[idx]
-            scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-                guard let self else { return }
-                _ = try? await autosaveSession(sessionToSave, onlyDetails: true)
-            }
+            scheduleDetailsAutosave(for: sessions[idx])
         }
 
         return updatedTab.id
@@ -2203,11 +2199,7 @@ class OracleViewModel: ObservableObject {
         if setActiveForTab {
             workspaceManager.setActiveChatSessionID(sessionID, forTabID: tabID)
         }
-        let sessionToSave = sessions[idx]
-        scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-            guard let self else { return }
-            _ = try? await autosaveSession(sessionToSave, onlyDetails: true)
-        }
+        scheduleDetailsAutosave(for: sessions[idx])
     }
 
     // MARK: - Workspace Switch Handling
@@ -3125,6 +3117,13 @@ class OracleViewModel: ObservableObject {
             self?.finishTrackedAutosave(workspaceID: workspaceID, taskID: taskID)
         }
         autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = task
+    }
+
+    /// Saves a new tab or owner without the messages, which the copy can lack.
+    func scheduleDetailsAutosave(for session: ChatSession) {
+        scheduleTrackedAutosave(for: session) { [weak self] in
+            _ = try? await self?.autosaveSession(session, onlyDetails: true)
+        }
     }
 
     func drainTrackedAutosaves(for workspaceID: UUID) async {
