@@ -2893,7 +2893,8 @@ class OracleViewModel: ObservableObject {
         guard let currentSessionID else { return }
         let pinnedSessions = Set(pinnedSessionRefCounts.keys)
         let recentSessions = Set(recentDisplayedSessionIDs.prefix(recentDisplayedSessionLimit))
-        let protectedSessions = Set([currentSessionID]).union(streamingSessions).union(pinnedSessions).union(recentSessions)
+        // Unloading a row that is newer than its file would lose the newer state.
+        let protectedSessions = Set([currentSessionID]).union(streamingSessions).union(pinnedSessions).union(recentSessions).union(unsavedRows.keys)
 
         for idx in sessions.indices {
             guard !protectedSessions.contains(sessions[idx].id) else { continue }

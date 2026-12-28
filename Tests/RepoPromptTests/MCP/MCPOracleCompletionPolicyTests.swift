@@ -1141,6 +1141,51 @@ import XCTest
             }
         }
 
+        /// Until a save succeeds, only the chat in memory has the turn. The next question and the file both need it.
+        func testABackgroundTurnStaysInMemoryUntilItIsSaved() async throws {
+            for saveFails in [false, true] {
+                let label = saveFails ? "failed save" : "waiting save"
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unsaved-turn")
+                addTeardownBlock { await fixture.cleanup() }
+                let turns = makeTurnDriver(for: fixture)
+                let oracle = fixture.window.oracleViewModel
+                let chat = try await openOldChat(in: fixture)
+                let folder = try XCTUnwrap(chat.fileURL, label).deletingLastPathComponent().path
+                // The two chats shown last stay in memory anyway.
+                try await openBlankTab(in: fixture)
+                try await openBlankTab(in: fixture)
+                XCTAssertTrue(oracle.messagesSnapshot(for: chat.id).isEmpty, label)
+
+                let resumeSaves = try await saveFails ? nil : holdFileSaves(in: fixture)
+                defer { resumeSaves?.signal() }
+                if saveFails {
+                    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder)
+                }
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+                func ask(_ question: String, answer: String) async throws {
+                    let call = try turns.call(question, in: chat.id, through: nil)
+                    try await turns.answer(chat.id, answer)
+                    _ = try await turns.outcome(of: call).get()
+                }
+                try await ask("In the background", answer: "Reply")
+                if saveFails {
+                    await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder)
+                }
+                // The end of a call unloads the chats that nothing needs.
+                oracle.pinSession(chat.id)
+                oracle.unpinSession(chat.id)
+
+                try await ask("Follow-up", answer: "Later")
+                let request = try XCTUnwrap(turns.submissions.messages.last, label).conversationMessages
+                XCTAssertEqual(request.dropLast().map(\.content), ["Question", "Answer", "In the background", "Reply"], label)
+                resumeSaves?.signal()
+                let saved = try await savedMessages(of: chat.id, in: fixture)
+                XCTAssertEqual(saved.map(\.rawText), ["Question", "Answer", "In the background", "Reply", "Follow-up", "Later"], label)
+                XCTAssertTrue(oracle.messagesSnapshot(for: chat.id).isEmpty, "\(label): the saved chat can be unloaded")
+            }
+        }
+
         func testLeavingAChatWhoseFileIsMissingWritesItAgain() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "missing-file")
             addTeardownBlock { await fixture.cleanup() }
