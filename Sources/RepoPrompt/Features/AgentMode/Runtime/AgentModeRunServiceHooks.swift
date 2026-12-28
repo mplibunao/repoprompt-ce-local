@@ -270,6 +270,10 @@ extension AgentModeRunService.Hooks {
                 },
                 returnQueuedMessages: {
                     queuedWorkRecovery.returnQueuedMessages(session)
+                },
+                returnMessageOfFailedStart: { ownership, error in
+                    guard let start = session.startupTicket, start.ownership == ownership else { return false }
+                    return start.returnMessageOfFailedStart?(error) ?? false
                 }
             ),
             validatesOwnership: { ownership, expectedRunID in

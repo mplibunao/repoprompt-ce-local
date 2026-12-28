@@ -446,6 +446,40 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         }
     }
 
+    /// A Codex start whose tab loses its MCP routing fails with an error, so an archive takes the
+    /// start's message back first.
+    func testArchivingTakesACodexStartsMessageBackBeforeItsRoutingGoes() async throws {
+        try await withFixture { fixture in
+            let window = fixture.window
+            let tab = try XCTUnwrap(fixture.tab(fixture.tabAID))
+            let connectionID = UUID()
+            window.mcpServer.tabContextByConnectionID[connectionID] = MCPServerViewModel.TabContextSnapshot(
+                tabID: tab.id,
+                windowID: window.windowID,
+                workspaceID: fixture.workspaceID,
+                promptText: tab.promptText,
+                selection: tab.selection,
+                selectedMetaPromptIDs: tab.selectedMetaPromptIDs,
+                tabName: tab.name,
+                runID: UUID(),
+                activeAgentSessionID: fixture.sessionAID,
+                explicitlyBound: false
+            )
+            let session = fixture.sessionA
+            session.selectedAgent = .codexExec
+            XCTAssertNotNil(session.installStartupTicketIfAbsent())
+            var hadRouting: [Bool] = []
+            session.codexDispatchSerialGate.onStop(session.codexDispatchSerialGate.issueTicket()) {
+                hadRouting.append(window.mcpServer.tabContextByConnectionID[connectionID] != nil)
+            }
+
+            await window.promptManager.stashTab(tab.id)
+
+            XCTAssertEqual(hadRouting, [true])
+            XCTAssertNil(window.mcpServer.tabContextByConnectionID[connectionID], "The routing goes afterwards.")
+        }
+    }
+
     func testGuardedCloseCommitsTabRemovalAfterListenerCleanupInvalidatesTarget() async throws {
         try await withFixture { fixture in
             let target = try XCTUnwrap(fixture.window.agentChatTitleClusterMenuSnapshot()?.target)

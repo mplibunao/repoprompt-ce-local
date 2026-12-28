@@ -254,6 +254,26 @@ import XCTest
             XCTAssertTrue(fixture.session.codexNeedsReconnect)
         }
 
+        /// Codex has the messages of a saved chat, also when it never answered. The copy of a message
+        /// that wasn't sent doesn't count.
+        func testMessageAfterAnUnansweredOneResumesTheSavedThread() async throws {
+            let note = AgentChatItem.unsentMessageNote(text: "earlier", fileNames: [], sequenceIndex: 0)
+            for (label, row, resumed) in [
+                ("sent", AgentChatItem.user("earlier", sequenceIndex: 0), "saved-thread"),
+                ("not sent", note, nil)
+            ] as [(String, AgentChatItem, String?)] {
+                let fixture = makeFixture()
+                startupTestInstallSavedCodexHistory(on: fixture.session, conversationID: "saved-thread", rolloutPath: nil)
+                fixture.session.setItemsSilently([row], reason: .persistedSessionHydration)
+
+                let ticket = try fixture.submit("next")
+                try await startupTestJoin(ticket.task)
+
+                XCTAssertEqual(fixture.controller.startOrResumeTargets.map { $0?.conversationID }, [resumed], label)
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, ["next"], label)
+            }
+        }
+
         func testResumeWhoseBindingNamedNoThreadKeepsTheSavedThread() async throws {
             let fixture = makeFixture()
             startupTestInstallSavedCodexHistory(on: fixture.session, conversationID: "saved-thread", rolloutPath: nil)

@@ -80,6 +80,9 @@ final class AgentRunStartupTicket {
     /// that sends no user message, such as an adopted Claude provider turn, uses `.none`, so its
     /// cancellation isn't attributed to the previous message.
     var cancellationTerminalAnchor: AgentRunTerminalCommitBarrier.TerminalAnchor = .automatic
+    /// Returns the typed message of a start that fails, and says whether it did. Codex may have the
+    /// message already.
+    var returnMessageOfFailedStart: ((_ error: String) -> Bool)?
     /// The queued follow-up this start is to deliver, until a runner has it or it goes back.
     var followUp: AgentQueuedInstruction?
     /// The follower promoted to head after this start resolved. It carries the queued work this
@@ -221,6 +224,7 @@ final class AgentRunStartupTicket {
         precondition(resolution.isResolved, "AgentRunStartupTicket.resolve requires a resolved phase")
         guard isUnresolved else { return false }
         phase = resolution
+        returnMessageOfFailedStart = nil
         if resolution == .cancelled || resolution == .superseded {
             onWithdrawal?([optimisticUserItemID].compactMap(\.self))
         }

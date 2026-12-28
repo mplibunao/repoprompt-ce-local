@@ -1187,6 +1187,13 @@ import XCTest
             )
         }
 
+        private var turnIsNotSteerable: CodexTurnSteerError {
+            .activeTurnNotSteerable(
+                turnKind: "review",
+                failure: .init(method: "turn/steer", code: nil, message: "turn is not steerable", data: nil)
+            )
+        }
+
         private func stagedImage() throws -> AgentAttachmentStore.ImportResult {
             let file = storageRoot.appendingPathComponent("upload.png")
             try Data([1]).write(to: file)
@@ -1719,6 +1726,260 @@ import XCTest
             XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, ["first"])
         }
 
+        private enum ChatDrop: CaseIterable {
+            case archive, workspaceSwitch, windowClose
+        }
+
+        /// Drops the fixture's chat, lets the send that was on its way go on, and returns what the chat's
+        /// file holds after the last write. An archive stops the run after it dropped the chat, so there
+        /// the send ends before the run does.
+        private func drop(
+            _ fixture: Fixture,
+            by drop: ChatDrop,
+            savedIn workspace: WorkspaceModel,
+            releasing hold: StartupTestHeldGate
+        ) async throws -> AgentSession {
+            let viewModel = fixture.viewModel
+            let tabID = fixture.tabID
+            let gate = fixture.session.codexDispatchSerialGate
+            let start = fixture.session.unresolvedStartupTicket?.task
+            @MainActor func letTheSendEnd() async {
+                hold.release()
+                fixture.readiness.releaseAll(ready: true)
+                await startupTestJoinBounded(start ?? Task {})
+                let ended = await startupTestWaitBounded { !gate.hasOutstandingTicket }
+                XCTAssertTrue(ended, "\(drop): the send didn't end")
+            }
+            viewModel.test_setComposeTabRemovalTeardownObserver { _ in await letTheSendEnd() }
+            try await settleWithin(on: fixture) {
+                switch drop {
+                case .archive:
+                    _ = await viewModel.handleComposeTabsDidRemove([tabID], reason: .stash, workspaceID: UUID())
+                case .workspaceSwitch:
+                    await viewModel.handleWorkspaceSwitch(WorkspaceModel(name: "Other", repoPaths: []))
+                case .windowClose:
+                    break
+                }
+                // Closing the window also waits for the writes of chats dropped before.
+                await viewModel.prepareForWindowClose()
+            }
+            await letTheSendEnd()
+            let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: workspace)
+            return try XCTUnwrap(saved)
+        }
+
+        private enum CodexWait: CaseIterable {
+            case inTheQueue, behindAMessageBeingPrepared, behindAMessageTheRunnerHolds, forCodexToStart
+        }
+
+        /// A chat where "held" was sent with `files` and Codex doesn't have it yet. Codex has "first",
+        /// unless "held" is the message that starts it.
+        private func fixtureHoldingAMessage(
+            _ wait: CodexWait,
+            hold: StartupTestHeldGate,
+            files: (image: AgentImageAttachment, tag: AgentTaggedFileAttachment)
+        ) async throws -> Fixture {
+            let fixture: Fixture
+            switch wait {
+            case .inTheQueue:
+                fixture = try await steeringFixture()
+                fixture.controller.steerError = turnIsNotSteerable
+            case .behindAMessageBeingPrepared:
+                fixture = try await steeringFixture(preparing: hold)
+            case .behindAMessageTheRunnerHolds:
+                fixture = try await steeringFixture(gatedReadinessCalls: [2])
+            case .forCodexToStart:
+                fixture = makeFixture(gatedReadinessCalls: [1])
+                fixture.session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+            }
+            let session = fixture.session
+            session.pendingImageAttachments = [files.image]
+            session.pendingTaggedFileAttachments = [files.tag]
+            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "held", tabID: fixture.tabID), .submitted)
+            try await eventually {
+                switch wait {
+                case .inTheQueue: session.codexFallbackQueue.count == 1
+                case .behindAMessageBeingPrepared: hold.isWaiting
+                case .behindAMessageTheRunnerHolds: fixture.readiness.isWaiting(2)
+                case .forCodexToStart: fixture.readiness.isWaiting(1)
+                }
+            }
+            return fixture
+        }
+
+        /// A chat is dropped while messages wait for Codex: in the queue for its next turn, behind one that
+        /// is being handed over, or for Codex to start. Codex has none of them, so the chat's file has each
+        /// once in its message box, above newer typing, and none as sent. The send that was in progress
+        /// writes nothing afterwards.
+        func testDroppingAChatReturnsTheMessagesCodexDoesNotHave() async throws {
+            for (drop, wait) in ChatDrop.allCases.flatMap({ drop in CodexWait.allCases.map { (drop, $0) } }) {
+                let label = "\(drop), \(wait)"
+                let hold = StartupTestHeldGate()
+                let upload = try stagedImage()
+                let file = AgentTaggedFileAttachment(relativePath: "kept.swift", displayName: "kept.swift")
+                let fixture = try await fixtureHoldingAMessage(wait, hold: hold, files: (upload.attachment, file))
+                let session = fixture.session
+                let viewModel = fixture.viewModel
+                // The app refuses a second typed message until Codex has started.
+                let codexStarts = wait == .forCodexToStart
+                if !codexStarts {
+                    XCTAssertEqual(viewModel.submitUserTurn(text: "waiting", tabID: fixture.tabID), .submitted, label)
+                    try await eventually {
+                        session.codexFallbackQueue.count == 2 || session.codexDispatchSerialGate.test_hasWaiter(for: 2)
+                    }
+                }
+                viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                let workspace = await saveChat(fixture)
+                let sent = codexStarts ? [] : ["first"]
+                let returned = codexStarts ? ["held"] : ["held", "waiting"]
+                XCTAssertEqual(session.transcript.turns.compactMap { $0.request?.text }, sent + returned, label)
+                let steers = fixture.controller.steerUserTurnTexts
+
+                let saved = try await self.drop(fixture, by: drop, savedIn: workspace, releasing: hold)
+
+                let unsentText = (returned + ["typed since"]).joined(separator: "\n")
+                XCTAssertEqual(saved.workingSourceItems().filter { $0.kind == .user }.map(\.text), sent, label)
+                XCTAssertGreaterThan(try XCTUnwrap(saved.itemCount), 0, "\(label): the archive lists only chats with rows")
+                XCTAssertEqual(saved.unsentMessage?.text, unsentText, label)
+                XCTAssertEqual(saved.unsentMessage?.images, [upload.attachment], label)
+                XCTAssertEqual(saved.unsentMessage?.taggedFiles, [file], label)
+                XCTAssertTrue(FileManager.default.fileExists(atPath: upload.fileURL.path), label)
+                XCTAssertEqual(session.draftText, unsentText, "\(label): returned once")
+                // A late return would go to the tab's draft, which a switch clears.
+                XCTAssertEqual(
+                    viewModel.retrieveDraftText(for: fixture.tabID),
+                    drop == .workspaceSwitch ? "" : unsentText,
+                    "\(label): returned after the drop"
+                )
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, sent, label)
+                XCTAssertEqual(fixture.controller.steerUserTurnTexts, steers, label)
+            }
+        }
+
+        /// The start of a new chat's first message fails while the chat is dropped, before or after the
+        /// app took the chat. Codex never got the message, so it's in the message box either way.
+        func testDroppingAChatWhoseStartFailsReturnsItsMessage() async throws {
+            for (drop, failsFirst) in ChatDrop.allCases.flatMap({ [($0, false), ($0, true)] }) {
+                let label = "\(drop), the start failed first: \(failsFirst)"
+                let fixture = makeFixture(gatedReadinessCalls: [1])
+                fixture.session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "held", tabID: fixture.tabID), .submitted, label)
+                try await eventually { fixture.readiness.isWaiting(1) }
+                fixture.viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                let workspace = await saveChat(fixture)
+
+                fixture.readiness.release(1, failingWith: MCPBootstrapReadinessError.routingUnavailable)
+                if failsFirst {
+                    try await eventually { !fixture.errorTexts.isEmpty }
+                }
+                let saved = try await self.drop(fixture, by: drop, savedIn: workspace, releasing: StartupTestHeldGate())
+
+                XCTAssertEqual(saved.workingSourceItems().filter { $0.kind == .user }.map(\.text), [], label)
+                XCTAssertGreaterThan(try XCTUnwrap(saved.itemCount), 0, "\(label): the archive lists only chats with rows")
+                XCTAssertEqual(saved.unsentMessage?.text, "held\ntyped since", label)
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, [], label)
+            }
+        }
+
+        /// The message of an `agent_run` start isn't the user's, so the chat reports it and the message box
+        /// keeps only what was typed.
+        func testDroppingAChatReportsTheAgentRunMessageThatStartsCodex() async throws {
+            for drop in ChatDrop.allCases {
+                let fixture = makeFixture(gatedReadinessCalls: [1])
+                fixture.session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+                XCTAssertEqual(fixture.submitAsMCPDispatch("held"), .submitted, "\(drop)")
+                try await eventually { fixture.readiness.isWaiting(1) }
+                fixture.viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                let workspace = await saveChat(fixture)
+
+                let saved = try await self.drop(fixture, by: drop, savedIn: workspace, releasing: StartupTestHeldGate())
+
+                XCTAssertEqual(saved.workingSourceItems().map(\.text), ["This message wasn't sent:\nheld"], "\(drop)")
+                XCTAssertEqual(saved.unsentMessage?.text, "typed since", "\(drop)")
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, [], "\(drop)")
+            }
+        }
+
+        /// Codex may have a message whose write has begun, so it stays sent, whoever sent it. The one behind
+        /// it goes back.
+        func testDroppingAChatDuringAWriteLeavesThatMessageSent() async throws {
+            for (drop, isAutomated) in ChatDrop.allCases.flatMap({ [($0, false), ($0, true)] }) {
+                let label = "\(drop), \(isAutomated ? "sent by an agent" : "typed")"
+                let fixture = try await steeringFixture()
+                let hold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(hold)
+                fixture.controller.steer = { target, _ in
+                    await hold.wait()
+                    return target
+                }
+                let tracker = fixture.session.codexSteerAckTracker
+                let attempt = isAutomated ? tracker.beginAttempt() : nil
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "writing", tabID: fixture.tabID, codexAttemptID: attempt),
+                    .submitted,
+                    label
+                )
+                if let attempt {
+                    tracker.authorizeDispatch(attemptID: attempt)
+                }
+                try await eventually { hold.isWaiting }
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "waiting", tabID: fixture.tabID), .submitted, label)
+                let workspace = await saveChat(fixture)
+
+                let saved = try await self.drop(fixture, by: drop, savedIn: workspace, releasing: hold)
+
+                let rows = saved.workingSourceItems()
+                XCTAssertEqual(rows.filter { $0.kind == .user }.map(\.text), ["first", "writing"], label)
+                XCTAssertFalse(rows.contains { $0.text.contains("wasn't sent") }, label)
+                XCTAssertEqual(saved.unsentMessage?.text, "waiting", label)
+            }
+        }
+
+        /// The chat says which `agent_run` messages weren't sent, as it does after Stop, also when a Stop
+        /// came just before. They stay out of the message box.
+        func testArchivingReportsTheAutomatedSteersCodexDoesNotHave() async throws {
+            for stopsFirst in [false, true] {
+                let label = "Stop came first: \(stopsFirst)"
+                let fixture = makeFixture()
+                let viewModel = fixture.viewModel
+                let session = fixture.session
+                let hold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(hold)
+                try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+                let result = try await viewModel.mcpDispatchInstruction(sessionID: fixture.sessionID, text: "queued steer", allowStartingRun: false)
+                XCTAssertEqual(result, .queuedFollowUp, label)
+                viewModel.test_beforeStartMessageAugmentation = { text in
+                    if text == "held" {
+                        await hold.wait()
+                    }
+                }
+                XCTAssertEqual(viewModel.submitUserTurn(text: "held", tabID: fixture.tabID), .submitted, label)
+                try await eventually { hold.isWaiting }
+                let caller = try await waitingSteer("waiting steer", ticket: 4, on: fixture)
+                let workspace = await saveChat(fixture)
+                XCTAssertEqual(
+                    session.transcript.turns.compactMap { $0.request?.text },
+                    ["first", "queued follow-up", "queued steer", "held", "waiting steer"],
+                    label
+                )
+                if stopsFirst {
+                    await viewModel.cancelAgentRun(tabID: fixture.tabID)
+                }
+
+                let saved = try await drop(fixture, by: .archive, savedIn: workspace, releasing: hold)
+
+                let rows = saved.workingSourceItems()
+                XCTAssertEqual(rows.filter { $0.kind == .user }.map(\.text), ["first"], label)
+                for text in ["queued steer", "waiting steer"] {
+                    let errors = rows.filter { $0.kind == .error && $0.text.contains("wasn't sent:\n\(text)") }
+                    XCTAssertEqual(errors.count, 1, "\(label), \(text)")
+                }
+                XCTAssertEqual(saved.unsentMessage?.text, "queued follow-up\nheld", label)
+                try await eventually { caller.finished }
+                XCTAssertNotNil(caller.error, label)
+            }
+        }
+
         func testCodexControlResetDoesNotReturnAnOldQueueToAReboundChat() async throws {
             let fixture = makeFixture()
             try await queueFollowUp(behindTurn: "turn-1", on: fixture)
@@ -2011,10 +2272,7 @@ import XCTest
                 session: session,
                 sourceController: fixture.controller
             )
-            fixture.controller.steerError = .activeTurnNotSteerable(
-                turnKind: "review",
-                failure: .init(method: "turn/steer", code: nil, message: "turn is not steerable", data: nil)
-            )
+            fixture.controller.steerError = turnIsNotSteerable
             if let image {
                 session.pendingImageAttachments = [image]
             }

@@ -3817,6 +3817,31 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         viewModel?.scheduleSave(for: session.tabID)
     }
 
+    /// Returns every message that Codex doesn't have, because the chat is about to be dropped. Those
+    /// still on their way are newer than the queue, so they go back first and end up below it. The
+    /// errors about `agent_run` messages come last, or one could pass for the reply to a queued message.
+    func returnMessagesBeforeDrop(_ session: AgentTabSession) {
+        let hadRows = !session.items.isEmpty
+        // The run can still end by itself, and must not delete an image that goes back here.
+        session.attachmentTurnState = .idle
+        session.codexDispatchSerialGate.takeMessagesBeforeDrop()
+        if !session.codexFallbackQueue.isEmpty || session.codexFallbackDispatchInFlight != nil {
+            abandonCodexFallbackQueue(
+                session: session,
+                reason: "Codex queued follow-up was cancelled with the active run."
+            )
+        }
+        session.codexDispatchSerialGate.reportAllStoppedSteers()
+        // The archive doesn't list a chat without rows, and the message box would be out of reach.
+        if hadRows, session.items.isEmpty, let unsent = session.unsentMessage {
+            session.appendItem(.unsentMessageNote(
+                text: unsent.text,
+                fileNames: unsent.images.map(\.displayName) + unsent.taggedFiles.map(\.relativePath),
+                sequenceIndex: session.nextSequenceIndex
+            ))
+        }
+    }
+
     /// Returns every typed entry in one step, in the order they were queued, above newer typing. The
     /// attachments of all entries go with them.
     private func returnQueuedCodexFallbacksToComposer(
@@ -4527,15 +4552,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
     }
 
-    private static func hasResumeEligibleCodexHistory(_ items: [AgentChatItem]) -> Bool {
-        items.contains { item in
-            switch item.kind {
-            case .assistant, .assistantInline, .toolCall, .toolResult, .system, .error, .thinking:
-                true
-            case .user:
-                false
-            }
-        }
+    /// Codex has the messages that are still in the chat, also when it never answered them.
+    private static func hasResumeEligibleCodexHistory(_ items: [AgentChatItem], besides messageID: UUID?) -> Bool {
+        items.contains { $0.id != messageID && !$0.isUnsentMessageNote }
     }
 
     private static func normalizedCodexResumeTimeoutTarget(
@@ -4573,13 +4592,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         skipResumeWhenNoPriorCodexHistory: Bool
     ) -> CodexNativeSessionController.SessionRef? {
         guard session.codexConversationID != nil || session.codexRolloutPath != nil,
-              session.codexNeedsReconnect || session.codexController?.hasActiveThread != true
+              session.codexNeedsReconnect || session.codexController?.hasActiveThread != true,
+              !skipResumeWhenNoPriorCodexHistory
         else {
-            return nil
-        }
-        if skipResumeWhenNoPriorCodexHistory,
-           !hasResumeEligibleCodexHistory(session.items)
-        {
             return nil
         }
         return CodexNativeSessionController.SessionRef(
@@ -5927,7 +5942,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 controller: controller,
                 session: session
             ) {
-                try await controller.startUserTurn(
+                // From here on Codex may have the message, so a failure must not return it.
+                session.startupTicket?.returnMessageOfFailedStart = nil
+                return try await controller.startUserTurn(
                     text: replayTurn.text,
                     images: replayTurn.images,
                     model: replayTurn.model,
@@ -7519,7 +7536,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         let control = session.mcpControlContext
 
         func ownsAttempt() -> Bool {
-            session.activeRunAttemptID == runAttemptIDAtSendEntry && delivery?.matches(session) != false
+            session.activeRunAttemptID == runAttemptIDAtSendEntry
+                && delivery?.matches(session) != false && delivery?.state != .returned
                 && ownershipAtSendEntry.map { session.isCurrentRunAttemptForCurrentBinding($0) } != false
         }
 
@@ -7558,7 +7576,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         if hasCodexStartupClaim(for: session) {
             return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
         }
-        let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(session.items)
+        let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(
+            session.items,
+            besides: fallbackContext?.optimisticUserItemID
+        )
         session.waitingPrompt = nil
         clearCodexNativeToolLiveness(session)
         setRunningStatus("Initializing…", source: .transport, session: session, urgent: true)
