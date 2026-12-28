@@ -26,12 +26,14 @@ struct AgentManageMCPToolService {
 
         static let live = CleanupDependencies(
             loadPersistedMetadata: { sessionID, workspace in
-                try await AgentSessionDataService.shared
+                await AgentSavedChats.shared.waitForWrites(sessionID: sessionID)
+                return try await AgentSessionDataService.shared
                     .metadataRecordForSessionID(sessionID, for: workspace)?
                     .agentSessionMeta()
             },
             loadPersistedSession: { sessionID, workspace in
-                try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+                await AgentSavedChats.shared.waitForWrites(sessionID: sessionID)
+                return try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
             },
             deleteOpenSession: { viewModel, tabID, workspace in
                 try await viewModel.deleteSession(tabID: tabID, workspace: workspace)
@@ -1508,6 +1510,17 @@ struct AgentManageMCPToolService {
         return (sessionID, session)
     }
 
+    /// The chat's file, read once every window's writes of the chat have ended.
+    private func savedSession(reference: String, workspace: WorkspaceModel) async throws -> AgentSession {
+        if let sessionID = UUID(uuidString: reference.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            await AgentSavedChats.shared.waitForWrites(sessionID: sessionID)
+        }
+        guard let persisted = try await AgentSessionDataService.shared.loadAgentSession(reference: reference, for: workspace) else {
+            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
+        }
+        return persisted
+    }
+
     private func resolveTranscript(
         reference: String,
         workspace: WorkspaceModel,
@@ -1517,9 +1530,7 @@ struct AgentManageMCPToolService {
             let liveName = agentModeVM.sessionIndex[sessionID]?.name
             return (sessionID, liveName, hydrated.transcript)
         }
-        guard let persisted = try await AgentSessionDataService.shared.loadAgentSession(reference: reference, for: workspace) else {
-            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
-        }
+        let persisted = try await savedSession(reference: reference, workspace: workspace)
         return (persisted.id, persisted.name, persisted.transcript ?? .empty)
     }
 
@@ -1548,9 +1559,7 @@ struct AgentManageMCPToolService {
             )
         }
 
-        guard let persisted = try await AgentSessionDataService.shared.loadAgentSession(reference: reference, for: workspace) else {
-            throw MCPError.invalidParams("Session '\(reference)' was not found in the active workspace.")
-        }
+        let persisted = try await savedSession(reference: reference, workspace: workspace)
         let agentKind = persisted.agentKind.flatMap { AgentProviderKind(rawValue: $0) }
         let agentName = agentKind?.displayName
             ?? persisted.agentKind?.trimmingCharacters(in: .whitespacesAndNewlines)

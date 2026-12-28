@@ -5958,7 +5958,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 await test_beforePersistedHydrationPrepare?(sessionID)
                 prepareStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             #endif
-            await savedChats.waitForWrite(sessionID: sessionID)
+            await savedChats.waitForWrites(sessionID: sessionID)
             let preparedPayload = try await dataService.preparePersistedHydration(request)
             guard let payload = preparedPayload else {
                 #if DEBUG
@@ -6399,7 +6399,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let routePrepareStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
         do {
-            await savedChats.waitForWrite(sessionID: sessionID)
+            await savedChats.waitForWrites(sessionID: sessionID)
             guard let preparedPayload = try await dataService.preparePersistedHydration(hydrationRequest) else {
                 #if DEBUG
                     WorkspaceRestorePerfLog.event(
@@ -8038,6 +8038,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return parsedUUID
         }
         // Fall back to persisted
+        await savedChats.waitForWrites(sessionID: parsedUUID)
         let resolved = try await AgentSessionDataService.shared.resolveAgentSessionID(
             reference: trimmed,
             for: workspace
@@ -9211,7 +9212,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // below refuses the resume.
             var tabName = sessionName
             if tabName == nil, let workspace = workspaceManager?.activeWorkspace {
-                await savedChats.waitForWrite(sessionID: sessionID)
+                await savedChats.waitForWrites(sessionID: sessionID)
                 tabName = try? await dataService.metadataRecordForSessionID(sessionID, for: workspace)?.name
             }
             let effectiveParentSessionID = indexedParentSessionID ?? parentSessionID

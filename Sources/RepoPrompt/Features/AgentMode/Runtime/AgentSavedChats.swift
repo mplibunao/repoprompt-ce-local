@@ -28,9 +28,12 @@ final class AgentSavedChats {
         return task
     }
 
-    /// Reading the chat's file before its last write has ended would bring back old content.
-    func waitForWrite(sessionID: UUID) async {
-        await last[sessionID]?.finish()
+    /// Reading the chat's file before its last write has ended would bring back old content. Another write
+    /// can be added while this waits.
+    func waitForWrites(sessionID: UUID) async {
+        while let write = last[sessionID] {
+            await write.finish()
+        }
     }
 
     func waitForAllWrites() async {

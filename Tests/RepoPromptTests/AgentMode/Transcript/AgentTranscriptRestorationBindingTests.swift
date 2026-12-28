@@ -2139,27 +2139,111 @@
 
         // MARK: - Two windows
 
-        /// Another window reads a chat only once a write of it has ended, or its next save would put the
-        /// old content back.
-        func testAWindowReadsAChatAfterAnotherWindowsWrite() async throws {
+        /// Another window reads a chat only once every write of it has ended, also one that was added while
+        /// it waited. Otherwise its next save would put the old content back.
+        func testAWindowReadsAChatAfterAnotherWindowsWrites() async throws {
             try await withSavedTabFixture(selectsTab: true) { fixture in
-                _ = try await loadSavedChat(fixture)
+                let session = try await loadSavedChat(fixture).session
                 let writes = PreparationGate()
                 defer { writes.open() }
                 holdSaves(of: fixture.viewModel, at: writes)
-                fixture.viewModel.storeEditorDraftText(for: fixture.tabID, "Typed in window 1")
+                fixture.viewModel.renameSession(tabID: fixture.tabID, to: "Renamed")
                 let save = Task { await fixture.viewModel.flushSave(for: fixture.tabID) }
                 try await waitUntil("window 1 writes the chat") { writes.entryCount == 1 }
 
                 await withSecondWindow(fixture) { second in
                     let load = Task { await second.agentModeViewModel.ensureSessionReady(tabID: fixture.tabID) }
-                    // Gives the load time to finish, which it must not do while the write is held.
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                    let messageID = send("Sent during the first write", in: session)
+                    _ = try await switchToAnotherWorkspace(fixture)
+                    writes.open()
+                    writes.close()
+                    await save.value
+                    try await waitUntil("the last write begins") { writes.entryCount == 2 }
+                    // Gives the load time to finish, which it must not do while the last write is held.
                     try await Task.sleep(nanoseconds: 200_000_000)
                     writes.open()
-                    await save.value
-                    let session = await load.value
-                    XCTAssertEqual(session.draftText, "Typed in window 1")
+                    let loaded = await load.value
+                    XCTAssertEqual(userMessages(in: loaded.items), [fixture.savedRowID, messageID])
                 }
+            }
+        }
+
+        /// An agent asks for the transcript of a chat that its window hasn't opened. The newest copy still
+        /// waits behind another write, and the transcript has to have it.
+        func testTranscriptOfAChatThatIsNotOpenWaitsForItsWrites() async throws {
+            for op in ["get_log", "extract_handoff"] {
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let session = try await loadSavedChat(fixture).session
+                    let writes = PreparationGate()
+                    defer { writes.open() }
+                    holdSaves(of: fixture.viewModel, at: writes)
+                    fixture.viewModel.renameSession(tabID: fixture.tabID, to: "Renamed")
+                    let save = Task { await fixture.viewModel.flushSave(for: fixture.tabID) }
+                    try await waitUntil("window 1 writes the chat") { writes.entryCount == 1 }
+                    _ = send("Sent during the write", in: session)
+                    _ = try await switchToAnotherWorkspace(fixture)
+
+                    await withSecondWindow(fixture) { second in
+                        let service = makeAgentManageService(second)
+                        let answer = Task {
+                            try await service.execute(args: ["op": .string(op), "session_id": .string(fixture.sessionID.uuidString)])
+                        }
+                        // Gives the read time to finish, which it must not do while the writes are held.
+                        try await Task.sleep(nanoseconds: 200_000_000)
+                        XCTAssertNil(second.agentModeViewModel.sessions[fixture.tabID], "Precondition: window 2 hasn't opened the chat.")
+                        writes.open()
+                        await save.value
+                        let transcript = try await String(describing: answer.value)
+                        XCTAssertTrue(transcript.contains("Sent during the write"), op)
+                    }
+                }
+            }
+        }
+
+        /// An agent resumes one chat and cleans up another while the first write of each still waits.
+        func testAgentManageLooksAChatUpAfterItsWrites() async throws {
+            try await withSavedTabFixture { fixture in
+                let writes = PreparationGate()
+                defer { writes.open() }
+                let resumed = UUID()
+                let cleaned = UUID()
+                for id in [resumed, cleaned] {
+                    let chat = AgentSession(
+                        id: id,
+                        workspaceID: fixture.workspace.id,
+                        composeTabID: UUID(),
+                        name: "Started by MCP",
+                        isMCPOriginated: true
+                    )
+                    _ = AgentSavedChats.shared.write(sessionID: id) {
+                        await writes.enterAndWait()
+                        return try await AgentSessionDataService.shared.saveAgentSession(chat, for: fixture.workspace)
+                    }
+                }
+                let service = makeAgentManageService(fixture.window)
+                @MainActor func cleanUp(_ id: UUID) async throws -> String {
+                    try await String(describing: service.execute(
+                        args: ["op": .string("cleanup_sessions"), "session_ids": .array([.string(id.uuidString)])]
+                    ))
+                }
+                // The first call prepares more than the later ones, so it isn't the one that is timed.
+                _ = try await cleanUp(UUID())
+
+                let lookup = Task {
+                    try await fixture.viewModel.mcpResolveSessionID(reference: resumed.uuidString, workspace: fixture.workspace)
+                }
+                let cleanup = Task { try await cleanUp(cleaned) }
+                // Gives both time to finish, which they must not do while the writes are held.
+                try await Task.sleep(nanoseconds: 200_000_000)
+                writes.open()
+
+                let found = try await lookup.value
+                XCTAssertEqual(found, resumed)
+                let reply = try await cleanup.value
+                await AgentSavedChats.shared.waitForAllWrites()
+                let remaining = try await AgentSessionDataService.shared.loadAgentSession(id: cleaned, for: fixture.workspace)
+                XCTAssertNil(remaining, reply)
             }
         }
 
