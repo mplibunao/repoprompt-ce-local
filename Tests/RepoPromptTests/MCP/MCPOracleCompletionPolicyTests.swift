@@ -779,6 +779,134 @@ import XCTest
             XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), fixture.sessionID)
         }
 
+        func testFollowUpRefusesAChatThatCannotBeLoadedAndLeavesItsFile() async throws {
+            for tool in [MCPWindowToolName.oracleSend, MCPWindowToolName.askOracle] {
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unreadable-\(tool)")
+                addTeardownBlock { await fixture.cleanup() }
+                let oracle = fixture.window.oracleViewModel
+                let manager = fixture.window.workspaceManager
+                let prompts = fixture.window.promptManager
+                let workspace = try XCTUnwrap(manager.activeWorkspace)
+                let createdTab = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Other")
+                let otherTab = try XCTUnwrap(createdTab)
+                let owner = UUID()
+                let agent = await startAgentRun(fixture.runID, in: fixture)
+                _ = fixture.window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: owner, on: agent)
+                let isOwned = tool == MCPWindowToolName.askOracle
+                let chat = ChatSession(
+                    workspaceID: fixture.workspaceID,
+                    composeTabID: fixture.tabID,
+                    agentModeSessionID: isOwned ? owner : nil,
+                    agentModeRunID: isOwned ? fixture.runID : nil,
+                    messages: [
+                        StoredMessage(isUser: true, rawText: "Question", sequenceIndex: 0),
+                        StoredMessage(isUser: false, rawText: "Answer", sequenceIndex: 1)
+                    ]
+                )
+                let url = try await oracle.autosaveSession(chat)
+                let original = try Data(contentsOf: url)
+                let damaged = try fixture.damageMessages(in: url)
+                let header = try await oracle.chatData.loadChatSession(id: chat.id, for: workspace, stub: true)
+                let turns = makeTurnDriver(for: fixture)
+
+                func call(chatID: UUID?, isListed: Bool) -> Task<Value, Error> {
+                    oracle.sessions.removeAll { $0.id == chat.id }
+                    if isListed {
+                        oracle.sessions.append(header)
+                    }
+                    manager.setActiveChatSessionID(chat.id, forTabID: fixture.tabID)
+                    var arguments: [String: Value] = ["message": .string("Continue")]
+                    arguments["chat_id"] = chatID.map { .string($0.uuidString) }
+                    return turns.call(arguments, through: tool)
+                }
+
+                for tabID in [fixture.tabID, otherTab.id] {
+                    await prompts.switchComposeTab(tabID)
+                    for (chatID, isListed) in [(nil, true), (chat.id, true), (chat.id, false)] {
+                        let label = "\(tool), foreground: \(tabID == fixture.tabID), chat_id: \(chatID != nil), listed: \(isListed)"
+                        let outcome = try await turns.outcome(of: call(chatID: chatID, isListed: isListed))
+                        XCTAssertThrowsError(try outcome.get(), label) { error in
+                            XCTAssertTrue("\(error)".contains("could not be loaded"), "\(label): \(error)")
+                            XCTAssertTrue("\(error)".contains("has not been changed"), "\(label): \(error)")
+                        }
+                        await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                        XCTAssertTrue(turns.submissions.messages.isEmpty, label)
+                        XCTAssertEqual(try Data(contentsOf: url), damaged, label)
+                    }
+                }
+
+                try original.write(to: url)
+                let retry = call(chatID: nil, isListed: true)
+                try await turns.answer(chat.id, "Later")
+                _ = try await turns.outcome(of: retry).get()
+                let request = try XCTUnwrap(turns.submissions.messages.last).conversationMessages
+                XCTAssertEqual(request.map(\.content), ["Question", "Answer", "<user_instructions>\nContinue\n</user_instructions>"], tool)
+                let saved = try await savedMessages(of: chat.id, in: fixture)
+                XCTAssertEqual(saved.map(\.rawText), ["Question", "Answer", "Continue", "Later"], tool)
+            }
+        }
+
+        func testSendLoadsAListedChatAndRefusesItIfTheLoadFails() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "listed-only")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let chat = try await fixture.savedAnswer()
+            let url = try XCTUnwrap(chat.fileURL)
+            let original = try Data(contentsOf: url)
+            let damaged = try fixture.damageMessages(in: url)
+            oracle.sessions.append(chat.listStub())
+
+            // An unavailable model writes its error to the chat without waiting for a provider.
+            fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+            let refused = await oracle.sendMessage("Continue", sessionID: chat.id, overrideModel: .gpt5)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            XCTAssertNil(refused)
+            XCTAssertTrue(oracle.messagesSnapshot(for: chat.id).isEmpty)
+            XCTAssertEqual(try Data(contentsOf: url), damaged)
+
+            // A rename during the first save can leave the count from before the first message.
+            let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chat.id })
+            oracle.sessions[index].messageCount = 0
+            try original.write(to: url)
+            let accepted = await oracle.sendMessage("Continue", sessionID: chat.id, overrideModel: .gpt5)
+            XCTAssertNotNil(accepted)
+            let saved = try await savedMessages(of: chat.id, in: fixture)
+            XCTAssertEqual(saved.dropLast().map(\.rawText), ["Earlier", "Continue"])
+        }
+
+        func testEmptyListedChatKeepsItsFirstTurnAndIsNoLongerBlank() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "empty-listed")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace)
+            let chat = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, name: "Plan")
+            _ = try await oracle.autosaveSession(chat)
+
+            func openPlan() async throws -> UUID? {
+                let header = try await oracle.chatData.loadChatSession(id: chat.id, for: workspace, stub: true)
+                oracle.sessions.removeAll { $0.id == chat.id }
+                oracle.sessions.append(header)
+                return await oracle.startNewChatSession(name: "Plan", tabID: fixture.tabID, activateInUI: false)
+            }
+            let blank = try await openPlan()
+            XCTAssertEqual(blank, chat.id)
+            let turns = makeTurnDriver(for: fixture)
+            _ = await oracle.sendMessage("Question", sessionID: chat.id, overrideModel: fixture.model)
+            try await turns.answer(chat.id, "Answer")
+            let saved = try await savedMessages(of: chat.id, in: fixture)
+            XCTAssertEqual(saved.map(\.rawText), ["Question", "Answer"])
+
+            let next = try await openPlan()
+            XCTAssertNotEqual(next, chat.id)
+
+            let file = try XCTUnwrap(oracle.sessions.first { $0.id == chat.id }?.fileURL)
+            var deleted = ChatSession(workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, name: "Deleted", messageCount: 0)
+            deleted.fileURL = file.deletingLastPathComponent().appendingPathComponent("ChatSession-\(deleted.id).json")
+            oracle.sessions.append(deleted)
+            let replacement = await oracle.startNewChatSession(name: "Deleted", tabID: fixture.tabID, activateInUI: false)
+            XCTAssertNotEqual(replacement, deleted.id)
+        }
+
         func testQueuedSaveUsesCurrentWorkspaceStorage() async throws {
             guard #available(macOS 26, *) else { throw XCTSkip("Starting the save synchronously requires Task.immediate") }
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "queued-save")
@@ -3228,6 +3356,14 @@ import XCTest
             var chat = ChatSession(workspaceID: workspaceID, composeTabID: tabID, messages: [answer])
             chat.fileURL = try await window.oracleViewModel.autosaveSession(chat)
             return chat
+        }
+
+        /// The chat list can still read the header of the damaged file.
+        func damageMessages(in file: URL) throws -> Data {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            let damaged = Data(text.replacingOccurrences(of: "\"rawText\"", with: "\"text\"").utf8)
+            try damaged.write(to: file)
+            return damaged
         }
 
         func copyToEarlierFolder(_ file: URL) throws -> URL {

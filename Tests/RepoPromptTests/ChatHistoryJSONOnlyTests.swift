@@ -126,6 +126,34 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         assertUnchanged(originals + [(twin, bytes)])
     }
 
+    func testSaveRefusesToReplaceMessagesThatWereNeverLoaded() async throws {
+        let service = ChatDataService()
+        let workspace = WorkspaceModel(name: "Unread", repoPaths: [])
+        var chat = ChatSession(workspaceID: workspace.id, messages: [StoredMessage(isUser: true, rawText: "Earlier", sequenceIndex: 0)])
+        let url = try await service.saveChatSession(chat, for: workspace)
+        // Earlier builds could write the count from before the first message.
+        chat.messageCount = 0
+        let original = try JSONEncoder().encode(chat)
+        try original.write(to: url)
+        let later = StoredMessage(isUser: true, rawText: "Later", sequenceIndex: 0)
+
+        var listed = try await service.loadChatSession(id: chat.id, for: workspace, stub: true)
+        XCTAssertEqual(listed.effectiveMessageCount, 1)
+        listed.messages = [later]
+        do {
+            _ = try await service.saveChatSession(listed, for: workspace)
+            XCTFail("Saved a new message over a transcript that was never loaded")
+        } catch {}
+        XCTAssertEqual(try Data(contentsOf: url), original)
+
+        // Editing the first question of a loaded chat replaces every earlier message.
+        var loaded = try await service.loadChatSession(id: chat.id, for: workspace)
+        loaded.messages = [later]
+        _ = try await service.saveChatSession(loaded, for: workspace)
+        let saved = try await service.loadChatSession(from: url)
+        XCTAssertEqual(saved.messages.map(\.rawText), ["Later"])
+    }
+
     func testNewChatPlacementWithMultipleOrNoWorkspaceDocuments() async throws {
         let root = ChatDataService.defaultWorkspaceRootURL()
         let cases = [

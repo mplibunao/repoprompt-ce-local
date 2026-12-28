@@ -392,6 +392,9 @@ actor ChatDataService {
                     }
                     if try WorkspaceSessionLocation.entry(url, mode_t(S_IFREG)) != nil {
                         _ = try Self.read(url, in: location, stub: true)
+                        if session.messageCount != nil {
+                            try Self.requireLoadedMessages(in: session, from: url)
+                        }
                     }
                     if try WorkspaceSessionLocation.entry(folder, mode_t(S_IFDIR)) == nil {
                         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -400,10 +403,21 @@ actor ChatDataService {
                     copy.workspaceID = workspace.id
                     copy.fileURL = url
                     copy.savedAt = Date()
+                    copy.messageCount = nil
                     try JSONEncoder().encode(copy).write(to: url, options: .atomic)
                     return url
                 })
             }
+        }
+    }
+
+    /// Messages added to a listed chat don't include the ones in its file, and saving them would erase those.
+    private static func requireLoadedMessages(in session: ChatSession, from url: URL) throws {
+        let header = try JSONDecoder().decode(ChatSessionHeader.self, from: Data(contentsOf: url, options: .mappedIfSafe))
+        guard let saved = header.messages,
+              saved.isEmpty || !Set(saved.map(\.id)).isDisjoint(with: session.messages.map(\.id))
+        else {
+            throw ChatDataError.saveFailed(CocoaError(.fileWriteUnknown))
         }
     }
 
@@ -527,7 +541,7 @@ actor ChatDataService {
 
     private static func decodeStub(_ data: Data) throws -> ChatSession {
         let header = try JSONDecoder().decode(ChatSessionHeader.self, from: data)
-        let count = header.messageCount ?? header.messages?.count ?? 0
+        let count = header.messages?.count ?? header.messageCount ?? 0
 
         let shortID = header.shortID ?? ChatSession.makeShortID(name: header.name, uuid: header.id)
 
