@@ -55,6 +55,18 @@ final class ApplyEditsCoreRecoveryTests: XCTestCase {
         XCTAssertTrue(diff.contains("+new"))
     }
 
+    func testRewriteOfAnEmptyFileWritesTheTextAsGiven() async throws {
+        for text in ["A\r\n", "\n"] {
+            let request = ApplyEditsRequest(path: "file.txt", mode: .rewrite(newText: text, onMissing: .error), verbose: true)
+
+            let result = try await engine.apply(request: request, to: "")
+
+            XCTAssertEqual(result.updatedText, text, text.debugDescription)
+            XCTAssertEqual(result.status, .success, text.debugDescription)
+            XCTAssertEqual(result.stats?.linesChanged, 1, text.debugDescription)
+        }
+    }
+
     func testSingleReplaceSupportsEscapedSearchFallback() async throws {
         let request = ApplyEditsRequest(
             path: "file.swift",
@@ -490,6 +502,56 @@ final class ApplyEditsCoreRecoveryTests: XCTestCase {
                 original: "alpha\nTarget\n",
                 edits: [Self.edit("target", "done"), Self.edit("alpha", "target")],
                 expectedText: "target\ndone\n",
+                expectedStatus: .success,
+                expectedApplied: 2,
+                expectedOutcomes: [Self.outcome(0), Self.outcome(1)]
+            )
+        ])
+    }
+
+    func testBatchKeepsLineEndingsThatNoEditChanges() async throws {
+        try await assertBatchCases([
+            BatchCase(
+                name: "LF lines written into a CRLF file",
+                original: "one\r\ntwo\r\n",
+                edits: [Self.edit("one", "A\nB\nC\nD"), Self.edit("TWO", "2")],
+                expectedText: "A\r\nB\r\nC\r\nD\r\n2\r\n",
+                expectedStatus: .success,
+                expectedApplied: 2,
+                expectedOutcomes: [Self.outcome(0), Self.outcome(1)]
+            ),
+            BatchCase(
+                name: "CRLF lines written into an LF file",
+                original: "one\ntwo\n",
+                edits: [Self.edit("one", "A\r\nB\r\nC\r\nD"), Self.edit("TWO", "2")],
+                expectedText: "A\nB\nC\nD\n2\n",
+                expectedStatus: .success,
+                expectedApplied: 2,
+                expectedOutcomes: [Self.outcome(0), Self.outcome(1)]
+            ),
+            BatchCase(
+                name: "an exact replace-all follows the ending of each line it matches",
+                original: "a x\r\nb x\nc x",
+                edits: [Self.edit("x", "y\nz", all: true)],
+                expectedText: "a y\r\nz\r\nb y\nz\nc y\nz",
+                expectedStatus: .success,
+                expectedApplied: 1,
+                expectedOutcomes: nil
+            ),
+            BatchCase(
+                name: "an ending that an exact edit changes stays changed",
+                original: "one\r\ntwo\r\n",
+                edits: [Self.edit("one\r\n", "one\n"), Self.edit("TWO", "2")],
+                expectedText: "one\n2\r\n",
+                expectedStatus: .success,
+                expectedApplied: 2,
+                expectedOutcomes: [Self.outcome(0), Self.outcome(1)]
+            ),
+            BatchCase(
+                name: "a final newline that an exact edit removes stays removed",
+                original: "one\ntwo\n",
+                edits: [Self.edit("two\n", "two"), Self.edit("ONE", "1")],
+                expectedText: "1\ntwo",
                 expectedStatus: .success,
                 expectedApplied: 2,
                 expectedOutcomes: [Self.outcome(0), Self.outcome(1)]
