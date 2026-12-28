@@ -4468,6 +4468,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await session.disposeProviderIfPresent()
         await codexCoordinator.shutdownCodexSession(session)
         await claudeCoordinator.shutdownClaudeSession(session)
+        // What was typed or changed while the chat was loading can only be saved with the loaded chat.
+        if session.needsSave, !session.isSavedChatLoaded, !session.hasCurrentRestorationFailure {
+            await loadSessionFromDisk(for: session)
+        }
         writeBeforeDrop(session)
         let sessionID = boundSessionID(for: session.tabID)
         await cleanupMCPRunRoutingIfPresent(
@@ -5635,6 +5639,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
 
+        if targetCurrentSessionID != nil {
+            writeBeforeDrop(targetSession)
+        }
+
         // A rollback below links the source tab again under a new link, which resets its loaded
         // state and its Auto Edit choice, and retires a failed load recorded for the old link. Its
         // items are unchanged.
@@ -6200,6 +6208,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         session.hasLoadedPersistedState = true
         session.clearRestorationFailure()
+        restoreUnsentMessage(agentSession.unsentMessage, to: session)
 
         // The store holds the session's setting when the load returns. Under MCP control that's
         // control's value, and control restores the loaded one when it ends.
@@ -6454,6 +6463,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .sessionTabMismatch
         }
 
+        // A chat that isn't loaded can't be saved, so its unsent text stays in the composer.
+        let savesReplacedChat = session.activeAgentSessionID != nil && session.isSavedChatLoaded
         do {
             _ = try await rebindPersistentSession(
                 sessionID,
@@ -6467,6 +6478,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         prepareSessionForRouteActivation(session)
+        if savesReplacedChat {
+            session.selectedWorkflow = nil
+            session.returnedDraftTextNotShown = ""
+            session.editorShowsReplacedChat = true
+            restoreComposerDraft(tabID: tabID, text: "", message: "", strategy: .replaceAlways)
+        }
         guard let binding = session.persistentSessionBindingIdentity else {
             return .sessionNotFound
         }
@@ -15811,6 +15828,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                sessions[tabID] === capturedSession
             {
                 sessions.removeValue(forKey: tabID)
+                // A chat whose file couldn't take the text keeps it with the tab until the app quits.
+                if reason == .stash, capturedSession.needsSave {
+                    tabDraftText[tabID] = capturedSession.draftText
+                }
             }
             ui.transcript.clearDisclosureChoices(for: tabID) // Deleting a chat removes its session before its tab closes.
         }
@@ -16097,7 +16118,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #endif
             return .notRequired
         }
-        guard session.isDirty || session.activeAgentSessionID == nil else {
+        guard session.needsSave || session.activeAgentSessionID == nil else {
             #if DEBUG
                 AgentModePerfDiagnostics.event("save.session.skipped", tabID: tabID, fields: ["reason": "clean"])
             #endif
@@ -16368,6 +16389,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
         codexCoordinator.applyCodexPersistence(from: session, to: &agentSession)
         agentSession.contextWindowCapacity = session.contextWindowCapacity
+        agentSession.unsentMessage = session.unsentMessage
         return (agentSession, canonicalItemCount)
     }
 
@@ -16391,6 +16413,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let fileURL = try await agentSessionSaver(agentSession, workspace, canonicalItemCount)
             // A concurrent edit still needs the first save's destination.
             saveOwner(saveToken)?.persistedSourceFileURL = fileURL
+            saveOwner(saveToken)?.savedUnsentMessage = agentSession.unsentMessage
             guard isSaveCommitTokenCurrent(saveToken) else {
                 requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
                 return .deferred("The session changed while persistence was committing.")
@@ -16456,13 +16479,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #endif
     }
 
-    /// Copies a chat whose session is about to be dropped and writes the copy in the background, if
-    /// it has unsaved changes. Its delayed save would no longer find the session. The write comes
-    /// after one that is still running for the chat, and a load of the chat waits for it.
+    /// Copies a chat whose session is about to be dropped or to get another chat, and writes the copy
+    /// in the background, if it has unsaved changes. Its delayed save would no longer find the chat.
+    /// The write comes after one that is still running for the chat, and a load of the chat waits for it.
     private func writeBeforeDrop(_ session: TabSession) {
+        // `needsSave` compares the composer with the file from before a running save, and that save
+        // may be writing other text.
+        let saveIsRunning = session.activeAgentSessionID.map { saveInFlightSessionIDs.contains($0) } ?? false
         guard !AppLaunchConfiguration.current.suppressesAgentSessionPersistence
             || bypassesAgentSessionPersistenceSuppressionForTesting,
-            session.isDirty, session.isSavedChatLoaded,
+            session.needsSave || saveIsRunning, session.isSavedChatLoaded,
             session.activeAgentSessionID != nil || !session.items.isEmpty
         else { return }
         guard let workspace = workspaceForSaving(session), let sessionID = ensureSessionBoundToTab(session) else {
@@ -16516,7 +16542,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async -> Result<Void, AgentSessionPersistenceFailure> {
         guard let capturedSession = sessions[tabID] else { return .success(()) }
         let capturedBinding = capturedSession.persistentSessionBindingIdentity
-        if waitsForLoadOfEditedChat, capturedSession.isDirty, !capturedSession.isSavedChatLoaded,
+        if waitsForLoadOfEditedChat, capturedSession.needsSave, !capturedSession.isSavedChatLoaded,
            capturedSession.persistedLoadTask != nil || !capturedSession.hasCurrentRestorationFailure
         {
             await loadSessionFromDisk(for: capturedSession)
@@ -16550,7 +16576,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         capturedSession.saveDebounceTask?.cancel()
         switch await saveSession(for: tabID) {
         case .saved:
-            guard !capturedSession.isDirty else {
+            guard !capturedSession.needsSave else {
                 return .failure(.init(
                     operation: .save,
                     tabID: tabID,
