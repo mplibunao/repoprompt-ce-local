@@ -720,6 +720,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private var saveInFlightSessionIDs: Set<UUID> = []
     private var saveRequestedWhileInFlightSessionIDs: Set<UUID> = []
     private var saveCompletionWaitersBySessionID: [UUID: [CheckedContinuation<Void, Never>]] = [:]
+    /// The running writes of chats whose sessions were dropped, by session ID.
+    private var droppedChatWrites: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
     private var bypassesAgentSessionPersistenceSuppressionForTesting = false
     private var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
         try await AgentSessionDataService.shared.saveAgentSession(
@@ -4385,6 +4387,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         }
+        await waitForDroppedChats()
         codexCoordinator.stop()
         claudeCoordinator.stop()
         await applyEditsApprovalStore.cleanupWindowScopes(
@@ -4441,6 +4444,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func prepareSessionForWindowClose(_ session: TabSession) async {
+        flushStreamedText(session)
         removePendingUIRefresh(for: session.tabID)
         cancelPersistedLoad(for: session)
         // cancelEphemeralRuntimeState() cancels and nils agentTask before the
@@ -4464,6 +4468,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await session.disposeProviderIfPresent()
         await codexCoordinator.shutdownCodexSession(session)
         await claudeCoordinator.shutdownClaudeSession(session)
+        writeBeforeDrop(session)
         let sessionID = boundSessionID(for: session.tabID)
         await cleanupMCPRunRoutingIfPresent(
             boundSessionID: sessionID,
@@ -4565,10 +4570,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let sessionID = sessions[tabID]?.activeAgentSessionID {
             return sessionID
         }
-        if let tabSessionID = workspaceManager?.composeTab(with: tabID)?.activeAgentSessionID {
-            return tabSessionID
-        }
-        if let tabSessionID = workspaceManager?.activeAgentSessionID(forTabID: tabID) {
+        // Another workspace can have a tab with the same ID and a different chat.
+        if let workspace = chatWorkspace(for: tabID, session: sessions[tabID]),
+           let tabSessionID = workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
+        {
             return tabSessionID
         }
         let canUseWorkspaceSnapshot = workspaceSwitchInFlight
@@ -4629,6 +4634,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func makeSession(for tabID: UUID) -> TabSession {
         let newSession = TabSession(tabID: tabID)
+        newSession.workspaceID = workspaceWithTab(tabID)?.id
         newSession.onSourceItemsChanged = { [weak self] session, mutation in
             guard let self else { return }
             if mutation.touchesUserItem {
@@ -4666,6 +4672,27 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         configureMCPStateObservation(for: newSession)
         return newSession
+    }
+
+    /// The workspace with the tab. After a switch, the editor can still store its text for a tab of
+    /// the workspace that was left. The active workspace comes first, because two workspaces can
+    /// have a tab with the same ID, and a hidden recovery copy never counts.
+    private func workspaceWithTab(_ tabID: UUID) -> WorkspaceModel? {
+        func hasTab(_ workspace: WorkspaceModel) -> Bool {
+            workspace.composeTabs.contains { $0.id == tabID } || workspace.stashedTabs.contains { $0.tab.id == tabID }
+        }
+        let activeWorkspace = workspaceManager?.activeWorkspace
+        if let activeWorkspace, hasTab(activeWorkspace) {
+            return activeWorkspace
+        }
+        return workspaceManager?.workspaces.first { $0.consolidatedIntoWorkspaceID == nil && hasTab($0) } ?? activeWorkspace
+    }
+
+    /// The workspace that the tab's chat belongs to, or nil once it's gone. A session created before
+    /// any workspace was active doesn't remember one, so its tab decides.
+    private func chatWorkspace(for tabID: UUID, session: TabSession?) -> WorkspaceModel? {
+        guard let workspaceID = session?.workspaceID else { return workspaceWithTab(tabID) }
+        return workspaceManager?.workspace(withID: workspaceID)
     }
 
     private func persistRunStateTransitionIfNeeded(for session: TabSession) {
@@ -5250,7 +5277,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
         }
 
-        let workspaceID = workspaceManager.activeWorkspaceID
+        let workspaceID = session.workspaceID
+            ?? workspaceManager.activeWorkspaceID
             ?? sessionIndexOwner?.workspaceID
             ?? lastKnownWorkspaceSnapshot?.id
             ?? workspaceManager.workspaces.first(where: { workspace in
@@ -5885,7 +5913,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #endif
             return
         }
-        guard let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot else {
+        // In another workspace the chat's file would look missing. The chat would count as empty, and
+        // the next save would write that over it.
+        guard let workspace = chatWorkspace(for: session.tabID, session: session)
+            ?? (session.workspaceID == nil ? lastKnownWorkspaceSnapshot : nil)
+        else {
             #if DEBUG
                 logPerform(outcome: "noWorkspace")
             #endif
@@ -5918,6 +5950,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 await test_beforePersistedHydrationPrepare?(sessionID)
                 prepareStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             #endif
+            await waitForDroppedChat(sessionID)
             let preparedPayload = try await dataService.preparePersistedHydration(request)
             guard let payload = preparedPayload else {
                 #if DEBUG
@@ -6357,6 +6390,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let routePrepareStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
         do {
+            await waitForDroppedChat(sessionID)
             guard let preparedPayload = try await dataService.preparePersistedHydration(hydrationRequest) else {
                 #if DEBUG
                     WorkspaceRestorePerfLog.event(
@@ -14592,7 +14626,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func resolvedSessionDisplayName(for tabID: UUID) -> String {
-        normalizedSessionTitle(workspaceManager?.composeTabName(with: tabID))
+        let workspace = chatWorkspace(for: tabID, session: sessions[tabID])
+        let tab = workspace?.composeTabs.first { $0.id == tabID }
+        return normalizedSessionTitle(tab?.name ?? workspaceManager?.composeTabName(with: tabID))
     }
 
     func codexThreadDisplayName(for tabID: UUID) -> String {
@@ -14768,6 +14804,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func applyLocalSessionIndexUpsert(_ entry: AgentSessionIndexEntry) {
+        // The index lists the active workspace's chats, and a session can belong to the one that was left.
+        if let workspaceID = sessions[entry.tabID]?.workspaceID,
+           let activeWorkspaceID = workspaceManager?.activeWorkspaceID, workspaceID != activeWorkspaceID
+        {
+            return
+        }
         sessionIndexStore.applyLocalUpsert(entry)
     }
 
@@ -14807,6 +14849,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             boundSessionID: boundSessionID(for: session.tabID),
             preparedRunID: session.runID
         )
+        flushStreamedText(session)
         removePendingUIRefresh(for: session.tabID)
         cancelPersistedLoad(for: session)
         // cancelEphemeralRuntimeState() cancels and nils agentTask before the
@@ -15021,6 +15064,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
             let clearStateStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
+        for session in sessions.values {
+            writeBeforeDrop(session)
+        }
         sessions.removeAll()
         if workspace == nil {
             workspaceSwitchInFlight = false
@@ -15688,6 +15734,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         reason: PromptViewModel.ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> [PromptViewModel.ComposeTabPostRemovalIssue] {
+        if reason != .stash {
+            // Deleting by tab doesn't find a chat whose first file is still being written.
+            await waitForDroppedChats()
+        }
         let removalWorkspace = workspaceManager?.workspaces.first(where: { $0.id == workspaceID })
         var issues: [PromptViewModel.ComposeTabPostRemovalIssue] = []
         let orderedTabIDs = tabIDs.sorted(by: { $0.uuidString < $1.uuidString })
@@ -15931,14 +15981,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func saveOwner(_ token: SessionSaveCommitToken, requireWorkspaceMatch: Bool = true) -> TabSession? {
-        let activeWorkspaceID = workspaceManager?.activeWorkspace?.id
-        #if DEBUG
-            let workspaceIDForSave = activeWorkspaceID ?? test_persistenceWorkspace?.id
-        #else
-            let workspaceIDForSave = activeWorkspaceID
-        #endif
-        guard !requireWorkspaceMatch || workspaceIDForSave == token.workspaceID,
-              let session = sessions[token.tabID],
+        guard let session = sessions[token.tabID],
+              !requireWorkspaceMatch || workspaceForSaving(session)?.id == token.workspaceID,
               ObjectIdentifier(session) == token.sessionIdentity,
               session.persistentSessionBindingIdentity == token.binding,
               session.bindingTransitionGeneration == token.bindingTransitionGeneration,
@@ -16059,14 +16103,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #endif
             return .notRequired
         }
-        let activeWorkspace = workspaceManager?.activeWorkspace
-        #if DEBUG
-            let workspace = activeWorkspace ?? test_persistenceWorkspace
-        #else
-            let workspace = activeWorkspace
-        #endif
-        guard let workspace else {
-            return .failed(.init(operation: .save, tabID: tabID, message: "Active workspace is unavailable."))
+        guard let workspace = workspaceForSaving(session) else {
+            return .failed(.init(operation: .save, tabID: tabID, message: "The chat's workspace is unavailable."))
         }
 
         let hasConversationContent = !session.items.isEmpty || !session.transcript.turns.isEmpty || session.runState.isActive || session.hasPendingQuestionUI || session.pendingApproval != nil || session.hasPendingCodexHookReviewWait || session.pendingPermissionsRequest != nil || session.pendingApplyEditsReview != nil || session.pendingWorktreeMergeReview != nil || session.worktreeMergeOperations.contains { $0.status.isActive }
@@ -16098,6 +16136,31 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         }
+        let (chat, itemCount) = makeChatToSave(session, sessionID: sessionID, in: workspace)
+        let result = await writeSavedChat(chat, itemCount: itemCount, of: session, in: workspace)
+        #if DEBUG
+            if case .saved = result, let diagnosticsStartMS {
+                AgentModePerfDiagnostics.event(
+                    "save.session.complete",
+                    tabID: tabID,
+                    fields: [
+                        "duration": AgentModePerfDiagnostics.formatElapsedMS(since: diagnosticsStartMS),
+                        "itemCount": String(itemCount)
+                    ]
+                )
+            }
+        #endif
+        return result
+    }
+
+    /// Builds what a save writes. It doesn't suspend, so a session can be copied in the same step
+    /// that drops it.
+    private func makeChatToSave(
+        _ session: TabSession,
+        sessionID: UUID,
+        in workspace: WorkspaceModel
+    ) -> (chat: AgentSession, itemCount: Int) {
+        let tabID = session.tabID
         var workingItemsSnapshot = session.items
         var shouldRefreshAfterPreparation = false
         let existingTranscript = session.transcript
@@ -16267,20 +16330,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         // Build the persisted session only for the binding generation captured below.
-        let lastUserMessageAt = persistableSnapshot.lastUserMessageAt
         let canonicalItemCount = persistableSnapshot.canonicalVisibleRowCount
-        let sessionName = resolvedSessionDisplayName(for: tabID)
         var agentSession = AgentSession(
             id: sessionID,
             workspaceID: workspace.id,
             composeTabID: tabID,
-            name: sessionName,
+            name: resolvedSessionDisplayName(for: tabID),
             fileURL: session.persistedSourceFileURL,
             items: [],
             transcript: persistableSnapshot.transcript,
             itemCount: canonicalItemCount,
             transcriptProjectionCounts: persistableSnapshot.projectionCounts,
-            lastUserMessageAt: lastUserMessageAt,
+            lastUserMessageAt: persistableSnapshot.lastUserMessageAt,
             agentKind: session.selectedAgent.rawValue,
             agentModel: session.selectedModelRaw,
             agentReasoningEffort: session.selectedReasoningEffortRaw,
@@ -16307,6 +16368,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
         codexCoordinator.applyCodexPersistence(from: session, to: &agentSession)
         agentSession.contextWindowCapacity = session.contextWindowCapacity
+        return (agentSession, canonicalItemCount)
+    }
+
+    private func writeSavedChat(
+        _ agentSession: AgentSession,
+        itemCount canonicalItemCount: Int,
+        of session: TabSession,
+        in workspace: WorkspaceModel
+    ) async -> AgentSessionSaveResult {
+        let sessionID = agentSession.id
+        let tabID = session.tabID
+        let lastUserMessageAt = agentSession.lastUserMessageAt
         guard let saveToken = makeSaveCommitToken(for: session, workspaceID: workspace.id),
               isSaveCommitTokenCurrent(saveToken)
         else {
@@ -16332,7 +16405,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             upsertSessionIndex(
                 sessionID: sessionID,
                 tabID: tabID,
-                name: sessionName,
+                name: agentSession.name,
                 lastUserMessageAt: lastUserMessageAt,
                 savedAt: agentSession.savedAt,
                 lastRunStateRaw: agentSession.lastRunState,
@@ -16347,18 +16420,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 worktreeBindingSummaries: agentSession.worktreeBindings.worktreeBindingSummaries,
                 activeWorktreeMergeSummaries: agentSession.worktreeMergeOperations.activeWorktreeMergeSummaries
             )
-            #if DEBUG
-                if let diagnosticsStartMS {
-                    AgentModePerfDiagnostics.event(
-                        "save.session.complete",
-                        tabID: tabID,
-                        fields: [
-                            "duration": AgentModePerfDiagnostics.formatElapsedMS(since: diagnosticsStartMS),
-                            "itemCount": String(canonicalItemCount)
-                        ]
-                    )
-                }
-            #endif
             return .saved
         } catch {
             #if DEBUG
@@ -16382,6 +16443,60 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 return
             }
             saveCompletionWaitersBySessionID[sessionID, default: []].append(continuation)
+        }
+    }
+
+    /// The chat's own workspace, or nil once it's gone. A save never goes to the active one instead.
+    private func workspaceForSaving(_ session: TabSession) -> WorkspaceModel? {
+        let workspace = chatWorkspace(for: session.tabID, session: session)
+        #if DEBUG
+            return workspace ?? test_persistenceWorkspace
+        #else
+            return workspace
+        #endif
+    }
+
+    /// Copies a chat whose session is about to be dropped and writes the copy in the background, if
+    /// it has unsaved changes. Its delayed save would no longer find the session. The write comes
+    /// after one that is still running for the chat, and a load of the chat waits for it.
+    private func writeBeforeDrop(_ session: TabSession) {
+        guard !AppLaunchConfiguration.current.suppressesAgentSessionPersistence
+            || bypassesAgentSessionPersistenceSuppressionForTesting,
+            session.isDirty, session.isSavedChatLoaded,
+            session.activeAgentSessionID != nil || !session.items.isEmpty
+        else { return }
+        guard let workspace = workspaceForSaving(session), let sessionID = ensureSessionBoundToTab(session) else {
+            print("[AgentModeVM] Failed to save session: the chat's workspace is unavailable.")
+            return
+        }
+        let (chat, itemCount) = makeChatToSave(session, sessionID: sessionID, in: workspace)
+        let previous = droppedChatWrites[sessionID]?.task
+        let id = UUID()
+        let task = Task {
+            await previous?.value
+            while saveInFlightSessionIDs.contains(sessionID) {
+                await waitForInFlightSave(sessionID: sessionID)
+            }
+            do {
+                _ = try await agentSessionSaver(chat, workspace, itemCount)
+            } catch {
+                print("[AgentModeVM] Failed to save session: \(error)")
+            }
+            if droppedChatWrites[sessionID]?.id == id {
+                droppedChatWrites[sessionID] = nil
+            }
+        }
+        droppedChatWrites[sessionID] = (id, task)
+    }
+
+    /// Reading or renaming the chat's file before its last write has ended would bring back old content.
+    private func waitForDroppedChat(_ sessionID: UUID) async {
+        await droppedChatWrites[sessionID]?.task.value
+    }
+
+    private func waitForDroppedChats() async {
+        for write in droppedChatWrites.values {
+            await write.task.value
         }
     }
 
@@ -20534,6 +20649,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    /// Adds streamed text that is still buffered to the chat, before the session's teardown clears
+    /// the buffer. The saved chat would otherwise end without it.
+    private func flushStreamedText(_ session: TabSession) {
+        if session.selectedAgent == .codexExec {
+            codexCoordinator.flushPendingAssistantDelta(session)
+        } else {
+            flushPendingAssistantDelta(session)
+        }
+    }
+
     private func resumableStreamingAssistantIndexAcrossTrailingInterjections(in session: TabSession) -> Int? {
         for index in session.items.indices.reversed() {
             let item = session.items[index]
@@ -21999,11 +22124,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 explicitThreadID: session.codexConversationID,
                 source: "renameSession"
             )
-        } else if let workspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot {
+        } else if let workspace = workspaceWithTab(tabID) ?? lastKnownWorkspaceSnapshot {
             // A live session without this link holds another chat or none. The sidebar index may
             // only guess at this chat, so rename its file, which reads the chat first, instead
             // of linking the tab to it.
             Task { [dataService] in
+                await waitForDroppedChat(sessionID)
                 try? await dataService.renameAgentSession(
                     id: sessionID,
                     to: validatedName,
