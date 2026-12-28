@@ -1091,14 +1091,48 @@ import XCTest
             }
         }
 
+        func testAgentOwnsTheForkOfItsChatButGoesOnInTheOriginal() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "agent-fork")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let agent = UUID()
+            let session = await startAgentRun(fixture.runID, in: fixture)
+            _ = fixture.window.agentModeViewModel.test_installPersistentSessionBinding(sessionID: agent, on: session)
+            let original = try await openOldChat(in: fixture, agentID: agent, runID: fixture.runID)
+            let turns = makeTurnDriver(for: fixture)
+
+            let forked = await oracle.forkChatSession(from: original.messages[0].id, in: original.id)
+            let fork = try XCTUnwrap(forked)
+            let manager = fixture.window.workspaceManager
+            XCTAssertEqual(oracle.currentSessionID, original.id)
+            XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), original.id)
+            // With a person's chat in front, the agent goes on in its run's newest chat. The fork is newer.
+            await oracle.switchToSession(fixture.sessionID)
+            let row = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == fork })
+            oracle.sessions[row].savedAt = .distantFuture
+            let next = turns.call(["message": .string("Next")], through: MCPWindowToolName.askOracle)
+            try await turns.answer(original.id, "In the original")
+            _ = try await turns.outcome(of: next).get()
+
+            // As after a relaunch, both chats come from their files.
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            await oracle.loadSessionsFromWorkspace()
+            let expected = [(original.id, ["Question", "Answer", "Next", "In the original"]), (fork, ["Question"])]
+            for (chat, contents) in expected {
+                let saved = try await turns.readChat(chat)
+                XCTAssertEqual(saved.messages.map(\.rawText), contents)
+                XCTAssertEqual(saved.agentModeSessionID, agent)
+            }
+        }
+
         func testMiddleEditIsSavedInAForkOrStaysPending() async throws {
-            for (staysPending, deletesAChat) in [(false, false), (true, false), (true, true)] {
+            for (staysPending, deletesAChat, agent) in [(false, false, nil), (true, false, nil), (true, true, nil), (false, false, UUID())] {
                 let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "middle-edit")
                 addTeardownBlock { await fixture.cleanup() }
                 let oracle = fixture.window.oracleViewModel
                 // An unavailable model adds a question and its error without waiting for a provider.
                 fixture.window.promptManager.preferredModel = AIModel.gpt5.rawValue
-                let original = try await openOldChat(in: fixture)
+                let original = try await openOldChat(in: fixture, agentID: agent)
                 fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
                 for question in ["Second", "Third"] {
                     _ = await oracle.sendMessage(question, sessionID: original.id)
@@ -1107,21 +1141,28 @@ import XCTest
                 let other = fixture.sessionID
                 let otherChat = try XCTUnwrap(oracle.sessions.first { $0.id == other })
                 let listed = Set(oracle.sessions.map(\.id))
-                let watch = staysPending ? whenAForkAppears(in: oracle) {
+                let watch = whenAForkAppears(in: oracle) {
                     if deletesAChat {
                         await oracle.deleteSession(otherChat)
-                    } else {
+                    } else if staysPending {
                         await oracle.switchToSession(other)
+                    } else if let fork = oracle.sessions.last {
+                        // A save would unload a chat that nobody shows, and the test reads its messages from memory.
+                        oracle.pinSession(fork.id)
                     }
-                } : nil
-                defer { watch?.cancel() }
+                }
+                defer { watch.cancel() }
 
                 let edit = MessageBubble.Edit(sessionID: original.id, messageID: shown[2].id, text: "Edited")
                 let sent = await edit.submit(to: oracle, policy: .standard)
                 let fork = try XCTUnwrap(oracle.sessions.first { !listed.contains($0.id) }).id
                 XCTAssertEqual(sent, staysPending ? nil : fork)
-                XCTAssertEqual(oracle.currentSessionID, deletesAChat ? original.id : staysPending ? other : fork)
+                XCTAssertEqual(oracle.currentSessionID, deletesAChat || agent != nil ? original.id : staysPending ? other : fork)
                 XCTAssertNil(oracle.sessionSwitchInProgressID)
+                if !staysPending {
+                    // The model gets the messages in memory.
+                    XCTAssertEqual(oracle.messagesSnapshot(for: fork).filter(\.isUser).map(\.content), ["Question", "Edited"])
+                }
                 let saved = try await savedMessages(of: fork, in: fixture)
                 XCTAssertEqual(saved.filter(\.isUser).map(\.rawText), staysPending ? ["Question"] : ["Question", "Edited"])
                 XCTAssertEqual(oracle.messagesSnapshot(for: original.id).map(\.content), shown.map(\.content))
@@ -3406,7 +3447,9 @@ import XCTest
 
         /// Opens a chat that was last saved long ago. A save through the app would replace `savedAt`,
         /// so the dates are written straight to the file.
-        private func openOldChat(in fixture: MCPOracleCompletionPolicyFixture) async throws -> ChatSession {
+        private func openOldChat(
+            in fixture: MCPOracleCompletionPolicyFixture, agentID: UUID? = nil, runID: UUID? = nil
+        ) async throws -> ChatSession {
             let oracle = fixture.window.oracleViewModel
             let prompts = fixture.window.promptManager
             let asked = Date(timeIntervalSinceReferenceDate: 1000)
@@ -3415,6 +3458,8 @@ import XCTest
             var chat = ChatSession(
                 workspaceID: fixture.workspaceID,
                 composeTabID: fixture.tabID,
+                agentModeSessionID: agentID,
+                agentModeRunID: runID,
                 savedAt: asked,
                 messages: [
                     StoredMessage(isUser: true, rawText: "Question", timestamp: asked, sequenceIndex: 0, allowedFilePaths: []),

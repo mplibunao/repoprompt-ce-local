@@ -278,6 +278,15 @@ private struct MiniProgressRing: View {
     }
 }
 
+/// Whether a message in a transcript has an open edit.
+struct OpenEditKey: PreferenceKey {
+    static let defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = value || nextValue()
+    }
+}
+
 struct MessageBubble: View {
     let message: AIChatMessage
     @ObservedObject var viewModel: OracleViewModel
@@ -322,10 +331,14 @@ struct MessageBubble: View {
         isSubmitting = true
         draft?.wasSubmitted = true
         Task {
-            if await edit.submit(to: viewModel, policy: actionPolicy) != nil {
+            let target = await edit.submit(to: viewModel, policy: actionPolicy)
+            if target != nil {
                 draft = nil
             }
             isSubmitting = false
+            if target != edit.sessionID {
+                viewModel.showForkInPopover(target)
+            }
         }
     }
 
@@ -347,6 +360,7 @@ struct MessageBubble: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: message.isUser ? .trailing : .leading)
+        .preference(key: OpenEditKey.self, value: draft != nil)
         .onChange(of: actionPolicy.allowsEdit(in: sessionID, oracle: viewModel) ? sessionID : nil) { _, _ in
             // A submitted edit stays open until it's sent or canceled.
             if draft?.wasSubmitted != true {
@@ -562,7 +576,7 @@ private struct ForkButtonOverlay: View {
     var body: some View {
         Button(action: {
             Task {
-                await viewModel.forkChatSession(from: message.id, in: sessionID)
+                await viewModel.showForkInPopover(viewModel.forkChatSession(from: message.id, in: sessionID))
             }
         }) {
             Image(systemName: "arrow.triangle.branch") // Fork icon
