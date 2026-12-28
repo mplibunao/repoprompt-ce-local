@@ -268,7 +268,7 @@ extension AgentModeRunService.Hooks {
                 startFollowUpRun: { instruction, admission in
                     continuation.startFollowUpRun(session, instruction, admission)
                 },
-                returnQueuedFollowUpsToComposer: {
+                returnQueuedMessages: {
                     queuedWorkRecovery.returnQueuedMessages(session)
                 }
             ),

@@ -852,7 +852,7 @@ import XCTest
 
             try await startupTestEventually { fixture.session.pendingClaudeSteeringInstructions.isEmpty }
             XCTAssertEqual(
-                fixture.session.claudeUndeliveredAgentRunSteerNotes,
+                fixture.session.undeliveredAgentRunNotes,
                 [AgentModeRunService.ClaudeUnsentSteerReason.runAwaitsInput.agentRunNote]
             )
             XCTAssertEqual(fixture.claude.sentMessages.count, 1)
@@ -2494,7 +2494,7 @@ import XCTest
             XCTAssertEqual(polled, waited)
 
             _ = try await fixture.sendHostTurn("unrelated message")
-            XCTAssertEqual(fixture.session.claudeUndeliveredAgentRunSteerNotes, [])
+            XCTAssertEqual(fixture.session.undeliveredAgentRunNotes, [])
         }
 
         /// A run that continues an earlier one carries the note about a steer that wasn't delivered,
@@ -2579,7 +2579,7 @@ import XCTest
             XCTAssertEqual(fixture.claude.sentMessages.count, 3)
             XCTAssertTrue(fixture.claude.sentMessages[2].contains("agent steer"), fixture.claude.sentMessages[2])
             XCTAssertTrue(fixture.session.items.contains { $0.kind == .user && $0.text == "agent steer" })
-            XCTAssertEqual(fixture.session.claudeUndeliveredAgentRunSteerNotes, [])
+            XCTAssertEqual(fixture.session.undeliveredAgentRunNotes, [])
         }
 
         /// The first message reports an error and fails while a steer sent through `agent_run`
@@ -3138,8 +3138,7 @@ import XCTest
             /// bar does.
             func visibleDraftText(typed: String, restorationsFrom first: Int, onlyLast: Bool = false) -> String {
                 restorations[first...].suffix(onlyLast ? 1 : .max).reduce(typed) { text, restoration in
-                    XCTAssertEqual(restoration.strategy, .replaceAlways, "the input bar merges only for this strategy")
-                    return viewModel.mergeDraftForEditor(tabID: restoration.tabID, editorText: text)
+                    viewModel.mergeDraftForEditor(tabID: restoration.tabID, editorText: text)
                 }
             }
 

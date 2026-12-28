@@ -44,13 +44,6 @@ final class AgentModeRunService {
     typealias CancellationIntent = DomainAgentRunCancellationIntent
     typealias CancellationCompletion = DomainAgentRunCancellationCompletion
 
-    /// Strategy for restoring draft text back to the composer.
-    enum DraftRestorationStrategy: Equatable {
-        /// Merge what the editor holds into the tab's draft, which already has
-        /// the restored text, and show the result. Merging again changes nothing.
-        case replaceAlways
-    }
-
     private let dependencies: Dependencies
     private let hooks: Hooks
     private let headlessRunner: HeadlessAgentModeRunner
@@ -66,9 +59,9 @@ final class AgentModeRunService {
     /// `claudeSteeringDeliveryTimeoutSeconds`.
     static let claudeSteeringDeliveryTimeoutMessage = "Your message wasn't sent because Claude Code didn't get ready to take it in time. It's back in the message box. Send it again when the current reply ends, or stop the reply first."
 
-    /// Why Claude steers went back unsent. A steer sent through `agent_run` has no message box to go
-    /// back to, so its caller reads `agentRunNote` in the run's status text, and so does its error
-    /// row when it has one.
+    /// Why messages went back unsent. Follow-ups and ACP steers only use `runEnded`. A message sent
+    /// through `agent_run` has no message box to go back to, so its caller reads `agentRunNote` in
+    /// the run's status text, and so does its error row when it has one.
     enum ClaudeUnsentSteerReason: Equatable {
         /// Stop, a newer attempt, or the end of the run came first.
         case runEnded
@@ -1139,7 +1132,7 @@ final class AgentModeRunService {
                 && ($0.targetRunAttemptID == nil || $0.targetRunAttemptID == latestAttemptID)
                 && $0.binding == session.persistentSessionBindingIdentity
         }) else { return }
-        session.addUndeliveredAgentRunSteerNote(note)
+        session.addUndeliveredAgentRunNote(note)
     }
 
     /// Returns the queued steers unsent when no flush is running to send them, because a queued
@@ -1304,8 +1297,8 @@ final class AgentModeRunService {
                 // returns it with the rest of the queue.
                 let augmentedSteeringText = await hooks.providerInput.augmentUserMessageForProviderSend(
                     head.providerText,
-                    head.attachments,
-                    head.taggedFileAttachments,
+                    head.message.attachments,
+                    head.message.taggedFileAttachments,
                     session
                 )
                 guard flushOwnsHead() else {
@@ -1326,7 +1319,7 @@ final class AgentModeRunService {
                 // The steer's estimate leaves the queue with it, whether it's sent or comes back. It
                 // joins the turn's total only once sent, because a result that arrives during the
                 // send saves the total, and a refused steer couldn't be taken out again.
-                let steeringTokens = steering.optimisticUserItemID
+                let steeringTokens = steering.message.optimisticUserItemID
                     .flatMap(session.takeQueuedUserInputTokenEstimate(forSubmission:))?.tokens ?? 0
                 let inputAttemptChanged: @MainActor (Bool) -> Void = {
                     session.claudeSteersBeingSent[steering.id]?.inputWasAttempted = $0

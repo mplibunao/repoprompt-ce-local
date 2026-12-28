@@ -1050,14 +1050,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             await stopRun(session, intent: .executionLocationChange)
         }
 
-        func test_startFollowUpRun(
-            for session: TabSession,
-            initialMessage: String
-        ) async {
-            await startFollowUpRun(
-                for: session,
-                instruction: AgentQueuedInstruction(text: initialMessage, messages: [])
-            )?.value
+        func test_startFollowUpRun(for session: TabSession, instruction: AgentQueuedInstruction) async {
+            await startFollowUpRun(for: session, instruction: instruction)?.value
         }
 
         var test_isCursorModelPollingActive: Bool {
@@ -6480,7 +6474,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             session.selectedWorkflow = nil
             session.returnedDraftTextNotShown = ""
             session.editorShowsReplacedChat = true
-            restoreComposerDraft(tabID: tabID, text: "", message: "", strategy: .replaceAlways)
+            restoreComposerDraft(tabID: tabID, text: "", message: "")
         }
         guard let binding = session.persistentSessionBindingIdentity else {
             return .sessionNotFound
@@ -7158,7 +7152,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             context.pendingEpochTransition = nil
         }
         session.mcpControlContext = context
-        session.clearUndeliveredAgentRunSteerNotes(unlessContinuedBy: epoch)
+        session.clearUndeliveredAgentRunNotes(unlessContinuedBy: epoch)
         guard startupStillOwnsSession else {
             await settleEpochAcceptedAfterStartupEnded(epoch, registration: registration, session: session)
             return
@@ -7279,7 +7273,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // start waits, its text stays as it is, because `agent_run` recognizes the wait by it.
         let undeliveredNotes = runStatusText == AgentRunMCPSnapshot.startupPendingStatusText
             ? []
-            : session.claudeUndeliveredAgentRunSteerNotes
+            : session.undeliveredAgentRunNotes
         let statusParts = [runStatusText].compactMap(\.self) + undeliveredNotes
         let resolvedStatusText = statusParts.isEmpty ? nil : statusParts.joined(separator: " ")
         let resolvedSessionID = context.sessionID
@@ -18547,19 +18541,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         case .claudeNativeInterrupt:
             // The run service's flush sends the steer, during the reply or after an interrupt, and
             // returns it when it can't be sent.
+            var message = message
+            message.targetRunAttemptID = session.activeRunAttemptID
             let steering = TabSession.ClaudeSteeringInstruction(
                 id: UUID(),
                 targetRunID: session.runID,
-                targetRunAttemptID: session.activeRunAttemptID,
                 providerText: wrappedText,
-                attachments: message.attachments,
-                taggedFileAttachments: message.taggedFileAttachments,
-                draftText: message.draftText,
-                optimisticUserItemID: message.optimisticUserItemID,
-                createdAt: Date(),
-                isFromAgentRun: message.isFromAgentRun,
-                binding: message.binding,
-                workflowSelection: message.workflowSelection
+                message: message,
+                createdAt: Date()
             )
             session.pendingClaudeSteeringInstructions.append(steering)
             Self.steeringDebugLog("[AgentRunSteeringWake] Claude steering queued tab=\(session.tabID) runID=\(String(describing: session.runID)) attempt=\(String(describing: session.activeRunAttemptID)) queue=\(session.pendingClaudeSteeringInstructions.count) mcpDispatch=\(origin.isMCPDispatch)")

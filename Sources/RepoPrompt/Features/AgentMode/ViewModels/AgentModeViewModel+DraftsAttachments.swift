@@ -11,8 +11,7 @@ extension AgentModeViewModel {
     func restoreComposerDraft(
         tabID: UUID,
         text: String,
-        message: String,
-        strategy: AgentModeRunService.DraftRestorationStrategy
+        message: String
     ) {
         // Also update session draft so it persists across tab switches
         storeDraftText(for: tabID, text)
@@ -21,8 +20,7 @@ extension AgentModeViewModel {
             id: UUID(),
             tabID: tabID,
             text: text,
-            message: message,
-            strategy: strategy
+            message: message
         )
         syncComposerUIState()
     }
@@ -35,9 +33,8 @@ extension AgentModeViewModel {
     /// files are prepended only when not already pending, and the workflow is
     /// restored only when the user has not selected another one since the
     /// rejected submission. The rejected draft text is composed above any
-    /// newer typing here (with `.replaceAlways` delivery), and stays in
-    /// `returnedDraftTextNotShown` until the editor shows it, so back-to-back
-    /// rejections each restore exactly once.
+    /// newer typing here, and stays in `returnedDraftTextNotShown` until the
+    /// editor shows it, so back-to-back rejections each restore exactly once.
     func restoreRejectedManualSubmissionComposerState(
         tabID: UUID,
         session: TabSession,
@@ -91,8 +88,7 @@ extension AgentModeViewModel {
                 restoredText: draftText,
                 above: retrieveDraftText(for: tabID)
             ),
-            message: message,
-            strategy: .replaceAlways
+            message: message
         )
     }
 

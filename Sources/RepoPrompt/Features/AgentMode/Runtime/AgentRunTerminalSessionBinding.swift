@@ -38,9 +38,8 @@ struct AgentRunTerminalSessionBinding {
         let admitQueuedFollowUp: @MainActor () -> AgentRunStartupTicket?
         /// Starts a queued follow-up, under the admission taken for it if there is one.
         let startFollowUpRun: @MainActor (AgentQueuedInstruction, AgentRunStartupTicket?) -> Void
-        /// Hands queued messages that will not start back to the user: their text returns to the
-        /// composer, and their transcript items and estimates go.
-        let returnQueuedFollowUpsToComposer: @MainActor () -> Void
+        /// Returns the session's queued messages unsent, because its run starts none of them.
+        let returnQueuedMessages: @MainActor () -> Void
     }
 
     let tabID: UUID

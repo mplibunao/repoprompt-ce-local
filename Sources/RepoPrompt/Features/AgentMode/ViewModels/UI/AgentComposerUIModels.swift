@@ -19,16 +19,12 @@ struct AgentComposerNotice: Equatable {
 struct AgentDraftRestorationProps: Equatable {
     let id: UUID
     let tabID: UUID
-    let text: String
     let message: String
-    let strategy: AgentModeRunService.DraftRestorationStrategy
 
     init(_ event: AgentModeViewModel.DraftRestorationEvent) {
         id = event.id
         tabID = event.tabID
-        text = event.text
         message = event.message
-        strategy = event.strategy
     }
 }
 

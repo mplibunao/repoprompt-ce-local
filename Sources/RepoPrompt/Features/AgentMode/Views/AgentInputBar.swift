@@ -563,10 +563,7 @@ struct AgentComposerView: View, Equatable {
         .onChange(of: props.draftRestorationEvent) { _, event in
             guard let event, event.tabID == currentTabID else { return }
             isSyncingDraftFromSession = true
-            let restoredText: String = switch event.strategy {
-            case .replaceAlways:
-                actions.mergeDraft(event.tabID, localInputText)
-            }
+            let restoredText = actions.mergeDraft(event.tabID, localInputText)
             setLocalInputText(restoredText, forceRevision: true)
             actions.storeDraft(event.tabID, restoredText)
             DispatchQueue.main.async {

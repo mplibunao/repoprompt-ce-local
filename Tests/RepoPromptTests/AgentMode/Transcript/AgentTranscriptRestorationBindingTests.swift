@@ -1706,9 +1706,8 @@
                         session.runState = .completed
                         viewModel.test_beforeStartMessageAugmentation = { _ in await preparation.wait() }
                         let first = session.pendingInstructions.removeFirst()
-                        Task { await viewModel.test_startFollowUpRun(for: session, initialMessage: first.text) }
+                        Task { await viewModel.test_startFollowUpRun(for: session, instruction: first) }
                         try await waitUntil("\(label): the start prepares its message") { preparation.isWaiting }
-                        try XCTUnwrap(session.unresolvedStartupTicket, label).followUp = first
                     }
 
                     @MainActor func assertUnsent(

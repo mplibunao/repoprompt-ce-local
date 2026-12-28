@@ -722,15 +722,18 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         AgentModeViewModel.TabSession.ClaudeSteeringInstruction(
             id: UUID(),
             targetRunID: UUID(),
-            targetRunAttemptID: attemptID,
             providerText: "steer",
-            attachments: [],
-            taggedFileAttachments: [],
-            draftText: "steer",
-            optimisticUserItemID: nil,
-            createdAt: Date(),
-            isFromAgentRun: false,
-            binding: nil
+            message: .init(
+                optimisticUserItemID: nil,
+                draftText: "steer",
+                attachments: [],
+                taggedFileAttachments: [],
+                isFromAgentRun: false,
+                binding: nil,
+                workflowSelection: nil,
+                targetRunAttemptID: attemptID
+            ),
+            createdAt: Date()
         )
     }
 

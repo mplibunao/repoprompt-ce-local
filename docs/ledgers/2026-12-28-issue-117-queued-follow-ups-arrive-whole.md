@@ -8,6 +8,7 @@ Fixes #117 and #118. Builds on [#601](2026-12-27-issue-601-stop-covers-prepared-
 | Deliver a follow-up whole, or give it back | done | `fix(agent-mode): keep queued follow-ups whole` |
 | Give waiting messages back before a chat is dropped | done | `fix(agent-mode): return waiting messages before a chat is dropped` |
 | Keep the last line break of a saved text | done | `fix(agent-mode): keep the last line break of an unsent message` |
+| Remove what the change left behind | done | `refactor(agent-mode): keep a Claude steer's message in one place` |
 
 A follow-up is a message that the agent can't take yet, for example while an approval is open. It waits in the chat's queue until the run completes. Claude, OpenCode, Cursor and Grok Build chats share this queue. Codex chats have their own, which [#580](2026-12-27-issue-580-stop-cancels-waiting-messages.md) covers.
 
@@ -34,6 +35,8 @@ The agent's review found that text I had only typed came back twice after an arc
 
 A later review pointed out that the same text typed again while the chat loads looks like the editor's copy. I left it, because equal text at that moment is almost always the editor's copy, and a doubled draft is worse than a repeat that shows once. It also found that a saved text lost its last line break when the message box was empty, which is fixed.
 
+A separate cleanup pass over the whole diff found six leftovers, and the last commit removes them without changing behavior. The queued Claude steer had its message in it twice. A restoration strategy with one case left, a field nobody read, and names and comments that spoke only of Claude or of steers were still there. The commit also deletes a test assertion that compared the strategy with its only case.
+
 ## Evidence
 
 Eleven new or changed tests failed on the code before this change: a delivered follow-up had no image or tagged file, a stopped or failed run left the message looking sent, and a steer the agent already had was queued again. Two more failed on the first two commits: an archived chat kept a waiting message as a sent one, and so did a workspace switch and a window close while a follow-up's own start was pending. With all three commits, the 990 tests in the 47 affected suites passed, along with formatting, lint and the app build. The first commit alone passed the 164 tests of the five suites closest to it.
@@ -43,5 +46,7 @@ One table test archives the chat, switches the workspace and closes the window, 
 After those runs I changed how a reopened chat merges its saved text with what the editor still shows, and ran nine of the suites again. Their 326 tests passed. Two of them failed before that correction.
 
 The line break had its own test input, which failed before the fix. All 48 tests of that suite passed with it.
+
+After the cleanup and a rebase onto the `main` of build 86, the 313 tests in the seven suites closest to the change passed, along with formatting and lint.
 
 I haven't run this in the debug app yet.
