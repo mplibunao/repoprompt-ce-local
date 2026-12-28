@@ -17,7 +17,7 @@ struct StoredMessage: Codable, Equatable {
     let modelName: String?
 
     let timestamp: Date
-    let sequenceIndex: Int
+    var sequenceIndex: Int
 
     /// The user's selected file paths at the time this message was created
     /// (may be nil for older data).

@@ -677,7 +677,8 @@ class OracleViewModel: ObservableObject {
     private var latestTokenCountsTask: Task<Void, Never>?
     private var upcomingTokenEstimateTask: Task<Void, Never>?
     private var autosaveTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
-    private var staleAutosaveBaselines: Set<UUID> = []
+    /// Chats whose row can be newer than the file, each with an ID for the newest change. A save clears only its own ID.
+    private var unsavedRows: [UUID: UUID] = [:]
 
     /// Store Combine cancellables
     private var cancellables = Set<AnyCancellable>()
@@ -956,6 +957,9 @@ class OracleViewModel: ObservableObject {
         // The pill needs to know when a chat gains or loses messages.
         if arr.count != oldCount {
             objectWillChange.send()
+            // A save removes a message from the file only if this window removed it.
+            let removedIDs = Set((messageStore[sessionID] ?? []).map(\.id)).subtracting(arr.map(\.id))
+            sessions.first { $0.id == sessionID }?.fileRecord.markRemoved(removedIDs)
         }
         messageStore[sessionID] = arr
         if currentSessionID == sessionID {
@@ -1066,7 +1070,7 @@ class OracleViewModel: ObservableObject {
 
     @MainActor
     private func purgeSessionStorage(_ sessionID: UUID) {
-        staleAutosaveBaselines.remove(sessionID)
+        unsavedRows[sessionID] = nil
         let messageIDs: [UUID]
         if let stored = messageStore.removeValue(forKey: sessionID) {
             objectWillChange.send()
@@ -1097,7 +1101,7 @@ class OracleViewModel: ObservableObject {
     @MainActor
     private func clearAllSessionStorage() {
         sessionSwitchGeneration += 1
-        staleAutosaveBaselines.removeAll()
+        unsavedRows.removeAll()
         let removedIDs = Array(messageStore.keys)
         messageStore.removeAll(keepingCapacity: false)
         for id in removedIDs {
@@ -1778,6 +1782,10 @@ class OracleViewModel: ObservableObject {
         // was in flight stays, and the file is rewritten (and awaited) so it carries that turn too
         // before settlement reports success.
         sessions[sessionIndex].messages = Self.storedMessages(from: currentMessages)
+        if sessions[sessionIndex].messages != sessionSnapshot.messages {
+            // The file holds the snapshot. If no later save succeeds, leaving the chat has to save it.
+            unsavedRows[sessionID] = UUID()
+        }
         sessions[sessionIndex].savedAt = sessionSnapshot.savedAt
         sessions[sessionIndex].fileURL = fileURL
         guard currentMessages.map(\.id) != liveMessages.map(\.id) else { return }
@@ -1820,6 +1828,8 @@ class OracleViewModel: ObservableObject {
         else { return }
         sessions[index].messages = Self.storedMessages(from: liveMessages)
         sessions[index].savedAt = Date()
+        // The row is ahead of its file until this save succeeds.
+        unsavedRows[sessionID] = UUID()
         let snapshot = sessions[index]
         let fileURL: URL = if let saveSession {
             try await saveSession(snapshot)
@@ -1837,7 +1847,7 @@ class OracleViewModel: ObservableObject {
                 id: message.id,
                 isUser: message.isUser,
                 rawText: message.content,
-                timestamp: Date(),
+                timestamp: message.timestamp,
                 sequenceIndex: message.sequenceIndex,
                 allowedFilePaths: message.allowedFilePaths.isEmpty ? nil : message.allowedFilePaths,
                 promptTokens: message.promptTokens,
@@ -1979,7 +1989,7 @@ class OracleViewModel: ObservableObject {
     }
 
     /// Deletes the given session from disk and memory, mimicking the old logic.
-    /// 1) If it has a file URL, we remove the file from disk via `chatData`.
+    /// 1) Remove its file from disk via `chatData`, even if the session has no file URL yet.
     /// 2) Animate removal from `sessions`.
     /// 3) If this was the current session, switch to another or create a new one.
     @MainActor
@@ -1992,8 +2002,8 @@ class OracleViewModel: ObservableObject {
             await cancelAIResponse(in: session.id, skipPartialParseAndSave: true)
         }
         clearMCPSessionUIState(for: session.id)
-        // 1) Attempt to delete file from disk (if it exists).
-        if session.fileURL != nil {
+        // 1) Attempt to delete file from disk. A first save that is still waiting may not have written it yet.
+        if session.workspaceID != nil {
             do {
                 let (subscription, currentWorkspace) = observeWorkspace(session.workspaceID)
                 defer { subscription.cancel() }
@@ -2127,9 +2137,10 @@ class OracleViewModel: ObservableObject {
                           current.agentModeRunID == session.agentModeRunID else { return nil }
                     return current
                 }
-                sessions[index] = resolved
-                // A workspace restore can list a stub for a chat that already has live messages.
-                installMessages(parsed, for: resolved, replacing: [])
+                // A workspace restore can list a stub for a chat that already has live messages. It keeps its row and record.
+                if installMessages(parsed, for: resolved, replacing: []) {
+                    sessions[index] = resolved
+                }
                 if currentSessionID == session.id {
                     setDisplayedSession(session.id)
                 }
@@ -2175,11 +2186,7 @@ class OracleViewModel: ObservableObject {
         if let idx = sessions.firstIndex(where: { $0.id == session.id }) {
             sessions[idx].composeTabID = updatedTab.id
             refreshSessionLists()
-            let sessionToSave = sessions[idx]
-            scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-                guard let self else { return }
-                _ = try? await autosaveSession(sessionToSave)
-            }
+            scheduleDetailsAutosave(for: sessions[idx])
         }
 
         return updatedTab.id
@@ -2193,11 +2200,7 @@ class OracleViewModel: ObservableObject {
         if setActiveForTab {
             workspaceManager.setActiveChatSessionID(sessionID, forTabID: tabID)
         }
-        let sessionToSave = sessions[idx]
-        scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-            guard let self else { return }
-            _ = try? await autosaveSession(sessionToSave)
-        }
+        scheduleDetailsAutosave(for: sessions[idx])
     }
 
     // MARK: - Workspace Switch Handling
@@ -2483,7 +2486,7 @@ class OracleViewModel: ObservableObject {
         if let existingSession = currentSession {
             let hasMessages = !(messageStore[existingSession.id]?.isEmpty ?? messages.isEmpty)
             if hasMessages, !isSessionStreaming(existingSession.id) {
-                autosaveChatHistory(for: existingSession.id, force: true)
+                autosaveChatHistory(for: existingSession.id)
             }
         }
 
@@ -2641,28 +2644,16 @@ class OracleViewModel: ObservableObject {
         }
 
         // Ensure the original session is saved before forking
+        skipAutosaveCurrentSessionOnce = false // Switching to the fork saves the original's messages, even in the first chat of a workspace.
         do {
-            try await autosaveSession(originalSession)
+            try await autosaveSession(originalSession, onlyDetails: true)
         } catch {
             print("Warning: Failed to save original session before forking: \(error)")
             // Continue anyway, but log the warning
         }
 
         // Create the list of messages for the new session (up to and including the fork point)
-        let messagesToCopy = Array(liveMessages.prefix(through: forkMessageIndex)).map { msg in
-            StoredMessage(
-                id: msg.id,
-                isUser: msg.isUser,
-                rawText: msg.content,
-                timestamp: Date(),
-                sequenceIndex: msg.sequenceIndex,
-                allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
-                promptTokens: msg.promptTokens,
-                completionTokens: msg.completionTokens,
-                cost: msg.cost,
-                modelName: msg.modelName
-            )
-        }
+        let messagesToCopy = Self.storedMessages(from: Array(liveMessages.prefix(through: forkMessageIndex)))
 
         // Determine a unique name for the forked session
         // First, extract the base name by removing any existing fork indicators
@@ -2902,7 +2893,8 @@ class OracleViewModel: ObservableObject {
         guard let currentSessionID else { return }
         let pinnedSessions = Set(pinnedSessionRefCounts.keys)
         let recentSessions = Set(recentDisplayedSessionIDs.prefix(recentDisplayedSessionLimit))
-        let protectedSessions = Set([currentSessionID]).union(streamingSessions).union(pinnedSessions).union(recentSessions)
+        // Unloading a row that is newer than its file would lose the newer state.
+        let protectedSessions = Set([currentSessionID]).union(streamingSessions).union(pinnedSessions).union(recentSessions).union(unsavedRows.keys)
 
         for idx in sessions.indices {
             guard !protectedSessions.contains(sessions[idx].id) else { continue }
@@ -2954,7 +2946,7 @@ class OracleViewModel: ObservableObject {
             let cached = sessions[index]
             // An unloaded list stub has no local edits. A loaded chat can have an unsaved question or edit.
             if !cached.isListStub, let live = messageStore[chat.id],
-               !live.elementsEqual(cached.messages, by: { $0.id == $1.id && $0.content == $1.rawText })
+               unsavedRows[chat.id] != nil || !live.elementsEqual(cached.messages, by: { $0.id == $1.id && $0.content == $1.rawText })
             {
                 return
             }
@@ -2981,7 +2973,7 @@ class OracleViewModel: ObservableObject {
                 updated.messages = Self.storedMessages(from: live)
                 updated.messageCount = nil
                 // The row now matches the live answer even if the file still has the old one.
-                staleAutosaveBaselines.insert(session.id)
+                unsavedRows[session.id] = UUID()
                 sessions[index] = updated
             }
             return false
@@ -3058,10 +3050,9 @@ class OracleViewModel: ObservableObject {
 
     /// Returns the newly saved file URL for a given session, if successful.
     /// If the session has no workspace assigned, fails.
-    /// If the session is a stub (messages unloaded), loads the full session first
-    /// to avoid overwriting disk content with empty messages.
+    /// `onlyDetails` is for a rename or a move, whose copy can lack messages or have older ones than the file.
     @discardableResult
-    func autosaveSession(_ session: ChatSession) async throws -> URL {
+    func autosaveSession(_ session: ChatSession, onlyDetails: Bool = false) async throws -> URL {
         guard !deletingSessionIDs.contains(session.id) else { throw CancellationError() }
 
         // Must have a workspace
@@ -3071,34 +3062,9 @@ class OracleViewModel: ObservableObject {
             throw ChatSessionError.invalidFilename("Session is missing a valid workspaceID.")
         }
 
-        var sessionToSave = session
-
-        // Stub-safe: if the session is a stub (messages unloaded), we need to
-        // load the full session from disk first to avoid wiping messages.
-        if session.isListStub {
-            guard let fileURL = session.fileURL else { throw CocoaError(.fileReadNoSuchFile) }
-            do {
-                let fullSession = try await chatData.loadChatSession(id: session.id, for: ws, source: fileURL)
-                // Merge any updated metadata from the stub into the full session
-                sessionToSave = fullSession
-                sessionToSave.name = session.name
-                sessionToSave.composeTabID = session.composeTabID
-                sessionToSave.agentModeSessionID = session.agentModeSessionID
-                sessionToSave.agentModeRunID = session.agentModeRunID
-                sessionToSave.selectedFilePaths = session.selectedFilePaths
-                sessionToSave.selectedPromptIDs = session.selectedPromptIDs
-                sessionToSave.preferredAIModel = session.preferredAIModel
-                sessionToSave.selectedChatPresetID = session.selectedChatPresetID
-            } catch {
-                print("Warning: Failed to load full session for stub-safe save, skipping save: \(error)")
-                throw error
-            }
-            guard !deletingSessionIDs.contains(session.id) else { throw CancellationError() }
-        }
-
         let (subscription, currentWorkspace) = observeWorkspace(wsId)
         defer { subscription.cancel() }
-        return try await chatData.saveChatSession(sessionToSave, for: ws, currentWorkspace: currentWorkspace)
+        return try await chatData.saveChatSession(session, for: ws, currentWorkspace: currentWorkspace, onlyDetails: onlyDetails)
     }
 
     private func observeWorkspace(_ id: UUID?) -> (AnyCancellable, @Sendable () throws -> WorkspaceModel) {
@@ -3155,6 +3121,13 @@ class OracleViewModel: ObservableObject {
         autosaveTasksByWorkspaceID[workspaceID, default: [:]][taskID] = task
     }
 
+    /// Saves a new tab or owner without the messages, which the copy can lack.
+    func scheduleDetailsAutosave(for session: ChatSession) {
+        scheduleTrackedAutosave(for: session) { [weak self] in
+            _ = try? await self?.autosaveSession(session, onlyDetails: true)
+        }
+    }
+
     func drainTrackedAutosaves(for workspaceID: UUID) async {
         while let tasks = autosaveTasksByWorkspaceID[workspaceID], !tasks.isEmpty {
             for task in tasks.values {
@@ -3172,9 +3145,9 @@ class OracleViewModel: ObservableObject {
 
     /// Update the current session’s data from in-memory `messages` & tasks, then save to disk.
     @MainActor
-    func autosaveChatHistory(force: Bool = false) {
+    func autosaveChatHistory() {
         guard let currentSessionID else { return }
-        autosaveChatHistory(for: currentSessionID, force: force)
+        autosaveChatHistory(for: currentSessionID)
     }
 
     @MainActor
@@ -3184,9 +3157,12 @@ class OracleViewModel: ObservableObject {
         // ------------------------------------------------------------------
         // 0️⃣  Preconditions
         // ------------------------------------------------------------------
-        guard let session = sessions.first(where: { $0.id == sessionID }), let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil) else {
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }), sessions[index].workspaceID != nil,
+              let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil)
+        else {
             return
         }
+        let session = sessions[index]
 
         // ------------------------------------------------------------------
         // 1️⃣  Fast‑path: detect "no changes" and bail early
@@ -3204,16 +3180,11 @@ class OracleViewModel: ObservableObject {
             ? Array(promptViewModel.selectedPromptIDsForChat)
             : session.selectedPromptIDs
 
-        // Did the last message itself change?
-        let lastStored = session.messages.last
-        let lastLive = liveMessages.last
-        let lastMessageUnchanged: Bool = {
-            guard let stored = lastStored,
-                  let live = lastLive
-            else { return true } // no messages → treat as unchanged
-            return stored.id == live.id &&
-                stored.rawText == live.content
-        }()
+        // A file can hold an empty list of paths where a save writes none, so both sides are built the same way.
+        let storedMessages = Self.storedMessages(from: liveMessages)
+        let messagesUnchanged = storedMessages == Self.storedMessages(from: session.messages.map(Self.parseSingleRawMessage))
+        // A fork has no file until its first save, and a file can go missing while its chat is open.
+        let lacksFile = !liveMessages.isEmpty && !oracleChatStillExists(session)
 
         // NEW ▶︎ catch changes to the session‑level preferred model
         // Handle optional vs non-optional comparison properly
@@ -3231,12 +3202,12 @@ class OracleViewModel: ObservableObject {
         let filePathsChanged = Set(session.selectedFilePaths) != Set(selectedFilePaths)
         let promptIDsChanged = Set(session.selectedPromptIDs) != Set(selectedPromptIDs)
 
-        let shouldSkipChangeCheck = sessionID != currentSessionID || session.isListStub || staleAutosaveBaselines.contains(sessionID)
+        let shouldSkipChangeCheck = sessionID != currentSessionID || session.isListStub || unsavedRows[sessionID] != nil
         let nothingChanged =
-            session.messages.count == liveMessages.count &&
+            messagesUnchanged &&
+            !lacksFile &&
             !filePathsChanged &&
             !promptIDsChanged &&
-            lastMessageUnchanged &&
             !modelChanged && // ← NEW guard
             !presetChanged // ← NEW guard for preset
 
@@ -3262,24 +3233,6 @@ class OracleViewModel: ObservableObject {
         }
 
         // ------------------------------------------------------------------
-        // 2️⃣  Build StoredMessage array from live messages
-        // ------------------------------------------------------------------
-        let storedMessages: [StoredMessage] = liveMessages.map { msg in
-            StoredMessage(
-                id: msg.id,
-                isUser: msg.isUser,
-                rawText: msg.content,
-                timestamp: Date(),
-                sequenceIndex: msg.sequenceIndex,
-                allowedFilePaths: msg.allowedFilePaths.isEmpty ? nil : msg.allowedFilePaths,
-                promptTokens: msg.promptTokens,
-                completionTokens: msg.completionTokens,
-                cost: msg.cost,
-                modelName: msg.modelName
-            )
-        }
-
-        // ------------------------------------------------------------------
         // 5️⃣  Capture current selections & preferred model
         // ------------------------------------------------------------------
         let sessionSelectedFilePaths = selectedFilePaths
@@ -3301,6 +3254,10 @@ class OracleViewModel: ObservableObject {
         // ------------------------------------------------------------------
         // 7️⃣  Persist to disk
         // ------------------------------------------------------------------
+        // The row gets the state of the newest save when that save starts, so one that ends late can't bring back an older state.
+        let saveID = UUID()
+        unsavedRows[sessionID] = saveID
+        sessions[index] = sessionCopy
         let generation = workspaceChatSessionLoadGeneration
         scheduleTrackedAutosave(for: sessionCopy) { [weak self] in
             guard let self else { return }
@@ -3308,23 +3265,16 @@ class OracleViewModel: ObservableObject {
                 let fileURL = try await autosaveSession(sessionCopy)
                 guard generation == workspaceChatSessionLoadGeneration,
                       let idx = savedSessionIndex(sessionCopy, url: fileURL) else { return }
-                // Change detection compares live messages to the last saved transcript.
-                if sessions[idx] == session {
-                    staleAutosaveBaselines.remove(sessionID)
-                    var updated = sessionCopy
-                    if !updated.messages.isEmpty {
-                        updated.messageCount = nil // The file now holds exactly these messages.
+                sessions[idx].fileURL = fileURL
+                if unsavedRows[sessionID, default: saveID] == saveID {
+                    unsavedRows[sessionID] = nil
+                    if !sessions[idx].messages.isEmpty {
+                        sessions[idx].messageCount = nil // The file now holds these messages.
                     }
-                    if sessionCopy.id != currentSessionID, !isSessionPinned(sessionCopy.id) {
-                        updated = updated.listStub()
+                    if sessionID != currentSessionID, !isSessionPinned(sessionID) {
+                        sessions[idx] = sessions[idx].listStub()
                     }
-                    updated.fileURL = fileURL
-                    sessions[idx] = updated
                     unloadNonCurrentSessions()
-                } else {
-                    // Another save or edit changed the row. It no longer describes the file we wrote.
-                    staleAutosaveBaselines.insert(sessionID)
-                    sessions[idx].fileURL = fileURL
                 }
                 workspaceManager.pollAndSaveState()
             } catch {
@@ -4266,7 +4216,8 @@ class OracleViewModel: ObservableObject {
             isFinalized: true,
             sequenceIndex: stored.sequenceIndex,
             allowedFilePaths: stored.allowedFilePaths ?? [],
-            modelName: stored.modelName
+            modelName: stored.modelName,
+            timestamp: stored.timestamp
         )
 
         let tokenInfo = ChatTokenInfo(
@@ -4336,26 +4287,11 @@ class OracleViewModel: ObservableObject {
 
         sessions[index].name = newName
 
-        // Persist the rename: use the appropriate save method based on whether
-        // this is the current session or not.
-        if id == currentSessionID {
-            // Current session: autosaveChatHistory updates from live messages
-            autosaveChatHistory(force: true)
-        } else {
-            // Non-current session: explicitly save it (stub-safe via autosaveSession)
-            let sessionToSave = sessions[index]
-            scheduleTrackedAutosave(for: sessionToSave) { [weak self] in
-                guard let self else { return }
-                do {
-                    let savedURL = try await autosaveSession(sessionToSave)
-                    // Update the sessions array with the saved fileURL
-                    if let idx = savedSessionIndex(sessionToSave, url: savedURL) {
-                        sessions[idx].fileURL = savedURL
-                        sessions[idx].savedAt = Date()
-                    }
-                } catch {
-                    print("Error saving renamed session: \(error)")
-                }
+        scheduleTrackedAutosave(for: sessions[index]) { [weak self, session = sessions[index]] in
+            do {
+                try await self?.autosaveSession(session, onlyDetails: true)
+            } catch {
+                print("Error saving renamed session: \(error)")
             }
         }
     }
