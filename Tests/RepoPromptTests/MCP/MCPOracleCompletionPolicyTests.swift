@@ -1833,6 +1833,47 @@ import XCTest
             }
         }
 
+        func testQuitKeepsTheQuestionAndThePartThatHadArrived() async throws {
+            for part in ["Half an answer", nil] {
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "quit")
+                addTeardownBlock { await fixture.cleanup() }
+                let oracle = fixture.window.oracleViewModel
+                let turns = makeTurnDriver(for: fixture)
+                let turn = try await turns.start("Question", in: fixture.sessionID)
+                if let part {
+                    try await turns.answer(fixture.sessionID, part, terminal: nil)
+                } else {
+                    try await turns.submit(turn, to: fixture.stream)
+                }
+
+                await WindowStatesManager.shared.shutdownAllAgentSessions()
+                let saved = try await turns.readChat(fixture.sessionID)
+                XCTAssertEqual(saved.messages.map(\.rawText), ["Question", part].compactMap(\.self))
+                let late = await oracle.sendMessage("Late", sessionID: fixture.sessionID)
+                XCTAssertNil(late)
+            }
+        }
+
+        func testQuitWaitsUntilEveryOracleOfAGroupHasSavedItsPart() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-quit")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            fixture.configureRoster(Array(repeating: fixture.model.rawValue, count: 2))
+            _ = turns.call(["message": .string("Question")])
+            let group = try await turns.startedGroup()
+            for (index, member) in group.members.enumerated() {
+                try await turns.answer(member.chatID, "Part \(index)", terminal: nil)
+            }
+
+            await WindowStatesManager.shared.shutdownAllAgentSessions()
+            XCTAssertEqual(group.members.count, 3)
+            for (index, member) in group.members.enumerated() {
+                let saved = try await turns.readChat(member.chatID)
+                XCTAssertEqual(saved.messages.map(\.rawText), ["Question", "Part \(index)"])
+                XCTAssertEqual(saved.oracleLaneOutcome?.status, .cancelled)
+            }
+        }
+
         func testLostClientLeavesAllOraclesRunningUntilTheySaveAndCanContinue() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-disconnect")
             addTeardownBlock { await fixture.cleanup() }

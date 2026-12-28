@@ -850,6 +850,16 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         }
 
         func testCancellingMCPStopsEveryFollowUpStreamAndSavesDrafts() async throws {
+            try await assertStopSavesFollowUpDrafts { _, call in call.cancel() }
+        }
+
+        func testQuittingStopsEveryFollowUpStreamAndSavesDrafts() async throws {
+            try await assertStopSavesFollowUpDrafts { oracle, _ in await oracle.stopAnswersForTermination() }
+        }
+
+        private func assertStopSavesFollowUpDrafts(
+            by stop: @MainActor (OracleViewModel, Task<ChatSendReply, Error>) async -> Void
+        ) async throws {
             let (window, session, _) = try await makeGroup()
             let oracle = window.oracleViewModel
             var streams: [UUID: AsyncThrowingStream<ChatStreamOutput, Error>.Continuation] = [:]
@@ -869,7 +879,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
                 }
             }) else { return XCTFail("The three drafts did not start") }
             let chats = Array(session.followUpQueries.keys)
-            task.cancel()
+            await stop(oracle, task)
             do {
                 _ = try await task.value
                 XCTFail("The cancelled call returned an answer")

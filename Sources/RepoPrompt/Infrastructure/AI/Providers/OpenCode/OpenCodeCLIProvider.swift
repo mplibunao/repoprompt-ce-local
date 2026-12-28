@@ -47,18 +47,17 @@ final class OpenCodeCLIProvider: AIProvider {
                         continuation.finish(throwing: error)
                     }
                 }
-                if self.activeProviders.remove(provider) {
-                    await provider.dispose()
-                }
+                await provider.dispose()
+                self.activeProviders.remove(provider)
             }
 
             continuation.onTermination = { [activeProviders] termination in
                 bridgeTask.cancel()
                 guard case .cancelled = termination else { return }
                 Task {
-                    if activeProviders.remove(provider) {
-                        await provider.dispose()
-                    }
+                    // `dispose()` finds the provider here until its process has ended, so it can wait for that.
+                    await provider.dispose()
+                    activeProviders.remove(provider)
                 }
             }
         }

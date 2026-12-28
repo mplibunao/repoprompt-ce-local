@@ -113,6 +113,14 @@ actor TaskManager {
     /// This prevents race conditions where cancelTask is called before addTask/storeContinuation.
     private var cancelledIDs: Set<UUID> = []
 
+    /// Streams whose provider hasn't been disposed of yet. A stream counts from before its task exists.
+    private var liveIDs: Set<UUID> = []
+    private var isShuttingDown = false
+
+    var hasLiveStreams: Bool {
+        !liveIDs.isEmpty
+    }
+
     // MARK: - Registering Tasks & Continuations
 
     func addTask(_ task: Task<Void, Never>, for id: UUID) {
@@ -138,6 +146,7 @@ actor TaskManager {
     }
 
     func removeTask(for id: UUID) {
+        liveIDs.remove(id)
         tasks[id] = nil
         partialBuffers[id] = nil
         continuations[id] = nil
@@ -146,7 +155,9 @@ actor TaskManager {
 
     // MARK: - Partial Buffer
 
-    func createPartialBuffer(for id: UUID) {
+    func beginStream(for id: UUID) throws {
+        guard !isShuttingDown else { throw CancellationError() }
+        liveIDs.insert(id)
         // Clear any stale cancelled flag when starting fresh
         cancelledIDs.remove(id)
         partialBuffers[id] = PartialBuffer()
@@ -255,10 +266,14 @@ actor TaskManager {
 
     /// Cancels all tasks by delegating to cancelTask(for:) for each.
     func cancelAllTasks() {
-        let allIds = Array(tasks.keys)
-        for id in allIds {
+        for id in liveIDs {
             cancelTask(for: id)
         }
+    }
+
+    func beginShutdown() {
+        isShuttingDown = true
+        cancelAllTasks()
     }
 }
 
@@ -273,6 +288,8 @@ public class AIQueriesService {
         _ action: ProviderConversationCleanupAction
     ) async -> ProviderConversationCleanupOutcome
 
+    typealias CreateProviderOverride = @Sendable (_ model: AIModel) async throws -> any AIProvider
+
     private let taskManager = TaskManager()
     private let chunkSizeThreshold = 8000 // e.g. 8KB
     private let timeThreshold: TimeInterval = 0.7 // 0.4 seconds
@@ -280,14 +297,17 @@ public class AIQueriesService {
     private let keyManager: KeyManager
     private let sendPromptOverride: SendPromptOverride?
     private let cleanupProviderConversationOverride: CleanupProviderConversationOverride?
+    private let createProviderOverride: CreateProviderOverride?
     private var currentModel: AIModel
 
     init(
         keyManager: KeyManager,
         sendPromptOverride: SendPromptOverride? = nil,
-        cleanupProviderConversationOverride: CleanupProviderConversationOverride? = nil
+        cleanupProviderConversationOverride: CleanupProviderConversationOverride? = nil,
+        createProviderOverride: CreateProviderOverride? = nil
     ) {
         currentModel = .claude4Sonnet
+        self.createProviderOverride = createProviderOverride
         self.keyManager = keyManager
         self.sendPromptOverride = sendPromptOverride
         self.cleanupProviderConversationOverride = cleanupProviderConversationOverride
@@ -303,10 +323,21 @@ public class AIQueriesService {
         cleanupProviderConversationOverride: CleanupProviderConversationOverride? = nil
     ) {
         currentModel = model
+        createProviderOverride = nil
         self.keyManager = keyManager
         self.sendPromptOverride = sendPromptOverride
         self.cleanupProviderConversationOverride = cleanupProviderConversationOverride
         providerPool = DisposableProviderPool(keyManager: keyManager)
+    }
+
+    /// Cancels every stream and refuses new ones, because the app is quitting.
+    func beginShutdown() async {
+        await taskManager.beginShutdown()
+    }
+
+    /// Whether a provider is still answering or ending its process.
+    var hasLiveStreams: Bool {
+        get async { await taskManager.hasLiveStreams }
     }
 
     /// Cancel all active streams. Prefer `cancelStream(id:)` for targeted cancellation.
@@ -392,6 +423,13 @@ public class AIQueriesService {
         }
     #endif
 
+    private func makeProvider(for model: AIModel) async throws -> any AIProvider {
+        if let createProviderOverride {
+            return try await createProviderOverride(model)
+        }
+        return try await providerPool.createProvider(for: model)
+    }
+
     func cleanupProviderConversation(
         handle: ProviderConversationCleanupHandle,
         model: AIModel,
@@ -401,7 +439,7 @@ public class AIQueriesService {
             return await cleanupProviderConversationOverride(handle, model, action)
         }
         do {
-            let provider = try await providerPool.createProvider(for: model)
+            let provider = try await makeProvider(for: model)
             defer { Task { await provider.dispose() } }
             return await provider.cleanupConversation(handle, action: action)
         } catch {
@@ -418,7 +456,7 @@ public class AIQueriesService {
         }
 
         let taskId = UUID()
-        await taskManager.createPartialBuffer(for: taskId)
+        try await taskManager.beginStream(for: taskId)
 
         let stream = AsyncThrowingStream<ChatStreamOutput, Error> { continuation in
             // Store the continuation so we can call finish(throwing:) on cancel.
@@ -434,12 +472,7 @@ public class AIQueriesService {
 
                 do {
                     // Build a provider
-                    let provider = try await self.providerPool.createProvider(for: model)
-
-                    // Ensure provider is always disposed, regardless of how we exit
-                    defer {
-                        Task { await provider.dispose() }
-                    }
+                    let provider = try await self.makeProvider(for: model)
 
                     do {
                         let providerStream = try await provider.streamMessage(aiMessage, model: model)
@@ -565,12 +598,14 @@ public class AIQueriesService {
                         }
 
                     } catch {
-                        // Streaming error - provider disposal handled by defer
-                        throw error
+                        continuation.finish(throwing: error)
                     }
 
+                    // The reader has its result by now. A quit waits for the end of the provider's process through
+                    // this task. The disposal gets a task of its own, because this one can be cancelled.
+                    await Task { await provider.dispose() }.value
                 } catch {
-                    // Provider creation or streaming error
+                    // Provider creation error
                     continuation.finish(throwing: error)
                 }
             }
@@ -646,7 +681,7 @@ public class AIQueriesService {
     }
 
     func testModelCompletion(model: AIModel, message: AIMessage, expectedText: String) async throws -> Bool {
-        let provider = try await providerPool.createProvider(for: model)
+        let provider = try await makeProvider(for: model)
         defer {
             Task { await provider.dispose() }
         }

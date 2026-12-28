@@ -61,7 +61,7 @@ final class GrokBuildOneShotHeadlessAgentProvider: HeadlessAgentProvider {
     }
 
     func dispose() async {
-        let tasks = activeRuns.removeAll()
+        let tasks = activeRuns.close()
         for task in tasks {
             task.cancel()
         }
@@ -471,16 +471,14 @@ private final class ActiveGrokBuildOneShotRunStore: @unchecked Sendable {
     func remove(_ runID: UUID) {
         lock.lock()
         defer { lock.unlock() }
-        guard acceptingRuns else { return }
         tasks.removeValue(forKey: runID)
     }
 
-    func removeAll() -> [Task<Void, Never>] {
+    /// Refuses new runs and returns the running ones, which stay listed until they end so that every caller can wait for them.
+    func close() -> [Task<Void, Never>] {
         lock.lock()
         defer { lock.unlock() }
         acceptingRuns = false
-        let current = Array(tasks.values)
-        tasks.removeAll()
-        return current
+        return Array(tasks.values)
     }
 }
