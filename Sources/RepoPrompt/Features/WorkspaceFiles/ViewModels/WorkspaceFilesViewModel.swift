@@ -2744,6 +2744,7 @@ class WorkspaceFilesViewModel: ObservableObject {
     /// Initialize expansion state from saved paths
     @MainActor
     func restoreExpansionState(from paths: [String]) async {
+        let load = newestLoad
         #if DEBUG
             let restoreExpansionStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             var restoreExpansionOutcome = "completed"
@@ -2807,7 +2808,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         if !collapseList.isEmpty {
             var index = 0
             while index < collapseList.count {
-                guard !Task.isCancelled else {
+                guard isNewest(load) else {
                     #if DEBUG
                         restoreExpansionOutcome = "cancelled"
                     #endif
@@ -2829,7 +2830,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         if !expandList.isEmpty {
             var index = 0
             while index < expandList.count {
-                guard !Task.isCancelled else {
+                guard isNewest(load) else {
                     #if DEBUG
                         restoreExpansionOutcome = "cancelled"
                     #endif
@@ -9641,6 +9642,7 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     @MainActor
     func hydrateSlicesForActiveTab(from tabSelection: StoredSelection) async {
+        let load = newestLoad
         #if DEBUG
             let hydrateSlicesStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             var hydrateSlicesOutcome = "completed"
@@ -9782,7 +9784,7 @@ class WorkspaceFilesViewModel: ObservableObject {
             hydrateSlicesPendingPersistFiles = pendingPersist.values.reduce(0) { $0 + $1.count }
         #endif
 
-        guard !Task.isCancelled else {
+        guard isNewest(load) else {
             #if DEBUG
                 hydrateSlicesOutcome = "cancelled"
             #endif
@@ -9842,6 +9844,21 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     private static let sliceTimestampTolerance: Double = 0.000_5
 
+    /// The newest load of a tab into the file view. A click can't cancel every load, so an older one stops by itself.
+    private var newestLoad = UUID()
+
+    @MainActor
+    func beginLoad() -> UUID {
+        newestLoad = UUID()
+        return newestLoad
+    }
+
+    /// To be checked after each wait and before the file view changes.
+    @MainActor
+    func isNewest(_ load: UUID) -> Bool {
+        newestLoad == load && !Task.isCancelled
+    }
+
     @MainActor
     func onActiveTabChangedFast(_ tab: ComposeTabState) {
         #if DEBUG
@@ -9866,6 +9883,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         for tabID: UUID,
         selection: StoredSelection
     ) async {
+        let load = newestLoad
         #if DEBUG
             let activeTabHeavyStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             var activeTabHeavyOutcome = "completed"
@@ -9889,7 +9907,7 @@ class WorkspaceFilesViewModel: ObservableObject {
             return
         }
         await applyStoredSelection(selection)
-        guard !Task.isCancelled else {
+        guard isNewest(load) else {
             #if DEBUG
                 activeTabHeavyOutcome = "cancelled"
             #endif
@@ -11604,11 +11622,12 @@ extension WorkspaceFilesViewModel {
     }
 
     @MainActor
-    private func applySelectionSnapshot(paths: [String], allowEmpty: Bool) async {
+    private func applySelectionSnapshot(paths: [String], allowEmpty: Bool, load: UUID) async {
         if paths.isEmpty && !allowEmpty {
             return
         }
         let foundFiles = await findFiles(atPaths: paths)
+        guard isNewest(load) else { return }
         let targetFiles = Array(foundFiles.values)
         let targetIDs = Set(targetFiles.map(\.id))
         let currentIDs = selectedFileIDs
@@ -11619,9 +11638,9 @@ extension WorkspaceFilesViewModel {
         let filesToDeselect = selectedFiles.filter { idsToDeselect.contains($0.id) }
         let filesToSelect = targetFiles.filter { idsToSelect.contains($0.id) }
 
-        await applySelectionDelta(filesToDeselect, selecting: false)
-        await applySelectionDelta(filesToSelect, selecting: true)
-        guard !Task.isCancelled else { return }
+        await applySelectionDelta(filesToDeselect, selecting: false, load: load)
+        await applySelectionDelta(filesToSelect, selecting: true, load: load)
+        guard isNewest(load) else { return }
 
         var parentIDs = Set<UUID>()
         var parents: [FolderViewModel] = []
@@ -11651,12 +11670,12 @@ extension WorkspaceFilesViewModel {
     }
 
     @MainActor
-    private func applySelectionDelta(_ files: [FileViewModel], selecting: Bool) async {
+    private func applySelectionDelta(_ files: [FileViewModel], selecting: Bool, load: UUID) async {
         guard !files.isEmpty else { return }
         let chunkSize = 500
         var index = 0
         while index < files.count {
-            guard !Task.isCancelled else { return }
+            guard isNewest(load) else { return }
             let end = min(index + chunkSize, files.count)
             let chunk = files[index ..< end]
             performSelectionBatch {
@@ -11677,6 +11696,7 @@ extension WorkspaceFilesViewModel {
 
     @MainActor
     func applyStoredSelection(_ stored: StoredSelection) async {
+        let load = newestLoad
         #if DEBUG
             let applyStoredSelectionStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             var applySelectionSnapshotDuration = "notMeasured"
@@ -11687,7 +11707,7 @@ extension WorkspaceFilesViewModel {
         #if DEBUG
             let applySelectionSnapshotStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
-        await applySelectionSnapshot(paths: stored.selectedPaths, allowEmpty: true)
+        await applySelectionSnapshot(paths: stored.selectedPaths, allowEmpty: true, load: load)
         #if DEBUG
             applySelectionSnapshotDuration = applySelectionSnapshotStartMS.map { WorkspaceRestorePerfLog.formatElapsedMS(since: $0) } ?? "notMeasured"
             WorkspaceRestorePerfLog.event(
@@ -11699,11 +11719,13 @@ extension WorkspaceFilesViewModel {
             )
         #endif
 
+        guard isNewest(load) else { return }
         resetAutoCodemapFiles([])
         let manualFilesByPath = await findFiles(
             atPaths: stored.manualCodemapPaths,
             profile: .mcpSelection
         )
+        guard isNewest(load) else { return }
         let selectedIDs = Set(selectedFiles.map(\.id))
         var manualFilesByFullPath: [String: FileViewModel] = [:]
         for file in manualFilesByPath.values {
@@ -11724,6 +11746,7 @@ extension WorkspaceFilesViewModel {
         if !storedSlicePaths.isEmpty {
             _ = await findFiles(atPaths: storedSlicePaths, profile: .mcpSelection)
         }
+        guard isNewest(load) else { return }
         replaceInMemorySliceMirror(from: stored)
 
         codemapAutoEnabled = stored.codemapAutoEnabled

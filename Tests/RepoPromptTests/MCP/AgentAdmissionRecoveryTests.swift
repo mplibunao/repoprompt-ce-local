@@ -622,7 +622,19 @@ import XCTest
                 $0.id == fixture.identity.tabID
             } == true)
 
+            // The file of the next tab isn't found. Its tokens are counted while the tab is still being loaded.
+            let counted = expectation(description: "the tokens of the next tab are counted")
+            counted.assertForOverFulfill = false
+            fixture.prompt.tokenCountingViewModel.setBeforeTokenCalculationForTesting {
+                guard fixture.prompt.isSwitchingComposeTab else { return }
+                let snapshot = fixture.manager.collectComposeTabSnapshot(name: "Right", base: fixture.rightTab)
+                XCTAssertEqual(snapshot.selection, fixture.rightTab.selection)
+                counted.fulfill()
+            }
+            defer { fixture.prompt.tokenCountingViewModel.setBeforeTokenCalculationForTesting(nil) }
+
             let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
+            await fulfillment(of: [counted], timeout: 5)
 
             guard case .recovered = outcome else {
                 return XCTFail("Expected recovery, got \(outcome)")

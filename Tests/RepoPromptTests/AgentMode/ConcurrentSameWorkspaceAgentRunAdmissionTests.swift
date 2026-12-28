@@ -1217,10 +1217,8 @@ import XCTest
             start.manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { tabID in
                 guard tabID == start.next.id, !isLoadingAfterClick else { return }
                 isLoadingAfterClick = true
-                // The recovery either ends with its first load or cancels this one and loads the tab again.
-                let hasFirstLoadEnded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
-                    hasRecoveryEnded || Task.isCancelled
-                }
+                // The click ended the recovery's load early, and the recovery doesn't load the tab again.
+                let hasFirstLoadEnded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) { hasRecoveryEnded }
                 XCTAssertTrue(hasFirstLoadEnded)
                 XCTAssertTrue(start.prompts.isSwitchingComposeTab)
                 await start.prompts.switchComposeTab(start.other.id)
@@ -1307,6 +1305,105 @@ import XCTest
                 await self.closeTheNextTabInAnotherWindow(start)
             }
             try await start.fail(expecting: start.other, closed: start.next)
+        }
+
+        /// A clicked tab is in front before the file view shows its files. The next click stores the tab in front, and
+        /// must not store the files of the tab before it.
+        func testClickingWhileATabLoadsKeepsItsFiles() async throws {
+            let start = try await makeFailingStart(in: .newTabInBackground)
+            defer { start.manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting(nil) }
+            for (label, clickedTab) in [("the same tab", start.next.id), ("a third tab", start.target.tabID)] {
+                start.manager.updateComposeTab(start.next)
+                var hasClicked = false
+                start.manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { tabID in
+                    guard tabID == start.next.id, !hasClicked else { return }
+                    hasClicked = true
+                    await start.prompts.switchComposeTab(clickedTab)
+                }
+                await start.prompts.switchComposeTab(start.next.id)
+                XCTAssertTrue(hasClicked, label)
+                XCTAssertEqual(start.manager.activeWorkspace?.activeComposeTabID, clickedTab, label)
+                await start.prompts.switchComposeTab(start.other.id)
+                for original in [start.next, start.other] {
+                    let tab = start.manager.composeTab(with: original.id)
+                    start.assertOwnFiles(in: tab, of: original, "\(original.name), \(label)")
+                }
+                let shownFiles = start.fixture.window.workspaceFilesViewModel.selectedFiles.map(\.fullPath)
+                XCTAssertEqual(shownFiles, start.other.selection.selectedPaths, label)
+            }
+        }
+
+        /// The files of the next tab are shown before its tokens are counted. A change in that time is the user's own.
+        func testFailedStartKeepsAFileSelectedDuringTheTokenCount() async throws {
+            let start = try await makeFailingStart()
+            let files = start.fixture.window.workspaceFilesViewModel
+            let selection = StoredSelection(
+                selectedPaths: start.next.selection.selectedPaths + start.other.selection.selectedPaths
+            )
+            start.prompts.tokenCountingViewModel.setBeforeTokenCalculationForTesting {
+                guard start.prompts.activeComposeTabID == start.next.id,
+                      files.selectedFiles.map(\.fullPath) == start.next.selection.selectedPaths
+                else { return }
+                XCTAssertTrue(start.prompts.isSwitchingComposeTab)
+                await files.findFiles(atPaths: start.other.selection.selectedPaths).values.first?.setIsChecked(true)
+                await start.prompts.switchComposeTab(start.other.id)
+            }
+            defer { start.prompts.tokenCountingViewModel.setBeforeTokenCalculationForTesting(nil) }
+            var next = start.next
+            next.selection = selection
+            let expected = FailingStart(
+                fixture: start.fixture, target: start.target, other: start.other, next: next, successor: start.successor
+            )
+            try await expected.fail(expecting: start.other)
+        }
+
+        /// A click can't cancel the load that follows closing a tab. That load can wait for a file while another tab
+        /// is loaded, and must not go on in there.
+        func testAnOlderLoadLeavesTheFilesOfAClickedTabAlone() async throws {
+            let start = try await makeFailingStart(in: .newTabInBackground)
+            let (manager, prompts, files) = (start.manager, start.prompts, start.fixture.window.workspaceFilesViewModel)
+            let folder = try XCTUnwrap(start.successor.expandedFolders.first)
+            var next = start.next
+            next.selection = StoredSelection(selectedPaths: next.selection.selectedPaths + [folder + "/missing.txt"])
+            manager.updateComposeTab(next)
+            var clicked = try XCTUnwrap(manager.composeTab(with: start.target.tabID))
+            let path = try XCTUnwrap(start.other.selection.selectedPaths.first)
+            clicked.selection = StoredSelection(selectedPaths: [path], slices: [path: [LineRange(start: 1, end: 1)]])
+            clicked.expandedFolders = start.successor.expandedFolders
+            manager.updateComposeTab(clicked)
+
+            // While the file store is held, the lookup of the missing file waits.
+            let store = files.workspaceFileContextStore
+            let hold = StoreActorHold()
+            let limit = Task {
+                try? await Task.sleep(for: .seconds(10))
+                hold.release()
+            }
+            defer {
+                hold.release()
+                limit.cancel()
+            }
+            let roots = await store.rootRefs(scope: .visibleWorkspace)
+            let root = try XCTUnwrap(roots.first { $0.fullPath == folder })
+            await store.setExactFileDiskPathProbeHandlerForTesting { hold.enterAndBlockUntilReleased() }
+            try "held".write(toFile: folder + "/held.txt", atomically: true, encoding: .utf8)
+            let holding = Task { _ = try? await store.materializeCatalogFileAfterDiskWrite(rootID: root.id, relativePath: "held.txt") }
+            try await waitUntil("the file store to be held") { hold.hasEntered }
+            let closing = Task { _ = await prompts.closeComposeTab(start.other.id) }
+            try await waitUntil("the next tab's folders") { files.snapshotExpandedFolderFullPaths().contains(next.expandedFolders[0]) }
+            let click = Task { await prompts.switchComposeTab(clicked.id) }
+            try await waitUntil("the clicked tab's files") { files.snapshotSelection() == clicked.selection }
+            hold.release()
+            await holding.value
+            await closing.value
+            await click.value
+            await store.setExactFileDiskPathProbeHandlerForTesting(nil)
+
+            XCTAssertEqual(files.snapshotSelection(), clicked.selection)
+            manager.publishActiveComposeTabSnapshot()
+            let stored = try XCTUnwrap(manager.composeTab(with: clicked.id))
+            XCTAssertEqual(stored.selection, clicked.selection)
+            XCTAssertEqual(stored.expandedFolders.filter { !$0.hasSuffix("/_git_data") }, clicked.expandedFolders)
         }
 
         func testOpeningAnotherWorkspaceDuringATabSwitchEndsTheSwitch() async throws {
@@ -1404,6 +1501,14 @@ import XCTest
                 }
             }
 
+            /// Checks that a tab still has its own files and open folders.
+            func assertOwnFiles(in tab: ComposeTabState?, of original: ComposeTabState, _ label: String) {
+                XCTAssertEqual(tab?.selection.selectedPaths, original.selection.selectedPaths, label)
+                // The app opens this folder by itself some time after it has loaded a workspace.
+                let openFolders = tab?.expandedFolders.filter { !$0.hasSuffix("/_git_data") }
+                XCTAssertEqual(openFolders, original.expandedFolders, label)
+            }
+
             /// Fails the start and checks that `tabInFront` shows its own state, and that each tab keeps its own
             /// after the next save.
             func fail(
@@ -1445,10 +1550,7 @@ import XCTest
                     for original in [other, next, tabInFront] where original.id != closed?.id {
                         let tab = workspace.composeTabs.first { $0.id == original.id }
                         let label = "\(original.name) tab, \(place)"
-                        XCTAssertEqual(tab?.selection.selectedPaths, original.selection.selectedPaths, label)
-                        // The app opens this folder by itself some time after it has loaded a workspace.
-                        let openFolders = tab?.expandedFolders.filter { !$0.hasSuffix("/_git_data") }
-                        XCTAssertEqual(openFolders, original.expandedFolders, label)
+                        assertOwnFiles(in: tab, of: original, label)
                         XCTAssertEqual(tab?.contextOverrides, original.contextOverrides, label)
                         XCTAssertEqual(tab?.promptText, original.promptText, label)
                     }
