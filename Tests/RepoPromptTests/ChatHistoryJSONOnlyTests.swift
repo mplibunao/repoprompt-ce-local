@@ -186,6 +186,42 @@ final class ChatHistoryJSONOnlyTests: XCTestCase {
         }
     }
 
+    func testSaveFromAnOlderWindowKeepsTheGroupStatusOfALaterTurn() async throws {
+        let workspace = WorkspaceModel(name: "Group status", repoPaths: [])
+        let olderWindow = ChatDataService()
+        let newerWindow = ChatDataService()
+        func completedTurn() -> OracleLaneOutcome {
+            OracleLaneOutcome(turnID: UUID(), status: .completed, message: nil, answerMessageID: nil)
+        }
+        let id = UUID()
+        let group = OracleGroupMembership(groupID: UUID(), members: [
+            .init(chatID: id, modelRaw: "primary-model"),
+            .init(chatID: UUID(), modelRaw: "additional-model")
+        ])
+        let url = try await olderWindow.saveChatSession(
+            ChatSession(id: id, messages: [StoredMessage(isUser: true, rawText: "Question", sequenceIndex: 0)], oracleGroup: group, oracleLaneOutcome: completedTurn()),
+            for: workspace
+        )
+        // The older window has only listed the chat.
+        var older = try await olderWindow.loadChatSession(id: id, for: workspace, stub: true)
+        var newer = try await newerWindow.loadChatSession(from: url, for: workspace)
+
+        // A new question clears the status, and its answers set the next one.
+        for (step, status) in [("asked", nil), ("answered", completedTurn())] {
+            newer.oracleLaneOutcome = status
+            let before = try await newerWindow.loadChatSession(from: url).oracleLaneOutcome
+            _ = try await newerWindow.saveChatSession(newer, for: workspace, onlyDetails: true)
+            let detailsSaved = try await newerWindow.loadChatSession(from: url)
+            XCTAssertEqual(detailsSaved.oracleLaneOutcome, before, "\(step): the file doesn't have that turn's messages yet")
+            _ = try await newerWindow.saveChatSession(newer, for: workspace)
+            older.messages.append(StoredMessage(isUser: true, rawText: step, sequenceIndex: older.messages.count))
+            _ = try await olderWindow.saveChatSession(older, for: workspace)
+            let saved = try await newerWindow.loadChatSession(from: url)
+            XCTAssertEqual(saved.oracleLaneOutcome, status, step)
+            XCTAssertEqual(saved.messages.last?.rawText, step)
+        }
+    }
+
     @MainActor
     func testQueuedSavesOfOneWindowEndWithItsLatestCopy() async throws {
         guard #available(macOS 26, *) else { throw XCTSkip("Queueing the saves synchronously requires Task.immediate") }

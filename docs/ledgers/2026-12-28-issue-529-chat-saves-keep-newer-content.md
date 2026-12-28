@@ -8,6 +8,7 @@ An Oracle chat's save must not undo something newer: a turn or a rename from ano
 | --- | --- | --- | --- |
 | 1. Leave an unchanged chat alone and keep message times | done | pair, one for the item | `fix(oracle): leave an unchanged chat alone and keep message times` |
 | 2. Merge each save into the current file | done | pair, one for the item and its fixes; pair, one for the review | `fix(oracle): merge each chat save into the current file` |
+| 3. Keep a group's later result status | done | none, written by the orchestrator; pair, one for the review | `fix(oracle): keep a group's result status from a later request` |
 
 ## 1. Leave an unchanged chat alone and keep message times
 
@@ -31,7 +32,14 @@ An Oracle chat's save must not undo something newer: a turn or a rename from ano
 - Evidence: a save of a chat with 600 messages (2.7 MB, debug build, 20 saves) went from 13.0 to 22.6 ms for an open chat and from 15.1 to 20.0 ms for a chat in the list, both medians. It runs off the main thread, and no save runs while an answer streams in.
 - Evidence: the review also looked for code that can go. I removed five lines that only tests used. A guard it called redundant stays, because a test fails without it.
 - Deferred: the live check with two windows in the debug app.
-- Deferred: a group's result status isn't merged, so an older window can set it back. It isn't one of the four details the request names.
 - Deferred: a chat that one window moved or claimed can't be opened again in the other until that window reads its list again.
 - Deferred: if a file is removed by hand while two windows have its chat open, a turn that only one window knows can be lost.
 - Deferred: a fork keeps the original's message IDs, and deleting a copied message in the original can delete it from the fork. This was there before and needs its own issue.
+
+## 3. Keep a group's later result status
+
+- Decision: the status of a group's last request joins the details that the record compares. A save keeps the file's status unless this window changed it. Source: request, after a second review of items 1 and 2.
+- Decision: an empty status counts as a value, because a new question clears the old one. Falling back to the file's status only when this window has none would still let an older window put back the status of an earlier request. Source: request.
+- Decision: a save of only the name, tab or owner leaves the status alone. During a group's answer the status is already empty in memory, but the file still has the earlier turn. Source: review finding.
+- Decision: the model, the selected files and the prompts of a chat still come from the window that saves last. Source: request.
+- Evidence: on the old sources the new test failed at both steps, after a new question and after its answers: the older window put its status back. With the change, all 175 tests passed in the six suites that cover chat history and Oracle chats.

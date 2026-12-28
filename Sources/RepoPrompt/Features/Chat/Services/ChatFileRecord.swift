@@ -8,7 +8,7 @@ final class ChatFileRecord: Equatable, Sendable {
         /// A hash of each message, or `nil` while the chat is only listed.
         var messages: [UUID: Int]?
         var removedIDs: Set<UUID> = []
-        var details: (name: String, tabID: UUID?, agentSessionID: UUID?, agentRunID: UUID?)?
+        var details: (name: String, tabID: UUID?, agentSessionID: UUID?, agentRunID: UUID?, laneOutcome: OracleLaneOutcome?)?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -27,7 +27,9 @@ final class ChatFileRecord: Equatable, Sendable {
     func update(from chat: ChatSession, includingMessages: Bool) {
         let hashes = includingMessages ? chat.messages.map { ($0.id, Self.contentHash($0)) } : []
         state.withLock {
-            $0.details = (chat.name, chat.composeTabID, chat.agentModeSessionID, chat.agentModeRunID)
+            // A group's status belongs to its messages, so a save of only the details leaves it for the next full save.
+            let laneOutcome = includingMessages || $0.details == nil ? chat.oracleLaneOutcome : $0.details?.laneOutcome
+            $0.details = (chat.name, chat.composeTabID, chat.agentModeSessionID, chat.agentModeRunID, laneOutcome)
             guard includingMessages else { return }
             $0.messages = ($0.messages ?? [:]).merging(hashes) { $1 }
         }
@@ -47,6 +49,7 @@ final class ChatFileRecord: Equatable, Sendable {
         merged.agentModeSessionID = chat.agentModeSessionID == known.details?.agentSessionID ? saved.agentModeSessionID : chat.agentModeSessionID
         merged.agentModeRunID = chat.agentModeRunID == known.details?.agentRunID ? saved.agentModeRunID : chat.agentModeRunID
         guard !onlyDetails else { return merged }
+        merged.oracleLaneOutcome = chat.oracleLaneOutcome == known.details?.laneOutcome ? saved.oracleLaneOutcome : chat.oracleLaneOutcome
 
         // An unchanged message that is missing from the file was deleted in another window and isn't added again.
         var changed = chat.messages.filter {
