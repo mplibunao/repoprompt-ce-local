@@ -103,6 +103,8 @@ A debug package keeps the `RepoPrompt.app` directory and the `<bundle ID>.debug`
 
 Conductor stop, status, and launch, and the archive and restore guards, also accept a debug bundle packaged before that name, whose executable is still `RepoPrompt`. Conductor looks for it at the configured debug path. The guards recognize the debug app by its executable path, `RepoPromptDebug` or that older `RepoPrompt`, inside `DebugApps` or a `DebugApps-*` directory of the Application Support directory, or in the bundle that `REPOPROMPT_DEBUG_APP_BUNDLE` or `REPOPROMPT_DEBUG_APP_ROOT` names.
 
+Conductor starts the debug app in the background, so the app in use keeps the keyboard. To bring the debug app forward, click its Dock icon or run `open -a` with the path of its bundle.
+
 A change to debug packaging, conductor's debug lifecycle, or the archive and restore guards is validated against the packaged debug app while production keeps running, after `make conductor-selftest` and `make release-selftest` pass. Production's process is never stopped, launched, or relaunched by these steps.
 
 1. Record production's PID, executable path, and start time. The production guard prints the PID and path and exits 3 while production runs; `ps -o lstart= -p <pid>` gives the start time:

@@ -535,7 +535,7 @@ class DebugAppLifecycleTests(unittest.TestCase):
             code = conductor.operation_app_launch_existing(self.tmp, {})
 
         self.assertEqual(code, 0)
-        self.assertEqual(self.commands, [["open", "-n", str(self.bundle)]])
+        self.assertEqual(self.commands, [["open", "-g", "-n", str(self.bundle)]])
 
     def test_launch_existing_does_not_substitute_another_leaf_for_a_missing_declared_one(self) -> None:
         write_app_bundle(self.bundle, "RepoPromptDebug", leaves=("RepoPrompt",))
