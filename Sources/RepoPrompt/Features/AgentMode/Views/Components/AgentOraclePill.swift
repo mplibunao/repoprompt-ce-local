@@ -283,11 +283,10 @@ struct AgentOraclePill: View {
     }
 
     func stopAction(for presentation: PopoverPresentation) -> (@MainActor () async -> Void)? {
-        guard presentation.route == .standard, presentation.anchor.oracleGroup != nil,
+        guard presentation.route == .standard,
               let session = presentedSession(for: presentation),
-              OracleViewModel.sessionMatchesOracleOwnerForExplicitContinuation(
-                  session, agentModeSessionID: activeAgentSessionID, agentModeRunID: activeRunID
-              ),
+              // The run or client that asked can be gone while the answer is still coming in.
+              session.agentModeSessionID == nil || session.agentModeSessionID == activeAgentSessionID,
               oracleViewModel.isSessionStreaming(session.id),
               let queryID = oracleViewModel.activeQueryId(for: session.id) else { return nil }
 
