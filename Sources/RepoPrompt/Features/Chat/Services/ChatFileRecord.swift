@@ -13,7 +13,7 @@ final class ChatFileRecord: Equatable, Sendable {
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    /// Each read makes a new record, so a row that was read again during a save counts as changed even if it looks the same.
+    /// Each read makes a new record, so a row that was read again while its messages load counts as changed even if it looks the same.
     static func == (lhs: ChatFileRecord, rhs: ChatFileRecord) -> Bool {
         lhs === rhs
     }

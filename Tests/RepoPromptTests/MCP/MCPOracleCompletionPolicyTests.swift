@@ -397,13 +397,8 @@ import XCTest
             oracle.currentSessionID = chat.id
             oracle.autosaveChatHistory(for: chat.id, force: true)
             oracle.updateMessage(withId: answer.id) { $0.updateContent("Edited") }
-            let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chat.id })
-            // An overlapping save publishes the same text the user has just reverted to.
-            oracle.sessions[index].messages = OracleViewModel.storedMessages(from: oracle.messagesSnapshot(for: chat.id))
             await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
-            let row = try XCTUnwrap(oracle.sessions.first { $0.id == chat.id })
-            XCTAssertEqual(row.messages.last?.rawText, "Edited")
-            let file = try XCTUnwrap(row.fileURL)
+            let file = try XCTUnwrap(oracle.sessions.first { $0.id == chat.id }?.fileURL)
             let first = try await oracle.chatData.loadChatSession(from: file)
             XCTAssertEqual(first.messages.last?.rawText, "First")
 
@@ -1061,13 +1056,14 @@ import XCTest
                     XCTAssertNotEqual(try XCTUnwrap(tab), listed.composeTabID)
                 }
                 let changed = try XCTUnwrap(oracle.sessions.first { $0.id == id }, label)
+                let contents = oracle.messagesSnapshot(for: id).map(\.content)
+                XCTAssertEqual(contents.count, 2, label)
                 resumeSaves.signal()
                 await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
                 let row = try XCTUnwrap(oracle.sessions.first { $0.id == id }, label)
                 XCTAssertEqual(row.effectiveMessageCount, 2, "\(label): a chat that counts as empty can be reused for a new one")
                 let saved = try await oracle.chatData.loadChatSession(from: XCTUnwrap(row.fileURL, label))
-                XCTAssertEqual(saved.messages.map(\.rawText), oracle.messagesSnapshot(for: id).map(\.content), label)
-                XCTAssertEqual(saved.messages.count, 2, label)
+                XCTAssertEqual(saved.messages.map(\.rawText), contents, label)
                 XCTAssertEqual(saved.name, changed.name, label)
                 XCTAssertEqual(saved.composeTabID, changed.composeTabID, label)
             }
@@ -1088,12 +1084,13 @@ import XCTest
             XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
         }
 
-        /// Until a save reports back, the chat's row still has the state from before it. A change back to that state
-        /// then looks like no change, although the file already has the other one.
-        func testAChangeBackToTheLastSavedChatIsSavedWhileAnotherSaveIsRunning() async throws {
-            for deletesQuestion in [true, false] {
-                let label = deletesQuestion ? "deleted question" : "deselected prompt"
-                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "change-back")
+        /// A second change comes after a save has written the file and before that save reports back to the chat.
+        func testOverlappingSavesLeaveTheNewestStateInTheChatAndItsFile() async throws {
+            for change in ["delete the question", "deselect the prompt", "rename"] {
+                let deletesQuestion = change == "delete the question"
+                let renames = change == "rename"
+                let label = change
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "overlapping-saves")
                 addTeardownBlock { await fixture.cleanup() }
                 let turns = makeTurnDriver(for: fixture)
                 let oracle = fixture.window.oracleViewModel
@@ -1101,6 +1098,7 @@ import XCTest
                 let chat = try await openOldChat(in: fixture)
                 let file = try XCTUnwrap(chat.fileURL, label)
                 let original = try Data(contentsOf: file)
+                let selected = UUID()
                 if deletesQuestion {
                     _ = try await turns.start("Unanswered", in: chat.id)
                 }
@@ -1110,14 +1108,16 @@ import XCTest
                 if deletesQuestion {
                     await oracle.cancelAIResponse(in: chat.id)
                 } else {
-                    prompts.selectedPromptIDsForChat = [UUID()]
+                    prompts.selectedPromptIDsForChat = [selected]
                     oracle.autosaveChatHistory()
                 }
                 await Task { @MainActor in }.value // The save, which was started earlier, is in the queue now.
                 resumeSaves.signal()
                 try blockMainThread(untilContentsChangeOf: file, from: original)
 
-                if deletesQuestion {
+                if renames {
+                    oracle.renameSession(id: chat.id, newName: "Renamed")
+                } else if deletesQuestion {
                     let question = try XCTUnwrap(oracle.messagesSnapshot(for: chat.id).last, label)
                     XCTAssertEqual(question.content, "Unanswered")
                     await oracle.removeMessage(question.id)
@@ -1126,9 +1126,18 @@ import XCTest
                     oracle.autosaveChatHistory()
                 }
                 await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                let row = try XCTUnwrap(oracle.sessions.first { $0.id == chat.id }, label)
                 let saved = try await oracle.chatData.loadChatSession(from: file)
-                XCTAssertEqual(saved.messages.map(\.rawText), ["Question", "Answer"], label)
-                XCTAssertEqual(saved.selectedPromptIDs, [], label)
+                for (place, state) in [("row", row), ("file", saved)] {
+                    XCTAssertEqual(state.messages.map(\.rawText), ["Question", "Answer"], "\(label): \(place)")
+                    XCTAssertEqual(state.selectedPromptIDs, renames ? [selected] : [], "\(label): \(place)")
+                    XCTAssertEqual(state.name, renames ? "Renamed" : chat.name, "\(label): \(place)")
+                }
+
+                // Leaving the chat saves its row, unless nothing changed since the last save.
+                let settled = try Data(contentsOf: file)
+                try await openBlankTab(in: fixture)
+                XCTAssertEqual(try Data(contentsOf: file), settled, label)
             }
         }
 
