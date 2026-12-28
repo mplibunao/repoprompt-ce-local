@@ -4552,15 +4552,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
     }
 
-    private static func hasResumeEligibleCodexHistory(_ items: [AgentChatItem]) -> Bool {
-        items.contains { item in
-            switch item.kind {
-            case .assistant, .assistantInline, .toolCall, .toolResult, .system, .error, .thinking:
-                !item.isUnsentMessageNote
-            case .user:
-                false
-            }
-        }
+    /// Codex has the messages that are still in the chat, also when it never answered them.
+    private static func hasResumeEligibleCodexHistory(_ items: [AgentChatItem], besides messageID: UUID?) -> Bool {
+        items.contains { $0.id != messageID && !$0.isUnsentMessageNote }
     }
 
     private static func normalizedCodexResumeTimeoutTarget(
@@ -4598,13 +4592,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         skipResumeWhenNoPriorCodexHistory: Bool
     ) -> CodexNativeSessionController.SessionRef? {
         guard session.codexConversationID != nil || session.codexRolloutPath != nil,
-              session.codexNeedsReconnect || session.codexController?.hasActiveThread != true
+              session.codexNeedsReconnect || session.codexController?.hasActiveThread != true,
+              !skipResumeWhenNoPriorCodexHistory
         else {
-            return nil
-        }
-        if skipResumeWhenNoPriorCodexHistory,
-           !hasResumeEligibleCodexHistory(session.items)
-        {
             return nil
         }
         return CodexNativeSessionController.SessionRef(
@@ -7586,7 +7576,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         if hasCodexStartupClaim(for: session) {
             return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
         }
-        let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(session.items)
+        let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(
+            session.items,
+            besides: fallbackContext?.optimisticUserItemID
+        )
         session.waitingPrompt = nil
         clearCodexNativeToolLiveness(session)
         setRunningStatus("Initializing…", source: .transport, session: session, urgent: true)
