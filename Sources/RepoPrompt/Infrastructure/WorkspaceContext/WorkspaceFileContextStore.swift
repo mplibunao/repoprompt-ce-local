@@ -3576,6 +3576,7 @@ actor WorkspaceFileContextStore {
     private var watcherPublisherAttachmentsByKey: [WatcherInfrastructureKey: WatcherPublisherAttachment] = [:]
     private var watcherInfrastructureFlightsByKey: [WatcherInfrastructureKey: WatcherInfrastructureFlight] = [:]
     private var explicitWatcherDemandRootIDs = Set<UUID>()
+    private var isWindowClosed = false
     private var explicitWatcherDemandGenerationByKey: [WatcherInfrastructureKey: UInt64] = [:]
     private var latestSessionWorktreeOwnershipGenerationByOwnerID: [UUID: UInt64] = [:]
     private var installedSessionWorktreeOwnershipTokenByOwnerID: [UUID: WorkspaceSessionWorktreeOwnershipToken] = [:]
@@ -3871,6 +3872,10 @@ actor WorkspaceFileContextStore {
         do {
             try await reconcileAggregateWatcherDemand(rootID: rootID)
         } catch {
+            // The close ended this start. An error would make the closing window unload the root and publish a load failure.
+            if isWindowClosed, error is WorkspaceSessionWorktreeOwnershipError {
+                return
+            }
             if explicitWatcherDemandGenerationByKey[key] == demandGeneration,
                isRootLifetimeCurrent(rootID: rootID, expectedLifetimeID: key.lifetimeID)
             {
@@ -4198,6 +4203,18 @@ actor WorkspaceFileContextStore {
         }
         explicitWatcherDemandRootIDs.remove(rootID)
         try? await reconcileAggregateWatcherDemand(rootID: rootID)
+    }
+
+    /// Stops every root's file watcher for good, also for a root that is still loading. The roots stay
+    /// loaded, because unloading them changes what the closing window's views show.
+    func stopWatchingForWindowClose() async {
+        isWindowClosed = true
+        // One root's unfinished changes must not hold back the others.
+        await withTaskGroup(of: Void.self) { group in
+            for rootID in rootLoadOrder {
+                group.addTask { try? await self.reconcileAggregateWatcherDemand(rootID: rootID) }
+            }
+        }
     }
 
     func nextSessionWorktreeOwnershipGeneration(ownerID: UUID) -> UInt64 {
@@ -6176,6 +6193,12 @@ actor WorkspaceFileContextStore {
             scheduleCodemapGraphIndexBuildAfterRootReady(rootEpoch: rootEpoch)
         }
         scheduleOrphanedSessionWorktreeResourceCleanup(previousResources)
+        // Publishing a seeded root needs its running watcher, so a closed window can only stop it here.
+        if isWindowClosed {
+            for rootID in newlyPublishedRootIDs {
+                try? await reconcileAggregateWatcherDemand(rootID: rootID)
+            }
+        }
         return installedRoots
     }
 
@@ -6855,6 +6878,7 @@ actor WorkspaceFileContextStore {
     }
 
     private func hasAggregateWatcherDemand(rootID: UUID, lifetimeID: UUID) -> Bool {
+        guard !isWindowClosed else { return false }
         let hasPathReservation: Bool = if let state = rootStatesByID[rootID], state.lifetimeID == lifetimeID {
             sessionWorktreeReservationTokensByStandardizedPath[
                 state.root.standardizedFullPath
