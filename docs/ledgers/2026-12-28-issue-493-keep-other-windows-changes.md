@@ -10,9 +10,9 @@ The runtime (`DomainWorkspaceContextAuthority`) holds the saved workspaces for t
 | --- | --- | --- | --- |
 | 1. Merge two changed copies of a workspace | done | Review #493: keep other windows' changes | `feat(workspace): merge two changed copies of a workspace` |
 | 2. Use the merge wherever a window takes a version from the runtime | done | Review #493: keep other windows' changes | `fix(workspace): keep the changes of other windows` |
-| 3. Separate refactor pass | done | Refactor pass: #493 and #528 | `test(workspace): share the helper that reads the runtime's document` |
+| 3. Separate refactor pass | done | Refactor pass: #493 and #528 | `test(workspace): share the helper that reads the runtime's document`, `test(workspace): start the cleanup test after the window has opened` |
 
-I wrote items 1 and 2 myself. The review session read them until it had no more findings, and edited nothing. I made the edits of item 3 that the refactor session proposed. The request limited the budget to one agent at a time and no Context Builder run.
+I wrote items 1 and 2 myself. The review session read them until it had no more findings, and edited nothing. In item 3, I made the edits that the refactor session proposed. The change to the cleanup test is my own. The budget was one agent at a time and no Context Builder run.
 
 ## 1. Merge two changed copies of a workspace
 
@@ -46,5 +46,7 @@ I wrote items 1 and 2 myself. The review session read them until it had no more 
 ## 3. Separate refactor pass
 
 - Decision: an agent that hadn't seen the change looked at #493 and #528 together. In `PromptEditSaveTests`, `testGoingBackDuringASaveStaysAnEdit` and the helper `saveElsewhere` repeated the steps that read the runtime's version of a workspace. Both now use `runtimeWorkspace`, which moved from `WindowLaunchRestoreTests` into the shared test helpers. The app's code stays the same. Source: refactor pass.
+- Decision: `testAFailedCleanupKeepsItsTabOnlyIfTheRuntimeHasIt` now starts its cleanup only when the window has finished opening the workspace. Without that wait, it failed once in a test run of #528, whose branch includes the merge. Soon after a workspace opens, the window links a new chat to the selected tab and records the open folders there. In the failed run, on a busy Mac, the folders were probably recorded during the cleanup, before its save. The cleanup then skips the duplicate without saving, as it should, but the test needs it to reach the save. If the cleanup stops for another reason, the test's message now names it. Source: my own choice, after the failed run.
 - Rejected: dropping `workspaceID` from the entries of `sentDocuments`, the window's list of what it has sent to the runtime, although the `workspace` in each entry has the same ID. It would mean editing `forgetDocuments`, `forgetOlderDocuments`, and older test code, which this change doesn't touch.
-- Evidence: with this commit, all 188 tests in the nine suites of item 2, `DebugProfilePersistenceIsolationTests`, and `WorkspaceSwitchPresentationTests` pass. The app and `repoprompt-mcp` build. Formatting and lint are clean.
+- Evidence: with these commits, all 188 tests in these eleven suites pass: `AgentAdmissionRecoveryTests`, `AgentSessionLifecycleAuthorityContractTests`, `ConcurrentSameWorkspaceAgentRunAdmissionTests`, `DebugProfilePersistenceIsolationTests`, `PromptEditSaveTests`, `WindowLaunchRestoreTests`, `WorkspaceDocumentMergeTests`, `WorkspaceDuplicateCleanupTests`, `WorkspaceEphemeralPersistenceTests`, `WorkspaceRootSyncTests`, and `WorkspaceSwitchPresentationTests`. The app and `repoprompt-mcp` build. Formatting and lint are clean.
+- Evidence: on a Mac slowed down by other processes, I ran the cleanup test 10 times without the wait and 8 times with it. Each run covers two cases. Without the wait, the folders were recorded during the cleanup in 6 of 20 cases. One run failed because the workspace had changed before the cleanup saved it. With the wait, no folders were recorded during the cleanup in any of the 16 cases, and every run passed.

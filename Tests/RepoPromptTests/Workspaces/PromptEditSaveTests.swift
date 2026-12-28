@@ -738,6 +738,13 @@ import XCTest
                 ("the runtime can't write the file", true, ["First", "mine", "duplicate"])
             ] {
                 try await runQuitRow(label) { row in
+                    // Soon after a workspace opens, the window links a new chat to the selected tab and
+                    // records the open folders there. If that happens during the cleanup, it can skip the
+                    // duplicate before its save, and both rows need that save.
+                    try await waitUntil("the window to finish opening the workspace") {
+                        guard let tab = row.storedTab(row.first) else { return false }
+                        return tab.activeChatSessionID != nil && !tab.expandedFolders.isEmpty
+                    }
                     // The runtime's current document is one that this window sent.
                     store("mine", in: row.second, of: row)
                     try await waitForACleanVersion(row.manager)
@@ -766,7 +773,8 @@ import XCTest
                     }
                     let cleanup = await row.manager.consolidateDuplicateWorkspaces()
                     XCTAssertEqual(cleanup.skipped.map(\.workspaceID), [duplicate.id], label)
-                    XCTAssertEqual(row.manager.activeWorkspace?.composeTabs.map(\.promptText), texts, label)
+                    let afterCleanup = row.manager.activeWorkspace?.composeTabs.map(\.promptText)
+                    XCTAssertEqual(afterCleanup, texts, "\(label): \(cleanup.skipped.map(\.reason))")
 
                     try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder)
                     row.manager.markWorkspaceDirty()
