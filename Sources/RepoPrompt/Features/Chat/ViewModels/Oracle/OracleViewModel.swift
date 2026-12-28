@@ -1998,6 +1998,7 @@ class OracleViewModel: ObservableObject {
         defer { deletingSessionIDs.remove(session.id) }
 
         sessionSwitchGeneration += 1
+        sessionSwitchInProgressID = nil
         if isSessionStreaming(session.id) {
             await cancelAIResponse(in: session.id, skipPartialParseAndSave: true)
         }
@@ -2628,19 +2629,21 @@ class OracleViewModel: ObservableObject {
         return idMapping
     }
 
-    /// Forks the chat that shows the message. Fork copies message IDs, so the message alone can't identify that chat.
+    /// Forks the chat that shows the message and returns the new chat's ID. Fork copies message IDs, so the message
+    /// alone can't identify that chat. The fork is saved in any case, and becomes the active chat only if `mayShow` allows it.
     @MainActor
-    func forkChatSession(from messageId: UUID, in sessionID: UUID) async {
+    @discardableResult
+    func forkChatSession(from messageId: UUID, in sessionID: UUID, mayShow: () -> Bool = { true }) async -> UUID? {
         guard let originalSession = sessions.first(where: { $0.id == sessionID }) else {
             print("Error: Could not find the chat to fork from.")
-            return
+            return nil
         }
 
         // Find the index of the message to fork from
         let liveMessages = messagesSnapshot(for: sessionID)
         guard let forkMessageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
             print("Error: Could not find the message to fork from in its chat.")
-            return
+            return nil
         }
 
         // If the original is the active chat, the switch below saves its messages, even in the first chat of a workspace.
@@ -2654,6 +2657,8 @@ class OracleViewModel: ObservableObject {
             print("Warning: Failed to save original session before forking: \(error)")
             // Continue anyway, but log the warning
         }
+        // The fork belongs in the same list as its original.
+        guard sessions.contains(where: { $0.id == sessionID }) else { return nil }
 
         // Create the list of messages for the new session (up to and including the fork point)
         let messagesToCopy = Self.storedMessages(from: Array(liveMessages.prefix(through: forkMessageIndex)))
@@ -2706,12 +2711,17 @@ class OracleViewModel: ObservableObject {
             selectedChatPresetID: originalSession.selectedChatPresetID
         )
 
-        // Add the new session to the list and switch to it
+        // The fork is saved even if it doesn't become the active chat.
         sessions.append(newSession)
+        saveSessionRow(newSession)
+        guard mayShow() else { return newSession.id }
         await switchToSession(newSession.id)
 
-        // Trigger an autosave for the newly created session
-        autosaveChatHistory() // This will save the *new* current session
+        // As the active chat, the fork takes over the window's files and prompts.
+        if currentSessionID == newSession.id {
+            autosaveChatHistory()
+        }
+        return newSession.id
     }
 
     @MainActor
@@ -3160,12 +3170,11 @@ class OracleViewModel: ObservableObject {
         // ------------------------------------------------------------------
         // 0️⃣  Preconditions
         // ------------------------------------------------------------------
-        guard let index = sessions.firstIndex(where: { $0.id == sessionID }), sessions[index].workspaceID != nil,
+        guard let session = sessions.first(where: { $0.id == sessionID }), session.workspaceID != nil,
               let liveMessages = messageStore[sessionID] ?? (sessionID == currentSessionID ? messages : nil)
         else {
             return
         }
-        let session = sessions[index]
 
         // ------------------------------------------------------------------
         // 1️⃣  Fast‑path: detect "no changes" and bail early
@@ -3186,7 +3195,7 @@ class OracleViewModel: ObservableObject {
         // A file can hold an empty list of paths where a save writes none, so both sides are built the same way.
         let storedMessages = Self.storedMessages(from: liveMessages)
         let messagesUnchanged = storedMessages == Self.storedMessages(from: session.messages.map(Self.parseSingleRawMessage))
-        // A fork has no file until its first save, and a file can go missing while its chat is open.
+        // A file can go missing while its chat is open.
         let lacksFile = !liveMessages.isEmpty && !oracleChatStillExists(session)
 
         // NEW ▶︎ catch changes to the session‑level preferred model
@@ -3254,9 +3263,13 @@ class OracleViewModel: ObservableObject {
         sessionCopy.preferredAIModel = selectedModelName
         sessionCopy.selectedChatPresetID = selectedChatPresetId
 
-        // ------------------------------------------------------------------
-        // 7️⃣  Persist to disk
-        // ------------------------------------------------------------------
+        saveSessionRow(sessionCopy)
+    }
+
+    /// Gives the chat's row its new state and saves it to disk.
+    private func saveSessionRow(_ sessionCopy: ChatSession) {
+        let sessionID = sessionCopy.id
+        guard let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
         // The row gets the state of the newest save when that save starts, so one that ends late can't bring back an older state.
         let saveID = UUID()
         unsavedRows[sessionID] = saveID
@@ -3335,21 +3348,31 @@ class OracleViewModel: ObservableObject {
 
     /// Edits a user message and resends the conversation from that point.
     /// If the message being edited is not the last user message, forks the chat.
+    /// Returns the chat that got the edit, or nil if the edit is still pending.
     @MainActor
-    func editAndResendMessage(messageId: UUID, newContent: String) async {
-        guard !newContent.isEmpty, let session = currentSession else { return }
+    func editAndResendMessage(messageId: UUID, newContent: String) async -> UUID? {
+        guard !newContent.isEmpty, let session = currentSession else { return nil }
+        var target = session.id
         let liveMessages = messageStore[session.id] ?? messages
 
         // Find the message to edit
         guard let messageIndex = liveMessages.firstIndex(where: { $0.id == messageId }) else {
             print("Error: Could not find message to edit")
-            return
+            return nil
         }
 
         let messageToEdit = liveMessages[messageIndex]
         guard messageToEdit.isUser else {
             print("Error: Can only edit user messages")
-            return
+            return nil
+        }
+
+        let workspaceID = workspaceManager.activeWorkspaceID
+        let tabID = promptViewModel.activeComposeTabID
+        // Whether the window still shows the edit's workspace and tab, with this chat in front.
+        func windowShows(_ chatID: UUID) -> Bool {
+            currentSessionID == chatID && sessionSwitchInProgressID == nil && !workspaceManager.isSwitchingWorkspace
+                && workspaceManager.activeWorkspaceID == workspaceID && promptViewModel.activeComposeTabID == tabID
         }
 
         // Check if there are messages after this one
@@ -3368,7 +3391,11 @@ class OracleViewModel: ObservableObject {
                 // Fork to the message BEFORE the one we're editing
                 // This way the forked chat will end right before the message we want to replace
                 let previousMessageId = liveMessages[messageIndex - 1].id
-                await forkChatSession(from: previousMessageId, in: session.id)
+                // Nothing may suspend between the last check and the send.
+                guard let fork = await forkChatSession(
+                    from: previousMessageId, in: session.id, mayShow: { windowShows(session.id) }
+                ), windowShows(fork) else { return nil }
+                target = fork
             }
         } else {
             // Just editing the last message - remove it so we can replace it
@@ -3379,7 +3406,8 @@ class OracleViewModel: ObservableObject {
         }
 
         // Send the edited message (this creates a new user message and gets AI response)
-        await sendMessage(newContent)
+        await sendMessage(newContent, sessionID: target)
+        return target
     }
 
     /// Returns why a prepared message can't be sent for this input, or `nil` when it can. A prepared

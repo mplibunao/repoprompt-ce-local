@@ -1066,6 +1066,124 @@ import XCTest
             }
         }
 
+        func testForksStartedTogetherAreBothOnDisk() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "two-forks")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let original = try await openOldChat(in: fixture)
+            // The second fork starts while the first one loads.
+            var second: Task<UUID?, Never>?
+            let watch = whenAForkAppears(in: oracle) {
+                await oracle.switchToSession(fixture.sessionID)
+                second = Task { await oracle.forkChatSession(from: original.messages[1].id, in: original.id) }
+            }
+            defer { watch.cancel() }
+            let first = await oracle.forkChatSession(from: original.messages[0].id, in: original.id)
+            let secondStarted = await MCPWindowTestSupport.waitUntil(timeout: .seconds(30)) { second != nil }
+            XCTAssertTrue(secondStarted, "The second fork didn't start")
+            let forks = await [first, second?.value]
+
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            await oracle.loadSessionsFromWorkspace()
+            for (fork, contents) in zip(forks, [["Question"], ["Question", "Answer"]]) {
+                let saved = try await savedMessages(of: XCTUnwrap(fork), in: fixture)
+                XCTAssertEqual(saved.map(\.rawText), contents)
+            }
+        }
+
+        func testMiddleEditIsSavedInAForkOrStaysPending() async throws {
+            for (staysPending, deletesAChat) in [(false, false), (true, false), (true, true)] {
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "middle-edit")
+                addTeardownBlock { await fixture.cleanup() }
+                let oracle = fixture.window.oracleViewModel
+                // An unavailable model adds a question and its error without waiting for a provider.
+                fixture.window.promptManager.preferredModel = AIModel.gpt5.rawValue
+                let original = try await openOldChat(in: fixture)
+                fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+                for question in ["Second", "Third"] {
+                    _ = await oracle.sendMessage(question, sessionID: original.id)
+                }
+                let shown = oracle.messagesSnapshot(for: original.id)
+                let other = fixture.sessionID
+                let otherChat = try XCTUnwrap(oracle.sessions.first { $0.id == other })
+                let listed = Set(oracle.sessions.map(\.id))
+                let watch = staysPending ? whenAForkAppears(in: oracle) {
+                    if deletesAChat {
+                        await oracle.deleteSession(otherChat)
+                    } else {
+                        await oracle.switchToSession(other)
+                    }
+                } : nil
+                defer { watch?.cancel() }
+
+                let edit = MessageBubble.Edit(sessionID: original.id, messageID: shown[2].id, text: "Edited")
+                let sent = await edit.submit(to: oracle, policy: .standard)
+                let fork = try XCTUnwrap(oracle.sessions.first { !listed.contains($0.id) }).id
+                XCTAssertEqual(sent, staysPending ? nil : fork)
+                XCTAssertEqual(oracle.currentSessionID, deletesAChat ? original.id : staysPending ? other : fork)
+                XCTAssertNil(oracle.sessionSwitchInProgressID)
+                let saved = try await savedMessages(of: fork, in: fixture)
+                XCTAssertEqual(saved.filter(\.isUser).map(\.rawText), staysPending ? ["Question"] : ["Question", "Edited"])
+                XCTAssertEqual(oracle.messagesSnapshot(for: original.id).map(\.content), shown.map(\.content))
+                XCTAssertTrue(oracle.messagesSnapshot(for: other).isEmpty)
+            }
+        }
+
+        func testEditStaysPendingWhileTheOriginalIsBeingSaved() async throws {
+            for changesWorkspace in [false, true] {
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "pending-edit")
+                addTeardownBlock { await fixture.cleanup() }
+                let oracle = fixture.window.oracleViewModel
+                let manager = fixture.window.workspaceManager
+                let home = try XCTUnwrap(manager.activeWorkspace)
+                // An unavailable model adds a question and its error without waiting for a provider.
+                fixture.window.promptManager.preferredModel = AIModel.gpt5.rawValue
+                let original = try await openOldChat(in: fixture)
+                fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+                for question in ["Second", "Third"] {
+                    _ = await oracle.sendMessage(question, sessionID: original.id)
+                }
+                await oracle.drainTrackedAutosaves(for: home.id)
+                let edit = MessageBubble.Edit(
+                    sessionID: original.id, messageID: oracle.messagesSnapshot(for: original.id)[2].id, text: "Edited"
+                )
+
+                let resumeSaves = try await holdFileSaves(in: fixture)
+                defer { resumeSaves.signal() }
+                var started = false
+                let submission = Task {
+                    started = true
+                    return await edit.submit(to: oracle, policy: .standard)
+                }
+                let waiting = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) { started }
+                XCTAssertTrue(waiting)
+                if changesWorkspace {
+                    // The save ends as soon as the workspace changes.
+                    let other = manager.createWorkspace(name: "Other", repoPaths: [], ephemeral: true)
+                    let change = manager.$activeWorkspaceID.first { $0 == other.id }.sink { _ in resumeSaves.signal() }
+                    defer { change.cancel() }
+                    await manager.switchWorkspace(to: other, saveState: false, reason: "pending edit")
+                } else {
+                    await oracle.switchToSession(fixture.sessionID)
+                    resumeSaves.signal()
+                }
+                let sent = await submission.value
+                XCTAssertNil(sent)
+                if !changesWorkspace {
+                    XCTAssertEqual(oracle.currentSessionID, fixture.sessionID)
+                }
+
+                await oracle.drainTrackedAutosaves(for: home.id)
+                var questions: [[String]] = []
+                for file in try await oracle.chatData.listChatSessions(for: home) {
+                    try await questions.append(oracle.chatData.loadChatSession(from: file).messages.filter(\.isUser).map(\.rawText))
+                }
+                XCTAssertTrue(questions.contains(["Question", "Second", "Third"]), "\(questions)")
+                XCTAssertFalse(questions.contains { $0.contains("Edited") }, "\(questions)")
+                XCTAssertTrue(changesWorkspace || questions.contains(["Question"]), "The fork is saved: \(questions)")
+            }
+        }
+
         func testReopeningABackgroundChatDoesNotUndoAnotherWindowsChanges() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "reopened-chat")
             addTeardownBlock { await fixture.cleanup() }
@@ -3277,6 +3395,13 @@ import XCTest
             let openedStreamID = await fixture.stream.streamID
             let streamID = try XCTUnwrap(openedStreamID)
             return await fixture.window.oracleViewModel.aiQueriesService.isStreamCancelledForTesting(streamID)
+        }
+
+        /// Runs the action once a fork is in the list, which is before its messages have loaded.
+        private func whenAForkAppears(in oracle: OracleViewModel, _ action: @escaping @MainActor () async -> Void) -> AnyCancellable {
+            oracle.$sessions.first { $0.contains { $0.name.hasSuffix("(Forked)") } }.sink { _ in
+                Task { @MainActor in await action() }
+            }
         }
 
         /// Opens a chat that was last saved long ago. A save through the app would replace `savedAt`,
