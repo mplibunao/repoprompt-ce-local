@@ -661,6 +661,25 @@ import XCTest
             }
         }
 
+        /// An edit is in the runtime's journal but not in the file when the file disappears.
+        func testAWorkspaceWithoutItsFileIsSavedAgain() async throws {
+            for relaunches in [false, true] {
+                try await runQuitRow(relaunches ? "after a relaunch" : "in the same window") { row in
+                    store("in the journal", in: row.second, of: row)
+                    try await row.manager.debugPublishWorkingDocumentToDomainAuthority(XCTUnwrap(row.manager.activeWorkspace))
+                    try FileManager.default.removeItem(at: row.fileURL.deletingLastPathComponent())
+                    let window: WindowState = relaunches ? try await assertRelaunchShows("First", after: row) : row.stage.window
+                    // Listing the workspaces also looks for merges that nobody has finished undoing.
+                    _ = await window.workspaceManager.loadWorkspaceSnapshotFromDisk()
+
+                    window.promptManager.promptText = "typed later"
+                    try await waitForACleanVersion(window.workspaceManager)
+                    let prompts = try savedWorkspace(at: row.fileURL).composeTabs.map(\.promptText)
+                    XCTAssertEqual(prompts, ["typed later", "in the journal"], row.label)
+                }
+            }
+        }
+
         /// A list reload can have read the runtime just before this window's own commit.
         func testAnOlderSnapshotDoesNotBringOldTextBack() async throws {
             try await runQuitRow("an older snapshot") { row in

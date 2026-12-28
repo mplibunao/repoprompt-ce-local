@@ -1513,12 +1513,20 @@ package struct DomainPersistenceCoordinator {
         }
     }
 
+    /// Whether there is no file, and a save could create it together with the workspace's folder. A file in a folder
+    /// without permission or on a disk that is gone isn't missing, because nobody knows what it holds.
+    package static func isMissing(_ file: URL) -> Bool {
+        access(file.path, F_OK) != 0 && errno == ENOENT && access(file.deletingLastPathComponent().deletingLastPathComponent().path, W_OK) == 0
+    }
+
     private func requireConsolidationLifecycleMatch(
         document: DomainWorkspaceDocument,
         durable: DomainWorkingJournal,
         requiresMatchingSavedDigest: Bool
     ) throws {
-        guard let savedBytes = try? Data(contentsOf: document.fileURL),
+        // Without a file, only the journal shows whether the workspace was merged. The next save writes the file again.
+        let hasFile = !Self.isMissing(document.fileURL)
+        guard let savedBytes = hasFile ? (try? Data(contentsOf: document.fileURL)) : durable.workingDocument,
               !requiresMatchingSavedDigest
               || DomainContentDigest.sha256(savedBytes) == durable.savedDigest,
               let savedDocument = try? DomainWorkspaceDocument.decode(
@@ -1561,7 +1569,8 @@ package struct DomainPersistenceCoordinator {
                     actual: durable.revisions.workingRevision
                 )
             }
-            if let diskBytes = try? Data(contentsOf: document.fileURL) {
+            let diskBytes = try? Data(contentsOf: document.fileURL)
+            if let diskBytes {
                 let diskDigest = DomainContentDigest.sha256(diskBytes)
                 guard diskDigest == durable.savedDigest || diskDigest == document.contentDigest else {
                     throw DomainPersistenceError.externalDocumentConflict
@@ -1594,7 +1603,8 @@ package struct DomainPersistenceCoordinator {
                 encoder.encode(pendingJournal),
                 to: journalURL(document.workspaceID)
             )
-            try DomainPersistenceLock.atomicWrite(document.documentBytes, to: document.fileURL)
+            // Without its bytes, no file was checked above. If there is one now, it stays, and the next save checks it.
+            try DomainPersistenceLock.atomicWrite(document.documentBytes, to: document.fileURL, replacesFile: diskBytes != nil)
             let revision = DomainSavedRevisionRecord(
                 workspaceID: document.workspaceID,
                 savedRevision: cleanRevisions.savedRevision,
@@ -2288,7 +2298,7 @@ private enum DomainPersistenceLock {
         return try body()
     }
 
-    static func atomicWrite(_ data: Data, to destination: URL) throws {
+    static func atomicWrite(_ data: Data, to destination: URL, replacesFile: Bool = true) throws {
         let directory = destination.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let temporary = directory.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp")
@@ -2318,7 +2328,9 @@ private enum DomainPersistenceLock {
             }
             close(descriptor)
             descriptorIsOpen = false
-            guard rename(temporary.path, destination.path) == 0 else {
+            // exFAT and FAT can't refuse to replace a file, so this looks once more there.
+            guard renamex_np(temporary.path, destination.path, replacesFile ? 0 : UInt32(RENAME_EXCL)) == 0
+                || errno == ENOTSUP && access(destination.path, F_OK) != 0 && rename(temporary.path, destination.path) == 0 else {
                 throw DomainPersistenceError.writeFailed("rename_failed_\(errno)")
             }
             let directoryDescriptor = open(directory.path, O_RDONLY | O_CLOEXEC)

@@ -5613,8 +5613,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     private nonisolated static func savedConsolidationMarkerStatus(
         for candidate: AuthorityIncompleteRestoreCandidate
     ) -> SavedConsolidationMarkerStatus {
-        guard FileManager.default.fileExists(atPath: candidate.savedFileURL.path) else {
-            return .unreadable
+        // The runtime's document has no marker, and without a file nothing else can have one.
+        guard !DomainPersistenceCoordinator.isMissing(candidate.savedFileURL) else {
+            return .unmarked
         }
         do {
             let data = try Data(contentsOf: candidate.savedFileURL)

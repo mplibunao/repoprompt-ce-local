@@ -1182,7 +1182,7 @@ import XCTest
             )
             XCTAssertTrue(stillRetiredOnDisk.isHiddenInMenus)
             XCTAssertEqual(stillRetiredOnDisk.consolidatedIntoWorkspaceID, canonicalID)
-            try FileManager.default.removeItem(at: after.document.fileURL)
+            try Data("unreadable".utf8).write(to: after.document.fileURL, options: .atomic)
 
             let secondClient = DomainWorkspaceAuthorityClient(
                 store: runtime.workspaceStore,
