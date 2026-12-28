@@ -130,6 +130,24 @@ import XCTest
             }
         }
 
+        /// An archive ends the routing that a start waits for. The start is cancelled before, so the
+        /// chat says that the message wasn't sent and has no error about the routing.
+        func testArchivingDuringTheRoutingWaitReturnsTheMessageWithoutAnError() async throws {
+            try await withRoutingFixture(routesOnPolicyInstall: false, routingTimeoutMs: 60000) { fixture in
+                let ticket = try fixture.submit("first")
+                let runID = try await awaitRoutingWait(fixture)
+                fixture.viewModel.storeDraftText(for: fixture.tabID, "typed since")
+
+                await fixture.viewModel.stopCodexStartsBeforeArchive(of: [fixture.tabID])
+                await MCPRoutingWaiter.notifyFailed(runID: runID)
+                try await startupTestJoin(ticket.task)
+
+                XCTAssertEqual(fixture.session.draftText, "first\ntyped since")
+                XCTAssertEqual(fixture.session.items.map(\.isUnsentMessageNote), [true])
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, [])
+            }
+        }
+
         /// A resumed thread whose route never confirms replaces nothing: what a save would write
         /// still names the saved thread, and the run fails once without a first turn. A caller
         /// outside startup that already installed a policy for its run, as the event-stream restart

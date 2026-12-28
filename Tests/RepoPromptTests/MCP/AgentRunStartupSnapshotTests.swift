@@ -1856,6 +1856,50 @@ import XCTest
             }
         }
 
+        /// The start of a new chat's first message fails while the chat is dropped, before or after the
+        /// app took the chat. Codex never got the message, so it's in the message box either way.
+        func testDroppingAChatWhoseStartFailsReturnsItsMessage() async throws {
+            for (drop, failsFirst) in ChatDrop.allCases.flatMap({ [($0, false), ($0, true)] }) {
+                let label = "\(drop), the start failed first: \(failsFirst)"
+                let fixture = makeFixture(gatedReadinessCalls: [1])
+                fixture.session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "held", tabID: fixture.tabID), .submitted, label)
+                try await eventually { fixture.readiness.isWaiting(1) }
+                fixture.viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                let workspace = await saveChat(fixture)
+
+                fixture.readiness.release(1, failingWith: MCPBootstrapReadinessError.routingUnavailable)
+                if failsFirst {
+                    try await eventually { !fixture.errorTexts.isEmpty }
+                }
+                let saved = try await self.drop(fixture, by: drop, savedIn: workspace, releasing: StartupTestHeldGate())
+
+                XCTAssertEqual(saved.workingSourceItems().filter { $0.kind == .user }.map(\.text), [], label)
+                XCTAssertGreaterThan(try XCTUnwrap(saved.itemCount), 0, "\(label): the archive lists only chats with rows")
+                XCTAssertEqual(saved.unsentMessage?.text, "held\ntyped since", label)
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, [], label)
+            }
+        }
+
+        /// The message of an `agent_run` start isn't the user's, so the chat reports it and the message box
+        /// keeps only what was typed.
+        func testDroppingAChatReportsTheAgentRunMessageThatStartsCodex() async throws {
+            for drop in ChatDrop.allCases {
+                let fixture = makeFixture(gatedReadinessCalls: [1])
+                fixture.session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+                XCTAssertEqual(fixture.submitAsMCPDispatch("held"), .submitted, "\(drop)")
+                try await eventually { fixture.readiness.isWaiting(1) }
+                fixture.viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                let workspace = await saveChat(fixture)
+
+                let saved = try await self.drop(fixture, by: drop, savedIn: workspace, releasing: StartupTestHeldGate())
+
+                XCTAssertEqual(saved.workingSourceItems().map(\.text), ["This message wasn't sent:\nheld"], "\(drop)")
+                XCTAssertEqual(saved.unsentMessage?.text, "typed since", "\(drop)")
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, [], "\(drop)")
+            }
+        }
+
         /// Codex may have a message whose write has begun, so it stays sent, whoever sent it. The one behind
         /// it goes back.
         func testDroppingAChatDuringAWriteLeavesThatMessageSent() async throws {

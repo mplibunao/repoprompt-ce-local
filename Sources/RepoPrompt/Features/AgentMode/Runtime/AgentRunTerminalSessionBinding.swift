@@ -40,6 +40,8 @@ struct AgentRunTerminalSessionBinding {
         let startFollowUpRun: @MainActor (AgentQueuedInstruction, AgentRunStartupTicket?) -> Void
         /// Returns the session's queued messages unsent, because its run starts none of them.
         let returnQueuedMessages: @MainActor () -> Void
+        /// Returns the message of the start that this attempt belongs to, and says whether it did.
+        let returnMessageOfFailedStart: @MainActor (AgentRunOwnership, _ error: String) -> Bool
     }
 
     let tabID: UUID

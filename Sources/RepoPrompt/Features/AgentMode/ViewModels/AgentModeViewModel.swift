@@ -3543,6 +3543,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             promptManager?.removeComposeTabsRemovalPreflight(token)
         }
         listeners.addToken(
+            promptManager.addComposeTabsWillCloseListener { [weak self] tabIDs, reason in
+                guard reason == .stash else { return }
+                await self?.stopCodexStartsBeforeArchive(of: tabIDs)
+            }
+        ) { [weak promptManager] token in
+            promptManager?.removeComposeTabsWillCloseListener(token)
+        }
+        listeners.addToken(
             promptManager.addComposeTabsDidRemoveListener { [weak self] tabIDs, reason, workspaceID in
                 guard let self else { return [] }
                 return await handleComposeTabsDidRemove(tabIDs, reason: reason, workspaceID: workspaceID)
@@ -15746,6 +15754,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return .proceed
     }
 
+    /// The archive removes the tab's MCP routing before it drops the chat. A Codex start that waits for
+    /// its routing would fail then, so its message goes back and the start is cancelled first.
+    func stopCodexStartsBeforeArchive(of tabIDs: Set<UUID>) async {
+        for session in tabIDs.compactMap({ sessions[$0] })
+            where session.selectedAgent == .codexExec && session.unresolvedStartupTicket != nil
+        {
+            runService.returnWaitingMessages(session: session, beforeDrop: true)
+            await runService.cancelRun(tabID: session.tabID, session: session)
+        }
+    }
+
     func handleComposeTabsDidRemove(
         _ tabIDs: Set<UUID>,
         reason: PromptViewModel.ComposeTabRemovalReason,
@@ -18133,12 +18152,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 origin: codexAttemptID.map(TabSession.CodexFallbackOrigin.mcp) ?? .manual,
                 dispatchTicket: dispatchTicket
             )
-            let returnUnsentMessage = {
+            @discardableResult
+            func returnUnsentMessage(after outcome: CodexAgentModeCoordinator.NativeSendOutcome) -> Bool {
                 // Codex may have the message, or its queue returns it.
-                guard delivery.state == .unsent else { return }
-                settle(.cancelled, nil, session.activeRunAttemptID, deferAutomatedWithdrawal: true)
+                guard delivery.state == .unsent else { return false }
+                settle(outcome, nil, session.activeRunAttemptID, deferAutomatedWithdrawal: true)
                 delivery.state = .returned
-                if codexAttemptID != nil, delivery.matches(session) {
+                if origin.isMCPDispatch, delivery.matches(session) {
                     gate.reportAfterCurrentSend {
                         guard delivery.matches(session) else { return }
                         self.withdrawUnsentCodexRequests([userItem.id], from: session)
@@ -18146,8 +18166,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         self.reportCodexDeliveryIssue(message, after: userItem.id, in: session, originalItems: [userItem])
                     }
                 }
+                return true
             }
-            gate.onStop(dispatchTicket, returnUnsentMessage)
+            gate.onStop(dispatchTicket) { returnUnsentMessage(after: .cancelled) }
             if startupTicket != nil {
                 // A stop cancels the start, and the send then returns its message.
                 _ = gate.claimSubmission(dispatchTicket)
@@ -18185,7 +18206,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 let originalAttempt = session.activeRunAttemptID
                 if gateTurnGranted, dispatchStartupTicket == nil {
                     // A message that joins a run has no startup ticket for a stop to cancel.
-                    gate.onStop(dispatchTicket, whilePreparing: true, returnUnsentMessage)
+                    gate.onStop(dispatchTicket, whilePreparing: true) { returnUnsentMessage(after: .cancelled) }
+                }
+                if !origin.isMCPDispatch, dispatchStartupTicket?.isUnresolved == true {
+                    dispatchStartupTicket?.returnMessageOfFailedStart = { returnUnsentMessage(after: .failed(message: $0)) }
                 }
                 let sendOutcome: CodexAgentModeCoordinator.NativeSendOutcome? = if !gateTurnGranted {
                     .cancelled
@@ -18205,6 +18229,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
                 _ = gate.claimSubmission(dispatchTicket)
                 guard delivery.state != .returned else {
+                    if case .failed? = sendOutcome, let dispatchStartupTicket {
+                        resolveStartupTicketAfterRunServiceReturn(dispatchStartupTicket, outcome: sendOutcome, session: session)
+                    }
                     dispatchStartupTicket?.resolve(.superseded)
                     return
                 }
@@ -18265,7 +18292,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     nil
                 }
                 if let rejectedManualSubmissionMessage, delivery.state == .unsent,
-                   codexAttemptID == nil
+                   codexAttemptID == nil, !(origin.isMCPDispatch && deferAutomatedWithdrawal)
                 {
                     // The dispatch ticket remains held through this synchronous
                     // rollback/restore, so the next queued send cannot observe

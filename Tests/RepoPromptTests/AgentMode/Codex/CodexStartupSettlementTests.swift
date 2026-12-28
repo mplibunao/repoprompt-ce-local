@@ -40,6 +40,7 @@ import XCTest
             XCTAssertEqual(fixture.controller.startOrResumeCount, 0)
             XCTAssertEqual(fixture.controller.startUserTurnTexts, [])
             XCTAssertEqual(fixture.errorTexts, [expected])
+            XCTAssertEqual(fixture.session.draftText, "", "a message from agent_run reached the message box")
             XCTAssertEqual(ticket.phase, .rejected)
             XCTAssertEqual(fixture.session.runState, .failed)
 
@@ -115,6 +116,46 @@ import XCTest
             XCTAssertEqual(fixture.session.pendingHandoff.payload, handoffPayload, "the unsent handoff was consumed")
             XCTAssertFalse(fixture.session.pendingHandoff.isStagedForSend)
             XCTAssertEqual(fixture.errorTexts.count, 1)
+        }
+
+        /// Codex never got a message whose start failed. It goes back above newer typing with its image,
+        /// and the chat keeps the error but no row that looks sent.
+        func testFailedStartReturnsTheTypedMessage() async throws {
+            let failures: [(name: String, prepare: (Fixture) -> Void)] = [
+                ("no routing", { $0.readiness.failures[1] = MCPBootstrapReadinessError.routingUnavailable }),
+                ("app-server didn't start", { $0.controller.startupError = CocoaError(.executableNotLoadable) }),
+                ("Codex isn't available", { $0.viewModel.test_agentAvailabilityForRunOverride = { _ in false } })
+            ]
+            for (hasHistory, failure) in [false, true].flatMap({ history in failures.map { (history, $0) } }) {
+                let label = "\(failure.name), history: \(hasHistory)"
+                let fixture = makeFixture()
+                if hasHistory {
+                    startupTestInstallSavedCodexHistory(on: fixture.session, conversationID: "saved-thread", rolloutPath: nil)
+                }
+                let image = AgentImageAttachment(source: .url("https://example.invalid/diagram.png"))
+                fixture.session.pendingImageAttachments = [image]
+
+                let ticket = try fixture.submit("first")
+                // The message box refuses a message while Codex isn't available, so that comes after it.
+                failure.prepare(fixture)
+                fixture.viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                try await startupTestJoin(ticket.task)
+
+                XCTAssertEqual(fixture.session.draftText, "first\ntyped since", label)
+                XCTAssertEqual(fixture.session.pendingImageAttachments, [image], label)
+                XCTAssertEqual(
+                    fixture.session.transcript.turns.compactMap { $0.request?.text },
+                    hasHistory ? ["earlier"] : [],
+                    label
+                )
+                XCTAssertEqual(fixture.errorTexts.count, 1, label)
+                XCTAssertNil(
+                    AgentModeProcessRunIdentity.mostRecentTranscriptProcessRunID(for: fixture.session),
+                    "\(label): the earlier turn got the failed run's ID"
+                )
+                XCTAssertEqual(ticket.phase, .rejected, label)
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, [], label)
+            }
         }
 
         func testFollowUpSteersTheTurnThatStartsDuringReadiness() async throws {
@@ -340,8 +381,9 @@ import XCTest
         }
 
         /// A new run turned away because another start holds the tab's startup claim fails once with
-        /// that reason and keeps its message in the transcript. The claim can be held when the send
-        /// begins, or be taken after the send has marked the session running.
+        /// that reason. An `agent_run` message stays in the transcript, and a typed one goes back to the
+        /// message box. The claim can be held when the send begins, or be taken after the send has marked
+        /// the session running.
         func testNewRunTurnedAwayByAnotherStartFailsOnce() async throws {
             let expected = "Codex did not send because thread routing is still being confirmed."
 
@@ -398,13 +440,14 @@ import XCTest
             reconnectHold.release()
             try await startupTestJoin(reconnect)
 
-            assertFailedOnce(typed, next, text: "next", error: expected, after: .completed)
+            assertFailedOnce(typed, next, text: "first", error: expected, after: .completed)
+            XCTAssertEqual(typed.session.draftText, "next")
             XCTAssertEqual(typed.controller.startUserTurnTexts, ["first"])
             XCTAssertEqual(typed.session.pendingImageAttachments, [attachment])
         }
 
         /// Checks that `start` is the run that failed, that nothing else settled after the earlier
-        /// run's `earlier` result, and that the message and its error end the transcript.
+        /// run's `earlier` result, and that the last message left and the error end the transcript.
         private func assertFailedOnce(
             _ fixture: Fixture,
             _ start: AgentRunStartupTicket,

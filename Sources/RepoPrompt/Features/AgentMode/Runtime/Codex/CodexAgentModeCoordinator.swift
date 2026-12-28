@@ -5952,7 +5952,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 controller: controller,
                 session: session
             ) {
-                try await controller.startUserTurn(
+                // From here on Codex may have the message, so a failure must not return it.
+                session.startupTicket?.returnMessageOfFailedStart = nil
+                return try await controller.startUserTurn(
                     text: replayTurn.text,
                     images: replayTurn.images,
                     model: replayTurn.model,

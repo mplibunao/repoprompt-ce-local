@@ -205,12 +205,16 @@ final class AgentRunTerminalCommitBarrier {
             recordRejection("provider_buffers_pending", request: request)
             return nil
         }
+        // This comes before the error, because a message with a row of its own below it stays.
+        let returnedOwnMessage = request.terminalState == .failed
+            && binding.hooks.returnMessageOfFailedStart(request.ownership, request.errorText ?? "")
         let canStartFollowUp = request.terminalState == .completed && request.supportsFollowUp
         if !canStartFollowUp {
             // This comes before the run's last row is read, because the queued messages' rows go.
             binding.hooks.returnQueuedMessages()
         }
-        let terminalTurnID: UUID? = switch request.terminalAnchor {
+        // Without its row the run has no turn, and the last one belongs to an earlier run.
+        let terminalTurnID: UUID? = switch returnedOwnMessage ? .none : request.terminalAnchor {
         case .automatic: binding.terminalTurnID
         case .none: nil
         case let .exact(userItemID): userItemID

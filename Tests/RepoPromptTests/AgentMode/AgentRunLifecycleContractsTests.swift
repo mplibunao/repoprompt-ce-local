@@ -188,7 +188,8 @@ private final class TerminalCommitHost {
                 },
                 admitQueuedFollowUp: { nil },
                 startFollowUpRun: { _, _ in },
-                returnQueuedMessages: { [self] in rows = ["sent"] }
+                returnQueuedMessages: { [self] in rows = ["sent"] },
+                returnMessageOfFailedStart: { _, _ in false }
             ),
             validatesOwnership: { [self] candidate, _ in candidate == lifecycle.activeOwnership },
             providerDrainGeneration: { [self] in providerDrainGeneration },
