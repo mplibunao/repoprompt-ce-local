@@ -1176,6 +1176,381 @@ import XCTest
             ))
         }
 
+        /// A start can fail while its new tab is in front. The tab that comes next has to show its own files, and
+        /// nothing may store the removed tab's files in it.
+        func testFailedStartShowsTheNextTabWithItsOwnFiles() async throws {
+            let start = try await makeFailingStart()
+            start.duringRecovery { start.manager.publishActiveComposeTabSnapshot() }
+            try await start.fail(expecting: start.next)
+        }
+
+        func testFailedStartKeepsATabOpenedDuringTheRecovery() async throws {
+            let start = try await makeFailingStart()
+            start.duringRecovery { await start.prompts.switchComposeTab(start.other.id) }
+            try await start.fail(expecting: start.other)
+        }
+
+        func testFailedStartKeepsATabOpenedWhileTheNextOneLoads() async throws {
+            let start = try await makeFailingStart()
+            var hasSwitched = false
+            start.manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { tabID in
+                guard tabID == start.next.id, !hasSwitched else { return }
+                hasSwitched = true
+                await start.prompts.switchComposeTab(start.other.id)
+            }
+            try await start.fail(expecting: start.other)
+            XCTAssertTrue(hasSwitched)
+        }
+
+        /// Clicking the next tab starts another load of it and ends the first one early. Its files aren't shown yet
+        /// then, so leaving the tab must not store what the file view shows.
+        func testFailedStartKeepsTheNextTabsFilesIfItIsClickedWhileItLoads() async throws {
+            let start = try await makeFailingStart()
+            var click: Task<Void, Never>?
+            var isLoadingAfterClick = false, hasRecoveryEnded = false
+            start.manager.setComposeTabFastStateDidApplyHandlerForTesting { tabID in
+                guard tabID == start.next.id, click == nil else { return }
+                click = Task { await start.prompts.switchComposeTab(tabID) }
+                let isLoadingAgain = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) { isLoadingAfterClick }
+                XCTAssertTrue(isLoadingAgain)
+            }
+            start.manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { tabID in
+                guard tabID == start.next.id, !isLoadingAfterClick else { return }
+                isLoadingAfterClick = true
+                // The recovery either ends with its first load or cancels this one and loads the tab again.
+                let hasFirstLoadEnded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
+                    hasRecoveryEnded || Task.isCancelled
+                }
+                XCTAssertTrue(hasFirstLoadEnded)
+                XCTAssertTrue(start.prompts.isSwitchingComposeTab)
+                await start.prompts.switchComposeTab(start.other.id)
+            }
+            try await start.fail(expecting: start.other) {
+                hasRecoveryEnded = true
+                await click?.value
+            }
+            XCTAssertTrue(isLoadingAfterClick)
+        }
+
+        /// The switch to the agent's tab can still be running when the start fails. It must not go on in the next tab.
+        func testFailedStartStopsTheSwitchToItsTab() async throws {
+            let start = try await makeFailingStart()
+            let gate = AdmissionHandoffGate()
+            var isLoading = false
+            start.manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { tabID in
+                guard tabID == start.target.tabID else { return }
+                isLoading = true
+                await gate.enterAndWait()
+            }
+            let limit = Task {
+                try? await Task.sleep(for: .seconds(10))
+                await gate.open()
+            }
+            defer { limit.cancel() }
+            let runningSwitch = Task { await start.prompts.switchComposeTab(start.target.tabID) }
+            try await waitUntil("the agent's tab to load") { isLoading }
+            try await start.fail(expecting: start.next) {
+                await gate.open()
+                await runningSwitch.value
+            }
+        }
+
+        func testFailedStartShowsTheFilesOfASessionThatTookTheTabOver() async throws {
+            let start = try await makeFailingStart()
+            start.duringRecovery { await self.letAnotherSessionTakeTheTab(of: start) }
+            try await start.fail(expecting: start.successor)
+        }
+
+        func testFailedStartInTheBackgroundShowsTheFilesOfASessionThatTookTheTabOver() async throws {
+            let start = try await makeFailingStart(in: .newTabInBackground)
+            start.duringRecovery { await self.letAnotherSessionTakeTheTab(of: start) }
+            try await start.fail(expecting: start.successor)
+        }
+
+        /// The start used the tab that was in front, so the tab in front doesn't change.
+        func testFailedStartInAnOpenTabShowsTheFilesOfASessionThatTookItOver() async throws {
+            let start = try await makeFailingStart(in: .tabInFront)
+            start.duringRecovery {
+                // A delayed snapshot would store the old files as this window's own change. The load ends this.
+                start.manager.setSnapshotsSuspended(true, forTabID: start.target.tabID)
+                await self.letAnotherSessionTakeTheTab(of: start)
+                let hasItsFiles = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
+                    start.manager.composeTab(with: start.target.tabID)?.selection == start.successor.selection
+                }
+                XCTAssertTrue(hasItsFiles)
+            }
+            try await start.fail(expecting: start.successor)
+        }
+
+        func testFailedStartInAnOpenTabKeepsItsUnsavedFilesWhenASessionTakesItOver() async throws {
+            let start = try await makeFailingStart(in: .tabInFront)
+            var tab = try XCTUnwrap(start.manager.composeTab(with: start.target.tabID))
+            tab.selection = start.next.selection
+            start.manager.updateComposeTab(tab)
+            await start.manager.applyComposeTabState(tab)
+            start.duringRecovery { await self.letAnotherSessionTakeTheTab(of: start) }
+            var expected = start.successor
+            expected.selection = tab.selection
+            try await start.fail(expecting: expected)
+        }
+
+        func testFailedStartShowsAnotherTabIfTheNextOneIsClosedInAnotherWindow() async throws {
+            let start = try await makeFailingStart(nextWasShown: true)
+            start.duringRecovery { await self.closeTheNextTabInAnotherWindow(start) }
+            try await start.fail(expecting: start.other, closed: start.next)
+        }
+
+        func testFailedStartShowsAnotherTabIfTheNextOneIsClosedWhileItLoads() async throws {
+            let start = try await makeFailingStart(nextWasShown: true)
+            start.manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { tabID in
+                guard tabID == start.next.id else { return }
+                await self.closeTheNextTabInAnotherWindow(start)
+            }
+            try await start.fail(expecting: start.other, closed: start.next)
+        }
+
+        func testOpeningAnotherWorkspaceDuringATabSwitchEndsTheSwitch() async throws {
+            let tabs = [ComposeTabState(name: "First"), ComposeTabState(name: "Second")]
+            let fixture = try await DurableAgentAdmissionFixture.make(tabs: tabs)
+            trackCleanup { await fixture.cleanup() }
+            let manager = fixture.window.workspaceManager
+            let another = try XCTUnwrap(manager.workspaces.first { $0.isSystemWorkspace && $0.id != fixture.workspaceID })
+            manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { tabID in
+                guard tabID == tabs[1].id else { return }
+                _ = await manager.switchWorkspace(to: another, saveState: false, reason: "duringTabSwitch")
+            }
+            defer { manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting(nil) }
+            await fixture.window.promptManager.switchComposeTab(tabs[1].id)
+            XCTAssertEqual(manager.activeWorkspaceID, another.id)
+            XCTAssertFalse(fixture.window.promptManager.isSwitchingComposeTab)
+        }
+
+        func testFailedStartShowsTheFilesOfASessionThatTookTheTabOverBeforeTheRecovery() async throws {
+            let start = try await makeFailingStart()
+            await letAnotherSessionTakeTheTab(of: start)
+            try await start.fail(expecting: start.successor)
+        }
+
+        /// The other window saves the tab as the one in front, so this window goes to it.
+        private func letAnotherSessionTakeTheTab(of start: FailingStart) async {
+            await saveInAnotherWindow(start) { workspace in
+                workspace.composeTabs.removeAll { $0.id == start.successor.id }
+                workspace.composeTabs.append(start.successor)
+                workspace.activeComposeTabID = start.successor.id
+            }
+        }
+
+        private func closeTheNextTabInAnotherWindow(_ start: FailingStart) async {
+            await saveInAnotherWindow(start) { workspace in
+                workspace.composeTabs.removeAll { $0.id == start.next.id }
+                workspace.activeComposeTabID = start.other.id
+            }
+            let isClosedHere = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
+                start.manager.composeTab(with: start.next.id) == nil
+            }
+            XCTAssertTrue(isClosedHere)
+        }
+
+        private func saveInAnotherWindow(_ start: FailingStart, _ change: (inout WorkspaceModel) -> Void) async {
+            do {
+                let fixture = start.fixture
+                var workspace = try await runtimeWorkspace(fixture.workspaceID, in: fixture.runtime).model
+                change(&workspace)
+                // This window's own save can come first, so the save doesn't ask for a revision.
+                let saved = try await otherWriter(on: fixture.runtime).save(
+                    workspace,
+                    fileURL: fixture.workspaceFileURL,
+                    expectedWorkspaceRevision: nil,
+                    expectedContentDigest: nil
+                )
+                XCTAssertEqual(saved.disposition, .applied)
+            } catch {
+                XCTFail("The other window's save failed: \(error)")
+            }
+        }
+
+        /// An agent start that is about to fail, in a workspace with two tabs. Each tab has its own file selected
+        /// and its own folder open.
+        @MainActor
+        private struct FailingStart {
+            let fixture: DurableAgentAdmissionFixture
+            let target: AgentModeViewModel.MCPSessionTarget
+            let other: ComposeTabState
+            let next: ComposeTabState
+            /// The tab of another window's session, with the ID of the agent's tab.
+            let successor: ComposeTabState
+            private let recovery = Recovery()
+
+            @MainActor
+            private final class Recovery {
+                var hasStepLeft = false
+            }
+
+            var manager: WorkspaceManagerViewModel {
+                fixture.window.workspaceManager
+            }
+
+            var prompts: PromptViewModel {
+                fixture.window.promptManager
+            }
+
+            /// `step` runs once the agent's tab is gone.
+            func duringRecovery(_ step: @escaping @MainActor () async -> Void) {
+                recovery.hasStepLeft = true
+                manager.setAgentAdmissionRecoveryWorkingCommitHandlerForTesting { _, _ in
+                    await step()
+                    recovery.hasStepLeft = false
+                    return true
+                }
+            }
+
+            /// Fails the start and checks that `tabInFront` shows its own state, and that each tab keeps its own
+            /// after the next save.
+            func fail(
+                expecting tabInFront: ComposeTabState,
+                closed: ComposeTabState? = nil,
+                afterwards: @MainActor () async -> Void = {}
+            ) async throws {
+                let files = fixture.window.workspaceFilesViewModel
+                defer {
+                    manager.setAgentAdmissionRecoveryWorkingCommitHandlerForTesting(nil)
+                    manager.setComposeTabFastStateDidApplyHandlerForTesting(nil)
+                    manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting(nil)
+                }
+
+                let result = await fixture.window.agentModeViewModel.mcpDiscardSessionTarget(target)
+                await afterwards()
+
+                XCTAssertEqual(result, .complete)
+                XCTAssertFalse(recovery.hasStepLeft, "the recovery had nothing to save, so it skipped the step")
+                XCTAssertEqual(manager.activeWorkspace?.activeComposeTabID, tabInFront.id)
+                XCTAssertEqual(files.selectedFiles.map(\.fullPath), tabInFront.selection.selectedPaths)
+                XCTAssertEqual(prompts.promptText, tabInFront.promptText)
+                XCTAssertFalse(prompts.isSwitchingComposeTab)
+                manager.publishActiveComposeTabSnapshot()
+                // Each load saves too, and a save gives up if the workspace changes twice in the meantime.
+                let isSaved = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
+                    await manager.pollAndSaveStateWithOutcomeAsync(
+                        workspaceID: fixture.workspaceID,
+                        source: WorkspaceSaveSource("failedStartOrdinarySave")
+                    ).acceptedForLifecycleAdmission
+                }
+                XCTAssertTrue(isSaved)
+                let saved = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                    at: fixture.workspaceFileURL,
+                    scheduleNormalizationWriteback: false
+                )
+                for (place, workspace) in try [("app", XCTUnwrap(manager.activeWorkspace)), ("file", saved)] {
+                    XCTAssertFalse(workspace.composeTabs.contains { $0.id == closed?.id }, place)
+                    for original in [other, next, tabInFront] where original.id != closed?.id {
+                        let tab = workspace.composeTabs.first { $0.id == original.id }
+                        let label = "\(original.name) tab, \(place)"
+                        XCTAssertEqual(tab?.selection.selectedPaths, original.selection.selectedPaths, label)
+                        // The app opens this folder by itself some time after it has loaded a workspace.
+                        let openFolders = tab?.expandedFolders.filter { !$0.hasSuffix("/_git_data") }
+                        XCTAssertEqual(openFolders, original.expandedFolders, label)
+                        XCTAssertEqual(tab?.contextOverrides, original.contextOverrides, label)
+                        XCTAssertEqual(tab?.promptText, original.promptText, label)
+                    }
+                }
+            }
+        }
+
+        private enum StartPlace { case newTabInFront, newTabInBackground, tabInFront }
+
+        private func makeFailingStart(
+            in place: StartPlace = .newTabInFront,
+            nextWasShown: Bool = false
+        ) async throws -> FailingStart {
+            let root = try makeTemporaryDirectory(named: "FailedStart")
+            // Each tab has a root folder of its own open, because the file view loads subfolders only later.
+            func makeTab(_ name: String) throws -> ComposeTabState {
+                let folder = root.appendingPathComponent(name, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let file = folder.appendingPathComponent("\(name).txt")
+                try name.write(to: file, atomically: true, encoding: .utf8)
+                return ComposeTabState(
+                    name: name,
+                    selection: StoredSelection(selectedPaths: [file.path]),
+                    expandedFolders: [folder.path],
+                    promptText: "\(name) prompt",
+                    contextOverrides: ContextBuilderOverrides(useOverridePrompt: true, overridePromptText: "\(name) override")
+                )
+            }
+            let (other, next, agent) = try (makeTab("other"), makeTab("next"), makeTab("agent"))
+            var successor = try makeTab("successor")
+            // The agent's tab goes to the end, so the last of the two tabs comes after it.
+            let fixture = try await DurableAgentAdmissionFixture.make(
+                repoPaths: [other, next, agent, successor].flatMap(\.expandedFolders),
+                tabs: [other, next]
+            )
+            trackCleanup {
+                await fixture.cleanup()
+                try? FileManager.default.removeItem(at: root)
+            }
+            let manager = fixture.window.workspaceManager
+            if nextWasShown {
+                // The app links a chat to a tab when it's first shown. Until that's saved, it counts as this
+                // window's change, and a merge keeps the tab.
+                await fixture.window.promptManager.switchComposeTab(next.id)
+                try await waitUntil("a chat for the next tab") {
+                    manager.composeTab(with: next.id)?.activeChatSessionID != nil
+                }
+                await fixture.window.promptManager.switchComposeTab(other.id)
+            }
+            // Loading the workspace opens other folders in the tab in front.
+            manager.updateComposeTab(other)
+            await manager.applyComposeTabState(other)
+            func saveEverything() async throws {
+                try await waitUntil("a save with nothing left to do") {
+                    if case .notRequired = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: fixture.workspaceID) {
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+            if nextWasShown {
+                try await saveEverything()
+            }
+            // The app refuses a start while one of its own saves is running.
+            var started: AgentModeViewModel.MCPSessionTarget?
+            try await waitUntil("the start") {
+                started = try? await fixture.window.agentModeViewModel.mcpResolveOrCreateSessionTarget(
+                    tabID: place == .tabInFront ? other.id : nil,
+                    sessionID: nil,
+                    createIfNeeded: true,
+                    sessionName: "Starting",
+                    expectedWorkspaceID: fixture.workspaceID
+                )
+                return started != nil
+            }
+            let target = try XCTUnwrap(started)
+            successor.id = target.tabID
+            successor.activeAgentSessionID = UUID()
+            if place == .tabInFront {
+                // The app can open a folder of its own in this tab, which would count as this window's change.
+                successor.expandedFolders = other.expandedFolders
+            }
+            if place == .newTabInFront {
+                await fixture.window.promptManager.switchComposeTab(target.tabID)
+                var agentTab = try XCTUnwrap(manager.composeTab(with: target.tabID))
+                agentTab.selection = agent.selection
+                agentTab.expandedFolders = agent.expandedFolders
+                agentTab.contextOverrides = agent.contextOverrides
+                manager.updateComposeTab(agentTab)
+                await manager.applyComposeTabState(agentTab)
+            }
+            // The agent's tab has to be in the file. Otherwise the recovery can have nothing to save, and it skips the
+            // step of a test.
+            try await saveEverything()
+            let shownFiles = fixture.window.workspaceFilesViewModel.selectedFiles.map(\.name)
+            XCTAssertEqual(shownFiles, [place == .newTabInFront ? "agent.txt" : "other.txt"])
+            return FailingStart(
+                fixture: fixture, target: target, other: place == .tabInFront ? next : other, next: next, successor: successor
+            )
+        }
+
         func testSecondWindowCannotStartPublishedProvisionalSessionBeforeAcceptance() async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup {
@@ -2596,7 +2971,10 @@ import XCTest
             self.workspaceFileURL = workspaceFileURL
         }
 
-        static func make() async throws -> DurableAgentAdmissionFixture {
+        static func make(
+            repoPaths: [String] = [],
+            tabs: [ComposeTabState] = [ComposeTabState(name: "Durable foreground")]
+        ) async throws -> DurableAgentAdmissionFixture {
             let container = FileManager.default.temporaryDirectory.appendingPathComponent(
                 "ConcurrentSameWorkspaceAgentRunAdmissionTests-Durable-\(UUID().uuidString)",
                 isDirectory: true
@@ -2619,12 +2997,11 @@ import XCTest
             GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false)
             do {
                 await window.workspaceManager.awaitInitialized()
-                let originalTab = ComposeTabState(name: "Durable foreground")
                 let workspace = WorkspaceModel(
                     name: "Concurrent durable admission \(UUID().uuidString.prefix(8))",
-                    repoPaths: [],
-                    composeTabs: [originalTab],
-                    activeComposeTabID: originalTab.id
+                    repoPaths: repoPaths,
+                    composeTabs: tabs,
+                    activeComposeTabID: tabs.first?.id
                 )
                 let workspaceFileURL = window.workspaceManager.workspaceFileURL(for: workspace)
                 try await createCommittedWorkspace(
