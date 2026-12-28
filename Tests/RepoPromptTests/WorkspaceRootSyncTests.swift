@@ -354,32 +354,79 @@ final class WorkspaceRootSyncTests: XCTestCase {
             }
         }
 
-        func testAFolderChangeInAnotherWindowLoadsTheJournalsFolders() async throws {
-            for (label, noticeIsAllItHears) in [("only the notice arrives", true), ("the list arrives before the notice", false)] {
-                let fixture = try await makeJournalFixture(foldersInFile: 1)
-                if noticeIsAllItHears {
+        /// A window that changes folders sends the others a notice. A folder list that another program wrote
+        /// comes without one.
+        func testANewFolderListLoadsItsFolders() async throws {
+            for (label, inFile, inJournal, listArrives, noticeArrives) in [
+                ("only the notice arrives", 1, 2, false, true),
+                ("the list arrives before the notice", 1, 2, true, true),
+                ("a list with another folder arrives without a notice", 1, 2, true, false),
+                ("a list with one folder less arrives without a notice", 2, 1, true, false)
+            ] {
+                let fixture = try await makeJournalFixture(foldersInFile: inFile)
+                let folders = Array(fixture.folders.prefix(inJournal))
+                if !listArrives {
                     fixture.window.stopDomainWorkspacePresentationBridgeForTesting()
                 }
                 // The other window closes the tab in this window's editor too.
                 try await commitWorkingDocument(of: fixture.workspaceID, in: fixture.runtime) {
-                    $0.repoPaths = fixture.folders
+                    $0.repoPaths = folders
                     $0.composeTabs.removeFirst()
                 }
-                if !noticeIsAllItHears {
-                    let arrives = await fixture.lists(fixture.folders)
+                if listArrives {
+                    let arrives = await fixture.lists(folders)
                     XCTAssertTrue(arrives, "\(label): the projection")
                 }
-                NotificationCenter.default.post(
-                    name: .workspaceRepoPathsDidChange,
-                    object: nil,
-                    userInfo: ["managerID": UUID(), "workspaceID": fixture.workspaceID]
-                )
+                if noticeArrives {
+                    NotificationCenter.default.post(
+                        name: .workspaceRepoPathsDidChange,
+                        object: nil,
+                        userInfo: ["managerID": UUID(), "workspaceID": fixture.workspaceID]
+                    )
+                }
                 let isLoaded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
-                    fixture.window.workspaceFilesViewModel.rootFolders.filter { !$0.isSystemRoot }.map(\.fullPath) == fixture.folders
+                    fixture.window.workspaceFilesViewModel.rootFolders.filter { !$0.isSystemRoot }.map(\.fullPath) == folders
                 }
                 XCTAssertTrue(isLoaded, "\(label): the loaded folders")
-                XCTAssertEqual(fixture.window.workspaceManager.activeWorkspace?.repoPaths, fixture.folders, "\(label): the window's list")
+                XCTAssertEqual(fixture.window.workspaceManager.activeWorkspace?.repoPaths, folders, "\(label): the window's list")
                 XCTAssertEqual(fixture.window.promptManager.promptText, "second", "\(label): the editor")
+            }
+        }
+
+        /// This window ignores its own notice, and its removal finds nothing to unload yet.
+        func testAFolderRemovedWhileItLoadsIsUnloaded() async throws {
+            for isRemovedHere in [false, true] {
+                let label = isRemovedHere ? "removed in this window" : "removed elsewhere"
+                let fixture = try await makeJournalFixture(foldersInFile: 1)
+                let files = fixture.window.workspaceFilesViewModel
+                let (kept, removed) = (fixture.folders[0], fixture.folders[1])
+                let hold = WindowRestoreHold()
+                defer { Task { await hold.open() } }
+                await files.workspaceFileContextStore.setRootLoadWillStartHandler { path in
+                    guard path == removed else { return }
+                    await hold.enterAndWait(workspaceID: fixture.workspaceID)
+                }
+                var wasLoaded = false
+                let subscription = files.$rootFolders.sink { wasLoaded = wasLoaded || $0.contains { $0.fullPath == removed } }
+                defer { subscription.cancel() }
+
+                try await commitWorkingDocument(of: fixture.workspaceID, in: fixture.runtime) { $0.repoPaths = fixture.folders }
+                let isLoading = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) { await hold.workspaceID != nil }
+                XCTAssertTrue(isLoading, "\(label): the second folder starts to load")
+                if isRemovedHere {
+                    await fixture.window.workspaceManager.removeFolder(removed)
+                } else {
+                    try await commitWorkingDocument(of: fixture.workspaceID, in: fixture.runtime) { $0.repoPaths = [kept] }
+                }
+                let arrives = await fixture.lists([kept])
+                await hold.open()
+                await files.workspaceFileContextStore.setRootLoadWillStartHandler(nil)
+
+                XCTAssertTrue(arrives, "\(label): the second list")
+                let isUnloaded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                    wasLoaded && files.rootFolders.filter { !$0.isSystemRoot }.map(\.fullPath) == [kept]
+                }
+                XCTAssertTrue(isUnloaded, "\(label): loaded \(files.rootFolders.map(\.fullPath)), the second folder was loaded: \(wasLoaded)")
             }
         }
 

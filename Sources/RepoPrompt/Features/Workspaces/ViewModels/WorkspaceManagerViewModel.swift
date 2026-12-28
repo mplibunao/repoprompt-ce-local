@@ -1458,6 +1458,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Without a runtime, it distinguishes local root edits from stale in-memory snapshots during full saves.
     private var lastSyncedRepoPathsByWorkspaceID: [UUID: [String]] = [:]
     private var pendingRepoPathSyncWorkspaceIDs: Set<UUID> = []
+    private var folderSyncTask: Task<Void, Never>?
+    private var isClosing = false
 
     /// Track if the active preset has diverged from its stored file selection
     @Published var activePresetIsDirty: Bool = false
@@ -1521,15 +1523,16 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func drainPendingRepoPathSyncIfNeeded() {
-        guard let activeWorkspaceID,
-              pendingRepoPathSyncWorkspaceIDs.remove(activeWorkspaceID) != nil,
-              let index = workspaceIndex(for: activeWorkspaceID),
-              !isRefreshing,
-              !isSwitchingWorkspace
-        else { return }
-        let workspace = workspaces[index]
-        Task { @MainActor [weak self] in
-            await self?.syncLoadedRootsWithWorkspace(workspace)
+        guard let activeWorkspaceID, pendingRepoPathSyncWorkspaceIDs.remove(activeWorkspaceID) != nil else { return }
+        startFolderSync(for: activeWorkspaceID)
+    }
+
+    /// Loads and unloads folders until they match the shown workspace. Each run waits for the one before, so
+    /// the last one sees every loaded folder and the newest list.
+    private func startFolderSync(for workspaceID: UUID) {
+        folderSyncTask = Task { [weak self, previous = folderSyncTask] in
+            await previous?.value
+            await self?.syncLoadedRootsUnlessBusy(for: workspaceID)
         }
     }
 
@@ -2842,6 +2845,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func prepareForWindowClose() {
+        isClosing = true
         workspaceActivityCoordinator.unregister(ownerID: instanceID)
         // Running saves go on. A canceled one can still finish and make the close save fail.
         pollTimer?.invalidate()
@@ -3130,8 +3134,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             if let incoming = answer.workspaces.first(where: { $0.document.workspaceID == workspaceID }) {
                 takeIn(incoming, catalogRevision: answer.catalogRevision)
             }
-            // The bridge can have brought the list already, without loading its folders.
-            await syncLoadedRootsUnlessBusy(for: workspaceID)
             return
         }
         let fileURL = workspaceFileURL(for: workspaces[index])
@@ -5812,7 +5814,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Replaces the list with documents from the runtime that already have this window's changes in them.
     private func showWorkspaces(_ list: [WorkspaceModel], merged: Set<UUID>, unsaved: Set<UUID>) {
         let lifecycleProjection = agentSessionProjectionReconciler?(list, workspaces, merged)
+        let previousFolders = activeWorkspace?.repoPaths
         workspaces = lifecycleProjection?.workspaces ?? list
+        if let activeWorkspace, activeWorkspace.repoPaths != previousFolders {
+            startFolderSync(for: activeWorkspace.id)
+        }
         // The editor would keep the old text otherwise, and the next key press would store it over the new one.
         if pendingPromptEdit == nil, let editorTab, let tab = composeTab(for: editorTab),
            tab.promptText != promptViewModel.promptText
@@ -13244,7 +13250,14 @@ class WorkspaceManagerViewModel: ObservableObject {
     @MainActor
     private func syncLoadedRootsWithWorkspace(_ workspace: WorkspaceModel) async {
         let wsID = workspace.id
-        guard activeWorkspaceID == wsID, workspaceIndex(for: wsID) != nil else { return }
+        // A switch unloads every folder by itself. One loaded after that would stay in the next workspace.
+        func canContinue() -> Bool {
+            if isSwitchingWorkspace {
+                pendingRepoPathSyncWorkspaceIDs.insert(wsID)
+            }
+            return activeWorkspaceID == wsID && workspaceIndex(for: wsID) != nil && !isSwitchingWorkspace && !isClosing
+        }
+        guard canContinue() else { return }
 
         func norm(_ p: String) -> String {
             ((p as NSString).expandingTildeInPath as NSString).standardizingPath
@@ -13277,16 +13290,17 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Unload anything no longer desired (order doesn't matter for unload)
         let toUnloadKeys = loadedKeys.subtracting(desiredKeys)
         for key in toUnloadKeys {
-            guard activeWorkspaceID == wsID, workspaceIndex(for: wsID) != nil else { return }
+            guard canContinue() else { return }
             if let path = loadedCanonicalMap[key] {
                 await fileManager.unloadRootFolderPath(path)
             }
         }
 
-        // Load in the same order as workspace.repoPaths
+        // Load in the same order as workspace.repoPaths. The list can change meanwhile, and unloading a removed
+        // folder that isn't loaded yet does nothing. This run then starts over with the new list.
         let toLoadOrdered = desiredOrdered.filter { loadedCanonicalMap[$0.lowercased()] == nil }
-        for p in toLoadOrdered {
-            guard activeWorkspaceID == wsID, workspaceIndex(for: wsID) != nil else { return }
+        for p in toLoadOrdered where self.workspace(withID: wsID)?.repoPaths == workspace.repoPaths {
+            guard canContinue() else { return }
             let url = fileManager.canonicalURL(for: p, assumingDirectory: true)
             do {
                 try await fileManager.loadFolder(at: url, for: workspace, freshStart: false)
@@ -13296,7 +13310,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         // Enforce order immediately after reconciliation
-        guard activeWorkspaceID == wsID, workspaceIndex(for: wsID) != nil else { return }
+        guard canContinue(), let current = self.workspace(withID: wsID) else { return }
+        guard current.repoPaths == workspace.repoPaths else { return await syncLoadedRootsWithWorkspace(current) }
         fileManager.reorderRootFolders(to: desiredOrdered)
     }
 
