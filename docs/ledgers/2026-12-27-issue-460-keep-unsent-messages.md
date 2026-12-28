@@ -20,6 +20,7 @@ Upstream `main` at `f9144ef72` saves the messages waiting in its queue under `pe
 
 - **No save while typing.** `needsSave` compares the composer with the message in the file. Marking the chat as changed at each key press would write the whole chat at every pause and would keep postponing the saves of a running reply.
 - **The copy from #603 takes the unsent message along.** A workspace switch or a window close copies a chat when it drops its session, after the run has stopped, because stopping can put queued messages back in the composer. The copy is now taken if `needsSave` says so, and no longer only for `isDirty`. Quitting uses the same code.
+- **The copy is also taken while a save of the chat is still running.** A second review found the gap: a save starts right after I clear a draft, and before it ends I type the same draft again. `needsSave` compares with the file from before that save and didn't see a change, so only the empty composer was written.
 - **Closing a window first loads a chat that's still loading** if something was typed in it, because only a loaded chat can be saved. A workspace switch doesn't wait for a load.
 - **The text isn't doubled.** When the editor leaves an archived tab, it stores its text for that tab again. The restore skips the saved text if the composer's text already starts with it. Text typed while the chat loads goes below the saved text.
 - **A chat whose file can't be read** keeps its text with the tab until the app quits, because the file must not be overwritten.
@@ -46,9 +47,10 @@ The tests are in `AgentTranscriptRestorationBindingTests`. They use a real windo
 - `testClosingTheWindowKeepsAMessageGivenBackToTheComposer` closes the window and opens the chat in a second one.
 - `testArchivingAChatThatCouldNotBeLoadedLeavesItsFile` now also checks that the typed text stays with the tab.
 - `testSwitchingWorkspacesAndBackKeepsTheUnsentMessage` types, switches the workspace and comes back.
+- `testSwitchingDuringASaveKeepsTextThatWasClearedAndTypedAgain` switches the workspace while a save without the text is still writing, and comes back.
 - `testClosingTheWindowDuringALoadKeepsTheTypedText` types and closes the window while the chat still loads.
 - `testLinkToAnotherChatInTheTabLeavesTheUnsentMessageWithItsOwnChat` opens another chat in the tab by link, with and without an unsent message of its own, and checks both files.
 
-The first four failed without the change, with nine failed assertions. The next two failed on top of #603 as long as a dropped chat was only copied for `isDirty`. The last one failed without the change for links: the first chat's text and workflow were in the linked chat's file and missing from its own. With the change all seven pass, and so do all 527 tests of the related suites for starting runs, the composer, workspace switches, saved sessions and the sidebar. Formatting, lint and the product build passed.
+The first four failed without the change, with nine failed assertions. The test for a running save failed while the copy depended on `needsSave` alone: the chat came back with an empty composer. The other two tests for switching and closing failed on top of #603 as long as a dropped chat was only copied for `isDirty`. The test for links failed without its change: the first chat's text and workflow were in the linked chat's file and missing from its own. With the change all eight pass, and so do all 528 tests of the related suites for starting runs, the composer, workspace switches, saved sessions and the sidebar. Formatting, lint and the product build passed.
 
 The debug app hasn't been checked yet.

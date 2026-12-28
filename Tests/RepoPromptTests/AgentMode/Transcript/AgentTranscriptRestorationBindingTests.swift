@@ -1490,6 +1490,40 @@
             }
         }
 
+        /// A save that is still running when the switch drops the session can hold an older composer.
+        /// Text that was cleared before that save and typed again during it must not be lost, although
+        /// it equals the text that the file held before the save.
+        func testSwitchingDuringASaveKeepsTextThatWasClearedAndTypedAgain() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let writes = PreparationGate()
+                defer { writes.open() }
+                let held = try await loadSavedChat(fixture)
+                viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
+                await viewModel.flushSave(for: tabID)
+                XCTAssertEqual(try savedChat(fixture).unsentMessage?.text, "Not sent yet", "Precondition: the file holds the text.")
+
+                holdSaves(of: viewModel, at: writes)
+                viewModel.storeEditorDraftText(for: tabID, "")
+                let runningSave = Task { await viewModel.flushSave(for: tabID) }
+                defer { runningSave.cancel() }
+                try await waitUntil("the save without the text is writing") { writes.entryCount == 1 }
+                viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
+                // The approval store can mark the chat as changed late, and that alone would save it.
+                held.session.isDirty = false
+
+                _ = try await switchToAnotherWorkspace(fixture)
+                XCTAssertEqual(writes.entryCount, 1, "The copy didn't wait for the running save.")
+                writes.open()
+                await runningSave.value
+                try await switchWorkspace(of: fixture, to: fixture.workspace.id)
+
+                let reopened = await viewModel.ensureSessionReady(tabID: tabID)
+                XCTAssertEqual(reopened.draftText, "Not sent yet")
+            }
+        }
+
         /// A link can open another chat in the tab. The unsent message stays with the chat it was typed
         /// in. The editor still holds it at that moment, and must not store it in the linked chat.
         func testLinkToAnotherChatInTheTabLeavesTheUnsentMessageWithItsOwnChat() async throws {

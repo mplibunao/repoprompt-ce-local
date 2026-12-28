@@ -16493,9 +16493,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// in the background, if it has unsaved changes. Its delayed save would no longer find the chat.
     /// The write comes after one that is still running for the chat, and a load of the chat waits for it.
     private func writeBeforeDrop(_ session: TabSession) {
+        // `needsSave` compares the composer with the file from before a running save, and that save
+        // may be writing other text.
+        let saveIsRunning = session.activeAgentSessionID.map { saveInFlightSessionIDs.contains($0) } ?? false
         guard !AppLaunchConfiguration.current.suppressesAgentSessionPersistence
             || bypassesAgentSessionPersistenceSuppressionForTesting,
-            session.needsSave, session.isSavedChatLoaded,
+            session.needsSave || saveIsRunning, session.isSavedChatLoaded,
             session.activeAgentSessionID != nil || !session.items.isEmpty
         else { return }
         guard let workspace = workspaceForSaving(session), let sessionID = ensureSessionBoundToTab(session) else {
