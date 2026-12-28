@@ -77,6 +77,28 @@ enum ProcessLauncher {
         }
     #endif
 
+    #if DEBUG
+        private static let isTestProcess = NSClassFromString("XCTestCase") != nil
+        private static let providerCommands = Set(
+            [
+                CLILaunchProfiles.claudeCode, CLILaunchProfiles.codex, CLILaunchProfiles.openCode,
+                CLILaunchProfiles.cursor, CLILaunchProfiles.grokBuild
+            ].map(\.commandName)
+        )
+
+        /// An installed CLI runs in the developer's own account, so a test may start only one that it wrote to
+        /// its temporary folder. A command can be a resolved link, such as `~/.local/share/claude/versions/2.1` or
+        /// `~/.grok/downloads/grok-macos-aarch64`, so a folder named after a provider counts, and so does a program
+        /// whose name starts with one. A folder such as `~/.codex` doesn't, because it can hold worktrees.
+        private static func isInstalledProviderCLI(_ command: String) -> Bool {
+            let path = command.split(separator: "/")
+            guard providerCommands.contains(where: { path.contains(Substring($0)) || path.last?.hasPrefix($0) == true }) else { return false }
+            let folder = URL(fileURLWithPath: command).deletingLastPathComponent().resolvingSymlinksInPath().path
+            let temporaryFolder = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+            return !(folder + "/").hasPrefix(temporaryFolder + "/")
+        }
+    #endif
+
     private enum InitializationFailure {
         case fileActions(errno: Int32)
         case attributes(errno: Int32)
@@ -89,6 +111,12 @@ enum ProcessLauncher {
         workingDirectory: String?,
         initializationFailure: InitializationFailure?
     ) throws -> SpawnedProcess {
+        #if DEBUG
+            if isTestProcess, isInstalledProviderCLI(command) {
+                print("[ProcessLauncher] A test tried to start an installed provider CLI: \(command)")
+                throw ProcessLauncherError.spawnFailed(errno: EPERM)
+            }
+        #endif
         var stdinPipe: [Int32] = [-1, -1]
         var stdoutPipe: [Int32] = [-1, -1]
         var stderrPipe: [Int32] = [-1, -1]
