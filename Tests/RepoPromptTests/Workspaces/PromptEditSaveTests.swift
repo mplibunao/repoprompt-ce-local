@@ -399,6 +399,31 @@ import XCTest
             }
         }
 
+        /// The file keeps its place when a workspace gets another name. The window learns that place from the
+        /// projection of the workspace it has created.
+        func testAWorkspaceCreatedHereCanBeRenamed() async throws {
+            try await runQuitRow("a rename after a creation") { row in
+                let created = row.manager.createWorkspace(name: "Created", repoPaths: [])
+                try await waitUntil("the runtime to create it") {
+                    await row.stage.runtime.workspaceStore.canonicalWorkspaceSnapshot(created.id) != nil
+                }
+                let snapshot = await row.stage.runtime.workspaceStore.canonicalWorkspaceSnapshot(created.id)
+                let fileURL = try XCTUnwrap(snapshot).document.fileURL
+                // The window handles the events in order, so it has handled the creation when it forgets the first save.
+                for text in ["one", "two"] {
+                    store(text, in: row.second, of: row)
+                    try await waitForACleanVersion(row.manager)
+                }
+                try await waitUntil("the window to handle its own events") {
+                    row.manager.sentDocuments.filter { $0.workspaceID == row.workspace.id }.count == 1
+                }
+                row.manager.renameWorkspace(created, newName: "Renamed")
+                try await waitUntil("the new name in the file") {
+                    (try? savedWorkspace(at: fileURL))?.name == "Renamed"
+                }
+            }
+        }
+
         func testAWindowForgetsItsOlderWrites() async throws {
             try await runQuitRow("several saves") { row in
                 let remembered = { row.manager.sentDocuments.filter { $0.workspaceID == row.workspace.id }.count }
@@ -479,6 +504,283 @@ import XCTest
                 makeWindowDisappear(row.stage.window)
                 await row.manager.waitForSaves()
                 XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs.map(\.promptText), ["First", "newer"])
+            }
+        }
+
+        // MARK: - Two writers
+
+        func testAPinnedTabTakesAnotherWritersChanges() async throws {
+            try await runQuitRow("a pinned tab", firstTab: ComposeTabState(name: "One", isPinned: true, promptText: "First")) { row in
+                try await saveElsewhere(row, thenShow: "renamed") {
+                    $0.composeTabs[0].isPinned = false
+                    $0.composeTabs[0].name = "Theirs"
+                }
+                XCTAssertEqual(row.storedTab(row.first)?.name, "Theirs")
+                XCTAssertEqual(row.storedTab(row.first)?.isPinned, false)
+
+                row.manager.markWorkspaceDirty()
+                try await waitForACleanVersion(row.manager)
+                let saved = try XCTUnwrap(savedWorkspace(at: row.fileURL).composeTabs.first)
+                XCTAssertEqual(saved.name, "Theirs", "the file after this window's save")
+                XCTAssertFalse(saved.isPinned, "the file after this window's save")
+            }
+        }
+
+        /// The other writer's text goes into a copy of the tab. Later texts replace it there until
+        /// somebody edits the copy.
+        func testTwoPromptsForOneTabAreBothKept() async throws {
+            try await runQuitRow("two prompts for one tab") { row in
+                let prompts = { row.manager.workspace(withID: row.workspace.id)?.composeTabs.map(\.promptText) }
+                store("mine", in: row.second, of: row)
+                for text in ["one", "two", "three"] {
+                    try await saveElsewhere(row, thenShow: text) { $0.composeTabs[1].promptText = text }
+                    XCTAssertEqual(prompts(), ["First", "mine", text])
+                }
+                let copy = try XCTUnwrap(row.manager.workspace(withID: row.workspace.id)?.composeTabs.last)
+                XCTAssertEqual(copy.name, "Two (other window)")
+                store("edited", in: copy.id, of: row)
+                try await saveElsewhere(row, thenShow: "four") { $0.composeTabs[1].promptText = "four" }
+                XCTAssertEqual(prompts(), ["First", "mine", "edited", "four"])
+
+                try await waitForACleanVersion(row.manager)
+                XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs.map(\.promptText), ["First", "mine", "edited", "four"])
+            }
+        }
+
+        func testTextStillInTheEditorIsKeptBesideAnotherWritersText() async throws {
+            try await runQuitRow("text still in the editor") { row in
+                row.stage.window.stopDomainWorkspacePresentationBridgeForTesting()
+                try await saveElsewhere(row) {
+                    $0.composeTabs[0].promptText = "theirs"
+                    $0.composeTabs[1].name = "arrived"
+                }
+                row.editor.promptText = "typed"
+                row.manager.reloadWorkspacesFromDisk()
+                try await waitUntil("the other writer's document") { row.storedTab(row.second)?.name == "arrived" }
+                XCTAssertEqual(row.manager.activeWorkspace?.composeTabs.map(\.promptText), ["typed", "theirs", "Second"])
+                XCTAssertEqual(row.editor.promptText, "typed")
+            }
+        }
+
+        /// Going back to an earlier text is an edit too. Without the bridge, the window learns only from
+        /// the outcome of its own write that the runtime has the text in between.
+        func testGoingBackToAnEarlierTextStaysAnEdit() async throws {
+            try await runQuitRow("back to an earlier text") { row in
+                row.stage.window.stopDomainWorkspacePresentationBridgeForTesting()
+                store("between", in: row.second, of: row)
+                try await row.manager.debugPublishWorkingDocumentToDomainAuthority(XCTUnwrap(row.manager.activeWorkspace))
+                store("Second", in: row.second, of: row)
+                try await saveElsewhere(row) {
+                    XCTAssertEqual($0.composeTabs[1].promptText, "between", "the runtime's document")
+                    $0.composeTabs[1].name = "arrived"
+                }
+                row.manager.reloadWorkspacesFromDisk()
+                try await waitUntil("the other writer's document") { row.storedTab(row.second)?.name == "arrived" }
+                XCTAssertEqual(row.manager.activeWorkspace?.composeTabs.map(\.promptText), ["First", "Second"])
+            }
+        }
+
+        /// The runtime has the text in between, but the save that sent it is still writing the file. The window
+        /// then learns of it from its own echo, or from a projection that comes first.
+        func testGoingBackDuringASaveStaysAnEdit() async throws {
+            for hearsItsEcho in [true, false] {
+                try await runQuitRow(hearsItsEcho ? "after the echo" : "before the echo") { row in
+                    if !hearsItsEcho {
+                        row.stage.window.stopDomainWorkspacePresentationBridgeForTesting()
+                    }
+                    let hold = try await holdSave(in: row) {
+                        store("between", in: row.second, of: row)
+                        row.manager.pollAndSaveState()
+                    }
+                    let newest = try await runtimeWorkspace(row.workspace.id, in: row.stage.runtime)
+                    var theirs = newest.model
+                    XCTAssertEqual(theirs.composeTabs[1].promptText, "between", "\(row.label): the runtime's document")
+                    if hearsItsEcho {
+                        try await waitUntil("the window to handle its echo") {
+                            row.manager.debugDomainAuthorityBaseline(for: row.workspace.id).digest == newest.snapshot.document.contentDigest
+                        }
+                        store("Second", in: row.second, of: row)
+                        theirs.composeTabs[1].name = "arrived"
+                        _ = try await otherWriter(on: row.stage.runtime).replaceWorking(
+                            theirs,
+                            fileURL: row.fileURL,
+                            expectedWorkspaceRevision: newest.snapshot.revisions.workingRevision
+                        )
+                        try await waitUntil("the other writer's change") { row.storedTab(row.second)?.name == "arrived" }
+                    } else {
+                        store("Second", in: row.second, of: row)
+                        let another = makeWorkspace("Another", on: row.stage)
+                        _ = try await createSavedWorkspace(another, in: row.stage.runtime, storage: row.stage.storage)
+                        row.manager.reloadWorkspacesFromDisk()
+                        try await waitUntil("the projection") { row.manager.workspace(withID: another.id) != nil }
+                    }
+                    XCTAssertEqual(row.storedTab(row.second)?.promptText, "Second", row.label)
+                    await hold.open()
+                    await row.manager.waitForSaves()
+                }
+            }
+        }
+
+        /// The save starts over with the merged workspace. Its own copy is from before the other change.
+        func testARunningSaveDoesNotUndoAnotherWritersChange() async throws {
+            try await runQuitRow("a change during a save") { shown in
+                let workspace = try await addUnshownWorkspace(on: shown.stage)
+                let snapshot = await shown.stage.runtime.workspaceStore.canonicalWorkspaceSnapshot(workspace.id)
+                let unshown = try Row(
+                    label: "a workspace that isn't shown",
+                    stage: shown.stage,
+                    workspace: workspace,
+                    fileURL: XCTUnwrap(snapshot).document.fileURL
+                )
+                for row in [shown, unshown] {
+                    store("mine", in: row.second, of: row)
+                    row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { workspaceID, _, _ in
+                        guard workspaceID == row.workspace.id else { return }
+                        await row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+                        try? await self.saveElsewhere(row, thenShow: "arrived") { $0.composeTabs[0].name = "Theirs" }
+                    }
+                    try await waitForACleanVersion(row.manager, workspaceID: row.workspace.id)
+                    let saved = try savedWorkspace(at: row.fileURL).composeTabs
+                    XCTAssertEqual(saved.map(\.name), ["Theirs", "Two"], row.label)
+                    XCTAssertEqual(saved.map(\.promptText), ["First", "mine"], row.label)
+                }
+            }
+        }
+
+        /// A save takes the folder list from the file when the window's own list looks saved.
+        func testAFolderAddedHereSurvivesAnotherWritersSave() async throws {
+            try await runQuitRow("a folder added here") { row in
+                let added = try makeTestDirectory(name: "AddedFolder").path
+                let index = try XCTUnwrap(row.manager.workspaces.firstIndex { $0.id == row.workspace.id })
+                row.manager.workspaces[index].repoPaths.append(added)
+                try await saveElsewhere(row, thenShow: "arrived") { $0.composeTabs[1].name = "Theirs" }
+                try await waitForACleanVersion(row.manager)
+                let saved = try savedWorkspace(at: row.fileURL)
+                XCTAssertEqual(saved.repoPaths, row.workspace.repoPaths + [added])
+                XCTAssertEqual(saved.composeTabs.map(\.name), ["One", "Theirs"])
+            }
+        }
+
+        /// A list reload can have read the runtime just before this window's own commit.
+        func testAnOlderSnapshotDoesNotBringOldTextBack() async throws {
+            try await runQuitRow("an older snapshot") { row in
+                let older = await row.stage.runtime.workspaceStore.snapshot()
+                store("newest", in: row.second, of: row)
+                try await row.manager.debugPublishWorkingDocumentToDomainAuthority(XCTUnwrap(row.manager.activeWorkspace))
+                func byID<Value>(_ value: (DomainWorkspaceSnapshot) -> Value) -> [UUID: Value] {
+                    Dictionary(uniqueKeysWithValues: older.workspaces.map { ($0.document.workspaceID, value($0)) })
+                }
+                try row.manager.applyDomainWorkspaceProjection(
+                    older.workspaces.map {
+                        try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                            documentBytes: $0.document.documentBytes,
+                            fileURL: $0.document.fileURL
+                        )
+                    },
+                    fileURLsByWorkspaceID: byID(\.document.fileURL),
+                    revisionsByWorkspaceID: byID(\.revisions),
+                    digestsByWorkspaceID: byID(\.document.contentDigest),
+                    healthByWorkspaceID: byID(\.health),
+                    catalogRevision: older.catalogRevision,
+                    preferredActiveWorkspaceID: row.workspace.id,
+                    publicationSequence: older.publicationSequence
+                )
+                XCTAssertEqual(row.storedTab(row.second)?.promptText, "newest")
+            }
+        }
+
+        /// All three writes are done before the window hears of the first. The new workspace starts at a
+        /// revision below the one this window knows.
+        func testAWindowTakesAWorkspaceThatWasDeletedAndCreatedAtOnce() async throws {
+            try await runQuitRow("deleted and created at once") { row in
+                try await saveElsewhere(row, thenShow: "a later revision") { _ in }
+                let workspaceStore = row.stage.runtime.workspaceStore
+                let newest = await workspaceStore.canonicalWorkspaceSnapshot(row.workspace.id)
+                let revision = try XCTUnwrap(newest).revisions.workingRevision
+                let document = { (text: String) throws -> DomainWorkspaceDocument in
+                    var workspace = row.workspace
+                    workspace.composeTabs[0].promptText = text
+                    return try DomainWorkspaceDocument.decode(
+                        documentBytes: JSONEncoder().encode(workspace),
+                        fileURL: row.fileURL
+                    )
+                }
+                // The window handles the first event only after all three writes, so that event's snapshot
+                // shows the new workspace already.
+                let commands: [(DomainWorkspaceCommand, UInt64)] = try [
+                    (.replaceWorkingDocument(document("before the deletion")), revision),
+                    (.deleteWorkspace(workspaceID: row.workspace.id), revision + 1),
+                    (.createWorkspace(document("created again")), 0)
+                ]
+                let finished = DispatchSemaphore(value: 0)
+                Task.detached {
+                    for (command, revision) in commands {
+                        _ = await workspaceStore.execute(.init(
+                            operationID: UUID(),
+                            expectedWorkspaceRevision: revision,
+                            origin: .appPresentation(windowID: -1),
+                            command: command
+                        ))
+                    }
+                    finished.signal()
+                }
+                XCTAssertEqual(finished.wait(timeout: .now() + 5), .success, "the three writes")
+                try await waitUntil("the window to take the new workspace") {
+                    row.storedTab(row.first)?.promptText == "created again"
+                }
+            }
+        }
+
+        /// The cleanup puts the duplicate's tab into the window's list before it saves.
+        func testAFailedCleanupKeepsItsTabOnlyIfTheRuntimeHasIt() async throws {
+            for (label, runtimeHasTheTab, texts) in [
+                ("an edit stops the cleanup", false, ["First", "typed"]),
+                ("the runtime can't write the file", true, ["First", "mine", "duplicate"])
+            ] {
+                try await runQuitRow(label) { row in
+                    // Soon after a workspace opens, the window links a new chat to the selected tab and
+                    // records the open folders there. If that happens during the cleanup, it can skip the
+                    // duplicate before its save, and both rows need that save.
+                    try await waitUntil("the window to finish opening the workspace") {
+                        guard let tab = row.storedTab(row.first) else { return false }
+                        return tab.activeChatSessionID != nil && !tab.expandedFolders.isEmpty
+                    }
+                    // The runtime's current document is one that this window sent.
+                    store("mine", in: row.second, of: row)
+                    try await waitForACleanVersion(row.manager)
+                    let duplicate = WorkspaceModel(
+                        name: "Duplicate",
+                        repoPaths: row.workspace.repoPaths,
+                        composeTabs: [ComposeTabState(name: "Only in the duplicate", isPinned: true, promptText: "duplicate")]
+                    )
+                    _ = try await createSavedWorkspace(duplicate, in: row.stage.runtime, storage: row.stage.storage)
+                    try await waitUntil("the window to list the duplicate") {
+                        row.manager.workspace(withID: duplicate.id) != nil
+                    }
+                    row.manager.setDuplicateCleanupBackupDirectoryForTesting(row.stage.storage.appendingPathComponent("backups"))
+                    let folder = row.fileURL.deletingLastPathComponent().path
+                    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+                    row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { workspaceID, _, _ in
+                        guard workspaceID == row.workspace.id else { return }
+                        await row.manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+                        let texts = await row.manager.workspace(withID: workspaceID)?.composeTabs.map(\.promptText)
+                        XCTAssertEqual(texts, ["First", "mine", "duplicate"], "\(label): the window's copy during the save")
+                        if runtimeHasTheTab {
+                            try? FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder)
+                        } else {
+                            await self.store("typed", in: row.second, of: row)
+                        }
+                    }
+                    let cleanup = await row.manager.consolidateDuplicateWorkspaces()
+                    XCTAssertEqual(cleanup.skipped.map(\.workspaceID), [duplicate.id], label)
+                    let afterCleanup = row.manager.activeWorkspace?.composeTabs.map(\.promptText)
+                    XCTAssertEqual(afterCleanup, texts, "\(label): \(cleanup.skipped.map(\.reason))")
+
+                    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder)
+                    row.manager.markWorkspaceDirty()
+                    try await waitForACleanVersion(row.manager)
+                    XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs.map(\.promptText), texts, label)
+                }
             }
         }
 
@@ -751,7 +1053,7 @@ import XCTest
             try await waitUntil("this window's tab to get the newer text") {
                 row.storedTab(row.first)?.promptText == "newer"
             }
-            XCTAssertEqual(row.editor.promptText, "First", "\(row.label): the editor before the save")
+            XCTAssertEqual(row.editor.promptText, "newer", "\(row.label): the editor before the save")
             // Only a persisted save makes a changed version clean, so this window has saved afterwards.
             row.manager.markWorkspaceDirty()
             try await assertSaved(row, first: "newer", editor: "newer")
@@ -783,10 +1085,11 @@ import XCTest
             if !duringASave {
                 await cancelTheSave()
             }
-            // The text comes back in the second tab. In the first, a copy of the editor's text would hide
-            // that this window ignored it.
-            for (index, text) in [(0, "newer"), (1, "newer"), (1, "Second")] {
+            // The first tab still has "held", which the canceled save never delivered. The other writer's
+            // text goes into its copy. The second tab gets a text and then its old one back.
+            for (tabID, text) in [(row.first, "newer"), (row.second, "newer"), (row.second, "Second")] {
                 var changed = try XCTUnwrap(row.manager.workspace(withID: row.workspace.id))
+                let index = try XCTUnwrap(changed.composeTabs.firstIndex { $0.id == tabID })
                 changed.composeTabs[index].promptText = text
                 _ = try await otherWriter(on: row.stage.runtime).save(
                     changed,
@@ -794,15 +1097,14 @@ import XCTest
                     expectedWorkspaceRevision: nil,
                     expectedContentDigest: nil
                 )
-                try await waitUntil("this window's tab \(index + 1) to get \(text)") {
-                    row.manager.workspace(withID: row.workspace.id)?.composeTabs[index].promptText == text
-                }
+                let shownIn = tabID == row.first ? WorkspaceDocumentMerge.copyID(of: tabID, number: 1) : tabID
+                try await waitUntil("this window to get \(text)") { row.storedTab(shownIn)?.promptText == text }
             }
             if duringASave {
                 await cancelTheSave()
             }
             row.manager.markWorkspaceDirty()
-            try await assertSaved(row, first: "newer", editor: "newer")
+            try await assertSaved(row, first: "held", editor: "held")
             await row.editor.switchComposeTab(row.second)
             XCTAssertEqual(row.editor.promptText, "Second", "\(row.label): the editor on the second tab")
         }
@@ -930,8 +1232,8 @@ import XCTest
             return stage
         }
 
-        private func makeRow(_ label: String, on stage: Stage) async throws -> Row {
-            let workspace = makeWorkspace(label, on: stage)
+        private func makeRow(_ label: String, on stage: Stage, firstTab: ComposeTabState? = nil) async throws -> Row {
+            let workspace = makeWorkspace(label, on: stage, firstTab: firstTab)
             let fileURL = try await createSavedWorkspace(workspace, in: stage.runtime, storage: stage.storage)
             try await switchWindow(stage.window, to: workspace.id)
             XCTAssertEqual(stage.window.promptManager.promptText, "First", "\(label): the editor at the start")
@@ -979,11 +1281,42 @@ import XCTest
             await finishQueuedMainWork()
         }
 
+        /// Stores text the way the MCP `prompt` tool does. The window doesn't send it to the runtime.
+        private func store(_ text: String, in tabID: UUID, of row: Row) {
+            guard var tab = row.storedTab(tabID) else { return XCTFail("\(row.label): no tab for \(text)") }
+            tab.promptText = text
+            XCTAssertTrue(row.manager.updateComposeTabStoredOnly(tab, inWorkspaceID: row.workspace.id), row.label)
+        }
+
+        /// Another writer changes the runtime's newest document and saves it. With `marker` it also
+        /// gives the workspace's search text that value, and this waits until the window has it.
+        private func saveElsewhere(
+            _ row: Row,
+            thenShow marker: String? = nil,
+            _ change: (inout WorkspaceModel) -> Void
+        ) async throws {
+            let newest = try await runtimeWorkspace(row.workspace.id, in: row.stage.runtime)
+            var workspace = newest.model
+            change(&workspace)
+            workspace.lastSearchQuery = marker ?? workspace.lastSearchQuery
+            let outcome = try await otherWriter(on: row.stage.runtime).save(
+                workspace,
+                fileURL: row.fileURL,
+                expectedWorkspaceRevision: newest.snapshot.revisions.workingRevision,
+                expectedContentDigest: nil
+            )
+            XCTAssertEqual(outcome.disposition, .applied, row.label)
+            guard let marker else { return }
+            try await waitUntil("the window to get the other writer's \(marker)") {
+                row.manager.workspace(withID: row.workspace.id)?.lastSearchQuery == marker
+            }
+        }
+
         /// Saves until nothing is left to save. A single save can give up, because typing moves the
         /// version twice more after a moment and a save retries only once.
-        private func waitForACleanVersion(_ manager: WorkspaceManagerViewModel) async throws {
+        private func waitForACleanVersion(_ manager: WorkspaceManagerViewModel, workspaceID: UUID? = nil) async throws {
             try await waitUntil("a save with nothing left to do") {
-                if case .notRequired = await manager.pollAndSaveStateWithOutcomeAsync() {
+                if case .notRequired = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID) {
                     true
                 } else {
                     false
@@ -994,10 +1327,14 @@ import XCTest
         // MARK: - Quit
 
         /// Runs `body` with a new window on a new runtime, and ends the quit it started.
-        private func runQuitRow(_ label: String, _ body: (Row) async throws -> Void) async throws {
+        private func runQuitRow(
+            _ label: String,
+            firstTab: ComposeTabState? = nil,
+            _ body: (Row) async throws -> Void
+        ) async throws {
             defer { WindowStatesManager.shared.setTerminatingForTesting(false) }
             do {
-                try await body(makeRow(label, on: makeStage()))
+                try await body(makeRow(label, on: makeStage(), firstTab: firstTab))
             } catch {
                 XCTFail("\(label): \(error)")
             }

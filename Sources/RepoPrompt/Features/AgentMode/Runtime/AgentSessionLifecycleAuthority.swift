@@ -312,9 +312,13 @@ final class AgentSessionLifecycleAuthority {
     func reconcileProjection(
         projectedWorkspaces: [WorkspaceModel],
         currentWorkspaces: [WorkspaceModel],
+        mergedWorkspaceIDs: Set<UUID> = [],
         claims: [ProtectionClaim]
     ) -> ProjectionOutcome {
-        let protectedClaims = claims.filter(\.isProtected)
+        // A merge has already kept what this window changed. There, only a loaded chat still needs protection.
+        let protectedClaims = claims.filter {
+            $0.isLive || ($0.isProtected && !mergedWorkspaceIDs.contains($0.identity.workspaceID))
+        }
         guard !protectedClaims.isEmpty else {
             return ProjectionOutcome(
                 workspaces: projectedWorkspaces,
@@ -357,7 +361,14 @@ final class AgentSessionLifecycleAuthority {
 
             for claim in workspaceClaims {
                 let tabID = claim.identity.tabID
-                if let sessionID = claim.identity.sessionID {
+                var tab = claim.tab
+                if mergedWorkspaceIDs.contains(workspaceID),
+                   let mergedTab = (previous.composeTabs + previous.stashedTabs.map(\.tab)).first(where: { $0.id == tabID })
+                {
+                    tab = mergedTab
+                    tab.activeAgentSessionID = claim.tab.activeAgentSessionID
+                }
+                if let sessionID = tab.activeAgentSessionID {
                     for tabIndex in next.composeTabs.indices
                         where next.composeTabs[tabIndex].id != tabID
                         && next.composeTabs[tabIndex].activeAgentSessionID == sessionID
@@ -366,11 +377,11 @@ final class AgentSessionLifecycleAuthority {
                     }
                 }
                 if let index = next.composeTabs.firstIndex(where: { $0.id == tabID }) {
-                    next.composeTabs[index] = claim.tab
+                    next.composeTabs[index] = tab
                 } else if let localIndex = currentWorkspace.composeTabs.firstIndex(where: { $0.id == tabID }) {
-                    next.composeTabs.insert(claim.tab, at: min(localIndex, next.composeTabs.count))
+                    next.composeTabs.insert(tab, at: min(localIndex, next.composeTabs.count))
                 } else {
-                    next.composeTabs.append(claim.tab)
+                    next.composeTabs.append(tab)
                 }
             }
 
@@ -385,7 +396,7 @@ final class AgentSessionLifecycleAuthority {
             protectedWorkspaceIDs.insert(workspaceID)
             let changedClaims = workspaceClaims.filter { claim in
                 let previousTab = previous.composeTabs.first(where: { $0.id == claim.identity.tabID })
-                return previousTab != claim.tab
+                return previousTab != next.composeTabs.first(where: { $0.id == claim.identity.tabID })
                     || previous.stashedTabs.contains(where: { $0.tab.id == claim.identity.tabID })
                     || (claim.isActive && previous.activeComposeTabID != claim.identity.tabID)
             }

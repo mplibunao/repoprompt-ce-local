@@ -534,6 +534,21 @@ import XCTest
             XCTAssertEqual(manager.duplicateWorkspaceGroups().count, 1)
             XCTAssertTrue(FileManager.default.fileExists(atPath: chatSidecarURL.path))
             XCTAssertTrue(FileManager.default.fileExists(atPath: agentSidecarURL.path))
+
+            // The restore made it visible. That is saved, so it isn't a change that wins over another window's.
+            var hiddenElsewhere = authoritativeRestored
+            hiddenElsewhere.isHiddenInMenus = true
+            let hideOutcome = try await DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -799).save(
+                hiddenElsewhere,
+                fileURL: workspaceFileURL(for: duplicate),
+                expectedWorkspaceRevision: nil,
+                expectedContentDigest: nil
+            )
+            XCTAssertEqual(hideOutcome.disposition, .applied)
+            let hiddenSequence = await (runtime.workspaceStore.snapshot()).publicationSequence
+            let projectedHide = await presentationBridge.waitUntilProjected(through: hiddenSequence)
+            XCTAssertTrue(projectedHide)
+            XCTAssertEqual(manager.workspace(withID: duplicate.id)?.isHiddenInMenus, true)
         }
 
         func testConcurrentAuthorityUpdateWinsInsteadOfBeingOverwrittenByCleanup() async throws {
@@ -551,7 +566,8 @@ import XCTest
                 name: "Duplicate",
                 repoPaths: canonical.repoPaths,
                 lastUsed: Date(timeIntervalSince1970: 100),
-                selectedMetaPromptIDs: [mergedPromptID]
+                selectedMetaPromptIDs: [mergedPromptID],
+                composeTabs: [ComposeTabState(name: "Only in the duplicate", promptText: "duplicate")]
             )
             try writeWorkspace(canonical)
             try writeWorkspace(duplicate)
@@ -644,7 +660,8 @@ import XCTest
             let authoritativeCanonical = try await authoritativeWorkspace(canonical.id, in: runtime)
             XCTAssertEqual(authoritativeCanonical.currentPromptText, externalPrompt)
             XCTAssertFalse(authoritativeCanonical.selectedMetaPromptIDs.contains(mergedPromptID))
-            XCTAssertEqual(manager.workspace(withID: canonical.id), authoritativeCanonical)
+            // The window had put the merged workspace into its list before the save failed.
+            XCTAssertEqual(manager.workspace(withID: canonical.id), authoritativeCanonical, "the window's copy")
 
             let finalSnapshot = await runtime.workspaceStore.snapshot()
             let finalCanonical = try XCTUnwrap(finalSnapshot.workspaces.first {
