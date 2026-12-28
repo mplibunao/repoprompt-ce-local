@@ -16,6 +16,7 @@ struct WorkspaceSaveSource: Equatable, Hashable, ExpressibleByStringLiteral, Cus
     }
 
     static let pollTimer = WorkspaceSaveSource("pollTimer")
+    static let manual = WorkspaceSaveSource("manual")
     static let pollAndSaveState = WorkspaceSaveSource("pollAndSaveState")
     static let pollAndSaveStateAsync = WorkspaceSaveSource("pollAndSaveStateAsync")
     static let workspaceSwitchSaveState = WorkspaceSaveSource("workspaceSwitchSaveState")

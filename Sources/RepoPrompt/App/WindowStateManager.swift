@@ -1244,20 +1244,40 @@ class WindowStatesManager: ObservableObject {
         )
     }
 
-    /// Saves the open workspaces once more and waits for the saves of closing windows. Call it after
+    /// Saves the workspaces and stops everything that could still change them. An agent can write to a workspace
+    /// until it has stopped, so its last edits are kept after that. Call it after `signalTermination()`.
+    func saveAndStopForTermination() async {
+        // The shutdown lets go of the windows that are closing, but their agents can have written too.
+        let windows = terminationWindowSnapshot
+        defer { terminationWindowSnapshot.removeAll() }
+        await saveWorkspacesBeforeShutdown()
+        // Agent processes end before the MCP servers, so they are reaped and not orphaned.
+        await shutdownAllAgentSessions()
+        await stopAllServers()
+        terminationWindowSnapshot = windows
+        await saveWorkspacesBeforeShutdown(limit: .seconds(1))
+    }
+
+    /// Saves the open workspaces once more, waits for the saves of closing windows, and keeps the edits that
+    /// these saves don't cover, such as those in a workspace that no window shows. Call it after
     /// `signalTermination()`. A save can ignore cancellation, so at `limit` the quit goes on without it.
     func saveWorkspacesBeforeShutdown(limit: Duration = .seconds(3)) async {
         let deadline = ContinuousClock.now.advanced(by: limit)
         saveDeadline = deadline
         let managers = terminationWindowSnapshot.map(\.workspaceManager)
-        managers.forEach { $0.storePendingPromptEdit() }
+        managers.forEach { $0.flushEditors() }
         // A window that has left the list scheduled its own save when it closed.
         allWindows.forEach { $0.workspaceManager.startTimerSave() }
 
         let (results, result) = AsyncStream.makeStream(of: Bool.self)
-        Task {
-            for manager in managers {
-                await manager.waitForSaves()
+        let saves = Task {
+            await withTaskGroup(of: Void.self) { group in
+                for manager in managers {
+                    group.addTask { @MainActor in
+                        await manager.keepEditsInJournal()
+                        await manager.waitForSaves()
+                    }
+                }
             }
             result.yield(true)
         }
@@ -1267,6 +1287,7 @@ class WindowStatesManager: ObservableObject {
         }
         defer { timer.cancel() }
         guard await results.first(where: { _ in true }) != true else { return }
+        saves.cancel()
         managers.forEach { $0.cancelSavesLeftAtQuit() }
     }
 

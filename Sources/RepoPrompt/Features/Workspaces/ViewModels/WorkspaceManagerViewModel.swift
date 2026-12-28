@@ -746,6 +746,25 @@ enum WorkspacePersistenceFailureCategory: String, CaseIterable, Equatable {
         }
     }
 
+    /// The text of an alert about a workspace whose edits couldn't be saved.
+    func explanation(for workspaceName: String) -> String {
+        let problem = switch self {
+        case .localSavePreparationRetryExhausted, .authorityRevisionConflict:
+            "changed while it was being saved."
+        case .authorityExternalConflict:
+            "couldn't be saved. Something else edited its file."
+        case .authorityReadOnly:
+            "couldn't be saved. It's read-only because of a problem with its file."
+        case .lockTimedOut:
+            "couldn't be saved. Another process is using its file."
+        case .durabilityUncertain:
+            "couldn't be saved. An agent start that failed is still being undone."
+        case .cancelled, .persistenceFailure, .workspaceChanged, .unrecoverableDocument:
+            "couldn't be saved. Its file couldn't be written."
+        }
+        return "\"\(workspaceName)\" \(problem) Your edits are still in this window. Save the workspace again."
+    }
+
     static func classify(reason: String) -> Self {
         if let exact = Self(rawValue: reason) {
             return exact
@@ -2934,6 +2953,106 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Edits that a save left behind
+
+    /// This window's copy of a workspace if it has edits that the runtime doesn't have yet.
+    private func copyWithUnsentEdits(of workspaceID: UUID) -> WorkspaceModel? {
+        storePendingPromptEdit()
+        guard let copy = workspace(withID: workspaceID), !copy.isEphemeral,
+              let base = baseDocumentByID[workspaceID]?.workspace, copy != base else { return nil }
+        var origins = tabOrigins
+        let merged = WorkspaceDocumentMerge.merge(base: base, local: copy, incoming: base, origins: &origins)
+        return merged?.keepsOwnChanges ?? true ? copy : nil
+    }
+
+    /// Puts the edits that the saves left behind into the runtime's journal, for every workspace.
+    func keepEditsInJournal() async {
+        await withTaskGroup(of: Void.self) { group in
+            for workspaceID in workspaces.map(\.id) {
+                group.addTask { @MainActor in
+                    // A save that still runs can write text that was taken back since.
+                    await self.waitForSaves(of: workspaceID)
+                    _ = await self.keepEditsInJournal(of: workspaceID)
+                }
+            }
+        }
+    }
+
+    /// A save of the workspace that any window has scheduled or is running.
+    private func nextSave(of workspaceID: UUID) -> Task<Void, Never>? {
+        let windows = WindowStatesManager.shared
+        let managers = [self] + (windows.allWindows + windows.closingWindows).map(\.workspaceManager)
+        return managers.lazy.compactMap { $0.scheduledWorkspaceSaveTasks[workspaceID]?.values.first }.first
+    }
+
+    /// Returns when no window has a save of the workspace left.
+    private func waitForSaves(of workspaceID: UUID) async {
+        while let save = nextSave(of: workspaceID) {
+            await save.value
+        }
+    }
+
+    /// This isn't a second try of a refused save: it writes no file, and it merges the runtime's newest
+    /// document first. Returns the explanation for the user if the runtime doesn't take edits that would be missed.
+    private func keepEditsInJournal(of workspaceID: UUID) async -> String? {
+        // A save that runs at the same time doesn't merge. It would write its older document over these edits.
+        while copyWithUnsentEdits(of: workspaceID) != nil, let save = nextSave(of: workspaceID) {
+            await save.value
+        }
+        guard let domainWorkspaceAuthorityClient, copyWithUnsentEdits(of: workspaceID) != nil else { return nil }
+        let failure: WorkspacePersistenceFailureCategory?
+        do {
+            // An agent start in any window finds the workspace as it left it.
+            failure = try await withAgentSessionAdmission(workspaceID: workspaceID, admissionID: UUID()) {
+                // A recovery that runs again doesn't take part in this admission.
+                guard retainedProvisionalAgentAdmissionRecoveryIDs(for: workspaceID).isEmpty else { return .durabilityUncertain }
+                await endWorkingCommit(of: workspaceID)
+                return try await sendUnsentEdits(of: workspaceID, to: domainWorkspaceAuthorityClient, isRepeat: false)
+            }
+        } catch {
+            failure = error is CancellationError ? .cancelled : .persistenceFailure
+        }
+        guard let failure, let edited = copyWithUnsentEdits(of: workspaceID), let base = baseDocumentByID[workspaceID],
+              WorkspaceDocumentMerge.hasContentToMiss(edited, comparedTo: base.workspace) else { return nil }
+        Self.logger.error("The journal didn't get the edits of workspace \(workspaceID, privacy: .public): \(failure.rawValue, privacy: .public)")
+        return failure.explanation(for: edited.name)
+    }
+
+    private func sendUnsentEdits(
+        of workspaceID: UUID,
+        to client: DomainWorkspaceAuthorityClient,
+        isRepeat: Bool
+    ) async throws -> WorkspacePersistenceFailureCategory? {
+        let answer = await client.snapshot()
+        // Nobody can keep edits in a workspace that was deleted.
+        guard let newest = answer.workspaces.first(where: { $0.document.workspaceID == workspaceID }) else { return nil }
+        takeIn(newest, catalogRevision: answer.catalogRevision)
+        // The window's copy has everything that a commit queued during the wait would send.
+        domainWorkingCommitTasks[workspaceID]?.cancel()
+        guard let edited = copyWithUnsentEdits(of: workspaceID), let base = baseDocumentByID[workspaceID] else { return nil }
+        let writeID = UUID()
+        defer { digestsUnderWay[writeID] = nil }
+        let outcome = try await client.replaceWorking(
+            edited,
+            fileURL: workspaceFileURL(for: edited),
+            expectedWorkspaceRevision: base.version.document,
+            operationID: writeID,
+            conflictRecoveryPolicy: .failClosed,
+            willSend: rememberDocument(edited, writeID: writeID)
+        )
+        applyDomainAuthorityOutcome(outcome, workspaceID: workspaceID)
+        guard !Self.isSuccessfulDomainOutcome(outcome) else { return nil }
+        guard outcome.errorCode == .stateConflict, !isRepeat else { return .classify(domainErrorCode: outcome.errorCode) }
+        return try await sendUnsentEdits(of: workspaceID, to: client, isRepeat: true)
+    }
+
+    /// Cancels the queued working commit and waits for its end, because it can already be writing.
+    private func endWorkingCommit(of workspaceID: UUID) async {
+        guard let commit = domainWorkingCommitTasks.removeValue(forKey: workspaceID) else { return }
+        commit.cancel()
+        await commit.value
+    }
+
     /// Cancels what is left when the quit stops waiting, so that no new write begins. A write that
     /// the runtime has already begun still finishes.
     func cancelSavesLeftAtQuit() {
@@ -4517,9 +4636,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Without a save the previous workspace keeps its roots until the target is active, so its
         // search stays too. A switch cancelled before that leaves it usable. An empty Default has
         // nothing to search, so during a launch restore a search waits for the restored workspace.
-        let keepsPreviousSearch = !effectiveSaveState
-            && previousActiveWorkspace.map(Self.isSyntheticFallbackWorkspace) == false
-        let earlyHydrationGeneration = keepsPreviousSearch ? nil : await beginReplacingWorkspaceSearch(for: newWorkspace)
+        // A switch with a save ends the search only after it, because a refused save can stop the switch.
+        let keepsPreviousSearch = previousActiveWorkspace.map { effectiveSaveState || !Self.isSyntheticFallbackWorkspace($0) } ?? false
+        var earlyHydrationGeneration = keepsPreviousSearch ? nil : await beginReplacingWorkspaceSearch(for: newWorkspace)
         await promptViewModel.stopTokenCountUpdateTimer()
         if let cancellation = cancellationResult(
             operationID: operationID,
@@ -4544,6 +4663,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 workspaces[index].selectedMetaPromptIDs = savedPromptIDs
             }
             await pollAndSaveStateAsync(source: .workspaceSwitchSaveState)
+            let refusal = await keepEditsInJournal(of: oldActive.id)
             if let cancellation = cancellationResult(
                 operationID: operationID,
                 targetWorkspace: newWorkspace,
@@ -4551,6 +4671,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             ) {
                 return cancellation
             }
+            if let refusal {
+                return .blocked(refusal)
+            }
+            earlyHydrationGeneration = await beginReplacingWorkspaceSearch(for: newWorkspace)
             advanceWorkspaceSwitchOperation(operationID, to: .unloadingRoots)
             #if DEBUG
                 let preloadUnloadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
@@ -7776,10 +7900,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             await pendingPoll.value
         }
         domainWorkingCommitGeneration[workspaceID, default: 0] &+= 1
-        if let pending = domainWorkingCommitTasks.removeValue(forKey: workspaceID) {
-            pending.cancel()
-            await pending.value
-        }
+        await endWorkingCommit(of: workspaceID)
         // Each save removes its own entry when it ends. A closing window and a quit wait until then,
         // because a canceled save can already be writing.
         if let scheduled = scheduledWorkspaceSaveTasks[workspaceID] {
@@ -8770,20 +8891,39 @@ class WorkspaceManagerViewModel: ObservableObject {
         return String(scalars)
     }
 
+    /// A save that somebody asked for. If it finally fails, an alert in this window says so.
+    func saveWorkspaceManually() {
+        if let activeWorkspaceID, agentAdmissionRecoveryOwnsWorkspace(activeWorkspaceID) {
+            return showSaveFailure(.durabilityUncertain, of: activeWorkspaceID)
+        }
+        pollAndSaveState(source: .manual)
+    }
+
+    private func showSaveFailure(_ category: WorkspacePersistenceFailureCategory, of workspaceID: UUID) {
+        guard let workspace = workspace(withID: workspaceID) else { return }
+        pendingWorkspaceSwitchBlockedNotice = WorkspaceSwitchBlockedNotice(
+            title: "Workspace Not Saved",
+            message: category.explanation(for: workspace.name),
+            unsavedWorkspaceID: workspaceID
+        )
+    }
+
+    /// Lets the views of this window store text that they still hold back while the user types.
+    func flushEditors() {
+        NotificationCenter.default.post(
+            name: .workspaceWillSave,
+            object: nil,
+            userInfo: ["windowID": promptViewModel.windowID]
+        )
+        storePendingPromptEdit()
+    }
+
     func pollAndSaveState(source: WorkspaceSaveSource = .pollAndSaveState) {
         // The quit runs its own save. One that starts later could write after the quit has moved on.
         guard !WindowStatesManager.shared.isTerminating, let active = activeWorkspace else { return }
         let workspaceID = active.id
 
-        // Post notification to allow SwiftUI views to flush pending state
-        NotificationCenter.default.post(
-            name: .workspaceWillSave,
-            object: nil,
-            userInfo: [
-                "windowID": promptViewModel.windowID,
-                "workspaceID": workspaceID
-            ]
-        )
+        flushEditors()
 
         // 1) Call all "beforeSave" listeners, passing the active workspace
         if let active = activeWorkspace {
@@ -8832,7 +8972,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 category: .durabilityUncertain
             )
         }
-        storePendingPromptEdit()
+        flushEditors()
         let cur = stateVersionByWorkspaceID[wsID, default: 0]
         let last = lastSavedVersionByWorkspaceID[wsID, default: -1]
 
@@ -8842,16 +8982,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard wsID == activeWorkspaceID else {
             return await saveStoredWorkspace(withID: wsID, source: source)
         }
-
-        // Post notification to allow SwiftUI views to flush pending state
-        NotificationCenter.default.post(
-            name: .workspaceWillSave,
-            object: nil,
-            userInfo: [
-                "windowID": promptViewModel.windowID,
-                "workspaceID": wsID
-            ]
-        )
 
         // Call before-save listeners for the workspace this admission is saving.
         if let targetWorkspace = workspace(withID: wsID) {
@@ -8915,6 +9045,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             lastSavedVersionByWorkspaceID[wsID, default: -1],
             savedStateVersion
         )
+        if pendingWorkspaceSwitchBlockedNotice?.unsavedWorkspaceID == wsID,
+           savedStateVersion >= stateVersionByWorkspaceID[wsID, default: 0]
+        {
+            pendingWorkspaceSwitchBlockedNotice = nil
+        }
         recordAgentAdmissionSaveSuccess(
             workspaceID: wsID,
             stateVersion: savedStateVersion,
@@ -12494,7 +12629,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         // The commit queued for this save would overtake one it has to wait for, which could then bring
         // its older text back. The commit stays known, because it can already be writing.
         domainWorkingCommitTasks[workspaceID]?.cancel()
-        startSave(workspaceID: workspaceID) { await $0.saveStoredWorkspace(withID: workspaceID, source: source) }
+        startSave(workspaceID: workspaceID, showsFailure: source == .manual) {
+            await $0.saveStoredWorkspace(withID: workspaceID, source: source)
+        }
     }
 
     /// Starts a save behind the saves its workspace already has. A save waits only for earlier ones,
@@ -12502,6 +12639,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     @discardableResult
     private func startSave(
         workspaceID: UUID,
+        showsFailure: Bool = false,
         _ save: @escaping @MainActor (WorkspaceManagerViewModel) async -> WorkspacePersistenceOutcome
     ) -> Task<Void, Never> {
         let earlierSaves = scheduledWorkspaceSaveTasks[workspaceID].map { Array($0.values) } ?? []
@@ -12534,7 +12672,17 @@ class WorkspaceManagerViewModel: ObservableObject {
             {
                 outcome = await save(self)
             }
-            guard case let .rejected(rejection) = outcome, !Task.isCancelled, windows.isTerminating else { return }
+            guard case let .rejected(rejection) = outcome, !Task.isCancelled else { return }
+            if showsFailure {
+                let unsavedVersion = stateVersionByWorkspaceID[workspaceID, default: 0]
+                // Another save, such as the next one in this queue or that of an agent start, can save everything.
+                Task {
+                    await self.waitForSaves(of: workspaceID)
+                    guard self.lastSavedVersionByWorkspaceID[workspaceID, default: -1] < unsavedVersion else { return }
+                    self.showSaveFailure(rejection.category, of: workspaceID)
+                }
+            }
+            guard windows.isTerminating else { return }
             Self.logger.error("A save of workspace \(workspaceID, privacy: .public) failed at quit: \(rejection.category.rawValue, privacy: .public)")
         }
         scheduledWorkspaceSaveTasks[workspaceID, default: [:]][taskID] = task
@@ -12568,10 +12716,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let capturedStateVersion = stateVersionByWorkspaceID[workspace.id, default: 0]
         // An explicit save supersedes a queued presentation capture. Await cancellation so a
         // delayed working commit cannot land after the saved revision.
-        if let pending = domainWorkingCommitTasks.removeValue(forKey: workspace.id) {
-            pending.cancel()
-            await pending.value
-        }
+        await endWorkingCommit(of: workspace.id)
 
         let requiresExactSnapshotAttempt = source == .duplicateCleanupCanonicalMerge
             || source == .duplicateCleanupRetireDuplicate

@@ -35,7 +35,7 @@ struct WorkspaceCommands: Commands {
     /// Save the currently active workspace (same as toolbar menu)
     private func saveActiveWorkspace() {
         guard let ws = focusedWindow else { return }
-        ws.workspaceManager.pollAndSaveState()
+        ws.workspaceManager.saveWorkspaceManually()
     }
 
     /// Save and exit to fallback workspace (system workspace)

@@ -108,6 +108,7 @@ struct DomainWorkspaceAuthorityClient {
         fileURL: URL,
         expectedWorkspaceRevision: UInt64?,
         operationID: UUID = UUID(),
+        conflictRecoveryPolicy: DomainWorkspaceConflictRecoveryPolicy? = nil,
         willSend: WillSend = { _, _ in }
     ) async throws -> DomainCommandOutcome {
         let document = try document(for: workspace, fileURL: fileURL)
@@ -115,6 +116,7 @@ struct DomainWorkspaceAuthorityClient {
         return await executeStable(.init(
             operationID: operationID,
             expectedWorkspaceRevision: expectedWorkspaceRevision,
+            conflictRecoveryPolicy: conflictRecoveryPolicy,
             origin: .appPresentation(windowID: windowID),
             command: .replaceWorkingDocument(document)
         ))

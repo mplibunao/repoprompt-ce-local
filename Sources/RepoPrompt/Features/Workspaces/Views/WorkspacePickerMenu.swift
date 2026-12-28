@@ -102,7 +102,7 @@ struct WorkspacePickerMenu<Label: View>: View {
                 divider
                 menuRow(title: "Save Workspace (⌘S)", isSelected: false, isDisabled: false) {
                     isPresented = false
-                    workspaceManager.pollAndSaveState()
+                    workspaceManager.saveWorkspaceManually()
                 }
                 menuRow(title: "Save & Exit Workspace (⇧⌘S)", isSelected: false, isDisabled: false) {
                     isPresented = false
