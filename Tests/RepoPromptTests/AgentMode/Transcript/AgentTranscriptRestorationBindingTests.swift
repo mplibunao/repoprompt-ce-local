@@ -1644,15 +1644,17 @@
         }
 
         /// A follow-up that Stop gave back is only in the composer. Closing the window writes it to
-        /// the chat's file, and the next window shows it without sending it.
+        /// the chat's file, and the next window shows it without sending it. The text keeps its last
+        /// line break.
         func testClosingTheWindowKeepsAMessageGivenBackToTheComposer() async throws {
             try await withSavedTabFixture(selectsTab: true) { fixture in
                 let held = try await loadSavedChat(fixture)
+                let text = "Returned follow-up\n"
                 let taggedFile = AgentTaggedFileAttachment(relativePath: "Sources/Tagged.swift", displayName: "Tagged.swift")
                 fixture.viewModel.restoreRejectedManualSubmissionComposerState(
                     tabID: fixture.tabID,
                     session: held.session,
-                    draftText: "Returned follow-up",
+                    draftText: text,
                     images: [],
                     taggedFiles: [taggedFile],
                     selectedWorkflow: nil,
@@ -1665,7 +1667,7 @@
                 await withSecondWindow(fixture) { second in
                     let model = second.agentModeViewModel
                     let reopened = await model.ensureSessionReady(tabID: fixture.tabID)
-                    XCTAssertEqual(reopened.draftText, "Returned follow-up")
+                    XCTAssertEqual(reopened.draftText, text)
                     XCTAssertEqual(reopened.pendingTaggedFileAttachments.map(\.relativePath), [taggedFile.relativePath])
                     XCTAssertEqual(reopened.items.map(\.id), [fixture.savedRowID], "Nothing was sent.")
                 }

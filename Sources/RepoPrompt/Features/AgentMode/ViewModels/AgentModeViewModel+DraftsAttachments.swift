@@ -109,7 +109,7 @@ extension AgentModeViewModel {
         var missingText = saved.text
         if session.draftText.hasPrefix(saved.text) {
             missingText = ""
-        } else if ("\n" + saved.text).hasSuffix("\n" + session.draftText) {
+        } else if !session.draftText.isEmpty, ("\n" + saved.text).hasSuffix("\n" + session.draftText) {
             missingText = String(saved.text.dropLast(session.draftText.count + 1))
         }
         restoreRejectedManualSubmissionComposerState(
