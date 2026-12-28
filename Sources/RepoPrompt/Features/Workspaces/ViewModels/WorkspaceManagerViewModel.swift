@@ -933,6 +933,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         let mutation: AgentAdmissionRecoveryMutation
     }
 
+    /// The tab that a running recovery brought to the front. The file view may still show the files of the tab
+    /// that was there before.
+    private var tabToLoadAfterRecovery: [AgentProvisionalAdmissionIdentity: UUID] = [:]
     private var agentAdmissionRecoveryTasks: [AgentAdmissionRecoveryKey: (
         token: UUID,
         task: Task<AgentAdmissionRecoveryOutcome, Never>
@@ -5815,7 +5818,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     private func showWorkspaces(_ list: [WorkspaceModel], merged: Set<UUID>, unsaved: Set<UUID>) {
         let lifecycleProjection = agentSessionProjectionReconciler?(list, workspaces, merged)
         let previousFolders = activeWorkspace?.repoPaths
+        let previousTabID = activeWorkspace?.activeComposeTabID
         workspaces = lifecycleProjection?.workspaces ?? list
+        // Another window can have closed the tab that waits for its load. The tab that is in front instead needs it.
+        for (identity, tabID) in tabToLoadAfterRecovery where tabID == previousTabID {
+            tabToLoadAfterRecovery[identity] = activeWorkspace?.activeComposeTabID
+        }
         if let activeWorkspace, activeWorkspace.repoPaths != previousFolders {
             startFolderSync(for: activeWorkspace.id)
         }
@@ -6095,9 +6103,10 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Only apply live UI state if this is the currently active tab.
         // For inactive tabs (e.g., when switching workspaces), preserve the base's stored state.
-        let isActiveTab = base?.id == promptViewModel.activeComposeTabID
+        let hasLiveState = base?.id == promptViewModel.activeComposeTabID
+            && !tabToLoadAfterRecovery.values.contains { $0 == base?.id }
 
-        if isActiveTab {
+        if hasLiveState {
             // Active tab: capture live state from view models unless a coordinator-driven
             // mirror apply is in progress. During mirror applies the compose-tab
             // StoredSelection is already authoritative; re-snapshotting the UI can
@@ -7569,7 +7578,9 @@ class WorkspaceManagerViewModel: ObservableObject {
             guard let self else {
                 return AgentAdmissionRecoveryOutcome.failed(.workspaceChanged)
             }
-            return await performProvisionalAgentAdmissionRecovery(key)
+            let outcome = await performProvisionalAgentAdmissionRecovery(key)
+            await loadTabInFront(after: identity)
+            return outcome
         }
         agentAdmissionRecoveryTasks[key] = (token, task)
         let outcome = await task.value
@@ -7744,6 +7755,11 @@ class WorkspaceManagerViewModel: ObservableObject {
               workspaces[removal.workspaceIndex].id == identity.workspaceID
         else { return nil }
         if let recoveredWorkspace = removal.recoveredWorkspace {
+            if activeWorkspaceID == identity.workspaceID,
+               workspaces[removal.workspaceIndex].activeComposeTabID != recoveredWorkspace.activeComposeTabID
+            {
+                tabToLoadAfterRecovery[identity] = recoveredWorkspace.activeComposeTabID
+            }
             workspaces[removal.workspaceIndex] = recoveredWorkspace
         }
         if let promptMutation = removal.promptMutation {
@@ -7755,6 +7771,19 @@ class WorkspaceManagerViewModel: ObservableObject {
             }
         }
         return InMemoryAdmissionRemoval(workspaceIndex: removal.workspaceIndex)
+    }
+
+    /// A tab that the user opened during the recovery stays in front. It's loaded already.
+    private func loadTabInFront(after identity: AgentProvisionalAdmissionIdentity) async {
+        defer { tabToLoadAfterRecovery[identity] = nil }
+        while let tabID = tabToLoadAfterRecovery[identity],
+              activeWorkspaceID == identity.workspaceID, activeWorkspace?.activeComposeTabID == tabID,
+              let index = workspaceIndex(for: identity.workspaceID)
+        {
+            await promptViewModel.showComposeTab(tabID, in: self, workspaceIndex: index)
+            // A click on the tab ends this load early and starts another one, which can still be running.
+            guard tabToLoadAfterRecovery[identity] != tabID || promptViewModel.isSwitchingComposeTab else { return }
+        }
     }
 
     private func removeProvisionalAdmissionFromMemory(
@@ -8323,6 +8352,10 @@ class WorkspaceManagerViewModel: ObservableObject {
                 identity: identity
             )
             guard promptProjection != nil else { return false }
+            // `takeIn` can change the tab's files, so it needs a load even if it was in front already.
+            if managerProjection.activeComposeTabID == identity.tabID {
+                tabToLoadAfterRecovery[identity] = identity.tabID
+            }
         }
 
         workspaces[index] = managerProjection

@@ -187,6 +187,7 @@ class PromptViewModel: ObservableObject {
 
     @Published private(set) var dirtyTabIDs: Set<UUID> = []
     @Published private(set) var isSwitchingComposeTab: Bool = false
+    private var newestComposeTabSwitch: UUID?
     private var activeTabApplyTask: Task<Void, Never>?
     private var activeTabApplyTaskTabID: UUID?
     private var activeTabApplyTaskGeneration: UUID?
@@ -2957,16 +2958,14 @@ class PromptViewModel: ObservableObject {
 
     @MainActor
     private func withComposeTabSwitching<T>(
-        targetTabID: UUID? = nil,
         operation: () async throws -> T
     ) async rethrows -> T {
+        let thisSwitch = UUID()
+        newestComposeTabSwitch = thisSwitch
         isSwitchingComposeTab = true
         defer {
-            if let targetTabID {
-                if activeComposeTabID == targetTabID {
-                    isSwitchingComposeTab = false
-                }
-            } else {
+            // The tab alone doesn't tell which switch is the newest. A second click starts another one to the same tab.
+            if newestComposeTabSwitch == thisSwitch {
                 isSwitchingComposeTab = false
             }
         }
@@ -3036,7 +3035,7 @@ class PromptViewModel: ObservableObject {
             activeComposeTabID = newTab.id
             dirtyTabIDs.remove(newTab.id)
             loadComposeTabsFromWorkspace(manager.workspaces[index])
-            await withComposeTabSwitching(targetTabID: newTab.id) {
+            await withComposeTabSwitching {
                 await manager.applyComposeTabState(newTab)
             }
         }
@@ -3775,7 +3774,7 @@ class PromptViewModel: ObservableObject {
             guard let restorationTab,
                   manager.workspaces[index].activeComposeTabID == restorationTab.id
             else { return }
-            await withComposeTabSwitching(targetTabID: restorationTab.id) {
+            await withComposeTabSwitching {
                 await withComposeTabActivationSnapshotSuspended(
                     targetTabID: restorationTab.id,
                     manager: manager
@@ -3815,8 +3814,13 @@ class PromptViewModel: ObservableObject {
 
         // Flush pending editor state and snapshot current tab before switching
         flushAndSnapshotActiveTab(in: manager, workspaceIndex: index)
+        await showComposeTab(id, in: manager, workspaceIndex: index)
+    }
 
-        await withComposeTabSwitching(targetTabID: id) {
+    /// Brings a tab to the front and loads its stored state. Doesn't store the tab that was in front.
+    @MainActor
+    func showComposeTab(_ id: UUID, in manager: WorkspaceManagerViewModel, workspaceIndex index: Int) async {
+        await withComposeTabSwitching {
             await withComposeTabActivationSnapshotSuspended(targetTabID: id, manager: manager) {
                 manager.workspaces[index].activeComposeTabID = id
                 activeComposeTabID = id
@@ -4359,7 +4363,7 @@ class PromptViewModel: ObservableObject {
             await withComposeTabActivationSnapshotSuspended(targetTabID: newActiveID, manager: manager) {
                 manager.workspaces[index].activeComposeTabID = newActiveID
                 activeComposeTabID = newActiveID
-                await withComposeTabSwitching(targetTabID: newActiveID) {
+                await withComposeTabSwitching {
                     await manager.applyComposeTabState(tab)
                 }
             }
@@ -4460,7 +4464,7 @@ class PromptViewModel: ObservableObject {
         guard applyLiveContext else { return blankTab }
         await withComposeTabActivationSnapshotSuspended(targetTabID: blankTab.id, manager: manager) {
             activeComposeTabID = blankTab.id
-            await withComposeTabSwitching(targetTabID: blankTab.id) {
+            await withComposeTabSwitching {
                 await manager.applyComposeTabState(blankTab)
             }
         }
