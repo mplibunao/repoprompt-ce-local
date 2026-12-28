@@ -206,11 +206,12 @@ actor AgentSessionDataService {
 
     // MARK: - Lightweight decode helpers
 
-    private struct LenientContextWindowCapacity: Decodable {
-        let value: AgentContextWindowCapacity?
+    /// Decodes to nil instead of failing, so one malformed value doesn't fail the header of a valid file.
+    private struct Lenient<Value: Decodable>: Decodable {
+        let value: Value?
 
         init(from decoder: Decoder) throws {
-            value = try? AgentContextWindowCapacity(from: decoder)
+            value = try? Value(from: decoder)
         }
     }
 
@@ -240,8 +241,8 @@ actor AgentSessionDataService {
         let codexLastTotalTokens: Int?
         let codexTotalTotalTokens: Int?
         let codexMcpSessionKey: String?
-        /// Decoded leniently: one malformed capacity must not fail the header of an otherwise valid file.
-        let contextWindowCapacity: LenientContextWindowCapacity?
+        let contextWindowCapacity: Lenient<AgentContextWindowCapacity>?
+        let unsentMessage: Lenient<AgentUnsentMessage>?
         let parentSessionID: UUID?
         let worktreeBindings: [AgentSessionWorktreeBinding]?
         let worktreeMergeOperations: [AgentSessionWorktreeMergeOperation]?
@@ -976,6 +977,17 @@ actor AgentSessionDataService {
         try await metadataRecords(for: workspace, streaming: true)
     }
 
+    /// The chats whose files the last index rebuild couldn't read, even if one was read or saved since.
+    func unreadableSessionIDs(for workspace: WorkspaceModel) async -> Set<UUID> {
+        guard let location = try? WorkspaceSessionLocation(workspace, root: workspaceRootURL()) else { return [] }
+        var ids: Set<UUID> = []
+        for folder in location.folders {
+            let files = await readMetadataIndexIfAvailable(folder: folder)?.quarantinedFiles ?? []
+            ids.formUnion(files.compactMap { agentSessionID(fromFilename: $0.filename) })
+        }
+        return ids
+    }
+
     /// Prepares a retired workspace's session copies without changing either storage tree.
     /// The coordinator prepares Chat sidecars too before allowing either family to write.
     func prepareWorkspaceSessionRehome(
@@ -1215,7 +1227,7 @@ actor AgentSessionDataService {
                 }
                 count = recoveredProjectionCounts?.canonicalVisibleRowCount ?? count
             }
-            return AgentSession(
+            var stub = AgentSession(
                 id: header.id,
                 serializationVersion: header.serializationVersion ?? AgentSession.legacyUnversionedSerializationVersion,
                 workspaceID: header.workspaceID,
@@ -1254,6 +1266,8 @@ actor AgentSessionDataService {
                 worktreeBindings: header.worktreeBindings ?? [],
                 worktreeMergeOperations: header.worktreeMergeOperations ?? []
             )
+            stub.unsentMessage = header.unsentMessage?.value
+            return stub
         } catch {
             throw AgentSessionDataError.loadFailed(error)
         }

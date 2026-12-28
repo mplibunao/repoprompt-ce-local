@@ -8908,6 +8908,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 autoEditEnabled: existingEntry.autoEditEnabled,
                 parentSessionID: parentSessionID,
                 hasUnknownConversationContent: existingEntry.hasUnknownConversationContent,
+                hasUnsentMessage: existingEntry.hasUnsentMessage,
                 isMCPOriginated: existingEntry.isMCPOriginated || session.isMCPOriginated,
                 worktreeBindingSummaries: existingEntry.worktreeBindingSummaries,
                 activeWorktreeMergeSummaries: existingEntry.activeWorktreeMergeSummaries
@@ -14714,6 +14715,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         autoEditEnabled: Bool,
         parentSessionID: UUID? = nil,
         hasUnknownConversationContent: Bool = false,
+        hasUnsentMessage: Bool = false,
         isMCPOriginated: Bool = false,
         worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary] = [],
         activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary] = []
@@ -14733,6 +14735,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             autoEditEnabled: autoEditEnabled,
             parentSessionID: parentSessionID,
             hasUnknownConversationContent: hasUnknownConversationContent,
+            hasUnsentMessage: hasUnsentMessage,
             isMCPOriginated: isMCPOriginated,
             worktreeBindingSummaries: worktreeBindingSummaries,
             activeWorktreeMergeSummaries: activeWorktreeMergeSummaries
@@ -15444,7 +15447,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         )
                     }
                 #endif
-                await applySidebarIndexCompletion(token: token)
+                let unreadableSessionIDs = await dataService.unreadableSessionIDs(for: workspace)
+                await applySidebarIndexCompletion(token: token, unreadableSessionIDs: unreadableSessionIDs)
             } catch {
                 guard !Task.isCancelled else { return }
                 #if DEBUG
@@ -15618,12 +15622,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return true
     }
 
-    private func applySidebarIndexCompletion(token: SessionIndexRefreshToken) {
+    private func applySidebarIndexCompletion(token: SessionIndexRefreshToken, unreadableSessionIDs: Set<UUID>) {
         guard activeSessionIndexRefreshToken == token,
               sessionIndexStore.isOwnerCurrent(token.owner)
         else {
             return
         }
+        sessionIndexStore.unreadableSessionIDs = unreadableSessionIDs
         publishSessionIndexReplacement(activeSessionIndexRefreshFullEntries, token: token)
         sessionListCacheTask = nil
         activeSessionIndexRefreshToken = nil
@@ -16462,6 +16467,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 acpModelParameterSelections: agentSession.acpModelParameterSelections,
                 autoEditEnabled: agentSession.autoEditEnabled,
                 parentSessionID: agentSession.parentSessionID,
+                hasUnsentMessage: agentSession.hasUnsentMessage,
                 isMCPOriginated: agentSession.isMCPOriginated,
                 worktreeBindingSummaries: agentSession.worktreeBindings.worktreeBindingSummaries,
                 activeWorktreeMergeSummaries: agentSession.worktreeMergeOperations.activeWorktreeMergeSummaries

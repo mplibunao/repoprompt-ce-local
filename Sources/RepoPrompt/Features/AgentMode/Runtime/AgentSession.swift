@@ -151,9 +151,13 @@ struct AgentUnsentMessage: Codable, Equatable {
     let taggedFiles: [AgentTaggedFileAttachment]
     let workflowID: String?
 
+    /// Whether there is something to send. A chosen workflow is kept too, but alone it's no message.
+    var hasContent: Bool {
+        !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !images.isEmpty || !taggedFiles.isEmpty
+    }
+
     var isEmpty: Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && images.isEmpty && taggedFiles.isEmpty && workflowID == nil
+        !hasContent && workflowID == nil
     }
 }
 
@@ -256,6 +260,10 @@ struct AgentSession: Codable, Identifiable {
 
     /// Builds that don't know this key ignore it, so it needs no new serialization version.
     var unsentMessage: AgentUnsentMessage?
+
+    var hasUnsentMessage: Bool {
+        unsentMessage?.hasContent == true
+    }
 
     init(
         id: UUID = UUID(),

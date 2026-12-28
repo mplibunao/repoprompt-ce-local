@@ -52,6 +52,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
     var itemCount: Int
     var transcriptProjectionCounts: AgentTranscriptProjectionCounts?
     var hasUnknownConversationContent: Bool
+    var hasUnsentMessage: Bool
     var agentKindRaw: String?
     var agentModelRaw: String?
     var agentReasoningEffortRaw: String?
@@ -120,6 +121,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         itemCount: Int,
         transcriptProjectionCounts: AgentTranscriptProjectionCounts?,
         hasUnknownConversationContent: Bool,
+        hasUnsentMessage: Bool,
         agentKindRaw: String?,
         agentModelRaw: String?,
         agentReasoningEffortRaw: String?,
@@ -151,6 +153,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         self.itemCount = itemCount
         self.transcriptProjectionCounts = transcriptProjectionCounts
         self.hasUnknownConversationContent = hasUnknownConversationContent
+        self.hasUnsentMessage = hasUnsentMessage
         self.agentKindRaw = agentKindRaw
         self.agentModelRaw = agentModelRaw
         self.agentReasoningEffortRaw = agentReasoningEffortRaw
@@ -184,6 +187,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         case itemCount
         case transcriptProjectionCounts
         case hasUnknownConversationContent
+        case hasUnsentMessage
         case agentKindRaw
         case agentModelRaw
         case agentReasoningEffortRaw
@@ -218,6 +222,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
         itemCount = try container.decode(Int.self, forKey: .itemCount)
         transcriptProjectionCounts = try container.decodeIfPresent(AgentTranscriptProjectionCounts.self, forKey: .transcriptProjectionCounts)
         hasUnknownConversationContent = try container.decodeIfPresent(Bool.self, forKey: .hasUnknownConversationContent) ?? false
+        hasUnsentMessage = try container.decodeIfPresent(Bool.self, forKey: .hasUnsentMessage) ?? false
         agentKindRaw = try container.decodeIfPresent(String.self, forKey: .agentKindRaw)
         agentModelRaw = try container.decodeIfPresent(String.self, forKey: .agentModelRaw)
         agentReasoningEffortRaw = try container.decodeIfPresent(String.self, forKey: .agentReasoningEffortRaw)
@@ -262,6 +267,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             autoEditEnabled: autoEditEnabled,
             parentSessionID: parentSessionID,
             hasUnknownConversationContent: hasUnknownConversationContent,
+            hasUnsentMessage: hasUnsentMessage,
             isMCPOriginated: isMCPOriginated,
             worktreeBindingSummaries: worktreeBindingSummaries,
             activeWorktreeMergeSummaries: activeWorktreeMergeSummaries
@@ -297,6 +303,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             && itemCount == other.itemCount
             && transcriptProjectionCounts == other.transcriptProjectionCounts
             && hasUnknownConversationContent == other.hasUnknownConversationContent
+            && hasUnsentMessage == other.hasUnsentMessage
             && agentKindRaw == other.agentKindRaw
             && agentModelRaw == other.agentModelRaw
             && agentReasoningEffortRaw == other.agentReasoningEffortRaw
@@ -342,6 +349,7 @@ struct AgentSessionMetadataRecord: Codable, Equatable, Identifiable {
             itemCount: session.effectiveItemCount,
             transcriptProjectionCounts: session.transcriptProjectionCounts,
             hasUnknownConversationContent: AgentSessionRestoreSupport.hasUnknownConversationContent(in: session),
+            hasUnsentMessage: session.hasUnsentMessage,
             agentKindRaw: session.agentKind,
             agentModelRaw: session.agentModel,
             agentReasoningEffortRaw: session.agentReasoningEffort,

@@ -43,8 +43,10 @@ extension AgentModeViewModel {
     private struct ArchivedSidebarSessionLookup {
         let entriesByExplicitSessionID: [UUID: AgentSessionIndexEntry]
         let entriesByTabID: [UUID: [AgentSessionIndexEntry]]
+        let unreadableSessionIDs: Set<UUID>
 
-        init(sessionIndex: [UUID: AgentSessionIndexEntry]) {
+        init(sessionIndex: [UUID: AgentSessionIndexEntry], unreadableSessionIDs: Set<UUID>) {
+            self.unreadableSessionIDs = unreadableSessionIDs
             entriesByExplicitSessionID = sessionIndex
             entriesByTabID = Dictionary(grouping: sessionIndex.values, by: \.tabID)
         }
@@ -63,12 +65,15 @@ extension AgentModeViewModel {
         }
     }
 
-    private func sessionIndexEntryHasConversationContent(_ entry: AgentSessionIndexEntry) -> Bool {
-        AgentModeSidebarSessionBuilder.sessionIndexEntryHasConversationContent(entry)
+    private func sessionIndexEntryHasContent(_ entry: AgentSessionIndexEntry) -> Bool {
+        AgentModeSidebarSessionBuilder.sessionIndexEntryHasContent(entry)
     }
 
     private func archivedSidebarSessionLookup() -> ArchivedSidebarSessionLookup {
-        ArchivedSidebarSessionLookup(sessionIndex: ownerValidatedSessionIndex)
+        ArchivedSidebarSessionLookup(
+            sessionIndex: ownerValidatedSessionIndex,
+            unreadableSessionIDs: sessionIndexStore.unreadableSessionIDs
+        )
     }
 
     private func preferredArchivedSidebarEntry(
@@ -134,12 +139,15 @@ extension AgentModeViewModel {
         lookup: ArchivedSidebarSessionLookup
     ) -> Bool {
         if let explicitEntry = lookup.explicitEntry(for: stashedTab.tab.activeAgentSessionID) {
-            return sessionIndexEntryHasConversationContent(explicitEntry)
+            return sessionIndexEntryHasContent(explicitEntry)
+        }
+        if let sessionID = stashedTab.tab.activeAgentSessionID, lookup.unreadableSessionIDs.contains(sessionID) {
+            return true
         }
         guard stashedTab.tab.activeAgentSessionID != nil || lookup.hasEntries(for: stashedTab.tab.id), let entry = preferredArchivedSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name, lookup: lookup) else {
             return false
         }
-        return sessionIndexEntryHasConversationContent(entry)
+        return sessionIndexEntryHasContent(entry)
     }
 
     func archivedSessionDateInfo(for stashedTab: StashedTab) -> SidebarSessionDateInfo {

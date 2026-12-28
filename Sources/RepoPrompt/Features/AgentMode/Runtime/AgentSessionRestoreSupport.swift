@@ -353,6 +353,7 @@ enum AgentSessionRestoreSupport {
             autoEditEnabled: session.autoEditEnabled,
             parentSessionID: session.parentSessionID,
             hasUnknownConversationContent: hasUnknownConversationContent,
+            hasUnsentMessage: session.hasUnsentMessage,
             isMCPOriginated: session.isMCPOriginated,
             worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
             activeWorktreeMergeSummaries: session.worktreeMergeOperations.activeWorktreeMergeSummaries

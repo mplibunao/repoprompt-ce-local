@@ -69,8 +69,9 @@ struct AgentModeSidebarSessionBuilder {
         )
     }
 
-    static func sessionIndexEntryHasConversationContent(_ entry: AgentSessionIndexEntry) -> Bool {
+    static func sessionIndexEntryHasContent(_ entry: AgentSessionIndexEntry) -> Bool {
         entry.itemCount > 0 || entry.lastUserMessageAt != nil || entry.hasUnknownConversationContent
+            || entry.hasUnsentMessage
     }
 
     private func makeBuildContext() -> BuildContext {
@@ -233,6 +234,7 @@ struct AgentModeSidebarSessionBuilder {
             autoEditEnabled: entry.autoEditEnabled,
             parentSessionID: entry.parentSessionID,
             hasUnknownConversationContent: entry.hasUnknownConversationContent,
+            hasUnsentMessage: entry.hasUnsentMessage,
             isMCPOriginated: entry.isMCPOriginated,
             worktreeBindingSummaries: entry.worktreeBindingSummaries,
             activeWorktreeMergeSummaries: entry.activeWorktreeMergeSummaries
@@ -290,7 +292,7 @@ struct AgentModeSidebarSessionBuilder {
         let mergeAttention = sidebarRowWorktreeMergeAttention(liveSession: metadataLiveSession, entry: entry)
         let canStash = boundLiveSession?.items.isEmpty == false
             || boundLiveSession?.transcript.turns.isEmpty == false
-            || entry.map(Self.sessionIndexEntryHasConversationContent) == true
+            || entry.map(Self.sessionIndexEntryHasContent) == true
         let searchFields = Self.searchFields(
             title: title,
             entry: entry,

@@ -15,6 +15,7 @@ struct AgentSessionIndexEntry: Identifiable, Equatable {
     var autoEditEnabled: Bool
     var parentSessionID: UUID?
     var hasUnknownConversationContent: Bool
+    var hasUnsentMessage = false
     var isMCPOriginated: Bool
     var worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
     var activeWorktreeMergeSummaries: [AgentSessionWorktreeMergeSummary]
