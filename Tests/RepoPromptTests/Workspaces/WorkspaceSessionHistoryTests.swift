@@ -12,6 +12,14 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
         }
     }
 
+    /// Teardown blocks run before `tearDownWithError` deletes `root`, where the index jobs write.
+    private func makeStore(report: @escaping @Sendable (String) -> Void = { print($0) }) async -> AgentSessionDataService {
+        let store = AgentSessionDataService(reportListingIssue: report)
+        await store.test_setWorkspaceRootOverride(root)
+        addTeardownBlock { await store.test_finishMetadataIndexJobs() }
+        return store
+    }
+
     private func makeFolder(_ name: String, document: WorkspaceModel? = nil) throws -> URL {
         let directory = root.appendingPathComponent(WorkspaceDirectoryName.directoryName(name: name, id: workspace.id), isDirectory: true)
         let folder = directory.appendingPathComponent("AgentSessions", isDirectory: true)
@@ -104,8 +112,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
     }
 
     func testRenameKeepsAgentEditsBesideTheOriginalDocument() async throws {
-        let store = AgentSessionDataService()
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore()
         let primary = try makeFolder(workspace.name, document: workspace)
         let session = AgentSession(id: UUID(), workspaceID: workspace.id, name: "Initial")
         let original = try await store.saveAgentSession(session, for: workspace)
@@ -133,8 +140,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
     }
 
     func testSplitHistorySelectsBeforeLimitingAndKeepsEditsInTheirFolder() async throws {
-        let store = AgentSessionDataService()
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore()
         let primary = try makeFolder("Original", document: workspace)
         let sibling = try makeFolder(workspace.name)
         let tab = UUID()
@@ -173,8 +179,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
     }
 
     func testBoundChatMissingFromIndexRestoresWithoutRewritingLegacyData() async throws {
-        let store = AgentSessionDataService()
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore()
         let folder = try makeFolder("Earlier", document: workspace)
         _ = try await store.saveAgentSession(AgentSession(name: "Indexed"), for: workspace)
         let tab = UUID()
@@ -197,8 +202,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
     }
 
     func testOwnerChangeWhileWritingLeavesTheReplacementAlone() async throws {
-        let store = AgentSessionDataService()
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore()
         let chat = AgentSession(workspaceID: workspace.id, name: "Mine")
         let saved = try await store.saveAgentSession(chat, for: workspace)
         let replacement = try JSONEncoder().encode(AgentSession(id: chat.id, workspaceID: UUID(), name: "Different owner"))
@@ -218,8 +222,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
     }
 
     func testTabDeletionChecksTheShownStubAndKeepsTheOtherCopy() async throws {
-        let store = AgentSessionDataService()
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore()
         let primary = try makeFolder("Earlier", document: workspace)
         let tab = UUID()
         var chat = AgentSession(workspaceID: workspace.id, composeTabID: tab, name: "Original")
@@ -248,8 +251,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
 
     func testListingReportsWrongWorkspaceDocumentOnceAndKeepsReadableChats() async throws {
         let reports = OSAllocatedUnfairLock(initialState: [String]())
-        let store = AgentSessionDataService { message in reports.withLock { $0.append(message) } }
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore { message in reports.withLock { $0.append(message) } }
         let valid = try makeFolder("Earlier", document: workspace)
         let wrong = try makeFolder(workspace.name, document: WorkspaceModel(name: "Other", repoPaths: []))
         _ = try write(AgentSession(name: "Readable"), in: valid)
@@ -270,13 +272,12 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
 
         // The duplicate notice comes after selection in the sibling. Keep its files
         // readable by name but make the index rebuild's directory scan fail.
-        let store = AgentSessionDataService { _ in
+        let store = await makeStore { _ in
             do {
                 try FileManager.default.setAttributes([.posixPermissions: 0o111], ofItemAtPath: sibling.path)
             } catch { XCTFail("Could not restrict the fixture directory: \(error)") }
         }
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: sibling.path) }
-        await store.test_setWorkspaceRootOverride(root)
         let rows = try await store.recentSessions(for: workspace)
         XCTAssertThrowsError(try FileManager.default.contentsOfDirectory(atPath: sibling.path))
         XCTAssertEqual(rows.map(\.name).sorted(), ["Earlier", "Shown"])
@@ -284,8 +285,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
 
     func testTabLookupThrowsAndReportsOnceWhenItsOnlyFolderCannotBeListed() async throws {
         let reports = OSAllocatedUnfairLock(initialState: [String]())
-        let store = AgentSessionDataService { message in reports.withLock { $0.append(message) } }
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore { message in reports.withLock { $0.append(message) } }
         let folder = try makeFolder(workspace.name, document: workspace)
         let tab = UUID()
         _ = try write(AgentSession(composeTabID: tab, name: "Saved"), in: folder)
@@ -300,8 +300,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
     }
 
     func testUnreadableSiblingBlocksTheBoundChatButKeepsOtherRows() async throws {
-        let store = AgentSessionDataService()
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore()
         let primary = try makeFolder(workspace.name, document: workspace)
         let other = AgentSession(workspaceID: workspace.id, composeTabID: UUID(), name: "Still readable")
         _ = try write(other, in: primary)
@@ -325,8 +324,7 @@ final class WorkspaceSessionHistoryTests: XCTestCase {
     }
 
     func testUnreadableChosenFileReportsFailureForItsIndexedTab() async throws {
-        let store = AgentSessionDataService()
-        await store.test_setWorkspaceRootOverride(root)
+        let store = await makeStore()
         let tab = UUID()
         let other = UUID()
         let chat = AgentSession(workspaceID: workspace.id, composeTabID: tab)

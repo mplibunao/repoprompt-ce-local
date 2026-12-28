@@ -1444,11 +1444,20 @@ actor AgentSessionDataService {
             }
         }
 
-        func test_clearMetadataIndexCache(forAgentSessionsFolder folder: URL) {
+        /// Ends the jobs that listing chats starts to rebuild an index. A job still in its delay never writes,
+        /// and a due one finishes its write. Call it before deleting a folder that the jobs write into.
+        func test_finishMetadataIndexJobs() async {
+            let jobs = metadataIndexReconciliationTasksByFolder.values.map(\.task)
+            jobs.forEach { $0.cancel() }
+            for job in jobs {
+                await job.value
+            }
+        }
+
+        func test_clearMetadataIndexCache(forAgentSessionsFolder folder: URL) async {
+            await test_finishMetadataIndexJobs()
             let key = canonicalMetadataFolderKey(folder)
             metadataIndexCacheByFolder.removeValue(forKey: key)
-            metadataIndexReconciliationTasksByFolder[key]?.task.cancel()
-            metadataIndexReconciliationTasksByFolder.removeValue(forKey: key)
             metadataIndexReconciledThisProcess.remove(key)
         }
 
@@ -1458,10 +1467,6 @@ actor AgentSessionDataService {
 
         func test_cachedMetadataIndexEntryCount(forAgentSessionsFolder folder: URL) -> Int? {
             metadataIndexCacheByFolder[canonicalMetadataFolderKey(folder)]?.entries.count
-        }
-
-        func test_isMetadataIndexReconciliationScheduled(forAgentSessionsFolder folder: URL) -> Bool {
-            metadataIndexReconciliationTasksByFolder[canonicalMetadataFolderKey(folder)] != nil
         }
     #endif
 
