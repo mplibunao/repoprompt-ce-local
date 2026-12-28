@@ -667,7 +667,7 @@ import XCTest
             let saved = try await fixture.client.save(
                 successor,
                 fileURL: fixture.workspaceAURL,
-                expectedWorkspaceRevision: replaced.after?.workingRevision,
+                expectedWorkspaceRevision: XCTUnwrap(replaced.after).workingRevision,
                 expectedContentDigest: replaced.resultingDigest
             )
             XCTAssertEqual(saved.disposition, .applied)
@@ -1597,7 +1597,7 @@ import XCTest
             _ = try await fixture.client.save(
                 singleTabWorkspace,
                 fileURL: fixture.workspaceAURL,
-                expectedWorkspaceRevision: working.after?.workingRevision,
+                expectedWorkspaceRevision: XCTUnwrap(working.after).workingRevision,
                 expectedContentDigest: working.resultingDigest
             )
             let managerIndex = try XCTUnwrap(fixture.manager.workspaces.firstIndex {
@@ -3439,8 +3439,7 @@ import XCTest
                 let saved = try await client.save(
                     successor,
                     fileURL: fixture.workspaceAURL,
-                    expectedWorkspaceRevision: working.after?.workingRevision
-                        ?? working.workspace?.revisions.workingRevision,
+                    expectedWorkspaceRevision: XCTUnwrap(working.after ?? working.workspace?.revisions).workingRevision,
                     expectedContentDigest: working.resultingDigest
                 )
                 guard saved.disposition == .applied || saved.disposition == .unchanged else {

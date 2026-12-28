@@ -922,11 +922,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var pendingPromptEdit: String?
     /// Passes text to the runs bound to a tab at the moment it is stored there.
     var storedPromptEditHandler: ((_ text: String, _ tab: WorkspaceSelectionIdentity) -> Void)?
-    /// What this window has sent to the runtime, by digest. `revision` is the one the document was meant
-    /// to get. It lands at a later one when another write overlaps with it and lands first.
+    /// What this window has sent to the runtime, by digest. `revision` is the one the document gets if the
+    /// runtime takes it.
     private(set) var sentDocuments: [(workspaceID: UUID, revision: UInt64, digest: String, workspace: WorkspaceModel)] = []
-    /// The digests of the writes that haven't ended yet, by write. The runtime can still replay such a
-    /// document at a later revision.
+    /// The digests of the writes that haven't ended yet, by write. The answer to such a write can come after
+    /// the event of a later one.
     private var digestsUnderWay: [UUID: String] = [:]
     /// Shows which of two documents of a workspace is newer. A workspace that was deleted and created again
     /// starts over at a low revision, but every creation raises the catalog's revision.
@@ -1270,8 +1270,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             await debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: workspace.id)
         }
 
+        /// A refused commit queues the next one. The limit keeps a test from waiting forever.
         func debugAwaitWorkingDocumentCommitToDomainAuthority(workspaceID: UUID) async {
-            await domainWorkingCommitTasks[workspaceID]?.value
+            for _ in 0 ..< 5 {
+                await domainWorkingCommitTasks[workspaceID]?.value
+            }
         }
 
         func cancelNextWorkingCommitAfterAuthorityOutcomeForTesting(workspaceID: UUID) {
@@ -3002,7 +3005,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// This isn't a second try of a refused save: it writes no file, and it merges the runtime's newest
     /// document first. Returns the explanation for the user if the runtime doesn't take edits that would be missed.
     private func keepEditsInJournal(of workspaceID: UUID) async -> String? {
-        // A save that runs at the same time doesn't merge. It would write its older document over these edits.
+        // A save that still runs can send text that was taken back since.
         while copyWithUnsentEdits(of: workspaceID) != nil, let save = nextSave(of: workspaceID) {
             await save.value
         }
@@ -5348,7 +5351,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     private func publishWorkingDocumentToDomainAuthority(_ workspace: WorkspaceModel) {
         guard !workspace.isEphemeral,
               !agentAdmissionRecoveryOwnsWorkspace(workspace.id),
-              let domainWorkspaceAuthorityClient
+              let domainWorkspaceAuthorityClient,
+              // The runtime doesn't have a workspace without a base yet. Its first save creates it.
+              let base = baseDocumentByID[workspace.id]?.version
         else { return }
         abandonAgentAdmissionRecoveryWorkingCommits(workspaceID: workspace.id)
         let workspaceID = workspace.id
@@ -5357,7 +5362,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         domainWorkingCommitTasks[workspaceID]?.cancel()
         let fileURL = workspaceFileURL(for: workspace)
         let operationID = UUID()
-        let expectedWorkspaceRevision = domainWorkspaceRevisionsByID[workspaceID]?.workingRevision
         domainWorkingCommitTasks[workspaceID] = Task { @MainActor [weak self] in
             defer {
                 if self?.domainWorkingCommitGeneration[workspaceID] == generation {
@@ -5374,7 +5378,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let outcome = try await domainWorkspaceAuthorityClient.replaceWorking(
                     workspace,
                     fileURL: fileURL,
-                    expectedWorkspaceRevision: expectedWorkspaceRevision,
+                    expectedWorkspaceRevision: base.document,
                     operationID: operationID,
                     willSend: rememberDocument(workspace, writeID: operationID)
                 )
@@ -5385,7 +5389,9 @@ class WorkspaceManagerViewModel: ObservableObject {
                 #endif
                 applyDomainAuthorityOutcome(outcome, workspaceID: workspaceID)
                 guard !abandonAfterOutcome, !Task.isCancelled, outcome.errorCode != .cancelled else { return }
-                if !Self.isSuccessfulDomainOutcome(outcome) {
+                if takeInNewerDocument(from: outcome, than: base, of: workspaceID) {
+                    copyWithUnsentEdits(of: workspaceID).map(publishWorkingDocumentToDomainAuthority)
+                } else if !Self.isSuccessfulDomainOutcome(outcome) {
                     reportDomainAuthorityIssue(outcome, operation: "working_commit")
                 }
             } catch is CancellationError {
@@ -5415,7 +5421,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ outcome: DomainCommandOutcome,
         workspaceID: UUID
     ) {
-        confirmSentDocument(of: workspaceID, version: (outcome.catalogRevision, outcome.after?.workingRevision ?? 0), digest: outcome.resultingDigest)
+        confirmSentDocument(of: workspaceID, by: outcome)
         applyDomainAuthorityBaseline(
             workspaceID: workspaceID,
             revisions: outcome.workspace?.revisions ?? outcome.after,
@@ -5949,6 +5955,15 @@ class WorkspaceManagerViewModel: ObservableObject {
         showSelectedPromptIfEditorTabIsGone()
     }
 
+    /// The runtime refuses a write that names an older revision than its own, and its answer has the newer document.
+    /// Returns whether this window now has something newer than `named`, so that it can send its changes again.
+    private func takeInNewerDocument(from answer: DomainCommandOutcome, than named: DocumentVersion, of workspaceID: UUID) -> Bool {
+        guard answer.errorCode == .stateConflict, let newest = answer.workspace,
+              (answer.catalogRevision, newest.revisions.workingRevision) > named else { return false }
+        takeIn(newest, catalogRevision: answer.catalogRevision)
+        return baseDocumentByID[workspaceID]?.version ?? (0, 0) > named
+    }
+
     /// Replaces the list with documents from the runtime that already have this window's changes in them.
     private func showWorkspaces(_ list: [WorkspaceModel], merged: Set<UUID>, unsaved: Set<UUID>) {
         let lifecycleProjection = agentSessionProjectionReconciler?(list, workspaces, merged)
@@ -6117,13 +6132,13 @@ class WorkspaceManagerViewModel: ObservableObject {
     ) -> (workspace: WorkspaceModel, isMerged: Bool, isUnsaved: Bool) {
         let workspaceID = document.id
         storePendingPromptEdit()
+        confirmSentDocument(of: workspaceID, version: version, digest: digest)
         let local = workspace(withID: workspaceID)
         if baseDigest(of: workspaceID) == digest, let local,
            local.consolidatedIntoWorkspaceID == document.consolidatedIntoWorkspaceID
         {
             return (local, false, false)
         }
-        confirmSentDocument(of: workspaceID, version: version, digest: digest)
         let base = baseDocumentByID[workspaceID]
         if let base, let local, version < base.version {
             return (local, false, false)
@@ -6149,12 +6164,20 @@ class WorkspaceManagerViewModel: ObservableObject {
         baseDocumentByID[workspaceID]?.digest
     }
 
-    /// Makes a document this window sent the base when the runtime has it. The digest shows that.
+    /// Makes a document this window sent the base when the runtime has it. The digest shows that. If the runtime has
+    /// the base's own text at a later revision, the base moves to that revision.
     private func confirmSentDocument(of workspaceID: UUID, version: DocumentVersion, digest: String?) {
-        guard version > baseDocumentByID[workspaceID]?.version ?? (0, 0),
-              let sent = sentDocuments.last(where: { $0.workspaceID == workspaceID && $0.digest == digest })
-        else { return }
-        baseDocumentByID[workspaceID] = (sent.workspace, version, sent.digest)
+        let base = baseDocumentByID[workspaceID]
+        guard version > base?.version ?? (0, 0) else { return }
+        if let base, base.digest == digest {
+            baseDocumentByID[workspaceID]?.version = version
+        } else if let sent = sentDocuments.last(where: { $0.workspaceID == workspaceID && $0.digest == digest }) {
+            baseDocumentByID[workspaceID] = (sent.workspace, version, sent.digest)
+        }
+    }
+
+    private func confirmSentDocument(of workspaceID: UUID, by answer: DomainCommandOutcome) {
+        confirmSentDocument(of: workspaceID, version: (answer.catalogRevision, answer.after?.workingRevision ?? 0), digest: answer.resultingDigest)
     }
 
     private func rememberDocument(_ workspace: WorkspaceModel, writeID: UUID) -> DomainWorkspaceAuthorityClient.WillSend {
@@ -6164,9 +6187,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    /// A document whose write is under way stays, because that write can create the workspace again.
     func forgetDocuments(of deletedWorkspaceID: UUID) {
-        sentDocuments.removeAll { $0.workspaceID == deletedWorkspaceID && !digestsUnderWay.values.contains($0.digest) }
+        sentDocuments.removeAll { $0.workspaceID == deletedWorkspaceID }
     }
 
     /// Forgets the documents that were meant for a revision before the one the window has handled. The
@@ -6174,7 +6196,6 @@ class WorkspaceManagerViewModel: ObservableObject {
     func forgetOlderDocuments() {
         sentDocuments.removeAll {
             $0.revision < domainWorkspaceRevisionsByID[$0.workspaceID]?.workingRevision ?? 0
-                && $0.digest != domainWorkspaceDigestsByID[$0.workspaceID]
                 && !digestsUnderWay.values.contains($0.digest)
         }
     }
@@ -7095,10 +7116,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             bumpStateVersion(for: id)
         }
         if !changedWorkspaceIDs.isEmpty {
-            let workspacesToSave = workspaces.filter { changedWorkspaceIDs.contains($0.id) }
-            Task { @MainActor [weak self] in
+            Task { @MainActor [weak self, changedWorkspaceIDs] in
                 guard let self else { return }
-                for workspace in workspacesToSave {
+                for id in changedWorkspaceIDs {
+                    guard let workspace = workspace(withID: id) else { continue }
                     _ = try? await saveWorkspaceToFileAsync(workspace, source: .clearActiveAgentSessionIDReferences)
                 }
             }
@@ -8716,14 +8737,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             WorkspaceFileDecodeCache.shared.invalidate(url: snapshot.document.fileURL)
         }
 
-        domainWorkspaceFileURLsByID[workspaceID] = snapshot.document.fileURL
-        applyDomainAuthorityBaseline(
-            workspaceID: workspaceID,
-            revisions: snapshot.revisions,
-            digest: snapshot.document.contentDigest,
-            health: snapshot.health,
-            catalogRevision: domainWorkspaceCatalogRevision
-        )
+        // The start's own save would be refused if another window's document came in only then.
+        takeIn(snapshot, catalogRevision: domainWorkspaceCatalogRevision)
     }
 
     private static func refreshingAgentSessionIdentities(
@@ -12779,7 +12794,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ workspace: WorkspaceModel,
         targetURL: URL,
         source: WorkspaceSaveSource,
-        remainingRetryCount: Int
+        remainingRetryCount: Int,
+        remainingRefusalCount: Int = 1
     ) async throws -> DomainAuthoritySaveResult {
         guard !workspace.isEphemeral else {
             throw WorkspaceDirectWriteError.ephemeralWorkspace
@@ -12799,6 +12815,16 @@ class WorkspaceManagerViewModel: ObservableObject {
         // An explicit save supersedes a queued presentation capture. Await cancellation so a
         // delayed working commit cannot land after the saved revision.
         await endWorkingCommit(of: workspace.id)
+        #if DEBUG
+            workspaceSaveAttemptCountByWorkspaceIDForTesting[workspace.id, default: 0] += 1
+            await workspaceSavePreparationDidFinishHandlerForTesting?(
+                workspace.id,
+                targetURL,
+                remainingRetryCount
+            )
+        #endif
+        // Nothing waits between these checks and the write.
+        try Task.checkCancellation()
 
         let requiresExactSnapshotAttempt = source == .duplicateCleanupCanonicalMerge
             || source == .duplicateCleanupRetireDuplicate
@@ -12813,8 +12839,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             // later suspension. Ordinary saves retain their predecessor payload and CAS flow.
             guard let current = self.workspace(withID: workspace.id),
                   current == workspace,
-                  domainWorkspaceRevisionsByID[workspace.id]?.workingRevision != nil,
-                  domainWorkspaceDigestsByID[workspace.id] != nil
+                  baseDocumentByID[workspace.id] != nil
             else {
                 throw staleCleanupAttemptError
             }
@@ -12822,41 +12847,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         let exactExpectedRevisionState = requiresExactSnapshotAttempt
             ? domainWorkspaceRevisionsByID[workspace.id]
             : nil
-        let exactExpectedWorkspaceRevision = exactExpectedRevisionState?.workingRevision
-        let exactExpectedContentDigest = requiresExactSnapshotAttempt
-            ? domainWorkspaceDigestsByID[workspace.id]
-            : nil
-
-        #if DEBUG
-            workspaceSaveAttemptCountByWorkspaceIDForTesting[workspace.id, default: 0] += 1
-        #endif
+        let exactBase = requiresExactSnapshotAttempt ? baseDocumentByID[workspace.id] : nil
 
         guard self.workspace(withID: workspace.id)?.isEphemeral != true else {
             throw WorkspaceDirectWriteError.ephemeralWorkspace
         }
-
-        // The last wait before the check below. A change that arrives after the check meets another revision.
-        let exists = requiresExactSnapshotAttempt ? true : await domainWorkspaceAuthorityClient.snapshot().workspaces.contains {
-            $0.document.workspaceID == workspace.id
-        }
-        #if DEBUG
-            await workspaceSavePreparationDidFinishHandlerForTesting?(
-                workspace.id,
-                targetURL,
-                remainingRetryCount
-            )
-        #endif
-        try Task.checkCancellation()
         if !requiresExactSnapshotAttempt {
             try validateConsolidationLifecycle(workspace)
-        }
-        guard self.workspace(withID: workspace.id)?.isEphemeral != true else {
-            throw WorkspaceDirectWriteError.ephemeralWorkspace
-        }
-        if requiresExactSnapshotAttempt {
-            guard let current = self.workspace(withID: workspace.id), current == workspace else {
-                throw staleCleanupAttemptError
-            }
         }
         // Another window's version doesn't move this window's version if this window has no changes of its own.
         let isOutdated = baseDigest(of: workspace.id) != capturedBase && self.workspace(withID: workspace.id) != workspace
@@ -12899,12 +12896,12 @@ class WorkspaceManagerViewModel: ObservableObject {
                     workspaces[index],
                     targetURL: targetURL,
                     source: source,
-                    remainingRetryCount: nextRemainingCount
+                    remainingRetryCount: nextRemainingCount,
+                    remainingRefusalCount: remainingRefusalCount
                 )
             case .exhausted:
-                // The file can lack what arrived, although this window has no edit of its own.
-                if isOutdated, domainWorkspaceRevisionsByID[workspace.id]?.dirtyRevision != nil {
-                    bumpStateVersion(for: workspace.id)
+                if isOutdated {
+                    markUnsavedIfTheFileLacksTheNewest(workspace.id)
                 }
                 throw WorkspacePersistenceFailure(
                     category: .localSavePreparationRetryExhausted
@@ -12917,20 +12914,14 @@ class WorkspaceManagerViewModel: ObservableObject {
         let writeID = UUID()
         defer { digestsUnderWay[writeID] = nil }
         let willSend = rememberDocument(workspace, writeID: writeID)
-        if requiresExactSnapshotAttempt {
-            // Exact cleanup attempts established presence and pinned CAS above. Avoid the ordinary
-            // create-or-save discovery suspension: a local edit could land during it, and a
-            // concurrent deletion must conflict rather than recreate the retired record.
-            guard let exactExpectedWorkspaceRevision,
-                  let exactExpectedContentDigest
-            else {
-                throw staleCleanupAttemptError
-            }
+        if let exactBase {
+            // Exact cleanup attempts established presence and pinned CAS above. A concurrent deletion
+            // must conflict rather than recreate the retired record.
             let phasedOutcome = try await domainWorkspaceAuthorityClient.saveFailClosed(
                 workspace,
                 fileURL: targetURL,
-                expectedWorkspaceRevision: exactExpectedWorkspaceRevision,
-                expectedContentDigest: exactExpectedContentDigest,
+                expectedWorkspaceRevision: exactBase.version.document,
+                expectedContentDigest: exactBase.digest,
                 operationIDs: .init(),
                 willSend: willSend
             )
@@ -12951,24 +12942,39 @@ class WorkspaceManagerViewModel: ObservableObject {
             workingCommitted = phasedOutcome.workingCommitted
                 || (phasedOutcome.working == nil && exactExpectedRevisionState?.dirtyRevision != nil)
         } else {
-            outcome = if exists {
+            let base = baseDocumentByID[workspace.id]
+            outcome = if let base {
                 try await domainWorkspaceAuthorityClient.save(
                     workspace,
                     fileURL: targetURL,
-                    expectedWorkspaceRevision: domainWorkspaceRevisionsByID[workspace.id]?.workingRevision,
-                    expectedContentDigest: domainWorkspaceDigestsByID[workspace.id],
-                    willSend: willSend
+                    expectedWorkspaceRevision: base.version.document,
+                    expectedContentDigest: base.digest,
+                    willSend: willSend,
+                    didCommit: { self.confirmSentDocument(of: workspace.id, by: $0) }
                 )
             } else {
+                // Only a workspace that this window has just created has no base.
                 try await domainWorkspaceAuthorityClient.create(
                     workspace,
                     fileURL: targetURL,
                     willSend: willSend
                 )
             }
-        }
-        if !requiresExactSnapshotAttempt {
             applyDomainAuthorityOutcome(outcome, workspaceID: workspace.id)
+            if takeInNewerDocument(from: outcome, than: base?.version ?? (0, 0), of: workspace.id),
+               let index = workspaceIndex(for: workspace.id)
+            {
+                if remainingRefusalCount > 0 {
+                    return try await persistWorkspaceThroughDomainAuthority(
+                        workspaces[index],
+                        targetURL: targetURL,
+                        source: source,
+                        remainingRetryCount: remainingRetryCount,
+                        remainingRefusalCount: remainingRefusalCount - 1
+                    )
+                }
+                markUnsavedIfTheFileLacksTheNewest(workspace.id)
+            }
         }
         guard Self.isSuccessfulDomainOutcome(outcome) else {
             throw DomainWorkspaceAuthorityOperationError(
@@ -12977,16 +12983,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             )
         }
 
-        if let index = workspaceIndex(for: workspace.id) {
-            var published = workspaces[index]
-            published.name = workspace.name
-            published.customStoragePath = workspace.customStoragePath
-            published.isSystemWorkspace = workspace.isSystemWorkspace
-            published.isHiddenInMenus = workspace.isHiddenInMenus
-            if published != workspaces[index] {
-                workspaces[index] = published
-            }
-        }
         WorkspaceFileDecodeCache.shared.invalidate(url: targetURL)
         WorkspaceSaveTracer.event(
             "workspaceSave.domain.committed",
@@ -12997,6 +12993,13 @@ class WorkspaceManagerViewModel: ObservableObject {
             savedStateVersion: capturedStateVersion,
             fileURL: targetURL
         )
+    }
+
+    /// The file can lack what has arrived, although this window has no edit of its own.
+    private func markUnsavedIfTheFileLacksTheNewest(_ workspaceID: UUID) {
+        if domainWorkspaceRevisionsByID[workspaceID]?.dirtyRevision != nil {
+            bumpStateVersion(for: workspaceID)
+        }
     }
 
     // File I/O queue removed - now using async/await for non-blocking operations

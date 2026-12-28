@@ -538,10 +538,11 @@ import XCTest
             // The restore made it visible. That is saved, so it isn't a change that wins over another window's.
             var hiddenElsewhere = authoritativeRestored
             hiddenElsewhere.isHiddenInMenus = true
+            let restoredSnapshot = await runtime.workspaceStore.canonicalWorkspaceSnapshot(duplicate.id)
             let hideOutcome = try await DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -799).save(
                 hiddenElsewhere,
                 fileURL: workspaceFileURL(for: duplicate),
-                expectedWorkspaceRevision: nil,
+                expectedWorkspaceRevision: XCTUnwrap(restoredSnapshot).revisions.workingRevision,
                 expectedContentDigest: nil
             )
             XCTAssertEqual(hideOutcome.disposition, .applied)

@@ -1,0 +1,51 @@
+# A document is written only against the revision it was copied from
+
+Request: #488, #663, #491, #490 · Plan: `workspace-saves-rest-2026-12-28.md` (local, not committed)
+
+Two windows, the app and a headless process (`repoprompt-mcp`), or two writes of one window can change the same workspace at almost the same time. One write could then undo what the other had just stored, and it reported success. A headless process could also do this later without a new write: its periodic check of changed files put its older unsaved version over the app's newer one.
+
+The runtime (`DomainWorkspaceContextAuthority`) holds the saved workspaces for one process and gives every accepted version a revision. A new edit goes into the runtime's journal first (a commit) and then into the workspace's file (a save). Every window works on a copy of its own. The base is the runtime's version that such a copy comes from. A write names a revision, and the runtime refuses it if it has a newer one.
+
+That comparison didn't protect enough, for two reasons. A window sent the newest revision it had heard of, even if it didn't have that version yet (#488). And the runtime answered a refusal by its own journal with a repeat: it wrote the refused document again as the next revision, over the newer one (#491, #490). #663 has two smaller causes in the window's save. At its end, it put the name and the hidden state that it had sent into the window again, and it created a workspace again that had been deleted meanwhile.
+
+| Item | Outcome | Agent session | Commits |
+| --- | --- | --- | --- |
+| 1. The window writes against its base | done | Review 488, Refactor pass 488 | `fix(workspace): write against the version a copy comes from` |
+| 2. The runtime never repeats a refused write | done | Review 488, Refactor pass 488 | `fix(runtime): never write a refused document again` |
+
+## 1. The window writes against its base
+
+- Decision: commits, saves and the exact saves of the duplicate cleanup carry the revision of the base. Both kinds of saves also compare their text with the digest of the base, and skip the commit if it's the same. None of them sends the newest known revision anymore. The window uses that one to recognize older answers and to see whether a version is only in the journal. Source: approved plan.
+- Decision: `replaceWorking` and `save` in `DomainWorkspaceAuthorityClient`, through which a window writes to the runtime, need a revision. Without one, the runtime skips its comparison. A commit of a workspace without a base sends nothing, because the workspace's first save creates it. Source: review of the plan.
+- Decision: if the runtime has the base's own text at a later revision, the base moves to that revision. Otherwise every write of the window would be refused until the text changes again. Source: approved plan.
+- Decision: after a refusal, the window merges the newer version from the answer into its copy. A save then starts over once, and this try is separate from the one for an edit made during the save, because typing uses that one up. A commit is queued again if the window still has unsent edits. Every new try has a newer base than the refused one, so this ends when the runtime stops moving. Source: approved plan and review of the plan.
+- Decision: a refusal at the same revision has another reason, such as a workspace that was merged into another one. It stays an error. Source: approved plan.
+- Decision: a save tells the window as soon as the journal has its document, before the file is written. Otherwise, text that is taken back during the file write would count as unchanged, and another window's rename would bring the newer text back. Source: approved plan.
+- Decision: an agent start takes in the version whose revision it records. Its own save would otherwise be the first to meet another window's version. Source: approved plan.
+- Decision: a save writes neither the name nor the hidden state back into the window. Every caller changes the window's copy before it saves. Source: approved plan.
+- Decision: a save creates a workspace only if the window has the workspace but no base for it, which is true only for one that it has just made. Source: approved plan.
+- Decision: a save that is refused twice marks the workspace as unsaved if the newest version is only in the journal. #489 has the same rule for a copy that is outdated before it is sent. Source: my own choice.
+- Evidence: eight new tests in `PromptEditSaveTests` fail with the code before this change and pass with it. They cover another window's write that arrives between two events, a save that is refused once or twice, the same text at a later revision, a rename during a save, a direct save during a scheduled one, a deletion during a save, an agent start after another window's save, and a text that is taken back during a save beside another writer's rename.
+- Evidence: `testADirectSaveDuringAScheduledOneShowsNoAlert` was extended after that run, because its first form also passed without the second try after a refusal. Without the second try, it now fails with the alert and a missing text, and `testARefusedSaveStartsOverOnce` fails too.
+- Evidence: the first commit compiles alone. `testADirectSaveDuringAScheduledOneShowsNoAlert` and `testGoingBackDuringASaveStaysAnEditBesideAnotherWritersRename` need the second commit too, because the runtime before it still repeats a refused write.
+- Evidence: the 12 tests for a failed agent start (#647) ran 100 times each, before and after the change. None of the 1,200 starts was refused because of another save, in either run.
+
+## 2. The runtime never repeats a refused write
+
+- Decision: the repeats in a commit, in a save, and in the periodic check of changed files are gone, and with them the code that wrote a captured document as a new revision. A refused write returns the newer version. The window has one rule for every refusal then, and a save never reports success for a text that the window didn't send. Source: approved plan.
+- Decision: after a refusal by the journal, the runtime reads the journal and tells its subscribers if something changed. The repeat used to do that. If the workspace was deleted, the answer says so. Source: approved plan.
+- Decision: the periodic check has a new result for a journal that was ahead. It counts as a change, so the next check comes after the shortest interval. Source: review of the plan.
+- Decision: a record that an operation stores after it waited for the disk doesn't replace a newer one and doesn't bring back a deleted workspace. An answer can come back after that of a later write, because the write releases its file lock first. Source: approved plan.
+- Decision: if a write names a later revision than the record has, the runtime reads the journal before it compares. A writer has its revisions from this runtime, so the record must be behind. Without this, that writer would be refused until a relaunch. Source: review of the plan.
+- Decision: a refresh reads the workspace list, the file and the journal under the workspace's lock, which a save holds for both of its writes. Without the lock, a refresh could read the file before a save and the journal after it. It would then combine the old file with the new journal, and the next write would remove what the save had added. Source: approved plan and review finding.
+- Decision: both commits are merged together. Alone, the window's second try could be repeated by the runtime over a third writer's change, and a window would meet refusals that it can't handle yet. Source: approved plan.
+- Evidence: nine of the ten new tests in `DomainContextRevisionTests` fail with the code before this change and pass with it. The tenth passes with both. It fails if the periodic check no longer notices that a revision it knows was saved meanwhile.
+- Evidence: with both commits, all 298 app tests in 21 suites about workspaces, windows, agent starts, and Context Builder runs pass, and so do all 93 tests of the runtime. The app and `repoprompt-mcp` build. In one earlier run, `testASwitchStopsWhenNothingCanKeepTheEdits` failed for the reason in #686. The debug app hasn't been checked.
+- Known and left: an edit in a workspace that no window shows is safe at a quit, but not in a crash, because the timer saves only the shown workspace. Source: user.
+- Known and left: if somebody removes a journal file by hand while the app runs, the runtime falls back to the last saved revision, and the window's writes are refused until a relaunch. Nothing in the app does that. Source: review finding.
+- Known and left: a save that is refused twice in a row, because another process keeps writing, fails. The edits stay in the window, and the next save tries again. After a manual save, the alert "Workspace Not Saved" says so. Source: second review.
+- Known and left: if the runtime doesn't get the workspace's lock in time after a refusal, it learns nothing new. Its answer then has no newer version to merge, and the write counts as failed. The next write is refused by the journal again and starts a new attempt to read it. Source: second review.
+- Known and left: a late answer is recognized by its revisions. If somebody else changes only the workspace's file in the same moment, the revisions stay the same, and the late answer puts the older details about that file back. The next check of the file reads them again. Two windows can't cause this, because they share one runtime. Source: second review.
+- Known and left: the periodic check reads the whole workspace list again when another process has changed it. A workspace that is deleted during this read is listed again until the next write to it. That is older than this change. Source: review finding.
+- Deferred: #436, if only the workspace's file was changed and not the journal, a save still starts over once and replaces that file with the runtime's version. An exact save fails instead. That is older than this change, which removes the first two of the four places that #436 lists. Source: light pass.
+- Known and left: `resolveExternalConflict` and `protectedAgentIdentityConflict` in the runtime (about 200 lines) serve a state that nothing sets anymore. They're older than this change, and #436 proposes to use the second one for other checks. Source: refactor pass.
