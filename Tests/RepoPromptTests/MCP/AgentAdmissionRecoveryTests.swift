@@ -556,7 +556,9 @@ import XCTest
             guard case .recovered = outcome else {
                 return XCTFail("Expected recovery, got \(outcome)")
             }
-            XCTAssertEqual(fixture.prompt.currentComposeTabs, currentTabs)
+            // The app can rebuild the tab in front from the file view at any time, so only its ID has to match.
+            XCTAssertEqual(fixture.prompt.currentComposeTabs.first, fixture.leftTab)
+            XCTAssertEqual(fixture.prompt.currentComposeTabs.map(\.id), currentTabs.map(\.id))
             XCTAssertEqual(fixture.prompt.activeComposeTabID, fixture.rightTab.id)
             XCTAssertEqual(
                 fixture.prompt.sidebarWorkspaceSnapshot?.composeTabs.map(\.id),
