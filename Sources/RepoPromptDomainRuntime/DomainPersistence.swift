@@ -808,10 +808,11 @@ package struct DomainPersistenceCoordinator {
     func externalDocument(
         for snapshot: DomainWorkspaceSnapshot,
         savedDigest: String,
-        knownMetadata: DomainFileMetadata
+        knownMetadata: DomainFileMetadata,
+        qos: DispatchQoS.QoSClass = .utility
     ) async -> DomainExternalDocumentProbe {
         do {
-            return try await DomainBlockingIO.run { cancellation in
+            return try await DomainBlockingIO.run(qos: qos) { cancellation in
                 try cancellation.check()
                 return blockingWorker(cancellation).externalDocumentBlocking(
                     for: snapshot,

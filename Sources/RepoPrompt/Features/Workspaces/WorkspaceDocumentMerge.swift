@@ -17,7 +17,7 @@ enum WorkspaceDocumentMerge {
         origins: inout [UUID: ComposeTabState]
     ) -> (workspace: WorkspaceModel, keepsOwnChanges: Bool)? {
         let documents = [base, local, incoming]
-        guard documents.allSatisfy({ isUnique(allTabs(of: $0)) && isUnique($0.presets) }) else { return nil }
+        guard !documents.contains(where: listsAnItemTwice) else { return nil }
 
         var fields = Fields(base: base, local: local, result: incoming)
         fields.keepChanges(
@@ -97,8 +97,8 @@ enum WorkspaceDocumentMerge {
         }
     }
 
-    private static func isUnique(_ items: [some Identifiable]) -> Bool {
-        Set(items.map(\.id)).count == items.count
+    static func listsAnItemTwice(_ document: WorkspaceModel) -> Bool {
+        [allTabs(of: document).map(\.id), document.presets.map(\.id)].contains { Set($0).count != $0.count }
     }
 
     /// Merges `[base, local, incoming]` by ID, in the incoming order unless this window reordered the items.

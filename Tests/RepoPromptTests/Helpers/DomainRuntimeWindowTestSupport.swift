@@ -30,7 +30,8 @@ import XCTest
             return storage
         }
 
-        /// Starts a runtime on `storage` with its file checks off. It never notices a replaced file.
+        /// Starts a runtime on `storage` with its periodic file checks off. It notices a replaced file
+        /// only when a window switches to that workspace.
         /// Starting another one on the same storage after a shutdown is a relaunch.
         func startDomainRuntime(on storage: URL) async throws -> MCPDomainRuntime {
             let runtime = MCPDomainRuntime(configuration: DomainRuntimeConfiguration(
@@ -109,6 +110,24 @@ import XCTest
                 fileURL: snapshot.document.fileURL
             )
             return (model, snapshot)
+        }
+
+        /// Commits `change` to the runtime's current document as a working document only, as
+        /// another window's capture does before its save.
+        func commitWorkingDocument(
+            of workspaceID: UUID,
+            in runtime: MCPDomainRuntime,
+            _ change: (inout WorkspaceModel) -> Void
+        ) async throws {
+            let current = try await runtimeWorkspace(workspaceID, in: runtime)
+            var working = current.model
+            change(&working)
+            let outcome = try await otherWriter(on: runtime).replaceWorking(
+                working,
+                fileURL: current.snapshot.document.fileURL,
+                expectedWorkspaceRevision: current.snapshot.revisions.workingRevision
+            )
+            XCTAssertEqual(outcome.disposition, .applied, "the working commit")
         }
 
         func switchWindow(

@@ -1455,9 +1455,11 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Quick lookup cache replaced with index-based lookup
     private var workspaceIndexMap: [UUID: Int] = [:]
     /// Last root-path order this manager loaded from or saved to disk, by workspace.
-    /// Used to distinguish local root edits from stale in-memory snapshots during full saves.
+    /// Without a runtime, it distinguishes local root edits from stale in-memory snapshots during full saves.
     private var lastSyncedRepoPathsByWorkspaceID: [UUID: [String]] = [:]
     private var pendingRepoPathSyncWorkspaceIDs: Set<UUID> = []
+    private var folderSyncTask: Task<Void, Never>?
+    private var isClosing = false
 
     /// Track if the active preset has diverged from its stored file selection
     @Published var activePresetIsDirty: Bool = false
@@ -1521,15 +1523,16 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private func drainPendingRepoPathSyncIfNeeded() {
-        guard let activeWorkspaceID,
-              pendingRepoPathSyncWorkspaceIDs.remove(activeWorkspaceID) != nil,
-              let index = workspaceIndex(for: activeWorkspaceID),
-              !isRefreshing,
-              !isSwitchingWorkspace
-        else { return }
-        let workspace = workspaces[index]
-        Task { @MainActor [weak self] in
-            await self?.syncLoadedRootsWithWorkspace(workspace)
+        guard let activeWorkspaceID, pendingRepoPathSyncWorkspaceIDs.remove(activeWorkspaceID) != nil else { return }
+        startFolderSync(for: activeWorkspaceID)
+    }
+
+    /// Loads and unloads folders until they match the shown workspace. Each run waits for the one before, so
+    /// the last one sees every loaded folder and the newest list.
+    private func startFolderSync(for workspaceID: UUID) {
+        folderSyncTask = Task { [weak self, previous = folderSyncTask] in
+            await previous?.value
+            await self?.syncLoadedRootsUnlessBusy(for: workspaceID)
         }
     }
 
@@ -1662,8 +1665,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         private var workspaceHydrationGenerationDidAdvanceHandlerForTesting: (@MainActor () -> Void)?
         private var workspaceRootHydrationWillSpawnHandlerForTesting: (@MainActor (UUID) async -> Void)?
         private var workspaceRootCatalogDidCaptureRootsHandlerForTesting: (@MainActor () async -> Void)?
-        private var workspaceSwitchTargetDidLoadHandlerForTesting:
-            (@MainActor (WorkspaceSwitchTargetLoadStage) async -> Void)?
+        private var workspaceSwitchTargetDidLoadHandlerForTesting: (@MainActor () async -> Void)?
     #endif
 
     private struct WorkspaceDidSwitchListener {
@@ -2843,6 +2845,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     func prepareForWindowClose() {
+        isClosing = true
         workspaceActivityCoordinator.unregister(ownerID: instanceID)
         // Running saves go on. A canceled one can still finish and make the close save fail.
         pollTimer?.invalidate()
@@ -3009,27 +3012,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 guard let self else { return }
                 let snapshot = await domainWorkspaceAuthorityClient.snapshot()
                 guard snapshot.isBootstrapped else { return }
-                let loaded = snapshot.workspaces.compactMap { authoritative -> WorkspaceModel? in
-                    // An unchanged document can lag this window's pending edits, so its model stays,
-                    // as it does in the presentation bridge. The document decides the retirement
-                    // marker, so a model with another marker is replaced.
-                    let document = authoritative.document
-                    if baseDigest(of: document.workspaceID) == document.contentDigest,
-                       let local = workspace(withID: document.workspaceID),
-                       local.consolidatedIntoWorkspaceID == document.metadata.consolidatedIntoWorkspaceID
-                    {
-                        return local
-                    }
-                    do {
-                        return try Self.decodeDomainWorkspaceProjection(
-                            documentBytes: document.documentBytes,
-                            fileURL: document.fileURL
-                        )
-                    } catch {
-                        reportDomainProjectionFailure(error)
-                        return nil
-                    }
-                }
+                let loaded = snapshot.workspaces.compactMap { projectedModel(of: $0.document) }
                 applyDomainWorkspaceProjection(
                     loaded,
                     fileURLsByWorkspaceID: Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
@@ -3112,6 +3095,27 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
+    /// The model of a document from the runtime. An unchanged document can lag this window's pending edits, so
+    /// its model stays, as it does in the presentation bridge. The document decides the retirement marker, so a
+    /// model with another marker is replaced.
+    private func projectedModel(of document: DomainWorkspaceDocument) -> WorkspaceModel? {
+        if baseDigest(of: document.workspaceID) == document.contentDigest,
+           let local = workspace(withID: document.workspaceID),
+           local.consolidatedIntoWorkspaceID == document.metadata.consolidatedIntoWorkspaceID
+        {
+            return local
+        }
+        do {
+            return try Self.decodeDomainWorkspaceProjection(
+                documentBytes: document.documentBytes,
+                fileURL: document.fileURL
+            )
+        } catch {
+            reportDomainProjectionFailure(error)
+            return nil
+        }
+    }
+
     private func postWorkspaceRepoPathsDidChange(for workspaceID: UUID) {
         NotificationCenter.default.post(
             name: .workspaceRepoPathsDidChange,
@@ -3125,6 +3129,13 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private func mergeRepoPathsFromDisk(for workspaceID: UUID) async {
         guard let index = workspaceIndex(for: workspaceID) else { return }
+        if let domainWorkspaceAuthorityClient {
+            let answer = await domainWorkspaceAuthorityClient.snapshot()
+            if let incoming = answer.workspaces.first(where: { $0.document.workspaceID == workspaceID }) {
+                takeIn(incoming, catalogRevision: answer.catalogRevision)
+            }
+            return
+        }
         let fileURL = workspaceFileURL(for: workspaces[index])
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
 
@@ -3136,17 +3147,20 @@ class WorkspaceManagerViewModel: ObservableObject {
             workspaces[latestIndex].dateModified = diskWorkspace.dateModified
             recordRepoPathBaseline(for: workspaces[latestIndex])
 
-            if activeWorkspaceID == workspaceID,
-               !Self.repoPathsEquivalent(previousRepoPaths, diskWorkspace.repoPaths)
-            {
-                if isRefreshing || isSwitchingWorkspace {
-                    pendingRepoPathSyncWorkspaceIDs.insert(workspaceID)
-                } else {
-                    await syncLoadedRootsWithWorkspace(workspaces[latestIndex])
-                }
+            if !Self.repoPathsEquivalent(previousRepoPaths, diskWorkspace.repoPaths) {
+                await syncLoadedRootsUnlessBusy(for: workspaceID)
             }
         } catch {
             print("Failed to merge workspace root paths from disk: \(error)")
+        }
+    }
+
+    private func syncLoadedRootsUnlessBusy(for workspaceID: UUID) async {
+        guard activeWorkspaceID == workspaceID, let workspace = activeWorkspace else { return }
+        if isRefreshing || isSwitchingWorkspace {
+            pendingRepoPathSyncWorkspaceIDs.insert(workspaceID)
+        } else {
+            await syncLoadedRootsWithWorkspace(workspace)
         }
     }
 
@@ -3212,13 +3226,20 @@ class WorkspaceManagerViewModel: ObservableObject {
         }.value
     }
 
-    /// Reloads only the presets for all workspaces from disk
+    /// Reloads the presets of all workspaces. The runtime's documents bring the rest of each workspace with them.
     func reloadPresetsFromDisk() {
+        reloadPresetsTask?.cancel()
+        if domainWorkspaceAuthorityClient != nil {
+            reloadWorkspacesFromDisk()
+            reloadPresetsTask = Task { [weak self, reloadWorkspacesTask] in
+                await reloadWorkspacesTask?.value
+                guard let self, !Task.isCancelled, activeWorkspace != nil else { return }
+                checkIfActivePresetIsDirty(with: fileManager.selectedFiles)
+            }
+            return
+        }
         let base = currentBaseRoot
         let indexURL = workspaceIndexFileURL
-
-        // Cancel any prior run and install a new token
-        reloadPresetsTask?.cancel()
         let token = UUID()
         reloadPresetsToken = token
 
@@ -4067,16 +4088,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             workspaceRootCatalogDidCaptureRootsHandlerForTesting = handler
         }
 
-        enum WorkspaceSwitchTargetLoadStage {
-            case runtimeAnswer
-            case file
-        }
-
-        /// Fires after a switch has the runtime's answer for a listed target and after it has read
-        /// the target's file, each before the workspace list changes. Awaitable so a test can hold
-        /// it. Every switch calls it, so a handler meant for one switch clears itself on first use.
+        /// Fires after a switch has the runtime's answer, before the workspace list changes. Awaitable
+        /// so a test can hold it. Every switch calls it, so a handler meant for one switch clears itself
+        /// on first use.
         func setWorkspaceSwitchTargetDidLoadHandlerForTesting(
-            _ handler: (@MainActor (WorkspaceSwitchTargetLoadStage) async -> Void)?
+            _ handler: (@MainActor () async -> Void)?
         ) {
             workspaceSwitchTargetDidLoadHandlerForTesting = handler
         }
@@ -4574,14 +4590,14 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         let diskLoadStart = Date()
         logWorkspaceSwitch("workspace disk load BEGIN target=\"\(newWorkspace.name)\"")
-        if workspaces.contains(where: { $0.id == newWorkspace.id }) {
-            let diskURL = workspaceFileURL(for: newWorkspace)
-            let targetBeforeAnswer = workspace(withID: newWorkspace.id)
+        let diskURL = workspaceFileURL(for: newWorkspace)
+        let targetBeforeLoad = workspace(withID: newWorkspace.id)
+        if let domainWorkspaceAuthorityClient {
             let revisionsBeforeAnswer = domainWorkspaceRevisionsByID[newWorkspace.id]
             let versionBeforeAnswer = stateVersionByWorkspaceID[newWorkspace.id, default: 0]
-            let runtimeAnswer = await domainWorkspaceAuthorityClient?.canonicalWorkspaceSnapshot(newWorkspace.id)
+            let answer = await domainWorkspaceAuthorityClient.reloadExternalChanges(only: newWorkspace.id)
             #if DEBUG
-                await workspaceSwitchTargetDidLoadHandlerForTesting?(.runtimeAnswer)
+                await workspaceSwitchTargetDidLoadHandlerForTesting?()
             #endif
             if let cancellation = cancellationResult(
                 operationID: operationID,
@@ -4591,88 +4607,55 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return cancellation
             }
             // A newer document that arrived during the wait moves the revisions. A change made in this
-            // window moves the version, also when it followed such a document, and neither the answer
-            // nor the file has it.
-            guard workspace(withID: newWorkspace.id) == targetBeforeAnswer
+            // window moves the version, also when it followed such a document, and the answer doesn't have it.
+            guard workspace(withID: newWorkspace.id) == targetBeforeLoad
                 || (domainWorkspaceRevisionsByID[newWorkspace.id] != revisionsBeforeAnswer
                     && stateVersionByWorkspaceID[newWorkspace.id, default: 0] == versionBeforeAnswer)
             else {
                 return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
             }
-            let listHasNewestCopy = adoptRuntimeDocumentForSwitch(workspaceID: newWorkspace.id, answer: runtimeAnswer)
-            guard let targetBeforeLoad = workspace(withID: newWorkspace.id) else {
+            if let target = answer.workspaces.first(where: { $0.document.workspaceID == newWorkspace.id }) {
+                takeIn(target, catalogRevision: answer.catalogRevision)
+            }
+            guard targetBeforeLoad == nil || workspace(withID: newWorkspace.id) != nil else {
                 return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
             }
-            if !listHasNewestCopy, FileManager.default.fileExists(atPath: diskURL.path) {
-                do {
-                    let upgraded = try await Self.loadWorkspaceFromFileAsync(at: diskURL, scheduleNormalizationWriteback: false)
-                    #if DEBUG
-                        await workspaceSwitchTargetDidLoadHandlerForTesting?(.file)
-                    #endif
-                    if let cancellation = cancellationResult(
-                        operationID: operationID,
-                        targetWorkspace: newWorkspace,
-                        boundary: "reading the workspace file"
-                    ) {
-                        return cancellation
-                    }
-                    guard let publishIndex = workspaceIndex(for: targetBeforeLoad.id),
-                          workspaces[publishIndex] == targetBeforeLoad
-                    else {
-                        return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
-                    }
-                    workspaces[publishIndex] = upgraded
-                    recordRepoPathBaseline(for: upgraded)
-                } catch {
-                    print("Error reloading workspace from disk: \(error)")
-                }
-            }
-            guard let loadedWorkspace = workspace(withID: newWorkspace.id) else {
-                return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
-            }
-            guard loadedWorkspace.consolidatedIntoWorkspaceID == nil,
-                  !pendingConsolidatedRestoreIDs.contains(loadedWorkspace.id)
-            else {
-                return .blocked("Workspace \"\(loadedWorkspace.name)\" is a consolidated recovery copy. Restore it before opening it.")
-            }
-            guard await canActivateWorkspaceAfterAuthorityCheck(
-                workspaceID: loadedWorkspace.id
-            ) else {
-                return .blocked("Workspace \"\(loadedWorkspace.name)\" could not be verified for activation. Refresh or restore it first.")
-            }
-            activeWorkspaceID = loadedWorkspace.id // Set the active ID
-        } else {
-            let diskURL = workspaceFileURL(for: newWorkspace)
-            guard FileManager.default.fileExists(atPath: diskURL.path) else {
-                let message = "Workspace switch could not load \"\(newWorkspace.name)\" because its workspace file is missing at \(diskURL.path)."
-                print("‼️ switchWorkspace: \(message)")
-                return .blocked(message)
-            }
-
+        } else if FileManager.default.fileExists(atPath: diskURL.path) {
             do {
                 let upgraded = try await Self.loadWorkspaceFromFileAsync(at: diskURL, scheduleNormalizationWriteback: false)
-                guard workspaceIndex(for: upgraded.id) == nil else {
+                guard workspace(withID: upgraded.id) == targetBeforeLoad else {
                     return .blocked("Workspace \"\(newWorkspace.name)\" changed while it was being loaded.")
                 }
-                workspaces.append(upgraded)
+                if let index = workspaceIndex(for: upgraded.id) {
+                    workspaces[index] = upgraded
+                } else {
+                    workspaces.append(upgraded)
+                }
                 recordRepoPathBaseline(for: upgraded)
-                guard upgraded.consolidatedIntoWorkspaceID == nil,
-                      !pendingConsolidatedRestoreIDs.contains(upgraded.id)
-                else {
-                    return .blocked("Workspace \"\(upgraded.name)\" is a consolidated recovery copy. Restore it before opening it.")
-                }
-                guard await canActivateWorkspaceAfterAuthorityCheck(
-                    workspaceID: upgraded.id
-                ) else {
-                    return .blocked("Workspace \"\(upgraded.name)\" could not be verified for activation. Refresh or restore it first.")
-                }
-                activeWorkspaceID = upgraded.id
             } catch {
                 let message = "Workspace switch could not load \"\(newWorkspace.name)\" from disk: \(error.localizedDescription)"
                 print("‼️ switchWorkspace: \(message)")
-                return .blocked(message)
+                guard targetBeforeLoad != nil else { return .blocked(message) }
             }
         }
+        guard let loadedWorkspace = workspace(withID: newWorkspace.id) else {
+            let message = FileManager.default.fileExists(atPath: diskURL.path)
+                ? "Workspace \"\(newWorkspace.name)\" could not be verified for activation. Refresh or restore it first."
+                : "Workspace switch could not load \"\(newWorkspace.name)\" because its workspace file is missing at \(diskURL.path)."
+            print("‼️ switchWorkspace: \(message)")
+            return .blocked(message)
+        }
+        guard loadedWorkspace.consolidatedIntoWorkspaceID == nil,
+              !pendingConsolidatedRestoreIDs.contains(loadedWorkspace.id)
+        else {
+            return .blocked("Workspace \"\(loadedWorkspace.name)\" is a consolidated recovery copy. Restore it before opening it.")
+        }
+        guard await canActivateWorkspaceAfterAuthorityCheck(
+            workspaceID: loadedWorkspace.id
+        ) else {
+            return .blocked("Workspace \"\(loadedWorkspace.name)\" could not be verified for activation. Refresh or restore it first.")
+        }
+        activeWorkspaceID = loadedWorkspace.id // Set the active ID
         let diskLoadDuration = Date().timeIntervalSince(diskLoadStart)
         logWorkspaceSwitch("workspace disk load END target=\"\(newWorkspace.name)\" duration=\(String(format: "%.3f", diskLoadDuration))s")
         #if DEBUG
@@ -5791,44 +5774,63 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    /// Puts the runtime's document into the list for a switch when it is the newest copy, and
-    /// returns whether the list now has the copy to show. A dirty runtime document has edits that
-    /// only the working journal has, which makes it newer than the file. A clean one is already in
-    /// the file. An answer is outdated when it is older than what this window already has, from a
-    /// projection or from its own save, and the list keeps that copy. Without a usable answer, a
-    /// window whose revisions are dirty keeps its model, because the file is older than that model.
-    private func adoptRuntimeDocumentForSwitch(workspaceID: UUID, answer: DomainWorkspaceSnapshot?) -> Bool {
-        let windowRevisions = domainWorkspaceRevisionsByID[workspaceID]
-        let windowIsDirty = windowRevisions?.dirtyRevision != nil
-        guard let answer else { return windowIsDirty }
-        if let windowRevisions,
-           answer.revisions.workingRevision < windowRevisions.workingRevision
-           || answer.revisions.savedRevision < windowRevisions.savedRevision
+    /// Makes the runtime's document of one workspace its base, as a projection does for the whole list. This
+    /// window's unsent changes stay. An answer from before what the window already has, from a projection or
+    /// from its own save, changes nothing.
+    private func takeIn(_ incoming: DomainWorkspaceSnapshot, catalogRevision: UInt64) {
+        let workspaceID = incoming.document.workspaceID
+        let local = workspace(withID: workspaceID)
+        // The window may have dropped the workspace since, because it was deleted.
+        guard local?.isEphemeral != true, local != nil || catalogRevision >= domainWorkspaceCatalogRevision else { return }
+        if let known = domainWorkspaceRevisionsByID[workspaceID], catalogRevision <= domainWorkspaceCatalogRevision,
+           incoming.revisions.workingRevision < known.workingRevision
+           || incoming.revisions.savedRevision < known.savedRevision
         {
-            return true
+            return
         }
-        guard answer.revisions.dirtyRevision != nil else { return false }
-        guard let index = workspaceIndex(for: workspaceID),
-              let runtimeModel = try? Self.decodeDomainWorkspaceProjection(
-                  documentBytes: answer.document.documentBytes,
-                  fileURL: answer.document.fileURL
-              )
-        else { return windowIsDirty }
-        workspaces[index] = runtimeModel
-        // The next save must expect the revision of the document it now edits.
+        guard let document = projectedModel(of: incoming.document) else { return }
+        let digest = incoming.document.contentDigest
+        let copy = copyTakingIn(document, version: (catalogRevision, incoming.revisions.workingRevision), digest: digest)
+        guard baseDigest(of: workspaceID) == digest else { return }
+        var list = workspaces
+        if let index = workspaceIndex(for: workspaceID) {
+            list[index] = copy.workspace
+        } else {
+            list.append(copy.workspace)
+        }
+        domainWorkspaceFileURLsByID[workspaceID] = incoming.document.fileURL
         applyDomainAuthorityBaseline(
             workspaceID: workspaceID,
-            revisions: answer.revisions,
-            digest: answer.document.contentDigest,
-            health: answer.health,
-            catalogRevision: domainWorkspaceCatalogRevision,
-            document: runtimeModel
+            revisions: incoming.revisions,
+            digest: digest,
+            health: incoming.health,
+            catalogRevision: catalogRevision
         )
         invalidateDomainReadRegistration(for: workspaceID)
-        return true
+        showWorkspaces(list, merged: copy.isMerged ? [workspaceID] : [], unsaved: copy.isUnsaved ? [workspaceID] : [])
+        showSelectedPromptIfEditorTabIsGone()
     }
 
-    /// Disk load may observe the older saved phase while authority already owns a newer working
+    /// Replaces the list with documents from the runtime that already have this window's changes in them.
+    private func showWorkspaces(_ list: [WorkspaceModel], merged: Set<UUID>, unsaved: Set<UUID>) {
+        let lifecycleProjection = agentSessionProjectionReconciler?(list, workspaces, merged)
+        let previousFolders = activeWorkspace?.repoPaths
+        workspaces = lifecycleProjection?.workspaces ?? list
+        if let activeWorkspace, activeWorkspace.repoPaths != previousFolders {
+            startFolderSync(for: activeWorkspace.id)
+        }
+        // The editor would keep the old text otherwise, and the next key press would store it over the new one.
+        if pendingPromptEdit == nil, let editorTab, let tab = composeTab(for: editorTab),
+           tab.promptText != promptViewModel.promptText
+        {
+            showPrompt(of: tab, in: editorTab.workspaceID)
+        }
+        for workspaceID in unsaved.union(lifecycleProjection?.protectedWorkspaceIDs ?? []) {
+            bumpStateVersion(for: workspaceID)
+        }
+    }
+
+    /// The file may still have the older saved phase while authority already owns a newer working
     /// lifecycle transition. Authority-backed activation therefore proceeds only from a fresh,
     /// clear classification, followed by one final local projection check.
     private func canActivateWorkspaceAfterAuthorityCheck(workspaceID: UUID) async -> Bool {
@@ -5902,27 +5904,14 @@ class WorkspaceManagerViewModel: ObservableObject {
                 invalidateDomainReadRegistration(for: workspaceID)
             }
         }
-        let lifecycleProjection = agentSessionProjectionReconciler?(
-            localProjection,
-            workspaces,
-            mergedWorkspaceIDs
-        )
-        let reconciledWorkspaces = lifecycleProjection?.workspaces ?? localProjection
-        workspaces = reconciledWorkspaces
-        // The editor would keep the old text otherwise, and the next key press would store it over the new one.
-        if pendingPromptEdit == nil, let editorTab, let tab = composeTab(for: editorTab),
-           tab.promptText != promptViewModel.promptText
-        {
-            showPrompt(of: tab, in: editorTab.workspaceID)
-        }
+        showWorkspaces(localProjection, merged: mergedWorkspaceIDs, unsaved: unsavedWorkspaceIDs)
+        let reconciledWorkspaces = workspaces
         scheduleAuthorityIncompleteRestoreClassification(
             workspaces: reconciledWorkspaces,
             fileURLsByWorkspaceID: domainWorkspaceFileURLsByID,
             revisionsByWorkspaceID: domainWorkspaceRevisionsByID,
             publicationSequence: publicationSequence
         )
-        // A folder added here isn't in the runtime's document yet, so it must not look saved.
-        recordRepoPathBaselines(for: reconciledWorkspaces.map { baseDocumentByID[$0.id]?.workspace ?? $0 })
         let preferredWorkspace = preferredActiveWorkspaceID.flatMap { preferredID in
             reconciledWorkspaces.first { $0.id == preferredID }
         }
@@ -5955,9 +5944,6 @@ class WorkspaceManagerViewModel: ObservableObject {
                 adoptProjectedActiveWorkspaceID(fallback?.id)
             }
         }
-        for workspaceID in unsavedWorkspaceIDs.union(lifecycleProjection?.protectedWorkspaceIDs ?? []) {
-            bumpStateVersion(for: workspaceID)
-        }
         if domainWorkspaceAuthorityIssue?.kind == .projectionFailure {
             publishDomainAuthorityIssueIfChanged(nil)
         }
@@ -5985,9 +5971,18 @@ class WorkspaceManagerViewModel: ObservableObject {
             return (local, false, false)
         }
         baseDocumentByID[workspaceID] = (document, version, digest)
-        guard let base, let local, !local.isEphemeral,
-              let merged = WorkspaceDocumentMerge.merge(base: base.workspace, local: local, incoming: document, origins: &tabOrigins)
-        else { return (document, false, false) }
+        guard let base, let local, !local.isEphemeral else { return (document, false, false) }
+        guard let merged = WorkspaceDocumentMerge.merge(base: base.workspace, local: local, incoming: document, origins: &tabOrigins) else {
+            if local != base.workspace {
+                let damaged = [("last known", base.workspace), ("window's", local), ("runtime's", document)]
+                    .filter { WorkspaceDocumentMerge.listsAnItemTwice($0.1) }.map(\.0).joined(separator: " and ")
+                Self.logger.error("""
+                This window's copy of workspace \(local.name, privacy: .public) was replaced without a merge: the \
+                \(damaged, privacy: .public) document lists a tab or a preset twice
+                """)
+            }
+            return (document, false, false)
+        }
         // A change to a document this window sent has moved the version already.
         return (merged.workspace, true, merged.keepsOwnChanges && base.digest != digest)
     }
@@ -12365,7 +12360,6 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let result = try await persistWorkspaceThroughDomainAuthority(
                     workspaces[initialIndex],
                     targetURL: fileURL,
-                    preserveDiskRepoPathsIfUnchangedSinceBaseline: true,
                     source: source,
                     remainingRetryCount: remainingRetryCount
                 )
@@ -12602,7 +12596,6 @@ class WorkspaceManagerViewModel: ObservableObject {
     private func persistWorkspaceThroughDomainAuthority(
         _ workspace: WorkspaceModel,
         targetURL: URL,
-        preserveDiskRepoPathsIfUnchangedSinceBaseline: Bool,
         source: WorkspaceSaveSource,
         remainingRetryCount: Int
     ) async throws -> DomainAuthoritySaveResult {
@@ -12654,55 +12647,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             ? domainWorkspaceDigestsByID[workspace.id]
             : nil
 
-        let lastSyncedRepoPaths = lastSyncedRepoPathsByWorkspaceID[workspace.id]
         #if DEBUG
             workspaceSaveAttemptCountByWorkspaceIDForTesting[workspace.id, default: 0] += 1
         #endif
 
-        let mergeResult: (workspace: WorkspaceModel, preservedDiskRepoPaths: Bool) = if requiresExactSnapshotAttempt,
-                                                                                        !preserveDiskRepoPathsIfUnchangedSinceBaseline
-        {
-            (workspace, false)
-        } else {
-            // This is intentionally the predecessor ordinary-save merge behavior. The preservation
-            // flag is narrowed only for the feature-owned exact path above.
-            await Task.detached(priority: .utility) {
-                #if DEBUG
-                    let decodeStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
-                #endif
-                let diskWorkspace: WorkspaceModel? = if FileManager.default.fileExists(atPath: targetURL.path) {
-                    try? Self.loadWorkspaceFromFile(at: targetURL, scheduleNormalizationWriteback: false)
-                } else {
-                    nil
-                }
-                #if DEBUG
-                    if let decodeStartMS {
-                        let durationMS = WorkspaceRestorePerfLog.elapsedMS(since: decodeStartMS)
-                        // No size means no file was there to decode.
-                        if let bytes = (try? FileManager.default.attributesOfItem(atPath: targetURL.path))?[.size] as? Int {
-                            WorkspaceRestorePerfLog.timedEvent(
-                                "workspaceSave.domain.preSaveDecode",
-                                durationMS: durationMS,
-                                bytes: bytes,
-                                fields: [
-                                    "workspaceID": WorkspaceRestorePerfLog.shortID(workspace.id),
-                                    "decoded": "\(diskWorkspace != nil)",
-                                    "url": targetURL.lastPathComponent
-                                ]
-                            )
-                        }
-                    }
-                #endif
-                return Self.workspaceForSavePreservingDiskRepoPaths(
-                    current: workspace,
-                    diskWorkspace: diskWorkspace,
-                    lastSyncedRepoPaths: lastSyncedRepoPaths,
-                    modificationDate: workspace.dateModified
-                )
-            }.value
-        }
-        let workspaceToSave = mergeResult.workspace
-        guard self.workspace(withID: workspaceToSave.id)?.isEphemeral != true else {
+        guard self.workspace(withID: workspace.id)?.isEphemeral != true else {
             throw WorkspaceDirectWriteError.ephemeralWorkspace
         }
 
@@ -12715,7 +12664,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         #endif
         try Task.checkCancellation()
         if !requiresExactSnapshotAttempt {
-            try validateConsolidationLifecycle(workspaceToSave)
+            try validateConsolidationLifecycle(workspace)
         }
         guard self.workspace(withID: workspace.id)?.isEphemeral != true else {
             throw WorkspaceDirectWriteError.ephemeralWorkspace
@@ -12762,7 +12711,6 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return try await persistWorkspaceThroughDomainAuthority(
                     workspaces[index],
                     targetURL: targetURL,
-                    preserveDiskRepoPathsIfUnchangedSinceBaseline: preserveDiskRepoPathsIfUnchangedSinceBaseline,
                     source: source,
                     remainingRetryCount: nextRemainingCount
                 )
@@ -12777,7 +12725,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         var workingCommitted = false
         let writeID = UUID()
         defer { digestsUnderWay[writeID] = nil }
-        let willSend = rememberDocument(workspaceToSave, writeID: writeID)
+        let willSend = rememberDocument(workspace, writeID: writeID)
         if requiresExactSnapshotAttempt {
             // Exact cleanup attempts established presence and pinned CAS above. Avoid the ordinary
             // create-or-save discovery suspension: a local edit could land during it, and a
@@ -12788,7 +12736,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 throw staleCleanupAttemptError
             }
             let phasedOutcome = try await domainWorkspaceAuthorityClient.saveFailClosed(
-                workspaceToSave,
+                workspace,
                 fileURL: targetURL,
                 expectedWorkspaceRevision: exactExpectedWorkspaceRevision,
                 expectedContentDigest: exactExpectedContentDigest,
@@ -12796,10 +12744,10 @@ class WorkspaceManagerViewModel: ObservableObject {
                 willSend: willSend
             )
             if let working = phasedOutcome.working {
-                applyDomainAuthorityOutcome(working, workspaceID: workspaceToSave.id)
+                applyDomainAuthorityOutcome(working, workspaceID: workspace.id)
             }
             if let saved = phasedOutcome.saved {
-                applyDomainAuthorityOutcome(saved, workspaceID: workspaceToSave.id)
+                applyDomainAuthorityOutcome(saved, workspaceID: workspace.id)
             }
             guard let finalOutcome = phasedOutcome.finalOutcome else {
                 throw NSError(
@@ -12813,30 +12761,28 @@ class WorkspaceManagerViewModel: ObservableObject {
                 || (phasedOutcome.working == nil && exactExpectedRevisionState?.dirtyRevision != nil)
         } else {
             let snapshot = await domainWorkspaceAuthorityClient.snapshot()
-            try validateConsolidationLifecycle(workspaceToSave)
+            try validateConsolidationLifecycle(workspace)
             let exists = snapshot.workspaces.contains {
-                $0.document.workspaceID == workspaceToSave.id
+                $0.document.workspaceID == workspace.id
             }
             outcome = if exists {
                 try await domainWorkspaceAuthorityClient.save(
-                    workspaceToSave,
+                    workspace,
                     fileURL: targetURL,
-                    expectedWorkspaceRevision: domainWorkspaceRevisionsByID[
-                        workspaceToSave.id
-                    ]?.workingRevision,
-                    expectedContentDigest: domainWorkspaceDigestsByID[workspaceToSave.id],
+                    expectedWorkspaceRevision: domainWorkspaceRevisionsByID[workspace.id]?.workingRevision,
+                    expectedContentDigest: domainWorkspaceDigestsByID[workspace.id],
                     willSend: willSend
                 )
             } else {
                 try await domainWorkspaceAuthorityClient.create(
-                    workspaceToSave,
+                    workspace,
                     fileURL: targetURL,
                     willSend: willSend
                 )
             }
         }
         if !requiresExactSnapshotAttempt {
-            applyDomainAuthorityOutcome(outcome, workspaceID: workspaceToSave.id)
+            applyDomainAuthorityOutcome(outcome, workspaceID: workspace.id)
         }
         guard Self.isSuccessfulDomainOutcome(outcome) else {
             throw DomainWorkspaceAuthorityOperationError(
@@ -12845,24 +12791,20 @@ class WorkspaceManagerViewModel: ObservableObject {
             )
         }
 
-        if let index = workspaceIndex(for: workspaceToSave.id) {
+        if let index = workspaceIndex(for: workspace.id) {
             var published = workspaces[index]
-            published.name = workspaceToSave.name
-            published.customStoragePath = workspaceToSave.customStoragePath
-            published.isSystemWorkspace = workspaceToSave.isSystemWorkspace
-            published.isHiddenInMenus = workspaceToSave.isHiddenInMenus
-            if mergeResult.preservedDiskRepoPaths {
-                published.repoPaths = workspaceToSave.repoPaths
-            }
+            published.name = workspace.name
+            published.customStoragePath = workspace.customStoragePath
+            published.isSystemWorkspace = workspace.isSystemWorkspace
+            published.isHiddenInMenus = workspace.isHiddenInMenus
             if published != workspaces[index] {
                 workspaces[index] = published
             }
         }
         WorkspaceFileDecodeCache.shared.invalidate(url: targetURL)
-        recordRepoPathBaseline(for: workspaceToSave)
         WorkspaceSaveTracer.event(
             "workspaceSave.domain.committed",
-            metadata: workspaceSaveMetadata(for: workspaceToSave, source: source),
+            metadata: workspaceSaveMetadata(for: workspace, source: source),
             url: targetURL
         )
         return DomainAuthoritySaveResult(
@@ -12892,7 +12834,6 @@ class WorkspaceManagerViewModel: ObservableObject {
             let result = try await persistWorkspaceThroughDomainAuthority(
                 workspace,
                 targetURL: targetURL,
-                preserveDiskRepoPathsIfUnchangedSinceBaseline: preserveDiskRepoPathsIfUnchangedSinceBaseline,
                 source: source,
                 remainingRetryCount: 1
             )
@@ -13309,7 +13250,14 @@ class WorkspaceManagerViewModel: ObservableObject {
     @MainActor
     private func syncLoadedRootsWithWorkspace(_ workspace: WorkspaceModel) async {
         let wsID = workspace.id
-        guard activeWorkspaceID == wsID, workspaceIndex(for: wsID) != nil else { return }
+        // A switch unloads every folder by itself. One loaded after that would stay in the next workspace.
+        func canContinue() -> Bool {
+            if isSwitchingWorkspace {
+                pendingRepoPathSyncWorkspaceIDs.insert(wsID)
+            }
+            return activeWorkspaceID == wsID && workspaceIndex(for: wsID) != nil && !isSwitchingWorkspace && !isClosing
+        }
+        guard canContinue() else { return }
 
         func norm(_ p: String) -> String {
             ((p as NSString).expandingTildeInPath as NSString).standardizingPath
@@ -13342,16 +13290,17 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Unload anything no longer desired (order doesn't matter for unload)
         let toUnloadKeys = loadedKeys.subtracting(desiredKeys)
         for key in toUnloadKeys {
-            guard activeWorkspaceID == wsID, workspaceIndex(for: wsID) != nil else { return }
+            guard canContinue() else { return }
             if let path = loadedCanonicalMap[key] {
                 await fileManager.unloadRootFolderPath(path)
             }
         }
 
-        // Load in the same order as workspace.repoPaths
+        // Load in the same order as workspace.repoPaths. The list can change meanwhile, and unloading a removed
+        // folder that isn't loaded yet does nothing. This run then starts over with the new list.
         let toLoadOrdered = desiredOrdered.filter { loadedCanonicalMap[$0.lowercased()] == nil }
-        for p in toLoadOrdered {
-            guard activeWorkspaceID == wsID, workspaceIndex(for: wsID) != nil else { return }
+        for p in toLoadOrdered where self.workspace(withID: wsID)?.repoPaths == workspace.repoPaths {
+            guard canContinue() else { return }
             let url = fileManager.canonicalURL(for: p, assumingDirectory: true)
             do {
                 try await fileManager.loadFolder(at: url, for: workspace, freshStart: false)
@@ -13361,7 +13310,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
 
         // Enforce order immediately after reconciliation
-        guard activeWorkspaceID == wsID, workspaceIndex(for: wsID) != nil else { return }
+        guard canContinue(), let current = self.workspace(withID: wsID) else { return }
+        guard current.repoPaths == workspace.repoPaths else { return await syncLoadedRootsWithWorkspace(current) }
         fileManager.reorderRootFolders(to: desiredOrdered)
     }
 

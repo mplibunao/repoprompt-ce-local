@@ -30,6 +30,10 @@ package struct DomainWorkspaceStore {
         await authority.reloadExternalChanges()
     }
 
+    package func reloadExternalChanges(only workspaceID: UUID) async {
+        await authority.reloadExternalChanges(only: workspaceID)
+    }
+
     #if DEBUG
         package func testSetBeforeExternalReconciliation(
             _ hook: (@Sendable (UUID) async -> Void)?
@@ -691,7 +695,27 @@ actor DomainWorkspaceContextAuthority {
             )
         }
 
-        for workspaceID in records.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+        let documents = await reloadDocuments(of: records.keys.sorted { $0.uuidString < $1.uuidString })
+        guard !Task.isCancelled else { return .recoveryPending }
+        if changed || documents == .changed { return .changed }
+        return recoveryPending ? .recoveryPending : documents
+    }
+
+    /// Checks one workspace's file now, for a window that is about to show it. A document with unsaved
+    /// edits is newer than its file, so it stays.
+    func reloadExternalChanges(only workspaceID: UUID) async {
+        await bootstrap()
+        guard records[workspaceID]?.revisions.dirtyRevision == nil else { return }
+        _ = await reloadDocuments(of: [workspaceID], qos: .userInitiated)
+    }
+
+    private func reloadDocuments(
+        of workspaceIDs: [UUID],
+        qos: DispatchQoS.QoSClass = .utility
+    ) async -> DomainExternalReloadActivity {
+        var changed = false
+        var recoveryPending = false
+        for workspaceID in workspaceIDs {
             guard var current = records[workspaceID] else { continue }
             if case .externalConflict = current.health { continue }
             if case let .degradedReadOnly(reason) = current.health, !reason.hasPrefix("external_") {
@@ -729,7 +753,8 @@ actor DomainWorkspaceContextAuthority {
             let external = await persistence.externalDocument(
                 for: makeSnapshot(current),
                 savedDigest: observedSavedDigest,
-                knownMetadata: observedMetadata
+                knownMetadata: observedMetadata,
+                qos: qos
             )
             guard !Task.isCancelled else { return .recoveryPending }
             guard var record = records[workspaceID],

@@ -647,7 +647,7 @@ import XCTest
             }
         }
 
-        /// A save takes the folder list from the file when the window's own list looks saved.
+        /// Another window's document arrives without the folder, before this window has saved it.
         func testAFolderAddedHereSurvivesAnotherWritersSave() async throws {
             try await runQuitRow("a folder added here") { row in
                 let added = try makeTestDirectory(name: "AddedFolder").path
