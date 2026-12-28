@@ -1,3 +1,4 @@
+import Combine
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
@@ -466,50 +467,120 @@ import XCTest
             })
         }
 
-        func testActiveRecoveryPreservesUnrelatedLivePromptProjectionEdits() async throws {
+        /// The Context Builder's editor keeps typed instructions for half a second, or until it hears that another
+        /// tab comes to the front.
+        func testARecoveryThatShowsAnotherTabStoresTheInstructionsFirst() async throws {
             let fixture = try await makeFixture()
-            fixture.manager.activeWorkspace = fixture.workspaceA
-            var liveWorkspace = fixture.workspaceA
-            let rightIndex = try XCTUnwrap(liveWorkspace.composeTabs.firstIndex {
-                $0.id == fixture.rightTab.id
-            })
-            let liveSelection = StoredSelection(selectedPaths: ["/tmp/live-selection"])
-            liveWorkspace.composeTabs[rightIndex].promptText = "live tab prompt"
-            liveWorkspace.composeTabs[rightIndex].selection = liveSelection
-            liveWorkspace.composeTabs[rightIndex].isPinned = true
-            liveWorkspace.composeTabs[rightIndex].contextOverrides = ContextBuilderOverrides(
-                useOverridePrompt: true,
-                overridePromptText: "live override"
+            let (manager, prompt, workspaceID) = (fixture.manager, fixture.prompt, fixture.workspaceA.id)
+            var shown = fixture.workspaceA
+            shown.activeComposeTabID = fixture.leftTab.id
+            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspaceID })
+            manager.workspaces[index] = shown
+            manager.activeWorkspace = shown
+            prompt.loadComposeTabsFromWorkspace(shown)
+            _ = try await commitCanonicalSuccessor(
+                client: fixture.client,
+                fixture: fixture,
+                sessionID: UUID(),
+                marker: "successor"
             )
-            let unrelatedStash = StashedTab(tab: ComposeTabState(
-                name: "Live stash",
-                promptText: "preserve stashed edit"
-            ))
-            liveWorkspace.stashedTabs = [unrelatedStash]
-            fixture.prompt.loadComposeTabsFromWorkspace(liveWorkspace)
-
-            let outcome = await fixture.manager.recoverProvisionalAgentAdmission(fixture.identity)
-
-            guard case .recovered = outcome else {
-                return XCTFail("Expected recovery, got \(outcome)")
+            let editor = NotificationCenter.default.publisher(for: .willSwitchComposeTab).sink { notification in
+                guard notification.userInfo?["windowID"] as? Int == prompt.windowID,
+                      let tabID = prompt.activeComposeTabID, var tab = manager.composeTab(with: tabID)
+                else { return }
+                tab.contextBuilder.instructions = "typed"
+                manager.updateComposeTab(tab)
             }
-            XCTAssertEqual(fixture.prompt.currentStashedTabs, [unrelatedStash])
-            let preserved = try XCTUnwrap(fixture.prompt.currentComposeTabs.first {
-                $0.id == fixture.rightTab.id
-            })
-            XCTAssertEqual(preserved.promptText, "live tab prompt")
-            XCTAssertEqual(preserved.selection, liveSelection)
-            XCTAssertTrue(preserved.isPinned)
-            XCTAssertEqual(
-                preserved.contextOverrides,
-                ContextBuilderOverrides(
-                    useOverridePrompt: true,
-                    overridePromptText: "live override"
-                )
-            )
-            XCTAssertFalse(fixture.prompt.currentComposeTabs.contains {
-                $0.id == fixture.identity.tabID
-            })
+            defer { editor.cancel() }
+
+            let outcome = await manager.recoverProvisionalAgentAdmission(fixture.identity)
+
+            XCTAssertEqual(outcome, .ownershipChanged)
+            XCTAssertEqual(prompt.activeComposeTabID, fixture.identity.tabID)
+            let recovered = try XCTUnwrap(manager.workspace(withID: workspaceID)).composeTabs
+            for tabs in [recovered, prompt.currentComposeTabs] {
+                XCTAssertEqual(tabs.map(\.contextBuilder.instructions), ["typed", "", ""])
+            }
+        }
+
+        /// A start either makes a tab, which the recovery removes, or uses a tab that was there before.
+        func testAFailedStartKeepsUnsavedEdits() async throws {
+            for (row, startMadeTheTab, anotherSessionTakesTheTab, texts) in [
+                ("the start's own tab", true, false, ["edited", "right prompt"]),
+                ("the start's own tab, taken by another session", true, true, ["edited", "successor", "right prompt"]),
+                ("an earlier tab", false, false, ["edited", "typed", "right prompt"]),
+                ("an earlier tab, taken by another session", false, true, ["edited", "typed", "successor", "right prompt"])
+            ] {
+                for isShown in [true, false] {
+                    let label = "\(row), \(isShown ? "shown" : "not shown")"
+                    let fixture = try await makeFixture()
+                    let (manager, prompt, workspaceID) = (fixture.manager, fixture.prompt, fixture.workspaceA.id)
+                    let shown = isShown ? fixture.workspaceA : fixture.workspaceB
+                    manager.activeWorkspace = shown
+                    prompt.loadComposeTabsFromWorkspace(shown)
+                    // The window hasn't heard of the other session when it starts the recovery.
+                    let successorSessionID = UUID()
+                    if anotherSessionTakesTheTab {
+                        _ = try await commitCanonicalSuccessor(
+                            client: fixture.client,
+                            fixture: fixture,
+                            sessionID: successorSessionID,
+                            marker: "successor"
+                        )
+                    }
+                    let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspaceID })
+                    let archived = StashedTab(tab: ComposeTabState(name: "Archived", promptText: "archived"))
+                    manager.workspaces[index].stashedTabs = [archived]
+                    // This tab never comes to the front, where its selection would come from the file view.
+                    var edited = fixture.leftTab
+                    edited.name = "Edited"
+                    edited.promptText = "edited"
+                    edited.selection = StoredSelection(selectedPaths: ["/tmp/edited"])
+                    edited.isPinned = true
+                    edited.contextOverrides = ContextBuilderOverrides(useOverridePrompt: true, overridePromptText: "edited")
+                    if isShown {
+                        manager.updateComposeTab(edited)
+                        prompt.promptText = "typed"
+                    } else {
+                        var tab = try XCTUnwrap(manager.workspaces[index].composeTabs.first { $0.id == fixture.identity.tabID })
+                        tab.promptText = "typed"
+                        for tab in [edited, tab] {
+                            XCTAssertTrue(manager.updateComposeTabStoredOnly(tab, inWorkspaceID: workspaceID), label)
+                        }
+                    }
+                    let outcome = startMadeTheTab
+                        ? await manager.recoverProvisionalAgentAdmission(fixture.identity)
+                        : await manager.recoverProvisionalAgentSessionBinding(fixture.identity)
+
+                    if anotherSessionTakesTheTab {
+                        XCTAssertEqual(outcome, .ownershipChanged, label)
+                    } else if case .recovered = outcome {} else {
+                        XCTFail("\(label): expected recovery, got \(outcome)")
+                    }
+                    let recovered = try XCTUnwrap(manager.workspace(withID: workspaceID))
+                    let visibleTabs = prompt.currentComposeTabs
+                    XCTAssertEqual(
+                        recovered.composeTabs.compactMap(\.activeAgentSessionID),
+                        anotherSessionTakesTheTab ? [successorSessionID] : [],
+                        label
+                    )
+                    let save = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID)
+                    let saved = try WorkspaceManagerViewModel.loadWorkspaceFromFile(
+                        at: fixture.workspaceAURL,
+                        scheduleNormalizationWriteback: false
+                    )
+                    for (place, workspace) in [("the window", recovered), ("the file after \(save)", saved)] {
+                        XCTAssertEqual(workspace.composeTabs.map(\.promptText), texts, "\(label): \(place)")
+                        XCTAssertEqual(workspace.stashedTabs.map(\.tab.promptText), ["archived"], "\(label): \(place)")
+                    }
+                    for tabs in [recovered.composeTabs, saved.composeTabs] + (isShown ? [visibleTabs] : []) {
+                        var tab = try XCTUnwrap(tabs.first { $0.id == edited.id }, label)
+                        tab.lastModified = edited.lastModified
+                        XCTAssertEqual(tab, edited, label)
+                        XCTAssertFalse(tabs.contains { $0.activeAgentSessionID == fixture.identity.sessionID }, label)
+                    }
+                }
+            }
         }
 
         func testManagerProjectionConflictLeavesPromptAndSidebarProjectionsUnchanged() async throws {
@@ -3217,6 +3288,13 @@ import XCTest
             let client = DomainWorkspaceAuthorityClient(store: runtime.workspaceStore, windowID: -882)
             let (manager, prompt) = makeManager(client: client)
             await manager.awaitInitialized()
+            // A window has the runtime's list before an agent starts in it. Its later changes are compared with that.
+            manager.reloadWorkspacesFromDisk()
+            guard await MCPWindowTestSupport.waitUntil(timeout: .seconds(5), {
+                manager.baseDigest(of: workspaceA.id) != nil
+            }) else {
+                throw MCPWindowTestSupport.FixtureError.readinessFailed("the window didn't get the runtime's list")
+            }
             return Fixture(
                 runtime: runtime,
                 client: client,

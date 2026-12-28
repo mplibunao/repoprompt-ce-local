@@ -2941,12 +2941,18 @@ class PromptViewModel: ObservableObject {
         in manager: WorkspaceManagerViewModel,
         workspaceIndex index: Int
     ) {
+        storeTypedInstructions()
+        snapshotActiveComposeTabIfNeeded(in: manager, workspaceIndex: index)
+    }
+
+    /// Makes the Context Builder's editor store what it still holds for the active tab.
+    @MainActor
+    func storeTypedInstructions() {
         NotificationCenter.default.post(
             name: .willSwitchComposeTab,
             object: nil,
             userInfo: ["windowID": windowID]
         )
-        snapshotActiveComposeTabIfNeeded(in: manager, workspaceIndex: index)
     }
 
     @MainActor
