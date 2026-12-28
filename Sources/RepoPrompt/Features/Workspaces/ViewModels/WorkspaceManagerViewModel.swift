@@ -953,9 +953,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         let mutation: AgentAdmissionRecoveryMutation
     }
 
-    /// The tab that a running recovery brought to the front. The file view may still show the files of the tab
-    /// that was there before.
-    private var tabToLoadAfterRecovery: [AgentProvisionalAdmissionIdentity: UUID] = [:]
+    /// The tab in front that isn't loaded yet. The file view may still show the files of the tab that was there
+    /// before, so no snapshot of this tab reads it.
+    private var tabToLoad: UUID?
+    private var tabLoadTask: Task<Void, Never>?
     private var agentAdmissionRecoveryTasks: [AgentAdmissionRecoveryKey: (
         token: UUID,
         task: Task<AgentAdmissionRecoveryOutcome, Never>
@@ -3664,6 +3665,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         activeWorkspaceSwitch = nil
         isSwitchingWorkspace = false
+        Task { await loadTabInFront() }
         drainPendingRepoPathSyncIfNeeded()
         notifySwitchingComplete()
     }
@@ -5944,12 +5946,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     private func showWorkspaces(_ list: [WorkspaceModel], merged: Set<UUID>, unsaved: Set<UUID>) {
         let lifecycleProjection = agentSessionProjectionReconciler?(list, workspaces, merged)
         let previousFolders = activeWorkspace?.repoPaths
-        let previousTabID = activeWorkspace?.activeComposeTabID
+        let previousTab = activeComposeTabContext().1
         workspaces = lifecycleProjection?.workspaces ?? list
-        // Another window can have closed the tab that waits for its load. The tab that is in front instead needs it.
-        for (identity, tabID) in tabToLoadAfterRecovery where tabID == previousTabID {
-            tabToLoadAfterRecovery[identity] = activeWorkspace?.activeComposeTabID
-        }
+        showFilesAfterMerge(previousTab: previousTab)
         if let activeWorkspace, activeWorkspace.repoPaths != previousFolders {
             startFolderSync(for: activeWorkspace.id)
         }
@@ -5961,6 +5960,23 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         for workspaceID in unsaved.union(lifecycleProjection?.protectedWorkspaceIDs ?? []) {
             bumpStateVersion(for: workspaceID)
+        }
+    }
+
+    /// Another window can close the tab in front or change its files. The file view doesn't follow by itself, and
+    /// the next snapshot would store what it shows. This window's own changes have won the merge already.
+    private func showFilesAfterMerge(previousTab: ComposeTabState?) {
+        guard let workspaceID = activeWorkspaceID, let previousTab, let tab = activeComposeTabContext().1 else { return }
+        let selectionChanged = !tab.selection.isEquivalent(to: previousTab.selection)
+        // A load that is running can have read the old files already.
+        let isLoading = isSwitchingWorkspace || promptViewModel.isSwitchingComposeTab
+        if tab.id != previousTab.id || (selectionChanged && isLoading) {
+            tabToLoad = tab.id
+            Task { await loadTabInFront() }
+        } else if selectionChanged, tabToLoad != tab.id {
+            let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
+            selectionCoordinator?.protectCanonicalMCPSelectionFromDeferredUISnapshots(tab.selection, for: identity)
+            Task { _ = await applyStoredSelectionMirrorForReadFileAutoSelection(for: identity) }
         }
     }
 
@@ -6230,7 +6246,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         // Only apply live UI state if this is the currently active tab.
         // For inactive tabs (e.g., when switching workspaces), preserve the base's stored state.
         let hasLiveState = base?.id == promptViewModel.activeComposeTabID
-            && !tabToLoadAfterRecovery.values.contains { $0 == base?.id }
+            && (tabToLoad == nil || base?.id != tabToLoad)
 
         if hasLiveState {
             // Active tab: capture live state from view models unless a coordinator-driven
@@ -6239,10 +6255,14 @@ class WorkspaceManagerViewModel: ObservableObject {
             // create selection feedback loops.
             if selectionCoordinator?.isApplyingSelectionMirror != true {
                 let liveUISelection = fileManager.snapshotSelection()
-                snapshot.selection = selectionCoordinator?.selectionForActiveUISnapshot(
+                let selection = selectionCoordinator?.selectionForActiveUISnapshot(
                     liveUISelection,
                     tabID: snapshot.id
                 ) ?? liveUISelection
+                // The file view doesn't keep the stored order, so another order alone isn't a change.
+                if !selection.isEquivalent(to: snapshot.selection) {
+                    snapshot.selection = selection
+                }
             }
             snapshot.expandedFolders = fileManager.snapshotExpandedFolderFullPaths()
             snapshot.selectedMetaPromptIDs = promptViewModel.getSelectedPromptIDsSnapshot()
@@ -7705,7 +7725,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return AgentAdmissionRecoveryOutcome.failed(.workspaceChanged)
             }
             let outcome = await performProvisionalAgentAdmissionRecovery(key)
-            await loadTabInFront(after: identity)
+            await loadTabInFront()
             return outcome
         }
         agentAdmissionRecoveryTasks[key] = (token, task)
@@ -7884,7 +7904,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             if activeWorkspaceID == identity.workspaceID,
                workspaces[removal.workspaceIndex].activeComposeTabID != recoveredWorkspace.activeComposeTabID
             {
-                tabToLoadAfterRecovery[identity] = recoveredWorkspace.activeComposeTabID
+                tabToLoad = recoveredWorkspace.activeComposeTabID
             }
             workspaces[removal.workspaceIndex] = recoveredWorkspace
         }
@@ -7899,17 +7919,27 @@ class WorkspaceManagerViewModel: ObservableObject {
         return InMemoryAdmissionRemoval(workspaceIndex: removal.workspaceIndex)
     }
 
-    /// A tab that the user opened during the recovery stays in front. It's loaded already.
-    private func loadTabInFront(after identity: AgentProvisionalAdmissionIdentity) async {
-        defer { tabToLoadAfterRecovery[identity] = nil }
-        while let tabID = tabToLoadAfterRecovery[identity],
-              activeWorkspaceID == identity.workspaceID, activeWorkspace?.activeComposeTabID == tabID,
-              let index = workspaceIndex(for: identity.workspaceID)
-        {
-            await promptViewModel.showComposeTab(tabID, in: self, workspaceIndex: index)
-            // A click on the tab ends this load early and starts another one, which can still be running.
-            guard tabToLoadAfterRecovery[identity] != tabID || promptViewModel.isSwitchingComposeTab else { return }
+    /// Loads the marked tab, and again if a merge changes the tab in front or its files meanwhile. If the user has
+    /// opened another tab since, that one stays in front. It's loaded already.
+    private func loadTabInFront() async {
+        let load = tabLoadTask ?? Task {
+            // The end of a workspace switch starts this again.
+            while !isSwitchingWorkspace, let tabID = tabToLoad {
+                let tab = activeComposeTabContext().1
+                if tab?.id == tabID, let index = workspaces.firstIndex(where: { $0.id == activeWorkspaceID }) {
+                    await promptViewModel.showComposeTab(tabID, in: self, workspaceIndex: index)
+                }
+                let front = activeComposeTabContext().1
+                // A click on the tab ends this load early and starts another one, which can still be running.
+                let isLoaded = front?.selection == tab?.selection && !promptViewModel.isSwitchingComposeTab
+                if tabToLoad == tabID, front?.id != tabID || isLoaded {
+                    tabToLoad = nil
+                }
+            }
+            tabLoadTask = nil
         }
+        tabLoadTask = load
+        await load.value
     }
 
     private func removeProvisionalAdmissionFromMemory(
@@ -8477,7 +8507,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             guard promptProjection != nil else { return false }
             // `takeIn` can change the tab's files, so it needs a load even if it was in front already.
             if managerProjection.activeComposeTabID == identity.tabID {
-                tabToLoadAfterRecovery[identity] = identity.tabID
+                tabToLoad = identity.tabID
             }
         }
 

@@ -130,6 +130,21 @@ import XCTest
             XCTAssertEqual(outcome.disposition, .applied, "the working commit")
         }
 
+        /// Saves until nothing is left to save. A single save can give up, because typing moves the
+        /// version twice more after a moment and a save retries only once.
+        func waitForACleanVersion(_ manager: WorkspaceManagerViewModel, workspaceID: UUID? = nil) async throws {
+            let isClean = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
+                if case .notRequired = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID) {
+                    true
+                } else {
+                    false
+                }
+            }
+            guard isClean else {
+                throw MCPWindowTestSupport.FixtureError.readinessFailed("timed out waiting for a save with nothing left to do")
+            }
+        }
+
         func switchWindow(
             _ window: WindowState,
             to workspaceID: UUID,
@@ -142,5 +157,20 @@ import XCTest
             let result = await manager.requestWorkspaceSwitch(to: target, reason: "test")
             XCTAssertEqual(result, .switched, file: file, line: line)
         }
+    }
+
+    /// Reports one session that needs confirmation, so a manual switch waits at its dialog.
+    @MainActor
+    final class ConfirmationRequiringSwitchSessionProvider: WorkspaceSwitchSessionProvider {
+        func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
+            [WorkspaceSwitchSessionItem(
+                id: "admission-test",
+                count: 1,
+                singularLabel: "test session",
+                pluralLabel: "test sessions"
+            )]
+        }
+
+        func cancelSwitchSessions() async {}
     }
 #endif
