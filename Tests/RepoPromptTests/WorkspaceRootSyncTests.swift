@@ -1,5 +1,6 @@
 import Combine
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 @_spi(TestSupport) import RepoPromptShared
 import XCTest
 
@@ -332,6 +333,117 @@ final class WorkspaceRootSyncTests: XCTestCase {
         XCTAssertFalse(result.preservedDiskRepoPaths)
         XCTAssertEqual(result.workspace.repoPaths, current.repoPaths)
     }
+
+    #if DEBUG
+        /// The app can stop between the commit to the journal and the write of the file.
+        func testASaveKeepsTheJournalsFolders() async throws {
+            for (label, inFile, inJournal) in [("a removed folder", 2, 1), ("an added folder", 1, 2)] {
+                let fixture = try await makeJournalFixture(foldersInFile: inFile)
+                try await fixture.commitToJournal { $0.repoPaths = Array(fixture.folders.prefix(inJournal)) }
+                let folders = Array(fixture.folders.prefix(inJournal))
+                guard await fixture.lists(folders) else { return XCTFail("\(label): the window doesn't list the journal's folders") }
+
+                fixture.window.promptManager.promptText = "edited"
+                _ = await fixture.window.workspaceManager.pollAndSaveStateWithOutcomeAsync()
+                let saved = try savedWorkspace(at: fixture.fileURL)
+                XCTAssertEqual(saved.composeTabs.map(\.promptText), ["edited", "second"], "\(label): the file")
+                XCTAssertEqual(saved.repoPaths, folders, "\(label): the file")
+                XCTAssertEqual(fixture.window.workspaceManager.activeWorkspace?.repoPaths, folders, "\(label): the window")
+                let journal = await fixture.runtime.workspaceStore.canonicalWorkspaceSnapshot(fixture.workspaceID)
+                XCTAssertEqual(journal?.document.metadata.repoPaths, folders, "\(label): the journal")
+            }
+        }
+
+        func testAFolderChangeInAnotherWindowLoadsTheJournalsFolders() async throws {
+            for (label, noticeIsAllItHears) in [("only the notice arrives", true), ("the list arrives before the notice", false)] {
+                let fixture = try await makeJournalFixture(foldersInFile: 1)
+                if noticeIsAllItHears {
+                    fixture.window.stopDomainWorkspacePresentationBridgeForTesting()
+                }
+                // The other window closes the tab in this window's editor too.
+                try await fixture.commitToJournal {
+                    $0.repoPaths = fixture.folders
+                    $0.composeTabs.removeFirst()
+                }
+                if !noticeIsAllItHears {
+                    let arrives = await fixture.lists(fixture.folders)
+                    XCTAssertTrue(arrives, "\(label): the projection")
+                }
+                NotificationCenter.default.post(
+                    name: .workspaceRepoPathsDidChange,
+                    object: nil,
+                    userInfo: ["managerID": UUID(), "workspaceID": fixture.workspaceID]
+                )
+                let isLoaded = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                    fixture.window.workspaceFilesViewModel.rootFolders.filter { !$0.isSystemRoot }.map(\.fullPath) == fixture.folders
+                }
+                XCTAssertTrue(isLoaded, "\(label): the loaded folders")
+                XCTAssertEqual(fixture.window.workspaceManager.activeWorkspace?.repoPaths, fixture.folders, "\(label): the window's list")
+                XCTAssertEqual(fixture.window.promptManager.promptText, "second", "\(label): the editor")
+            }
+        }
+
+        /// A window on a saved workspace, and a second writer that changes only the runtime's journal.
+        @MainActor
+        private struct JournalFixture {
+            let runtime: MCPDomainRuntime
+            let window: WindowState
+            let workspaceID: UUID
+            let fileURL: URL
+            let folders: [String]
+            let otherWriter: DomainWorkspaceAuthorityClient
+
+            func commitToJournal(_ change: (inout WorkspaceModel) -> Void) async throws {
+                let answer = await runtime.workspaceStore.canonicalWorkspaceSnapshot(workspaceID)
+                let snapshot = try XCTUnwrap(answer)
+                var working = try JSONDecoder().decode(WorkspaceModel.self, from: snapshot.document.documentBytes)
+                change(&working)
+                let outcome = try await otherWriter.replaceWorking(
+                    working,
+                    fileURL: fileURL,
+                    expectedWorkspaceRevision: snapshot.revisions.workingRevision
+                )
+                XCTAssertEqual(outcome.disposition, .applied)
+            }
+
+            func lists(_ folders: [String]) async -> Bool {
+                await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                    window.workspaceManager.workspace(withID: workspaceID)?.repoPaths == folders
+                }
+            }
+        }
+
+        private func makeJournalFixture(foldersInFile count: Int) async throws -> JournalFixture {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let folders = try ["A", "B"].map { try makeTestDirectory(name: $0).path }
+            let workspace = WorkspaceModel(
+                name: "Folders \(UUID().uuidString)",
+                repoPaths: Array(folders.prefix(count)),
+                composeTabs: [
+                    ComposeTabState(name: "One", promptText: "first"),
+                    ComposeTabState(name: "Two", promptText: "second")
+                ]
+            )
+            let fileURL = try await createSavedWorkspace(workspace, in: runtime, storage: storage)
+            try await switchWindow(window, to: workspace.id)
+            // The window soon links a new chat to the tab. Until that is saved, the tab counts as changed here.
+            let hasChat = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                window.workspaceManager.activeWorkspace?.composeTabs.first?.activeChatSessionID != nil
+            }
+            XCTAssertTrue(hasChat, "the chat of the first tab")
+            _ = await window.workspaceManager.pollAndSaveStateWithOutcomeAsync()
+            return JournalFixture(
+                runtime: runtime,
+                window: window,
+                workspaceID: workspace.id,
+                fileURL: fileURL,
+                folders: folders,
+                otherWriter: otherWriter(on: runtime)
+            )
+        }
+    #endif
 
     private func makeRoot(name: String, path: String, isSystemRoot: Bool = false) -> FolderViewModel {
         FolderViewModel(

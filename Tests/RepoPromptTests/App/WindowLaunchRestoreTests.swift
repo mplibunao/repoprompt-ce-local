@@ -254,8 +254,7 @@ import XCTest
             let manager = window.workspaceManager
             // A search takes this ticket when it arrives and waits until its workspace is ready.
             var searchTarget: UUID?
-            manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
-                guard stage == .runtimeAnswer else { return }
+            manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting {
                 manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
                 searchTarget = manager.workspaceSearchReadinessState.ticket?.workspaceID
             }
@@ -322,7 +321,117 @@ import XCTest
             XCTAssertEqual(window.promptManager.promptText, "replaced outside", "the editor after switching back")
         }
 
-        func testSwitchBackTakesAnotherWindowsNewerEditAndCanSaveIt() async throws {
+        /// The window that switches is the first to look at the file. It tells the runtime, so that another
+        /// window's save doesn't bring the old file back.
+        func testAFileReplacedOutsideReachesTheOtherWindowThroughASwitch() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let otherManager = await makeDomainRuntimeWindow(on: runtime).workspaceManager
+            let target = makeWorkspace("Renamed Outside", prompt: "saved")
+            let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            try await waitUntil("the other window to list the target") { otherManager.workspace(withID: target.id) != nil }
+            var replaced = try savedWorkspace(at: fileURL)
+            replaced.composeTabs[0].name = "Outside"
+            try JSONEncoder().encode(replaced).write(to: fileURL, options: .atomic)
+
+            try await switchWindow(window, to: target.id)
+            XCTAssertEqual(window.workspaceManager.activeWorkspace?.composeTabs.map(\.name), ["Outside"])
+            let current = try await runtimeWorkspace(target.id, in: runtime)
+            XCTAssertEqual(current.model.composeTabs.map(\.name), ["Outside"], "the runtime's document")
+            let baseline = window.workspaceManager.debugDomainAuthorityBaseline(for: target.id)
+            XCTAssertEqual(baseline.revisions, current.snapshot.revisions)
+            XCTAssertEqual(baseline.digest, current.snapshot.document.contentDigest)
+
+            _ = await MCPWindowTestSupport.waitUntil(timeout: .seconds(3)) {
+                otherManager.workspace(withID: target.id)?.composeTabs.first?.name == "Outside"
+            }
+            var tab = try XCTUnwrap(otherManager.workspace(withID: target.id)?.composeTabs.first)
+            tab.promptText = "other window"
+            XCTAssertTrue(otherManager.updateComposeTabStoredOnly(tab, inWorkspaceID: target.id))
+            _ = await otherManager.pollAndSaveStateWithOutcomeAsync(workspaceID: target.id)
+            let saved = try savedWorkspace(at: fileURL).composeTabs
+            XCTAssertEqual(saved.map(\.name), ["Outside"], "the file after the other window's save")
+            XCTAssertEqual(saved.map(\.promptText), ["other window"], "the file after the other window's save")
+        }
+
+        /// The journal has a preset that the file doesn't have yet.
+        func testAPresetChangeElsewhereDoesNotBringBackTheFilesPresets() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            let manager = window.workspaceManager
+            var target = makeWorkspace("Presets", prompt: "saved")
+            target.presets = [WorkspacePreset(name: "Saved")]
+            let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            // An older version of the app left this list of workspace files.
+            let entry = WorkspaceIndexEntry(id: target.id, name: target.name, isSystemWorkspace: false, isHiddenInMenus: false)
+            try JSONEncoder().encode([entry])
+                .write(to: storage.appendingPathComponent("Workspaces/workspacesIndex.json"))
+            try await switchWindow(window, to: target.id)
+            try await commitWorkingDocument(of: target.id, in: runtime) { $0.presets.append(WorkspacePreset(name: "Journal")) }
+            try await waitUntil("the window to get the new preset") { manager.activeWorkspace?.presets.count == 2 }
+
+            NotificationCenter.default.post(name: .workspacePresetsDidChange, object: nil, userInfo: ["managerID": UUID()])
+            await manager.test_waitForDiskReloads()
+            XCTAssertEqual(manager.activeWorkspace?.presets.map(\.name), ["Saved", "Journal"], "after the notice")
+            window.promptManager.promptText = "edited"
+            await assertSaves(window)
+            XCTAssertEqual(try savedWorkspace(at: fileURL).presets.map(\.name), ["Saved", "Journal"], "the file")
+        }
+
+        func testSwitchToAWorkspaceTheWindowDoesNotListShowsTheJournal() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            // The window doesn't hear of the workspace that another window creates.
+            window.stopDomainWorkspacePresentationBridgeForTesting()
+            let target = makeWorkspace("Unlisted", prompt: "saved")
+            let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            // A renamed workspace keeps its folder, so its name doesn't lead to its file anymore.
+            try await commitWorkingDocument(of: target.id, in: runtime) {
+                $0.activeTabPrompt = "journal"
+                $0.name = "Renamed"
+            }
+            XCTAssertNil(window.workspaceManager.workspace(withID: target.id))
+
+            let result = await window.workspaceManager.requestWorkspaceSwitch(to: target, reason: "test")
+            XCTAssertEqual(result, .switched)
+            XCTAssertEqual(window.promptManager.promptText, "journal", "the editor")
+            window.workspaceManager.markWorkspaceDirty()
+            await assertSaves(window)
+            XCTAssertEqual(try savedWorkspace(at: fileURL).activeTabPrompt, "journal", "the file")
+        }
+
+        func testSwitchToAWorkspaceTheRuntimeDoesNotKnowIsBlocked() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let manager = await makeDomainRuntimeWindow(on: runtime).workspaceManager
+            let activeBefore = manager.activeWorkspaceID
+
+            for (label, hasFile, reason) in [
+                ("no file", false, "its workspace file is missing"),
+                ("only a file", true, "could not be verified for activation")
+            ] {
+                var unknown = makeWorkspace("Unknown", prompt: "")
+                let folder = storage.appendingPathComponent("Workspaces/\(label)", isDirectory: true)
+                unknown.customStoragePath = folder
+                if hasFile {
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    try JSONEncoder().encode(unknown).write(to: folder.appendingPathComponent("workspace.json"))
+                }
+                let result = await manager.requestWorkspaceSwitch(to: unknown, reason: "test")
+                guard case let .blocked(message) = result else {
+                    XCTFail("\(label): the switch returned \(result)")
+                    continue
+                }
+                XCTAssertTrue(message.contains(reason), "\(label): \(message)")
+                XCTAssertNil(manager.workspace(withID: unknown.id), label)
+                XCTAssertEqual(manager.activeWorkspaceID, activeBefore, label)
+            }
+        }
+
+        func testSwitchBackKeepsThisWindowsUnsentTextBesideAnotherWindows() async throws {
             let storage = try makeDomainRuntimeStorage()
             let runtime = try await startDomainRuntime(on: storage)
             let window = await makeDomainRuntimeWindow(on: runtime)
@@ -337,13 +446,14 @@ import XCTest
             var ownTab = try XCTUnwrap(window.workspaceManager.workspace(withID: target.id)?.composeTabs.first)
             ownTab.promptText = "this window"
             window.workspaceManager.updateComposeTab(ownTab, markDirty: false)
-            window.workspaceManager.markWorkspaceDirty(workspaceID: target.id)
             try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "another window" }
 
             try await switchWindow(window, to: target.id)
-            XCTAssertEqual(window.promptManager.promptText, "another window", "the editor")
+            XCTAssertEqual(window.promptManager.promptText, "this window", "the editor")
             await assertSaves(window)
-            XCTAssertEqual(try savedWorkspace(at: fileURL).activeTabPrompt, "another window")
+            let saved = try savedWorkspace(at: fileURL).composeTabs
+            XCTAssertEqual(saved.map(\.promptText), ["this window", "another window"], "the file")
+            XCTAssertEqual(saved.map(\.name), ["Prompt", "Prompt (other window)"], "the file")
         }
 
         func testSwitchKeepsANewerProjectionThatArrivesWhileItWaits() async throws {
@@ -353,7 +463,13 @@ import XCTest
             let manager = window.workspaceManager
             let system = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
 
-            for (label, heldAnswerIsDirty) in [("held answer is dirty", true), ("held answer is clean", false)] {
+            let rows = [
+                (label: "held answer is dirty", heldAnswerIsDirty: true, isOnlySaved: false),
+                (label: "held answer is clean", heldAnswerIsDirty: false, isOnlySaved: false),
+                (label: "held answer is saved meanwhile", heldAnswerIsDirty: true, isOnlySaved: true)
+            ]
+            for (label, heldAnswerIsDirty, isOnlySaved) in rows {
+                let newestPrompt = isOnlySaved ? "older journal" : "newer journal"
                 let target = makeWorkspace("Newer Projection", prompt: "saved")
                 let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
                 if heldAnswerIsDirty {
@@ -362,19 +478,60 @@ import XCTest
                 try await waitUntil("\(label): the window to list the target") {
                     manager.workspace(withID: target.id)?.activeTabPrompt == (heldAnswerIsDirty ? "older journal" : "saved")
                 }
-                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { _ in
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting {
                     manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
-                    try? await self.commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "newer journal" }
+                    if isOnlySaved, let current = try? await self.runtimeWorkspace(target.id, in: runtime) {
+                        // Writes the same bytes to the file, so only the saved revision changes.
+                        _ = await runtime.workspaceStore.execute(.init(
+                            operationID: UUID(),
+                            expectedWorkspaceRevision: current.snapshot.revisions.workingRevision,
+                            origin: .appPresentation(windowID: -1),
+                            command: .saveWorkspaceDocument(workspaceID: target.id)
+                        ))
+                    } else {
+                        try? await self.commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = newestPrompt }
+                    }
                     try? await self.waitUntil("\(label): the newer document's projection") {
-                        manager.workspace(withID: target.id)?.activeTabPrompt == "newer journal"
+                        manager.workspace(withID: target.id)?.activeTabPrompt == newestPrompt
+                            && (manager.debugDomainAuthorityBaseline(for: target.id).revisions?.dirtyRevision == nil) == isOnlySaved
                     }
                 }
                 try await switchWindow(window, to: target.id)
-                XCTAssertEqual(window.promptManager.promptText, "newer journal", "\(label): the editor")
+                XCTAssertEqual(window.promptManager.promptText, newestPrompt, "\(label): the editor")
+                let newest = try await runtimeWorkspace(target.id, in: runtime)
+                XCTAssertEqual(
+                    manager.debugDomainAuthorityBaseline(for: target.id).revisions,
+                    newest.snapshot.revisions,
+                    "\(label): the window's revisions"
+                )
                 await assertSaves(window)
-                XCTAssertEqual(try savedWorkspace(at: fileURL).activeTabPrompt, "newer journal", "\(label): the file")
+                XCTAssertEqual(try savedWorkspace(at: fileURL).activeTabPrompt, newestPrompt, "\(label): the file")
                 try await switchWindow(window, to: system.id)
             }
+        }
+
+        func testSwitchDoesNotBringBackAWorkspaceDeletedWhileItWaits() async throws {
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let manager = await makeDomainRuntimeWindow(on: runtime).workspaceManager
+            let target = makeWorkspace("Deleted", prompt: "saved")
+            _ = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            try await waitUntil("the window to list the target") { manager.workspace(withID: target.id) != nil }
+            let listed = try XCTUnwrap(manager.workspace(withID: target.id))
+            manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting {
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                _ = await self.otherWriter(on: runtime).delete(
+                    workspaceID: target.id,
+                    expectedCatalogRevision: nil,
+                    expectedWorkspaceRevision: nil
+                )
+                try? await self.waitUntil("the deletion's projection") { manager.workspace(withID: target.id) == nil }
+            }
+            let result = await manager.requestWorkspaceSwitch(to: listed, reason: "test")
+
+            guard case let .blocked(message) = result else { return XCTFail("the switch returned \(result)") }
+            XCTAssertTrue(message.contains("changed while it was being loaded"), message)
+            XCTAssertNil(manager.workspace(withID: target.id), "the window's list")
         }
 
         func testSwitchKeepsAnEditMadeInThisWindowWhileItWaits() async throws {
@@ -409,8 +566,7 @@ import XCTest
                 let listed = try XCTUnwrap(manager.workspace(withID: target.id))
                 var editedTab = try XCTUnwrap(listed.composeTabs.first)
                 editedTab.promptText = "fresh"
-                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
-                    guard stage == .runtimeAnswer else { return }
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting {
                     manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
                     if documentArrivesFirst {
                         manager.reloadWorkspacesFromDisk()
@@ -451,30 +607,20 @@ import XCTest
             try await waitUntil("the window to list the target") { manager.workspace(withID: target.id) != nil }
             let listed = try XCTUnwrap(manager.workspace(withID: target.id))
 
-            let stages: [(String, WorkspaceManagerViewModel.WorkspaceSwitchTargetLoadStage)] = [
-                ("cancelled after the runtime's answer", .runtimeAnswer),
-                ("cancelled after the file read", .file)
-            ]
-            for (label, cancelStage) in stages {
-                var switchTask: Task<WorkspaceSwitchResult, Never>?
-                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
-                    guard stage == cancelStage else { return }
-                    manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
-                    switchTask?.cancel()
-                }
-                let task = Task { await manager.requestWorkspaceSwitch(to: listed, saveState: false, reason: "test") }
-                switchTask = task
-                let result = await task.value
-
-                guard case .cancelled = result else {
-                    XCTFail("\(label): the switch returned \(result)")
-                    continue
-                }
-                XCTAssertEqual(manager.activeWorkspaceID, searchable.id, "\(label): the active workspace")
-                _ = try await manager.awaitWorkspaceSearchReadiness(timeout: .seconds(5))
-                let found = await manager.workspaceSearchService.search("Needle")
-                XCTAssertEqual(found.results.map(\.name), ["Needle.swift"], "\(label): the search")
+            var switchTask: Task<WorkspaceSwitchResult, Never>?
+            manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting {
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                switchTask?.cancel()
             }
+            let task = Task { await manager.requestWorkspaceSwitch(to: listed, saveState: false, reason: "test") }
+            switchTask = task
+            let result = await task.value
+
+            guard case .cancelled = result else { return XCTFail("the switch returned \(result)") }
+            XCTAssertEqual(manager.activeWorkspaceID, searchable.id, "the active workspace")
+            _ = try await manager.awaitWorkspaceSearchReadiness(timeout: .seconds(5))
+            let found = await manager.workspaceSearchService.search("Needle")
+            XCTAssertEqual(found.results.map(\.name), ["Needle.swift"], "the search")
         }
 
         func testSwitchCancelledWhileItWaitsChangesNothing() async throws {
@@ -484,52 +630,34 @@ import XCTest
             let manager = window.workspaceManager
             let system = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
 
-            // The row that cancels after the runtime's answer runs last, because it stops the
-            // window's projections. The window then keeps an older copy than the runtime's answer.
-            let rows: [(String, WorkspaceManagerViewModel.WorkspaceSwitchTargetLoadStage)] = [
-                ("cancelled after the file read", .file),
-                ("cancelled after the runtime's answer", .runtimeAnswer)
-            ]
-            for (label, cancelStage) in rows {
-                let target = makeWorkspace("Cancelled Switch", prompt: "saved")
-                let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
-                try await waitUntil("\(label): the window to list the target") {
-                    manager.workspace(withID: target.id) != nil
-                }
-                switch cancelStage {
-                case .file:
-                    try replaceFile(at: fileURL, activeTabPrompt: "replaced outside")
-                case .runtimeAnswer:
-                    window.stopDomainWorkspacePresentationBridgeForTesting()
-                    try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "journal only" }
-                }
-                let listedBefore = try XCTUnwrap(manager.workspace(withID: target.id))
-                let baselineBefore = manager.debugDomainAuthorityBaseline(for: target.id)
-                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting { stage in
-                    guard stage == cancelStage else { return }
-                    manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
-                    await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
-                }
-                // Recovery puts the system workspace back before the switch returns, so the active
-                // workspace shows what the cancelled switch did only when recovery begins.
-                let recoveryBegan = expectation(description: "\(label): recovery begins")
-                manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting {
-                    manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting(nil)
-                    XCTAssertEqual(manager.activeWorkspaceID, system.id, "\(label): the active workspace")
-                    recoveryBegan.fulfill()
-                }
-                let result = await manager.requestWorkspaceSwitch(to: listedBefore, reason: "test")
-                await fulfillment(of: [recoveryBegan], timeout: 1)
-
-                guard case .cancelled = result else {
-                    XCTFail("\(label): the switch returned \(result)")
-                    continue
-                }
-                XCTAssertEqual(manager.workspace(withID: target.id), listedBefore, "\(label): the target's model")
-                let baselineAfter = manager.debugDomainAuthorityBaseline(for: target.id)
-                XCTAssertEqual(baselineAfter.revisions, baselineBefore.revisions, "\(label): the target's revisions")
-                XCTAssertEqual(baselineAfter.digest, baselineBefore.digest, "\(label): the target's digest")
+            let target = makeWorkspace("Cancelled Switch", prompt: "saved")
+            _ = try await createSavedWorkspace(target, in: runtime, storage: storage)
+            try await waitUntil("the window to list the target") { manager.workspace(withID: target.id) != nil }
+            // The window keeps an older copy than the runtime's answer.
+            window.stopDomainWorkspacePresentationBridgeForTesting()
+            try await commitWorkingDocument(of: target.id, in: runtime) { $0.activeTabPrompt = "journal only" }
+            let listedBefore = try XCTUnwrap(manager.workspace(withID: target.id))
+            let baselineBefore = manager.debugDomainAuthorityBaseline(for: target.id)
+            manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting {
+                manager.setWorkspaceSwitchTargetDidLoadHandlerForTesting(nil)
+                await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
             }
+            // Recovery puts the system workspace back before the switch returns, so the active
+            // workspace shows what the cancelled switch did only when recovery begins.
+            let recoveryBegan = expectation(description: "recovery begins")
+            manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting {
+                manager.setWorkspaceSwitchRecoveryWillBeginHandlerForTesting(nil)
+                XCTAssertEqual(manager.activeWorkspaceID, system.id, "the active workspace")
+                recoveryBegan.fulfill()
+            }
+            let result = await manager.requestWorkspaceSwitch(to: listedBefore, reason: "test")
+            await fulfillment(of: [recoveryBegan], timeout: 1)
+
+            guard case .cancelled = result else { return XCTFail("the switch returned \(result)") }
+            XCTAssertEqual(manager.workspace(withID: target.id), listedBefore, "the target's model")
+            let baselineAfter = manager.debugDomainAuthorityBaseline(for: target.id)
+            XCTAssertEqual(baselineAfter.revisions, baselineBefore.revisions, "the target's revisions")
+            XCTAssertEqual(baselineAfter.digest, baselineBefore.digest, "the target's digest")
         }
 
         func testRenamingAClosedWorkspaceKeepsAPinnedTabsJournalEdit() async throws {

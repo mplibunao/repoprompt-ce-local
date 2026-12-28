@@ -30,7 +30,8 @@ import XCTest
             return storage
         }
 
-        /// Starts a runtime on `storage` with its file checks off. It never notices a replaced file.
+        /// Starts a runtime on `storage` with its periodic file checks off. It notices a replaced file
+        /// only when a window switches to that workspace.
         /// Starting another one on the same storage after a shutdown is a relaunch.
         func startDomainRuntime(on storage: URL) async throws -> MCPDomainRuntime {
             let runtime = MCPDomainRuntime(configuration: DomainRuntimeConfiguration(

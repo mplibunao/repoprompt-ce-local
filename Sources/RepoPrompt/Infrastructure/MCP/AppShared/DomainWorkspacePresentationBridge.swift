@@ -216,6 +216,11 @@ struct DomainWorkspaceAuthorityClient {
         return await store.snapshot()
     }
 
+    func reloadExternalChanges(only workspaceID: UUID) async -> DomainWorkspaceCatalogSnapshot {
+        await store.reloadExternalChanges(only: workspaceID)
+        return await store.snapshot()
+    }
+
     private func document(for workspace: WorkspaceModel, fileURL: URL) throws -> DomainWorkspaceDocument {
         let bytes = try JSONEncoder().encode(workspace)
         return try DomainWorkspaceDocument.decode(documentBytes: bytes, fileURL: fileURL)
