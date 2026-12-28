@@ -453,10 +453,16 @@ final class AgentTabSession: ObservableObject {
         private var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
 
         private var stopHandlers: [UInt64: () -> Void] = [:]
+        private var preparingTicket: UInt64?
         private var stoppedSteerReports: [UInt64: [() -> Void]] = [:]
 
-        func onStop(_ ticket: UInt64, _ handler: @escaping () -> Void) {
+        /// `whilePreparing` marks the send being served. A stop takes its message, but its turn still
+        /// ends with `finish`, so the next send can't overlap what is left of its preparation.
+        func onStop(_ ticket: UInt64, whilePreparing: Bool = false, _ handler: @escaping () -> Void) {
             stopHandlers[ticket] = handler
+            if whilePreparing {
+                preparingTicket = ticket
+            }
         }
 
         func claimSubmission(_ ticket: UInt64) -> Bool {
@@ -469,7 +475,9 @@ final class AgentTabSession: ObservableObject {
             for ticket in stopHandlers.keys.sorted(by: >) where ticket >= head && !cancelledTickets.contains(ticket) {
                 guard startup?.followerDispatchGateTickets.contains(ticket) != true else { continue }
                 stopHandlers.removeValue(forKey: ticket)?()
-                cancel(ticket)
+                if ticket != preparingTicket {
+                    cancel(ticket)
+                }
             }
             // With no send in progress, let the caller withdraw queued drafts before adding errors.
             return servingTicket != head ? takeStoppedSteers(after: head) : []
