@@ -7609,7 +7609,6 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private struct InMemoryAdmissionRemoval {
         let workspaceIndex: Int
-        let stateVersion: Int
     }
 
     private struct PreparedInMemoryAdmissionRemoval {
@@ -7755,10 +7754,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                 promptViewModel.loadComposeTabsFromWorkspace(workspace)
             }
         }
-        return InMemoryAdmissionRemoval(
-            workspaceIndex: removal.workspaceIndex,
-            stateVersion: removal.stateVersion
-        )
+        return InMemoryAdmissionRemoval(workspaceIndex: removal.workspaceIndex)
     }
 
     private func removeProvisionalAdmissionFromMemory(
@@ -8205,43 +8201,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         removal: InMemoryAdmissionRemoval?,
         snapshot: DomainWorkspaceSnapshot
     ) {
-        let stateVersionUnchanged = removal.map {
-            stateVersionByWorkspaceID[identity.workspaceID, default: 0] == $0.stateVersion
-        } == true
-        var appliedCanonicalToUnchangedState = false
-        if stateVersionUnchanged,
-           let index = removal?.workspaceIndex,
-           workspaces.indices.contains(index),
-           workspaces[index].id == identity.workspaceID,
-           let canonical = try? Self.decodeDomainWorkspaceProjection(
-               documentBytes: snapshot.document.documentBytes,
-               fileURL: snapshot.document.fileURL
-           ),
-           case .absent = Self.provisionalAdmissionProjection(
-               in: canonical,
-               identity: identity,
-               mutation: mutation
-           )
-        {
-            workspaces[index] = canonical
-            appliedCanonicalToUnchangedState = true
-        } else if removal != nil {
+        // A document that arrived during the recovery can have brought the admission back.
+        if removal != nil {
             _ = removeProvisionalAdmissionFromMemory(identity, mutation: mutation)
         }
-        applyDomainAuthorityBaseline(
-            workspaceID: identity.workspaceID,
-            revisions: snapshot.revisions,
-            digest: snapshot.document.contentDigest,
-            health: snapshot.health,
-            catalogRevision: domainWorkspaceCatalogRevision,
-            document: appliedCanonicalToUnchangedState ? workspace(withID: identity.workspaceID) : nil
-        )
-        if let removal,
-           appliedCanonicalToUnchangedState,
-           snapshot.revisions.dirtyRevision == nil
-        {
-            lastSavedVersionByWorkspaceID[identity.workspaceID] = removal.stateVersion
-        }
+        takeIn(snapshot, catalogRevision: domainWorkspaceCatalogRevision)
         WorkspaceFileDecodeCache.shared.invalidate(url: snapshot.document.fileURL)
     }
 
@@ -8262,12 +8226,17 @@ class WorkspaceManagerViewModel: ObservableObject {
     private static func reconcilingCanonicalAdmissionSuccessor(
         in local: WorkspaceModel,
         canonical: WorkspaceModel,
+        mutation: AgentAdmissionRecoveryMutation,
         identity: AgentProvisionalAdmissionIdentity
     ) -> WorkspaceModel? {
         guard local.id == identity.workspaceID,
               canonical.id == identity.workspaceID,
               let successor = canonicalAdmissionSuccessor(in: canonical, identity: identity)
         else { return nil }
+        // A tab that was there before the start can have unsent text. It only gets the other session.
+        let ownTab = mutation == .clearBinding ? local.composeTabs.first { $0.id == identity.tabID } : nil
+        var tab = ownTab ?? successor.tab
+        tab.activeAgentSessionID = successor.tab.activeAgentSessionID
 
         var reconciled = local
         reconciled.composeTabs.removeAll {
@@ -8277,7 +8246,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             $0.tab.id == identity.tabID || $0.tab.activeAgentSessionID == identity.sessionID
         }
         reconciled.composeTabs.insert(
-            successor.tab,
+            tab,
             at: min(successor.index, reconciled.composeTabs.count)
         )
         if canonical.activeComposeTabID == identity.tabID {
@@ -8320,31 +8289,26 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// recovery still suppresses ordinary writers so a stale removal cannot be published afterward.
     private func reconcileCanonicalAdmissionSuccessor(
         _ identity: AgentProvisionalAdmissionIdentity,
-        mutation _: AgentAdmissionRecoveryMutation,
+        mutation: AgentAdmissionRecoveryMutation,
         removal: InMemoryAdmissionRemoval?,
         canonical: WorkspaceModel,
         snapshot: DomainWorkspaceSnapshot
     ) -> Bool {
+        // Text typed in the temporary tab goes away with it. `takeIn` would store it in the successor's tab.
+        storePendingPromptEdit()
+        // The successor's tab can come to the front. A tab switch also stores what the file view shows, but that can
+        // still belong to the tab that the recovery removed.
+        promptViewModel.storeTypedInstructions()
         let index = removal?.workspaceIndex ?? workspaceIndex(for: identity.workspaceID)
         guard let index,
               workspaces.indices.contains(index),
-              workspaces[index].id == identity.workspaceID
-        else { return false }
-
-        let stateVersionUnchanged = removal.map {
-            stateVersionByWorkspaceID[identity.workspaceID, default: 0] == $0.stateVersion
-        } == true
-        let managerProjection: WorkspaceModel
-        if stateVersionUnchanged {
-            managerProjection = canonical
-        } else {
-            guard let merged = Self.reconcilingCanonicalAdmissionSuccessor(
-                in: workspaces[index],
-                canonical: canonical,
-                identity: identity
-            ) else { return false }
-            managerProjection = merged
-        }
+              workspaces[index].id == identity.workspaceID,
+              let managerProjection = Self.reconcilingCanonicalAdmissionSuccessor(
+                  in: workspaces[index],
+                  canonical: canonical,
+                  mutation: mutation,
+                  identity: identity
+              ) else { return false }
 
         var promptProjection: WorkspaceModel?
         if activeWorkspaceID == identity.workspaceID {
@@ -8355,6 +8319,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             promptProjection = Self.reconcilingCanonicalAdmissionSuccessor(
                 in: live,
                 canonical: canonical,
+                mutation: mutation,
                 identity: identity
             )
             guard promptProjection != nil else { return false }
@@ -8364,20 +8329,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         if let promptProjection {
             promptViewModel.loadComposeTabsFromWorkspace(promptProjection)
         }
-        applyDomainAuthorityBaseline(
-            workspaceID: identity.workspaceID,
-            revisions: snapshot.revisions,
-            digest: snapshot.document.contentDigest,
-            health: snapshot.health,
-            catalogRevision: domainWorkspaceCatalogRevision,
-            document: stateVersionUnchanged ? canonical : nil
-        )
-        if stateVersionUnchanged,
-           snapshot.revisions.dirtyRevision == nil,
-           let removal
-        {
-            lastSavedVersionByWorkspaceID[identity.workspaceID] = removal.stateVersion
-        }
+        takeIn(snapshot, catalogRevision: domainWorkspaceCatalogRevision)
         WorkspaceFileDecodeCache.shared.invalidate(url: snapshot.document.fileURL)
         return true
     }
