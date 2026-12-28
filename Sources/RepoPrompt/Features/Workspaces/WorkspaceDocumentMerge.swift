@@ -173,7 +173,8 @@ enum WorkspaceDocumentMerge {
         var fields = Fields(base: base, local: local, result: incoming)
         fields.keepChanges(
             of: \.name, \.isPinned, \.activeChatSessionID, \.activeAgentSessionID, \.worktreeScope, \.selection,
-            \.expandedFolders, \.promptText, \.selectedMetaPromptIDs, \.activeSubView, \.contextOverrides, \.contextBuilder
+            \.expandedFolders, \.promptText, \.selectedMetaPromptIDs, \.activeSubView, \.contextOverrides,
+            \.contextBuilder.instructions, \.contextBuilder.followUpTypeRaw, \.contextBuilder.selectedContextBuilderPromptIDs
         )
         if fields.result != incoming {
             fields.result.lastModified = max(local.lastModified, incoming.lastModified)

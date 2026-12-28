@@ -1,6 +1,7 @@
 import Combine
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
+import SwiftUI
 import XCTest
 
 #if DEBUG
@@ -236,11 +237,7 @@ import XCTest
                         try await switchWindow(other, to: row.workspace.id)
                     }
                     try await waitForACleanVersion(row.manager)
-                    let (windowID, settings) = (row.stage.window.windowID, row.stage.window.contextBuilderAgentViewModel)
-                    let editor = NotificationCenter.default.publisher(for: .workspaceWillSave)
-                        .filter { $0.userInfo?["windowID"] as? Int == windowID }
-                        .sink { _ in settings.contextBuilderInstructions = "typed" }
-                    defer { editor.cancel() }
+                    row.editor.typeInstructions("typed", in: row.identity(row.first))
                     try await leave(row)
                     let journal = try await runtimeWorkspace(row.workspace.id, in: row.stage.runtime).model
                     XCTAssertEqual(journal.composeTabs[0].contextBuilder.instructions, "typed", label)
@@ -1105,6 +1102,130 @@ import XCTest
             }
         }
 
+        /// This window shows the other window's instructions and must not bring its own old ones back, neither with a save
+        /// nor with another setting that it changes.
+        func testASaveInAnotherWindowKeepsNewInstructions() async throws {
+            try await runQuitRow("new instructions there") { row in
+                let settings = row.stage.window.contextBuilderAgentViewModel
+                let promptID = UUID()
+                settings.contextBuilderInstructions = "mine"
+                try await waitForACleanVersion(row.manager)
+                settings.selectedFollowUpType = .review
+                try await saveElsewhere(row, thenShow: "arrived") { $0.composeTabs[0].contextBuilder.instructions = "theirs" }
+                XCTAssertEqual(settings.contextBuilderInstructions, "theirs", "this window")
+                settings.selectedContextBuilderPromptIDs = [promptID]
+                try await waitForACleanVersion(row.manager)
+                XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs[0].contextBuilder, ContextBuilderTabConfig(
+                    instructions: "theirs", followUpTypeRaw: "review", selectedContextBuilderPromptIDs: [promptID]
+                ), "the file")
+            }
+        }
+
+        /// Typed text is stored half a second after the last key press. Another window's document arrives before that.
+        func testTypedInstructionsWinOverAnotherWindow() async throws {
+            let rows: [(label: String, change: (inout WorkspaceModel) -> Void)] = [
+                ("other instructions there", { $0.composeTabs[0].contextBuilder.instructions = "theirs" }),
+                ("the tab closed there", {
+                    $0.composeTabs.removeFirst()
+                    $0.activeComposeTabID = $0.composeTabs[0].id
+                })
+            ]
+            for (label, change) in rows {
+                try await runQuitRow(label) { row in
+                    row.editor.typeInstructions("typed", in: row.identity(row.first))
+                    try await saveElsewhere(row, thenShow: "arrived", change)
+                    XCTAssertEqual(row.storedTab(row.first)?.contextBuilder.instructions, "typed", label)
+                }
+            }
+        }
+
+        /// Typed instructions are stored half a second after the last key press. The tab that comes to the front before
+        /// that must not get them, even if they are asked for while the editor still shows the earlier tab.
+        func testTypedInstructionsStayInTheirTab() async throws {
+            for closes in [false, true] {
+                try await runQuitRow(closes ? "a close" : "a switch") { row in
+                    let editor = try showContextBuilder(of: row.stage.window)
+                    await type("typed", into: editor)
+                    var shownAtTheRequest: String?
+                    let request = NotificationCenter.default.publisher(for: .activeComposeTabChanged)
+                        .filter { $0.userInfo?["windowID"] as? Int == row.editor.windowID && $0.userInfo?["tabID"] as? UUID == row.second }
+                        .first()
+                        .sink { _ in
+                            shownAtTheRequest = editor.string
+                            row.editor.storeTypedInstructions()
+                        }
+                    defer { request.cancel() }
+                    if closes {
+                        _ = await row.editor.closeComposeTab(row.first)
+                    } else {
+                        await row.editor.switchComposeTab(row.second)
+                    }
+                    XCTAssertEqual(shownAtTheRequest, "typed", "\(row.label): the editor at the request")
+                    XCTAssertEqual(row.storedTab(row.first)?.contextBuilder.instructions, closes ? nil : "typed", row.label)
+                    XCTAssertEqual(row.storedTab(row.second)?.contextBuilder.instructions, "", row.label)
+
+                    try await waitUntil("the editor to show the tab in front") { editor.string.isEmpty }
+                    await type("next", into: editor)
+                    try await waitUntil("the tab in front to get its own text") {
+                        row.storedTab(row.second)?.contextBuilder.instructions == "next"
+                    }
+                }
+            }
+        }
+
+        /// All tabs share one text view. Its undo history must not carry a text into another tab.
+        func testUndoStaysInItsTab() async throws {
+            try await runQuitRow("two tabs with the same text") { row in
+                let editor = try showContextBuilder(of: row.stage.window)
+                await type("pasted", into: editor)
+                editor.undoManager?.undo()
+                XCTAssertEqual(editor.string, "")
+                XCTAssertEqual(editor.undoManager?.canRedo, true)
+                await row.editor.switchComposeTab(row.second)
+                try await waitUntil("the editor to forget the other tab's edits") { editor.undoManager?.canRedo == false }
+            }
+        }
+
+        /// Consolidating duplicates leaves a hidden duplicate whose tabs have the same IDs. Its place in the list depends
+        /// on its name.
+        func testSettingsGoToTheShownWorkspaceIfAnotherHasTheSameTab() async throws {
+            try await runQuitRow("With the same tab in another workspace") { row in
+                let duplicate = try await addUnshownWorkspace(on: row.stage, firstTab: row.workspace.composeTabs[0])
+                XCTAssertEqual(row.manager.workspaces.first { $0.composeTabs.contains { $0.id == row.first } }?.id, duplicate.id)
+                let editor = try showContextBuilder(of: row.stage.window)
+                await type("typed", into: editor)
+                row.editor.storeTypedInstructions()
+                let (settings, promptID) = (row.stage.window.contextBuilderAgentViewModel, UUID())
+                settings.selectedFollowUpType = .review
+                settings.selectedContextBuilderPromptIDs = [promptID]
+                XCTAssertEqual(row.storedTab(row.first)?.contextBuilder, ContextBuilderTabConfig(
+                    instructions: "typed", followUpTypeRaw: "review", selectedContextBuilderPromptIDs: [promptID]
+                ))
+                let hidden = row.manager.workspace(withID: duplicate.id)?.composeTabs[0].contextBuilder
+                XCTAssertEqual(hidden, ContextBuilderTabConfig(), "the hidden duplicate")
+            }
+        }
+
+        /// Nobody types in the second window. Its save must not bring back what it showed before.
+        func testASaveInASecondWindowKeepsWhatTheFirstOneTyped() async throws {
+            try await runQuitRow("two windows") { row in
+                let other = await makeDomainRuntimeWindow(on: row.stage.runtime)
+                try await switchWindow(other, to: row.workspace.id)
+                let (here, there) = try (showContextBuilder(of: row.stage.window), showContextBuilder(of: other))
+                for text in ["old", "new"] {
+                    here.selectAll(nil)
+                    await type(text, into: here)
+                    row.manager.saveWorkspaceManually()
+                    try await waitUntil("the second window to show \(text)") { there.string == text }
+                }
+                other.workspaceManager.saveWorkspaceManually()
+                await other.workspaceManager.waitForSaves()
+                await finishQueuedMainWork()
+                XCTAssertEqual([here.string, there.string], ["new", "new"])
+                XCTAssertEqual(try savedWorkspace(at: row.fileURL).composeTabs[0].contextBuilder.instructions, "new")
+            }
+        }
+
         /// Another window's document arrives without the folder, before this window has saved it.
         func testAFolderAddedHereSurvivesAnotherWritersSave() async throws {
             try await runQuitRow("a folder added here") { row in
@@ -1346,9 +1467,6 @@ import XCTest
         }
 
         private func typedAndSavedAtOnce(_ row: Row) async throws {
-            // Without an active session, the settings step of a save does nothing.
-            row.stage.window.contextBuilderAgentViewModel.contextBuilderInstructions = "settings"
-            XCTAssertEqual(row.storedTab(row.first)?.contextBuilder.instructions, "settings", row.label)
             try await typeAndSettle("typed", in: row)
             try await waitForACleanVersion(row.manager)
             row.editor.promptText = "timed save"
@@ -1361,7 +1479,7 @@ import XCTest
             defer { subscription.cancel() }
             row.editor.promptText = "command S"
             row.manager.pollAndSaveState()
-            XCTAssertEqual(tabStripUpdates, 0, "\(row.label): unchanged settings were written again")
+            XCTAssertEqual(tabStripUpdates, 0, "\(row.label): the save reloaded the tab strip")
             try await assertSaved(row, first: "command S", editor: "command S")
         }
 
@@ -1790,6 +1908,38 @@ import XCTest
             try await waitUntil("the window to get the other writer's \(marker)") {
                 row.manager.workspace(withID: row.workspace.id)?.lastSearchQuery == marker
             }
+        }
+
+        /// Shows the window's Context Builder off the screen, with the cursor in its instructions.
+        private func showContextBuilder(of window: WindowState) throws -> NSTextView {
+            let host = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 600, height: 800), styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            host.isReleasedWhenClosed = false
+            host.contentView = NSHostingView(rootView: ContextBuilderAgentView(
+                viewModel: window.contextBuilderAgentViewModel,
+                oracleViewModel: window.oracleViewModel,
+                windowID: window.windowID,
+                availableWidth: 600,
+                openGeneratedAnswerChat: { _ in }
+            ))
+            addTeardownBlock { @MainActor in
+                host.contentView = nil
+                host.close()
+            }
+            host.contentView?.layoutSubtreeIfNeeded()
+            func textViews(in view: NSView) -> [NSTextView] {
+                (view as? NSTextView).map { [$0] } ?? view.subviews.flatMap(textViews)
+            }
+            let editor = try XCTUnwrap(host.contentView.map(textViews)?.first { $0.isEditable })
+            XCTAssertTrue(host.makeFirstResponder(editor))
+            return editor
+        }
+
+        private func type(_ text: String, into editor: NSTextView) async {
+            editor.insertText(text, replacementRange: editor.selectedRange())
+            editor.window?.contentView?.layoutSubtreeIfNeeded()
+            await finishQueuedMainWork()
         }
 
         // MARK: - Quit

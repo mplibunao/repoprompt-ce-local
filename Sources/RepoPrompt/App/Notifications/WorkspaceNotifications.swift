@@ -19,11 +19,6 @@ extension Notification.Name {
     /// Posted when a window's sticky instance number changes.
     /// userInfo: ["windowID": Int, "number": Int or NSNull()]
     static let windowInstanceNumberDidChange = Notification.Name("windowInstanceNumberDidChange")
-    /// Posted immediately before switching compose tabs to allow views to flush pending state
-    static let willSwitchComposeTab = Notification.Name("willSwitchComposeTab")
-    /// Posted immediately before saving workspace state to allow views to flush pending state
-    /// userInfo: ["windowID": Int, "workspaceID": UUID]
-    static let workspaceWillSave = Notification.Name("workspaceWillSave")
     /// Posted when the number of open windows changes (window added or removed)
     static let windowCountDidChange = Notification.Name("windowCountDidChange")
     /// Posted when Claude Code connection status changes

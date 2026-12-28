@@ -6131,7 +6131,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         digest: String
     ) -> (workspace: WorkspaceModel, isMerged: Bool, isUnsaved: Bool) {
         let workspaceID = document.id
-        storePendingPromptEdit()
+        flushEditors()
         confirmSentDocument(of: workspaceID, version: version, digest: digest)
         let local = workspace(withID: workspaceID)
         if baseDigest(of: workspaceID) == digest, let local,
@@ -9004,13 +9004,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         )
     }
 
-    /// Lets the views of this window store text that they still hold back while the user types.
+    /// Stores the text that this window still holds back while the user types.
     func flushEditors() {
-        NotificationCenter.default.post(
-            name: .workspaceWillSave,
-            object: nil,
-            userInfo: ["windowID": promptViewModel.windowID]
-        )
+        promptViewModel.storeTypedInstructions()
         storePendingPromptEdit()
     }
 

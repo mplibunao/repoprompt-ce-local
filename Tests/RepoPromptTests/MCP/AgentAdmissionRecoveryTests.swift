@@ -467,8 +467,7 @@ import XCTest
             })
         }
 
-        /// The Context Builder's editor keeps typed instructions for half a second, or until it hears that another
-        /// tab comes to the front.
+        /// Typed instructions wait for half a second, or until another tab comes to the front.
         func testARecoveryThatShowsAnotherTabStoresTheInstructionsFirst() async throws {
             let fixture = try await makeFixture()
             let (manager, prompt, workspaceID) = (fixture.manager, fixture.prompt, fixture.workspaceA.id)
@@ -484,14 +483,7 @@ import XCTest
                 sessionID: UUID(),
                 marker: "successor"
             )
-            let editor = NotificationCenter.default.publisher(for: .willSwitchComposeTab).sink { notification in
-                guard notification.userInfo?["windowID"] as? Int == prompt.windowID,
-                      let tabID = prompt.activeComposeTabID, var tab = manager.composeTab(with: tabID)
-                else { return }
-                tab.contextBuilder.instructions = "typed"
-                manager.updateComposeTab(tab)
-            }
-            defer { editor.cancel() }
+            prompt.typeInstructions("typed", in: .init(workspaceID: workspaceID, tabID: fixture.leftTab.id))
 
             let outcome = await manager.recoverProvisionalAgentAdmission(fixture.identity)
 

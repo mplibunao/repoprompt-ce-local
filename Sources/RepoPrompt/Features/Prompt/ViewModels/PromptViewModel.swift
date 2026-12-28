@@ -152,6 +152,10 @@ class PromptViewModel: ObservableObject {
     private var isDirty: Bool = false
     @Published private(set) var queryIdentifier = UUID()
     private weak var workspaceManager: WorkspaceManagerViewModel?
+    /// Context Builder instructions that aren't in their tab yet. Storing them updates the whole workspace, which is
+    /// too much for every key press.
+    private var typedInstructions: (text: String, tab: WorkspaceSelectionIdentity)?
+    private let typedInstructionsGate = WorkItemGate()
     private weak var selectionCoordinator: WorkspaceSelectionCoordinator?
 
     // MARK: - Compose Tabs
@@ -2955,14 +2959,28 @@ class PromptViewModel: ObservableObject {
         snapshotActiveComposeTabIfNeeded(in: manager, workspaceIndex: index)
     }
 
-    /// Makes the Context Builder's editor store what it still holds for the active tab.
-    @MainActor
+    var hasTypedInstructions: Bool {
+        typedInstructions != nil
+    }
+
+    /// Takes text from the Context Builder's editor and stores it when the user pauses.
+    func typeInstructions(_ text: String, in tab: WorkspaceSelectionIdentity) {
+        if typedInstructions?.tab != tab {
+            storeTypedInstructions()
+        }
+        typedInstructions = (text, tab)
+        typedInstructionsGate.schedule(after: 0.5) { [weak self] in self?.storeTypedInstructions() }
+    }
+
+    /// Stores the text that still waits, in the tab it was typed in. Another tab can be in front by now. If its own
+    /// tab was closed, the text goes with it.
     func storeTypedInstructions() {
-        NotificationCenter.default.post(
-            name: .willSwitchComposeTab,
-            object: nil,
-            userInfo: ["windowID": windowID]
-        )
+        typedInstructionsGate.cancel()
+        guard let typed = typedInstructions else { return }
+        typedInstructions = nil
+        guard let workspaceManager, var tab = workspaceManager.composeTab(for: typed.tab) else { return }
+        tab.contextBuilder.instructions = typed.text
+        workspaceManager.updateComposeTabStoredOnly(tab, inWorkspaceID: typed.tab.workspaceID)
     }
 
     @MainActor
