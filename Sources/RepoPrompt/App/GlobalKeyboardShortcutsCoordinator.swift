@@ -86,7 +86,7 @@ final class GlobalKeyboardShortcutsCoordinator {
 
     private func saveWorkspace() {
         guard let win = guardedFocusedWindowState() else { return }
-        win.workspaceManager.pollAndSaveState()
+        win.workspaceManager.saveWorkspaceManually()
     }
 
     private func saveAndExitWorkspace() {

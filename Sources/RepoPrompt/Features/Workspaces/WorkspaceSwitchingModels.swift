@@ -88,17 +88,24 @@ struct WorkspaceSwitchBlockageReport: Equatable {
 
 struct WorkspaceSwitchBlockedNotice: Identifiable, Equatable {
     let id: UUID
+    let title: String
     let message: String
     let blockingOperationID: UUID?
+    /// The notice goes away once this workspace has nothing left to save.
+    let unsavedWorkspaceID: UUID?
 
     init(
         id: UUID = UUID(),
+        title: String = "Workspace Switch Blocked",
         message: String,
-        blockingOperationID: UUID? = nil
+        blockingOperationID: UUID? = nil,
+        unsavedWorkspaceID: UUID? = nil
     ) {
         self.id = id
+        self.title = title
         self.message = message
         self.blockingOperationID = blockingOperationID
+        self.unsavedWorkspaceID = unsavedWorkspaceID
     }
 
     func isBlocked(by operationID: UUID) -> Bool {
@@ -245,7 +252,7 @@ struct WorkspaceSwitchConfirmationModifier: ViewModifier {
                 {
                     Color.clear
                         .alert(
-                            "Workspace Switch Blocked",
+                            notice.title,
                             isPresented: Self.blockedNoticePresentationBinding(
                                 manager: workspaceManager,
                                 noticeID: notice.id

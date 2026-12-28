@@ -222,14 +222,8 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
                 await WindowStatesManager.shared.persistWindowSessionImmediately(reason: "appShouldTerminate")
             }
 
-            // 3) Save the open workspaces while their windows and the runtime still work.
-            await WindowStatesManager.shared.saveWorkspacesBeforeShutdown()
-
-            // 4) Shut down agent processes and MCP tools on the main actor WITHOUT blocking.
-            // Kill Claude CLI and Codex app-server processes BEFORE stopping MCP servers,
-            // so child processes are terminated and reaped rather than orphaned on quit.
-            await WindowStatesManager.shared.shutdownAllAgentSessions()
-            await WindowStatesManager.shared.stopAllServers()
+            // 3) Save the open workspaces and stop the agents while the windows and the runtime still work.
+            await WindowStatesManager.shared.saveAndStopForTermination()
             await shutdownDomainRuntimeForTermination()
             sender.reply(toApplicationShouldTerminate: true)
         }

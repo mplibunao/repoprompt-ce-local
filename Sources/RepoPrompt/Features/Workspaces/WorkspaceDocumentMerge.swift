@@ -149,6 +149,21 @@ enum WorkspaceDocumentMerge {
             || tab.contextOverrides != base.contextOverrides
     }
 
+    /// Whether `local` has something that would be missed if only `base` were left. The app changes other values by
+    /// itself when it opens a workspace, such as the chat, the selected presets and the open folders.
+    static func hasContentToMiss(_ local: WorkspaceModel, comparedTo base: WorkspaceModel) -> Bool {
+        let normalized = WorkspaceManagerViewModel.normalizedRepoPathsForComparison
+        return local.name != base.name || local.presets != base.presets
+            || normalized(local.repoPaths) != normalized(base.repoPaths)
+            || !allTabs(of: local).allSatisfy { tab in
+                allTabs(of: base).contains { old in
+                    tab.id == old.id && tab.promptText == old.promptText && tab.name == old.name && tab.isPinned == old.isPinned
+                        && tab.contextBuilder.instructions == old.contextBuilder.instructions
+                        && Set(tab.selection.selectedPaths).isSubset(of: old.selection.selectedPaths)
+                }
+            }
+    }
+
     private static func mergedTab(base: ComposeTabState, local: ComposeTabState, incoming: ComposeTabState) -> ComposeTabState {
         var fields = Fields(base: base, local: local, result: incoming)
         fields.keepChanges(

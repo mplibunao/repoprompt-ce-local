@@ -1848,6 +1848,7 @@ class WindowState: ObservableObject {
     func tearDown() async {
         beginClose()
         // The window list holds a closed window only weakly, so this keeps it until its saves end.
+        await workspaceManager.keepEditsInJournal()
         await workspaceManager.waitForSaves()
         await promptManager.gitViewModel.shutdownForWindowClose()
 
@@ -1887,6 +1888,8 @@ class WindowState: ObservableObject {
 
         // Stop the local MCP server
         await mcpServer.stopServer()
+        // An agent can write to a workspace until it has stopped.
+        await workspaceManager.keepEditsInJournal()
 
         // With no run or MCP lookup left, release the projections of worktree-scoped tabs, which
         // have no Agent session to release them. Their saved scopes stay.

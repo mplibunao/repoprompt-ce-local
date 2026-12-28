@@ -138,6 +138,36 @@ final class WorkspaceDocumentMergeTests: XCTestCase {
     }
 
     /// A field the merge doesn't know loses this window's change without a trace.
+    /// A switch stops only for such a change when nothing can be written.
+    func testOnlySomeChangesWouldBeMissed() {
+        let rows: [(label: String, change: Change, isMissed: Bool)] = [
+            ("the name", { $0.name = "Here" }, true),
+            ("a folder", { $0.repoPaths.append("/c") }, true),
+            ("a preset", { $0.presets.append(self.addedPreset) }, true),
+            ("a prompt", { $0.composeTabs[0].promptText = "here" }, true),
+            ("a cleared prompt", { $0.composeTabs[0].promptText = "" }, true),
+            ("instructions", { $0.composeTabs[0].contextBuilder.instructions = "here" }, true),
+            ("a selected file", { $0.composeTabs[0].selection = StoredSelection(selectedPaths: ["/a/file"]) }, true),
+            ("a prompt in an archived tab", { $0.stashedTabs[0].tab.promptText = "here" }, true),
+            ("the name of a tab", { $0.composeTabs[0].name = "Here" }, true),
+            ("a pin", { $0.composeTabs[0].isPinned = true }, true),
+            ("a new tab", { $0.composeTabs.append(ComposeTabState(name: "New")) }, true),
+            ("the values that the app sets", {
+                $0.copyPresetId = UUID()
+                $0.chatPresetId = UUID()
+                $0.copyCustomizations = .init()
+                $0.composeTabs[0].activeChatSessionID = UUID()
+                $0.composeTabs[0].selectedMetaPromptIDs = [UUID()]
+                $0.composeTabs[0].expandedFolders = ["/a"]
+            }, false)
+        ]
+        for row in rows {
+            var local = base
+            row.change(&local)
+            XCTAssertEqual(WorkspaceDocumentMerge.hasContentToMiss(local, comparedTo: base), row.isMissed, row.label)
+        }
+    }
+
     func testEveryFieldChangedHereIsKept() throws {
         var local = base
         local.name = "Here"
