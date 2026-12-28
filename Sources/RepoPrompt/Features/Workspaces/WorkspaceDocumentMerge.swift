@@ -150,6 +150,11 @@ enum WorkspaceDocumentMerge {
     }
 
     private static func mergedTab(base: ComposeTabState, local: ComposeTabState, incoming: ComposeTabState) -> ComposeTabState {
+        var local = local
+        // Another order of the same files isn't a change of this window.
+        if local.selection.isEquivalent(to: base.selection) {
+            local.selection = base.selection
+        }
         var fields = Fields(base: base, local: local, result: incoming)
         fields.keepChanges(
             of: \.name, \.isPinned, \.activeChatSessionID, \.activeAgentSessionID, \.worktreeScope, \.selection,

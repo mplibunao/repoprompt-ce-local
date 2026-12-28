@@ -183,6 +183,12 @@ struct StoredSelection: Codable, Equatable, Hashable {
         self.codemapAutoEnabled = codemapAutoEnabled
     }
 
+    /// Whether both select the same, in whatever order.
+    func isEquivalent(to other: StoredSelection) -> Bool {
+        Set(selectedPaths) == Set(other.selectedPaths) && Set(manualCodemapPaths) == Set(other.manualCodemapPaths)
+            && slices == other.slices && codemapAutoEnabled == other.codemapAutoEnabled
+    }
+
     var isEmptyForSelectedFileTree: Bool {
         selectedPaths.isEmpty && manualCodemapPaths.isEmpty && slices.isEmpty
     }

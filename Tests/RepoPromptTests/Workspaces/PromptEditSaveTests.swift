@@ -1312,18 +1312,6 @@ import XCTest
             }
         }
 
-        /// Saves until nothing is left to save. A single save can give up, because typing moves the
-        /// version twice more after a moment and a save retries only once.
-        private func waitForACleanVersion(_ manager: WorkspaceManagerViewModel, workspaceID: UUID? = nil) async throws {
-            try await waitUntil("a save with nothing left to do") {
-                if case .notRequired = await manager.pollAndSaveStateWithOutcomeAsync(workspaceID: workspaceID) {
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-
         // MARK: - Quit
 
         /// Runs `body` with a new window on a new runtime, and ends the quit it started.

@@ -6113,10 +6113,14 @@ class WorkspaceManagerViewModel: ObservableObject {
             // create selection feedback loops.
             if selectionCoordinator?.isApplyingSelectionMirror != true {
                 let liveUISelection = fileManager.snapshotSelection()
-                snapshot.selection = selectionCoordinator?.selectionForActiveUISnapshot(
+                let selection = selectionCoordinator?.selectionForActiveUISnapshot(
                     liveUISelection,
                     tabID: snapshot.id
                 ) ?? liveUISelection
+                // The file view doesn't keep the stored order, so another order alone isn't a change.
+                if !selection.isEquivalent(to: snapshot.selection) {
+                    snapshot.selection = selection
+                }
             }
             snapshot.expandedFolders = fileManager.snapshotExpandedFolderFullPaths()
             snapshot.selectedMetaPromptIDs = promptViewModel.getSelectedPromptIDsSnapshot()
