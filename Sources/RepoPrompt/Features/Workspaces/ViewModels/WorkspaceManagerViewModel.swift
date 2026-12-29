@@ -4678,7 +4678,12 @@ class WorkspaceManagerViewModel: ObservableObject {
                 let savedPromptIDs = promptViewModel.getSelectedPromptIDsSnapshot()
                 workspaces[index].selectedMetaPromptIDs = savedPromptIDs
             }
-            await pollAndSaveStateAsync(source: .workspaceSwitchSaveState)
+            let saved = await pollAndSaveStateWithOutcomeAsync(source: .workspaceSwitchSaveState)
+            // A tab gets its chat a moment after its workspace opens, and that can be during this save. Left in the
+            // journal alone, it would hide a file that another program replaces.
+            if case .persisted = saved, copyWithUnsentEdits(of: oldActive.id) != nil {
+                await pollAndSaveStateAsync(source: .workspaceSwitchSaveState)
+            }
             let refusal = await keepEditsInJournal(of: oldActive.id)
             if let cancellation = cancellationResult(
                 operationID: operationID,
