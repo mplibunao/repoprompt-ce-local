@@ -20225,6 +20225,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await MainActor.run {
             guard session.runID == runID,
                   session.activeRunAttemptID == runAttemptID else { return }
+
+            // Claude can begin a new answer without a user row to mark where its output starts.
+            var outputStart: Int {
+                guard let boundary = session.claudeProviderOutputBoundary,
+                      boundary.attemptID == runAttemptID else { return .min }
+                return boundary.startSequenceIndex
+            }
+
             var shouldUpdateBindings = false
             switch result.type {
             case "content":
@@ -20246,13 +20254,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 // interleaved, which can prematurely finalize the streaming segment.
                 // Walk past system items, and past error rows that say a steer wasn't sent, but stop
                 // at tool calls, user messages, etc.
-                // A Claude attempt never replaces a row older than its own output, so a turn
-                // Claude Code started by itself can't overwrite the previous answer.
-                let replaceableFrom = session.claudeProviderOutputBoundary.flatMap {
-                    $0.attemptID == runAttemptID ? $0.startSequenceIndex : nil
-                }
                 let isReplaceable: (Int) -> Bool = { index in
-                    replaceableFrom.map { session.items[index].sequenceIndex >= $0 } ?? true
+                    session.items[index].sequenceIndex >= outputStart
                 }
                 let tailAssistantIndex: Int? = {
                     if let streamingAssistantIndex = self.resumableStreamingAssistantIndexAcrossTrailingInterjections(in: session),
@@ -20368,17 +20371,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 addToolOutputTokens(outputJSON, for: session)
                 guard !AgentToolTrackingSupport.shouldHideToolFromTranscript(toolName) else { break }
                 let invocationID = result.toolInvocationID
-                if let invocationID,
-                   let index = session.items.lastIndex(where: { $0.toolInvocationID == invocationID })
-                {
-                    var updated = session.items[index]
-                    updated.kind = .toolResult
-                    updated.toolResultJSON = outputJSON
-                    updated.toolArgsJSON = argsJSON ?? updated.toolArgsJSON
-                    updated.toolIsError = result.toolIsError
-                    updated.text = outputJSON
-                    session.replaceItem(at: index, with: updated)
-                } else if let index = session.items.lastIndex(where: { $0.kind == .toolCall && $0.toolName == toolName }) {
+                if let index = toolResultIndex(in: session, name: toolName, invocationID: invocationID, outputStart: outputStart) {
                     var updated = session.items[index]
                     updated.kind = .toolResult
                     updated.toolInvocationID = invocationID ?? updated.toolInvocationID
@@ -20391,19 +20384,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     let toolResultItem = AgentChatItem.toolResult(
                         name: toolName,
                         invocationID: invocationID,
+                        argsJSON: argsJSON,
                         resultJSON: outputJSON,
                         isError: result.toolIsError,
                         sequenceIndex: session.nextSequenceIndex
                     )
                     session.appendItem(toolResultItem)
                 }
-                codexCoordinator.reconcileCodexCommandExecutionRunningUpdate(
-                    toolName: toolName,
-                    argsJSON: argsJSON,
-                    resultJSON: outputJSON,
-                    isError: result.toolIsError,
-                    session: session
-                )
                 shouldUpdateBindings = true
 
             case "event":
@@ -20572,6 +20559,26 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             if shouldUpdateBindings {
                 requestUIRefresh(tabID: session.tabID)
             }
+        }
+    }
+
+    private func toolResultIndex(in session: TabSession, name: String, invocationID: UUID?, outputStart: Int) -> Int? {
+        func pendingCall(_ item: AgentChatItem) -> Bool {
+            item.kind == .toolCall && item.toolName == name && item.sequenceIndex >= outputStart
+        }
+
+        guard let invocationID else {
+            return session.activeTurnToolItemIndices(where: pendingCall).lastIndex
+        }
+        // Claude can start a new output segment while a command from this turn is still running.
+        if let match = session.indexedToolItemIndices(invocationID: invocationID).last {
+            return match
+        }
+
+        // A provider can supply the ID for the first time with the result.
+        let normalizedName = TabSession.normalizedToolCorrelationName(name)
+        return session.indexedNilInvocationToolItemIndices(normalizedToolName: normalizedName).last {
+            pendingCall(session.items[$0])
         }
     }
 

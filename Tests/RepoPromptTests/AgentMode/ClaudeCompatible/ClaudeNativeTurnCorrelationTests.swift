@@ -656,6 +656,107 @@ final class ClaudeNativeTurnCorrelationTests: XCTestCase {
         XCTAssertEqual(settlements(in: events), [Settlement(turnIDs: [input], status: .failed)])
     }
 
+    #if DEBUG
+        @MainActor
+        func testAResultWithANewIDCompletesTheCallWithoutAnID() async {
+            let firstID = UUID(), secondID = UUID()
+            let first = AgentChatItem.toolCall(name: "Bash", argsJSON: #"{"command":"echo first"}"#)
+            let second = AgentChatItem.toolCall(name: "Bash", invocationID: secondID, argsJSON: #"{"command":"echo second"}"#)
+
+            let rows = await applyBashResults([(firstID, "first"), (secondID, "second")], to: [first, second])
+
+            XCTAssertEqual(rows.map(\.id), [first.id, second.id])
+            XCTAssertEqual(rows.map(\.toolInvocationID), [firstID, secondID])
+            XCTAssertEqual(rows.map(\.toolResultJSON), ["first", "second"])
+        }
+
+        @MainActor
+        func testAResultWithANewIDLeavesAnIdentifiedCallPending() async {
+            let callID = UUID(), resultID = UUID()
+            let call = AgentChatItem.toolCall(name: "Bash", invocationID: callID, argsJSON: #"{"command":"echo pending"}"#)
+
+            let rows = await applyBashResults([(resultID, "partial"), (resultID, "complete")], to: [call])
+
+            XCTAssertEqual(rows.map(\.kind), [.toolCall, .toolResult])
+            XCTAssertEqual(rows.map(\.toolInvocationID), [callID, resultID])
+            XCTAssertEqual(rows.map(\.toolResultJSON), [nil, "complete"])
+        }
+
+        @MainActor
+        func testOnlyAKnownIDCanMatchAcrossClaudeOutputSegments() async {
+            let id = UUID()
+            let call = AgentChatItem.toolCall(name: "Bash", invocationID: id, argsJSON: #"{"command":"echo running"}"#)
+            let pending = AgentChatItem.toolCall(name: "Bash", argsJSON: nil)
+
+            let rows = await applyBashResults([(id, "running"), (UUID(), "new")], to: [call, pending], startNewOutputSegment: true)
+
+            XCTAssertEqual(rows.first?.id, call.id)
+            XCTAssertEqual(rows.map(\.kind), [.toolResult, .toolCall, .toolResult])
+            XCTAssertEqual(rows.map(\.toolResultJSON), ["running", nil, "new"])
+        }
+
+        @MainActor
+        func testAResultCannotCompleteACallFromAnEarlierTurn() async {
+            let oldID = UUID()
+            let calls: [AgentChatItem] = [
+                .toolCall(name: "Bash", invocationID: oldID, argsJSON: nil),
+                .toolCall(name: "Bash", argsJSON: nil),
+                .user("Next turn")
+            ]
+
+            let rows = await applyBashResults([(UUID(), "new"), (oldID, "late")], to: calls)
+
+            XCTAssertEqual(rows.map(\.kind), [.toolCall, .toolCall, .user, .toolResult, .toolResult])
+            XCTAssertEqual(rows.map(\.toolResultJSON), [nil, nil, nil, "new", "late"])
+        }
+
+        @MainActor
+        func testAResultWithoutAnIDTakesTheLastPendingCallByNameInTheActiveTurn() async {
+            let id = UUID()
+            let calls: [AgentChatItem] = [
+                .toolCall(name: "Bash", argsJSON: nil),
+                .user("Next turn"),
+                .toolCall(name: "Bash", argsJSON: nil),
+                .toolCall(name: "Bash", invocationID: id, argsJSON: nil),
+                .toolCall(name: "Read", argsJSON: nil)
+            ]
+
+            let rows = await applyBashResults([(nil, "second"), (nil, "first"), (nil, "unmatched")], to: calls)
+
+            XCTAssertEqual(rows.map(\.toolResultJSON), [nil, nil, "first", "second", nil, "unmatched"])
+            XCTAssertEqual(rows.map(\.toolInvocationID), [nil, nil, nil, id, nil, nil])
+        }
+
+        @MainActor
+        private func applyBashResults(
+            _ results: [(UUID?, String)],
+            to items: [AgentChatItem],
+            startNewOutputSegment: Bool = false
+        ) async -> [AgentChatItem] {
+            let viewModel = AgentModeViewModel(
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("Unexpected Codex launch") }
+            )
+            let session = AgentModeViewModel.TabSession(tabID: UUID())
+            session.selectedAgent = .claudeCode
+            let runID = UUID()
+            session.installRunID(runID)
+            let attempt = session.beginRunAttempt(source: "tool-results")
+            session.claudeProviderOutputBoundary = (attempt.attemptID, session.nextSequenceIndex)
+            for item in items {
+                session.appendItem(item)
+            }
+            if startNewOutputSegment {
+                session.claudeProviderOutputBoundary = (attempt.attemptID, session.nextSequenceIndex)
+            }
+
+            for (id, output) in results {
+                let result = AIStreamResult(type: "tool_result", text: nil, toolName: "Bash", toolInvocationID: id, toolResultJSON: output)
+                await viewModel.test_handleStreamResult(result, session: session, runID: runID, runAttemptID: attempt.attemptID)
+            }
+            return session.items
+        }
+    #endif
+
     // MARK: - Runner settlement
 
     @MainActor
