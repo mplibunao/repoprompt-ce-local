@@ -2836,6 +2836,33 @@ import XCTest
             XCTAssertEqual(stored?.status, .completed)
         }
 
+        /// "Interview first" is one switch per window. An agent's message in another chat doesn't get
+        /// the instructions and leaves the switch on for the user's own first message.
+        func testInterviewFirstWaitsForTheUsersOwnMessage() async throws {
+            let usersController = StartupTestCodexController(gatesStartup: false)
+            let fixture = makeFixture(replacementController: usersController)
+            let viewModel = fixture.viewModel
+            let usersChat = startupTestCodexSession()
+            viewModel.test_installLiveSession(usersChat)
+            viewModel.setInterviewFirst(true)
+
+            _ = try await fixture.activateMCPControl(startPending: true)
+            _ = try fixture.submit("the agent's task")
+            try await eventually { fixture.controller.startUserTurnTexts.count == 1 }
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["the agent's task"])
+            XCTAssertTrue(viewModel.interviewFirst)
+            try await fixture.completeActiveTurn(turnID: "agent-turn")
+
+            XCTAssertEqual(viewModel.submitUserTurn(text: "my own task", tabID: usersChat.tabID), .submitted)
+            try await fixture.cleanup.tickets.append(XCTUnwrap(usersChat.unresolvedStartupTicket))
+            try await eventually { usersController.startUserTurnTexts.count == 1 }
+            let sent = try XCTUnwrap(usersController.startUserTurnTexts.first)
+            XCTAssertEqual(sent.components(separatedBy: "<interview_first>").count, 2, sent)
+            XCTAssertTrue(sent.hasSuffix("my own task"), sent)
+            XCTAssertFalse(viewModel.interviewFirst)
+            await viewModel.cancelAgentRun(tabID: usersChat.tabID, completion: .terminalTeardownCompleted)
+        }
+
         func testMCPConfigureAndPickerRejectProviderChangeWhileCodexStartIsQueued() async throws {
             try await assertProviderChangeRejectedWhileStartIsPending(hold: .codexDispatchGate)
         }

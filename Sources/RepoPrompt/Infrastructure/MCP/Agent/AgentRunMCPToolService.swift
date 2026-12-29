@@ -281,7 +281,6 @@ struct AgentRunMCPToolService {
     #if DEBUG
         var testAgentModeViewModel: AgentModeViewModel?
         var testAfterTargetResolution: ((AgentModeViewModel.MCPSessionTarget) async -> Void)?
-        var testBeforeExplicitTabWorktreeValidation: (() -> Void)?
         var testBeforeWorktreeBindingCommit: (() async -> Void)?
         var testBeforeProviderDispatch: (() async -> Void)?
         var testBeforeSteerDispatch: (() async -> Void)?
@@ -355,6 +354,65 @@ struct AgentRunMCPToolService {
             || window.agentModeViewModel.hasPendingWorkspaceSwitchDiscard
         else { return }
         throw MCPError.invalidParams(workspaceSwitchPendingStartRejectionMessage)
+    }
+
+    /// The Agent session whose worktrees a top-level start takes over. `nil` for any route but
+    /// `.explicitTabContext`, and for a tab with neither an Agent session nor its own worktree.
+    ///
+    /// A tab that works in a worktree starts an agent in that worktree or not at all. An agent in
+    /// another folder could edit files there before the caller reads where it runs, so running
+    /// elsewhere takes an explicit argument, which each refusal names.
+    private static func explicitTabWorktreeSource(
+        _ launchSource: ResolvedAgentRunOracleReviewLaunchSource,
+        rootPaths: [String]
+    ) throws -> (tabID: UUID, sessionID: UUID, bindings: [AgentSessionWorktreeBinding])? {
+        let snapshot = launchSource.snapshot
+        guard snapshot.route == .explicitTabContext,
+              launchSource.tabHasSessionOrWorktree
+        else { return nil }
+        // A start binds only worktrees of the workspace's first root. It can refuse them if that root is
+        // a subfolder of its repository.
+        let firstRootTakesWorktrees = rootPaths.first.map {
+            FileManager.default.fileExists(atPath: ($0 as NSString).expandingTildeInPath + "/.git")
+        } ?? false
+        let otherWorktree = firstRootTakesWorktrees
+            ? "worktree=<selector> to start in another worktree of the workspace's first root, " : ""
+        let alternatives = "pass inherit_worktree=false to start in the workspace's own checkout, \(otherWorktree)"
+            + "or start from another tab."
+        switch launchSource.source {
+        case let .unavailable(source):
+            if case let .sourceWorktreeMissing(diagnostic) = source.reason {
+                throw MCPError.invalidParams(
+                    "\(diagnostic.summary) No agent was started, and retrying won't help. Instead, \(alternatives)"
+                )
+            }
+            let detail = if case let .sourceCaptureFailed(message) = source.reason {
+                message
+            } else {
+                source.reason.localizedDescription
+            }
+            throw MCPError.internalError(
+                "Retryable launch_source_unavailable: The tab this start came from couldn't be read. \(detail) "
+                    + "No agent was started. Retry agent_run op=start. If it fails again, \(alternatives)"
+            )
+        case let .captured(source):
+            // Past the guard above, a source without a session is a tab that has its own worktree.
+            if let sessionID = source.sourceAgentSessionID {
+                return (source.sourceTabID, sessionID, source.sourceWorktreeBindings)
+            }
+            let binding = AgentWorktreeRuntimeWorkspaceResolver.primaryExecutionBinding(
+                in: source.sourceWorktreeBindings,
+                fallbackWorkspacePath: rootPaths.first
+            )
+            let sameWorktree = firstRootTakesWorktrees
+                ? binding.map { "To work in the tab's worktree, pass worktree=@id:\($0.worktreeID). " } : nil
+            throw MCPError.invalidParams(
+                "The tab this start came from has its own worktree and no agent session, so the start must say "
+                    + "where to run. No agent was started. "
+                    + (sameWorktree ?? "")
+                    + "To start in the workspace's own checkout, pass inherit_worktree=false."
+            )
+        }
     }
 
     private func executeStart(args: [String: Value]) async throws -> Value {
@@ -485,6 +543,11 @@ struct AgentRunMCPToolService {
         let sessionName = normalizedString(args["session_name"])
         let effectiveParentWorktreeInheritance = worktreeStartRequest.inheritParentWorktreeBindings
             && !worktreeStartRequest.hasExplicitWorktreeArgs
+        let explicitTabWorktreeSource = try effectiveParentWorktreeInheritance
+            && parentSourceTabID == nil
+            && spawnParentSessionID == nil
+            ? Self.explicitTabWorktreeSource(oracleLaunchSource, rootPaths: workspace.repoPaths)
+            : nil
         let usesRoutedParentSource = parentSourceTabID != nil
         let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
             tabID: resolvedTabID,
@@ -538,11 +601,6 @@ struct AgentRunMCPToolService {
         )
         WorktreeStartupInstrumentation.record(.agentRunStarted, context: worktreeStartupContext)
         var expectedRoutedWorktreeBindings: [AgentSessionWorktreeBinding]?
-        var expectedExplicitTabWorktreeSource: (
-            tabID: UUID,
-            sessionID: UUID,
-            bindings: [AgentSessionWorktreeBinding]
-        )?
         do {
             #if DEBUG
                 await testAfterTargetResolution?(target)
@@ -560,35 +618,12 @@ struct AgentRunMCPToolService {
                     expectedParentSessionID: spawnParentSessionID,
                     target: target
                 )
-            } else if effectiveParentWorktreeInheritance,
-                      parentSourceTabID == nil,
-                      spawnParentSessionID == nil,
-                      oracleLaunchSource.snapshot.route == .explicitTabContext,
-                      let sourceAgentSessionID = oracleLaunchSource.snapshot.sourceAgentSessionID
-            {
-                guard case let .captured(capturedSource) = oracleLaunchSource.source else {
-                    throw MCPError.invalidParams(
-                        "agent_run.start cannot inherit the explicit-tab worktree because its frozen launch source is unavailable."
-                    )
-                }
-                guard capturedSource.sourceTabID == oracleLaunchSource.snapshot.tabID,
-                      capturedSource.sourceAgentSessionID == sourceAgentSessionID
-                else {
-                    throw MCPError.invalidParams(
-                        "agent_run.start cannot inherit the explicit-tab worktree because its frozen launch source identity does not match the launch snapshot."
-                    )
-                }
-                let capturedBindings = capturedSource.sourceWorktreeBindings
+            } else if let explicitTabWorktreeSource {
                 try agentModeVM.mcpReconcileExplicitTabSpawnWorktreeBindings(
-                    sourceTabID: oracleLaunchSource.snapshot.tabID,
-                    expectedSourceSessionID: sourceAgentSessionID,
-                    expectedBindings: capturedBindings,
+                    sourceTabID: explicitTabWorktreeSource.tabID,
+                    expectedSourceSessionID: explicitTabWorktreeSource.sessionID,
+                    expectedBindings: explicitTabWorktreeSource.bindings,
                     target: target
-                )
-                expectedExplicitTabWorktreeSource = (
-                    oracleLaunchSource.snapshot.tabID,
-                    sourceAgentSessionID,
-                    capturedBindings
                 )
             }
             #if DEBUG
@@ -634,16 +669,11 @@ struct AgentRunMCPToolService {
                     target: target
                 )
             }
-            #if DEBUG
-                if expectedExplicitTabWorktreeSource != nil {
-                    testBeforeExplicitTabWorktreeValidation?()
-                }
-            #endif
-            if let expectedExplicitTabWorktreeSource {
+            if let explicitTabWorktreeSource {
                 try agentModeVM.mcpRequireExplicitTabSpawnWorktreeBindings(
-                    sourceTabID: expectedExplicitTabWorktreeSource.tabID,
-                    expectedSourceSessionID: expectedExplicitTabWorktreeSource.sessionID,
-                    expectedBindings: expectedExplicitTabWorktreeSource.bindings,
+                    sourceTabID: explicitTabWorktreeSource.tabID,
+                    expectedSourceSessionID: explicitTabWorktreeSource.sessionID,
+                    expectedBindings: explicitTabWorktreeSource.bindings,
                     target: target
                 )
             }

@@ -7828,7 +7828,8 @@ def operation_app_launch_existing(repo_root: Path, args: Dict[str, Any]) -> int:
                 activated = True
                 report_launch_bundle_details(repo_root, bundle)
             app_args = [str(arg) for arg in args.get("appArgs") or []]
-            argv = ["open", "-n", str(bundle)]
+            # Without -g, macOS brings the app to the front and it takes the keyboard.
+            argv = ["open", "-g", "-n", str(bundle)]
             if app_args:
                 argv.extend(["--args", *app_args])
             code, _stdout, _stderr = run_operation_command("launch existing debug app", argv, repo_root)

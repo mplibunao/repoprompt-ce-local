@@ -1045,7 +1045,15 @@ final class MCPServerViewModel: ObservableObject {
             snapshot: snapshot,
             targetWindow: targetWindow
         )
-        return ResolvedAgentRunOracleReviewLaunchSource(snapshot: snapshot, source: source)
+        return ResolvedAgentRunOracleReviewLaunchSource(
+            snapshot: snapshot,
+            source: source,
+            tabHasSessionOrWorktree: snapshot.tabHasSessionOrWorktree
+                || targetWindow.workspaceManager.tabHasSessionOrWorktree(
+                    snapshot.tabID,
+                    inWorkspaceID: snapshot.workspaceID
+                )
+        )
     }
 
     private func agentRunOracleReviewLaunchSelectionStillMatches(
@@ -1064,17 +1072,20 @@ final class MCPServerViewModel: ObservableObject {
     ) async -> AgentRunOracleReviewSource {
         let manager = targetWindow.workspaceManager
         let sourceTabID = snapshot.tabID
-        let unavailable: (
-            _ message: String,
+        func unavailable(_ message: String, _ sourceRunID: UUID?) -> AgentRunOracleReviewSource {
+            unavailable(.sourceCaptureFailed(message), sourceRunID)
+        }
+        func unavailable(
+            _ reason: AgentRunOracleReviewUnavailableReason,
             _ sourceRunID: UUID?
-        ) -> AgentRunOracleReviewSource = { message, sourceRunID in
+        ) -> AgentRunOracleReviewSource {
             .unavailable(.init(
                 delegationID: UUID(),
                 sourceTabID: sourceTabID,
                 workspaceID: snapshot.workspaceID,
                 sourceAgentSessionID: snapshot.sourceAgentSessionID,
                 sourceAgentRunID: sourceRunID,
-                reason: .sourceCaptureFailed(message)
+                reason: reason
             ))
         }
 
@@ -1246,7 +1257,13 @@ final class MCPServerViewModel: ObservableObject {
                 sourceWorktreeBindings: bindings
             ))
         } catch {
-            return unavailable(error.localizedDescription, sourceRunID)
+            guard let missing = MCPUnavailableWorktreeDiagnostic.classify(bindings) else {
+                return unavailable(error.localizedDescription, sourceRunID)
+            }
+            return unavailable(.sourceWorktreeMissing(MCPUnavailableWorktreeDiagnostic(
+                binding: missing.binding,
+                routeContext: .init(tabName: initial.snapshot.name, windowID: snapshot.windowID)
+            )), sourceRunID)
         }
     }
 

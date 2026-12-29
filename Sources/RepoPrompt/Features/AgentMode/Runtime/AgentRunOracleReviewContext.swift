@@ -7,6 +7,8 @@ import Foundation
 /// until the child's own Context Builder review returns and ends the run's delegated context.
 enum AgentRunOracleReviewUnavailableReason: Equatable, LocalizedError {
     case sourceCaptureFailed(String)
+    /// The launching tab's worktree folder is confirmed missing, so capturing again can't succeed.
+    case sourceWorktreeMissing(MCPUnavailableWorktreeDiagnostic)
     case targetWorkspaceMismatch
     case parentSessionMismatch
     case targetBindingMismatch
@@ -17,6 +19,8 @@ enum AgentRunOracleReviewUnavailableReason: Equatable, LocalizedError {
         switch self {
         case let .sourceCaptureFailed(message):
             "The launching tab's Oracle review context could not be captured: \(message)"
+        case let .sourceWorktreeMissing(diagnostic):
+            "The launching tab's Oracle review context could not be captured: \(diagnostic.summary)"
         case .targetWorkspaceMismatch:
             "The delegated Oracle review context belongs to a different workspace."
         case .parentSessionMismatch:
@@ -55,6 +59,8 @@ struct AgentRunOracleReviewLaunchSnapshot: Equatable {
     let selection: StoredSelection
     let sourceAgentSessionID: UUID?
     let routedRunID: UUID?
+    /// Whether the tab, or the connection's copy of it, has an Agent session or its own worktree.
+    var tabHasSessionOrWorktree = false
 
     var normalizedSourceSelectionIdentities: [String] {
         AgentRunOracleReviewSelectionIdentity.normalizedSourceSelectionIdentities(selection)
@@ -91,6 +97,9 @@ enum AgentRunOracleReviewSelectionIdentity {
 struct ResolvedAgentRunOracleReviewLaunchSource: Equatable {
     let snapshot: AgentRunOracleReviewLaunchSnapshot
     let source: AgentRunOracleReviewSource
+    /// The snapshot's value, or the live tab's after the capture, because the tab can change or close
+    /// in between.
+    var tabHasSessionOrWorktree = false
 }
 
 /// Immutable source state captured from the launching tab before a child target is created.
