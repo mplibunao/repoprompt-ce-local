@@ -368,8 +368,8 @@ final class AgentModelCatalogModelRefreshTests: XCTestCase {
         XCTAssertEqual(generation.count, solAndLuna.count + gpt61Sol.count + astra.count + gpt62Sol.count + gpt62Astra.count)
         XCTAssertEqual([solAndLuna.count, gpt61Sol.count, astra.count, gpt62Sol.count, gpt62Astra.count], [10, 6, 5, 6, 6])
         for model in solAndLuna {
-            XCTAssertEqual(model.contextWindowTokens, 1_050_000, model.rawValue)
-            XCTAssertTrue(model.isExtendedContext, model.rawValue)
+            XCTAssertNil(model.contextWindowTokens, model.rawValue)
+            XCTAssertFalse(model.isExtendedContext, model.rawValue)
             XCTAssertTrue(model.displayName.hasPrefix("GPT-6 "), model.rawValue)
         }
         // A Codex session's configured context is smaller than the API maximum, so these claim none.
@@ -394,6 +394,44 @@ final class AgentModelCatalogModelRefreshTests: XCTestCase {
         XCTAssertEqual(AgentModel.gpt6LunaLow.discoveryTags, [])
         XCTAssertEqual(AgentModel.gpt56SolLow.discoveryTags, [.fast, .exploration, .engineering])
         XCTAssertEqual(AgentModel.claudeOpus55.contextWindowTokens, 1_000_000)
+    }
+
+    @MainActor
+    func testGPT6SolAndLunaLeaveContextWindowUnknownUntilCodexReportsIt() throws {
+        CodexDiscoveryTestState.setDiscoveredModels(CodexDiscoveryTestState.gpt6Models())
+        let store = AgentRuntimeMetricsUIStore()
+        for raw in ["gpt-6-sol-high", "gpt-6-luna-low"] {
+            store.update(
+                transcriptSnapshot: AgentTranscriptAnalyticsSnapshot(),
+                codexUsage: nil,
+                liveSelectedFileCount: nil,
+                selectedAgent: .codexExec,
+                selectedModelRaw: raw
+            )
+            XCTAssertNil(store.runtimeVM.snapshot.effectiveContextWindowTokens, raw)
+
+            store.update(
+                transcriptSnapshot: AgentTranscriptAnalyticsSnapshot(),
+                codexUsage: AgentContextUsage(modelContextWindow: 272_000, lastTotalTokens: 12000, totalTotalTokens: 12000),
+                liveSelectedFileCount: nil,
+                selectedAgent: .codexExec,
+                selectedModelRaw: raw
+            )
+            XCTAssertEqual(store.runtimeVM.snapshot.effectiveContextWindowTokens, 272_000, raw)
+        }
+
+        let codex = try XCTUnwrap(
+            AgentModelCatalog.discoveryAgents(
+                availability: AgentModelCatalog.AvailabilityContext(claudeCodeAvailable: false, codexAvailable: true, openCodeAvailable: false)
+            ).first { $0.agent == .codexExec }
+        )
+        let targets = codex.models.flatMap(\.startTargets).filter {
+            $0.modelRaw.hasPrefix("gpt-6-sol-") || $0.modelRaw.hasPrefix("gpt-6-luna-")
+        }
+        XCTAssertFalse(targets.isEmpty)
+        for target in targets {
+            XCTAssertNil(target.contextWindowTokens, target.modelRaw)
+        }
     }
 
     func testStaticCodexListDoesNotAdmitGPT6() {
