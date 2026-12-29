@@ -806,6 +806,7 @@ class WindowState: ObservableObject {
         guard !shouldSuppressObservationSideEffects, isCurrentlyFocused != focused else { return }
         isCurrentlyFocused = focused
         workspaceFilesViewModel.setWindowFocused(focused)
+        promptManager.gitViewModel.setWindowFocused(focused)
         scheduleFocusSideEffects(focused)
     }
 

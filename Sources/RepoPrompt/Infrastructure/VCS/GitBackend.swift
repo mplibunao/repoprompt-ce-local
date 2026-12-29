@@ -28,6 +28,10 @@ actor GitBackend: VCSBackend {
         await gitService.isGitRepository(at: url)
     }
 
+    func cacheLayout(ofCheckoutAt root: URL) async {
+        await gitService.cacheLayout(ofCheckoutAt: root)
+    }
+
     // MARK: - Reference Operations
 
     func getHeadID(at repoURL: URL) async throws -> String {

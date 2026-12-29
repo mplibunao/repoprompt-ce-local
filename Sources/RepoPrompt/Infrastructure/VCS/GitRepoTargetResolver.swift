@@ -469,7 +469,9 @@ struct GitRepoTargetResolver {
         var result: [GitWorktreeDescriptor] = []
         var seenWorktreeKeys = Set<String>()
         for repo in uniqueRepos(repos) {
-            let worktrees = try await dependencies.listWorktrees(repo)
+            // A folder that is no longer a checkout is skipped, and a request for it is refused.
+            let worktrees: [GitWorktreeDescriptor]
+            do { worktrees = try await dependencies.listWorktrees(repo) } catch VCSError.notARepository { continue }
             for worktree in worktrees {
                 let key = "\(worktree.repository.repositoryID)\u{0}\(worktree.worktreeID)"
                 if seenWorktreeKeys.insert(key).inserted {

@@ -574,6 +574,11 @@ final class MCPGitToolProvider {
             }
         }
 
+        // A folder that is no longer a checkout is skipped, and a request for it is refused.
+        for repo in repos {
+            _ = try await vcsService.requireCheckout(from: repo.rootURL)
+        }
+
         if let publicationFence = contextBuilderAdmission.publicationFence {
             do {
                 try contextBuilderPolicy.validatePublicationRepositories(
