@@ -7030,6 +7030,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         composedOrStashedTab(withID: tabID, inWorkspaceID: workspaceID)?.worktreeScope
     }
 
+    @MainActor
+    func tabHasSessionOrWorktree(_ tabID: UUID, inWorkspaceID workspaceID: UUID) -> Bool {
+        let tab = composedOrStashedTab(withID: tabID, inWorkspaceID: workspaceID)
+        return tab?.activeAgentSessionID != nil || tab?.worktreeScope != nil
+    }
+
     /// The compose tabs that own a worktree scope, in every workspace or only in workspaces other
     /// than the active one.
     @MainActor

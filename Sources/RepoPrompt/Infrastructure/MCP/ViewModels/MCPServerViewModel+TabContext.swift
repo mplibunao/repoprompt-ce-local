@@ -3428,7 +3428,12 @@ extension MCPServerViewModel {
             promptText: resolved.snapshot.promptText,
             selection: resolved.snapshot.selection,
             sourceAgentSessionID: resolved.snapshot.activeAgentSessionID,
-            routedRunID: resolved.snapshot.runID
+            routedRunID: resolved.snapshot.runID,
+            tabHasSessionOrWorktree: resolved.snapshot.worktreeOwnerID != nil
+                || targetWindow.workspaceManager.tabHasSessionOrWorktree(
+                    resolved.snapshot.tabID,
+                    inWorkspaceID: sourceWorkspaceID
+                )
         )
     }
 
