@@ -364,29 +364,37 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             return view
         }
 
-        let table = "| A | B |\n| --- | --- |\n| x | y |"
-        let next = "Next paragraph."
-        let tail = render(next)
-        for (name, block) in [
-            ("paragraph", "First paragraph."),
-            ("wrapped paragraph", String(repeating: "The same words wrap at a narrower width. ", count: 2)),
-            ("heading", "# Heading"),
-            ("unordered list", "- First\n- Second"),
-            ("ordered list", "1. First\n2. Second"),
-            ("fenced code", "~~~\nx\n~~~"),
-            ("table", table),
-            ("plain text table", table + String(repeating: "\n| x | y |", count: 301))
-        ] {
+        func check(_ name: String, _ block: String, then next: String = "Next paragraph.", maximumExtraHeight: CGFloat = 0) {
             let prefix = block + "\n\n"
             let frozen = render(prefix, frozen: true)
+            let tail = render(next)
             let whole = render(prefix + next)
 
             XCTAssertTrue(frozen.string + tail.string == whole.string, "Spacing after \(name)")
             for width: CGFloat in [640, 320] {
                 let height = frozen.measuredHeight(constrainedTo: width) + tail.measuredHeight(constrainedTo: width)
-                XCTAssertEqual(height, whole.measuredHeight(constrainedTo: width), "\(name) at \(width) pt")
+                let expected = whole.measuredHeight(constrainedTo: width)
+                XCTAssertTrue(
+                    (0 ... maximumExtraHeight).contains(height - expected),
+                    "\(name) at \(width) pt measured \(height) pt split and \(expected) pt whole"
+                )
             }
         }
+
+        let table = "| A | B |\n| --- | --- |\n| x | y |"
+        let list = "- First\n- Second"
+        check("paragraph", "First paragraph.")
+        check("wrapped paragraph", String(repeating: "The same words wrap at a narrower width. ", count: 2))
+        check("heading", "# Heading")
+        check("unordered list", list)
+        check("ordered list", "1. First\n2. Second")
+        check("fenced code", "~~~\nx\n~~~")
+        check("table", table)
+        check("plain text table", table + String(repeating: "\n| x | y |", count: 301))
+        check("paragraph before a list", "First paragraph.", then: list)
+
+        // Each view reserves two extra points when both contain a native table.
+        check("tables on both sides", table, then: "Next paragraph.\n\n" + table, maximumExtraHeight: 2)
     }
 
     #if DEBUG
