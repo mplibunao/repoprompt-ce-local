@@ -103,8 +103,10 @@ struct AgentModeSessionsSidebarView: View {
                 agentModeVM: agentModeVM,
                 sidebarUI: sidebarUI,
                 promptManager: promptManager,
-                currentTabID: currentTabID
+                currentTabID: currentTabID,
+                activeWorkspaceID: agentModeVM.workspaceManager?.activeWorkspaceID
             )
+            .equatable()
 
             // Always-visible workspace roots section at bottom
             AgentWorkspaceRootsSectionView(
@@ -347,17 +349,45 @@ private struct BulkActionChip: View {
     }
 }
 
-struct AgentModeSessionsListView: View {
+struct AgentModeSessionsListView: View, Equatable {
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
-    @ObservedObject var promptManager: PromptViewModel
+    // Only changes to the workspace snapshot should redraw the list while someone types.
+    let promptManager: PromptViewModel
     let currentTabID: UUID?
+    let activeWorkspaceID: UUID?
+    @State private var workspaceSnapshot: PromptViewModel.SidebarWorkspaceSnapshot?
+    @State private var rowActions = AgentSidebarRowActions()
     @State private var archivedSessionsExpanded = false
     @State private var showingClearArchivedConfirmation = false
     @State private var showingBulkDeleteConfirmation = false
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
     @ObservedObject private var fontScale = FontScaleManager.shared
+
+    init(
+        agentModeVM: AgentModeViewModel,
+        sidebarUI: AgentSessionSidebarUIStore,
+        promptManager: PromptViewModel,
+        currentTabID: UUID?,
+        activeWorkspaceID: UUID?
+    ) {
+        self.agentModeVM = agentModeVM
+        self.sidebarUI = sidebarUI
+        self.promptManager = promptManager
+        self.currentTabID = currentTabID
+        self.activeWorkspaceID = activeWorkspaceID
+        _workspaceSnapshot = State(initialValue: promptManager.sidebarWorkspaceSnapshot)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.agentModeVM === rhs.agentModeVM
+            && lhs.sidebarUI === rhs.sidebarUI
+            && lhs.promptManager === rhs.promptManager
+            && lhs.currentTabID == rhs.currentTabID
+            && lhs.activeWorkspaceID == rhs.activeWorkspaceID
+    }
+
     private var fontPreset: FontScalePreset {
         fontScale.preset
     }
@@ -419,14 +449,13 @@ struct AgentModeSessionsListView: View {
             let _ = Self.recordBodyMetric()
         #endif
         let sidebarSnapshot = sidebarUI.snapshot
-        let activeWorkspaceID = agentModeVM.workspaceManager?.activeWorkspaceID
-        let workspaceSnapshot = promptManager.sidebarWorkspaceSnapshot.flatMap { snapshot in
+        let activeWorkspaceSnapshot = workspaceSnapshot.flatMap { snapshot in
             activeWorkspaceID == snapshot.workspaceID ? snapshot : nil
         }
         let snapshot = agentModeVM.sidebarListProjection(
-            workspaceID: workspaceSnapshot?.workspaceID,
-            composeTabs: workspaceSnapshot?.composeTabs ?? [],
-            stashedTabs: workspaceSnapshot?.stashedTabs ?? [],
+            workspaceID: activeWorkspaceSnapshot?.workspaceID,
+            composeTabs: activeWorkspaceSnapshot?.composeTabs ?? [],
+            stashedTabs: activeWorkspaceSnapshot?.stashedTabs ?? [],
             currentTabID: currentTabID,
             sidebarSnapshot: sidebarSnapshot,
             archivedSessionsExpanded: archivedSessionsExpanded,
@@ -438,7 +467,7 @@ struct AgentModeSessionsListView: View {
         )
         let defaultCollapseSeedKeys = snapshot.defaultCollapseSeedKeys
         let activeSections = AgentSidebarDateSectionBuilder.activeSections(for: snapshot.pagedSessions)
-        let firstActiveSectionID = activeSections.first?.id
+        let renderedActiveRows = AgentSidebarDateSectionBuilder.renderedActiveRows(for: activeSections)
         let selectionState = sidebarUI.selectionState
         let showsSelectionPresentation = selectionState.showsSelectionPresentation
         let isInteractionEnabled = !selectionState.isMutationInFlight
@@ -456,6 +485,8 @@ struct AgentModeSessionsListView: View {
             renderedIdentities: Set(renderedProgressRowIdentities),
             workspaceID: snapshot.workspaceID
         )
+        let _ = rowActions.bind(agentModeVM: agentModeVM, promptManager: promptManager)
+        let _ = rowActions.updateRenderedSelectionOrder(snapshot.renderedSelectionOrder)
         VStack(spacing: 4) {
             if showsSelectionPresentation {
                 if let operation = selectionState.inFlightAction {
@@ -464,8 +495,8 @@ struct AgentModeSessionsListView: View {
                     selection: selectionState.selectedIdentities,
                     selectionWorkspaceID: selectionState.workspaceID,
                     projection: snapshot,
-                    composeTabs: workspaceSnapshot?.composeTabs ?? [],
-                    stashedTabs: workspaceSnapshot?.stashedTabs ?? []
+                    composeTabs: activeWorkspaceSnapshot?.composeTabs ?? [],
+                    stashedTabs: activeWorkspaceSnapshot?.stashedTabs ?? []
                 ) {
                     bulkActionBar(
                         selectionState: selectionState,
@@ -480,103 +511,32 @@ struct AgentModeSessionsListView: View {
             }
             ScrollView {
                 VStack(spacing: listRowSpacing) {
-                    ForEach(activeSections) { section in
-                        AgentSidebarDateSectionHeader(
-                            title: section.bucket.title,
-                            isFirst: section.id == firstActiveSectionID
+                    AgentSidebarKeyedRowList(
+                        items: renderedActiveRows,
+                        showsHeader: \.showsHeader,
+                        headerTitle: \.headerTitle,
+                        isFirstHeader: \.isFirstHeader
+                    ) { item in
+                        let session = item.session
+                        let hasAgentSession = session.sessionID != nil
+                        let runState: AgentSessionRunState = hasAgentSession
+                            ? agentModeVM.runState(for: session.tabID)
+                            : .idle
+                        let attentionRunState: AgentSessionRunState? = hasAgentSession
+                            ? sidebarSnapshot.attentionRunStateByTabID[session.tabID]
+                            : nil
+                        AgentSidebarActiveRow(
+                            model: .active(
+                                session: session,
+                                workspaceID: snapshot.workspaceID,
+                                isActive: session.tabID == currentTabID,
+                                runState: runState,
+                                attentionRunState: attentionRunState,
+                                selectionState: selectionState
+                            ),
+                            actions: rowActions
                         )
-
-                        ForEach(section.groups) { group in
-                            ForEach(group.rows, id: \.id) { session in
-                                let identity = AgentSidebarSelectionIdentity.active(tabID: session.tabID)
-                                let hasAgentSession = session.sessionID != nil
-                                let runState: AgentSessionRunState = hasAgentSession
-                                    ? agentModeVM.runState(for: session.tabID)
-                                    : .idle
-                                let attentionRunState: AgentSessionRunState? = hasAgentSession
-                                    ? sidebarUI.snapshot.attentionRunStateByTabID[session.tabID]
-                                    : nil
-                                let toggleThreadAction: (() -> Void)? = session.hasThreadChildren
-                                    ? { agentModeVM.requestSidebarThreadDisclosureToggle(for: session) }
-                                    : nil
-                                let stashAction: (() -> Void)? = session.canStash
-                                    ? { performSingleActiveBulkAction(.stash, tabID: session.tabID, workspaceID: snapshot.workspaceID) }
-                                    : nil
-                                let dismissAttentionAction: (() -> Void)? = hasAgentSession
-                                    ? {
-                                        guard agentModeVM.workspaceManager?.activeWorkspaceID == snapshot.workspaceID else { return }
-                                        agentModeVM.dismissSidebarRunAttention(tabID: session.tabID)
-                                    }
-                                    : nil
-
-                                AgentSessionRow(
-                                    title: session.title,
-                                    isActive: session.tabID == currentTabID,
-                                    isPinned: session.isPinned,
-                                    isMCPControlled: session.isMCPControlled,
-                                    runState: runState,
-                                    attentionRunState: attentionRunState,
-                                    worktree: session.worktree,
-                                    worktreeMergeAttention: session.worktreeMergeAttention,
-                                    threadDepth: session.depth,
-                                    hasThreadChildren: session.hasThreadChildren,
-                                    isThreadCollapsed: session.isThreadCollapsed,
-                                    hiddenThreadDescendantCount: session.hiddenThreadDescendantCount,
-                                    hiddenThreadDescendantAttentionCount: session.hiddenThreadDescendantAttentionCount,
-                                    onToggleThreadCollapse: toggleThreadAction,
-                                    isSelected: selectionState.selectedIdentities.contains(identity),
-                                    showsSelectionPresentation: showsSelectionPresentation,
-                                    isInteractionEnabled: isInteractionEnabled,
-                                    commandProgressKind: selectionState.commandRowProgressOperation(
-                                        for: identity,
-                                        workspaceID: snapshot.workspaceID
-                                    )?.kind,
-                                    onSelectionGesture: { gesture in
-                                        agentModeVM.handleSidebarSelectionGesture(
-                                            gesture,
-                                            identity: identity,
-                                            renderedOrder: snapshot.renderedSelectionOrder,
-                                            workspaceID: snapshot.workspaceID
-                                        )
-                                    },
-                                    onSelect: {
-                                        Task {
-                                            guard agentModeVM.workspaceManager?.activeWorkspaceID == snapshot.workspaceID else { return }
-                                            await promptManager.switchComposeTab(session.tabID)
-                                        }
-                                    },
-                                    onTogglePin: {
-                                        performSingleActiveBulkAction(
-                                            session.isPinned ? .unpin : .pin,
-                                            tabID: session.tabID,
-                                            workspaceID: snapshot.workspaceID
-                                        )
-                                    },
-                                    onStash: stashAction,
-                                    onDelete: {
-                                        guard let workspaceID = snapshot.workspaceID,
-                                              agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-                                        else { return }
-                                        #if DEBUG
-                                            agentModeVM.debugBeginSidebarDeleteRequest(
-                                                tabID: session.tabID,
-                                                source: "AgentSessionsSidebarView.rowDelete",
-                                                reason: "row_delete_confirmation"
-                                            )
-                                        #endif
-                                        performSingleActiveBulkAction(.delete, tabID: session.tabID, workspaceID: workspaceID)
-                                    },
-                                    onRename: { newName in
-                                        guard let workspaceID = snapshot.workspaceID,
-                                              agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-                                        else { return }
-                                        agentModeVM.renameSession(tabID: session.tabID, to: newName)
-                                    },
-                                    onDismissAttention: dismissAttentionAction,
-                                    sessionIDCopyAction: .systemClipboard(sessionID: session.sessionID)
-                                )
-                            }
-                        }
+                        .equatable()
                     }
 
                     if snapshot.hasMoreSessions {
@@ -669,7 +629,7 @@ struct AgentModeSessionsListView: View {
                                                         )
                                                     })
                                                     guard !archivedTargets.isEmpty else { return }
-                                                    performBulkAction(
+                                                    rowActions.performBulkAction(
                                                         .delete,
                                                         origin: .command,
                                                         commandProgressPlacement: .archivedHeader,
@@ -704,9 +664,8 @@ struct AgentModeSessionsListView: View {
                                     sessionIDByStashedTabID: snapshot.archivedSessionIDByStashedTabID,
                                     workspaceID: snapshot.workspaceID,
                                     selectionState: selectionState,
-                                    renderedOrder: snapshot.renderedSelectionOrder,
                                     agentModeVM: agentModeVM,
-                                    promptManager: promptManager
+                                    rowActions: rowActions
                                 )
                             }
                         }
@@ -729,6 +688,10 @@ struct AgentModeSessionsListView: View {
             }
         }
         .id(snapshot.workspaceID)
+        .onReceive(promptManager.$sidebarWorkspaceSnapshot.removeDuplicates()) { next in
+            guard next != workspaceSnapshot else { return }
+            workspaceSnapshot = next
+        }
         .task(id: activeWorkspaceID) {
             showingClearArchivedConfirmation = false
             showingBulkDeleteConfirmation = false
@@ -846,12 +809,12 @@ struct AgentModeSessionsListView: View {
             HStack(spacing: bulkChipSpacing) {
                 if !targets.pinTabIDs.isEmpty {
                     BulkActionChip(systemImage: "pin", verb: "Pin", count: targets.pinTabIDs.count) {
-                        performBulkAction(.pin, origin: .selection, commandProgressPlacement: nil, targets: targets)
+                        rowActions.performBulkAction(.pin, origin: .selection, commandProgressPlacement: nil, targets: targets)
                     }
                 }
                 if !targets.unpinTabIDs.isEmpty {
                     BulkActionChip(systemImage: "pin.slash", verb: "Unpin", count: targets.unpinTabIDs.count) {
-                        performBulkAction(.unpin, origin: .selection, commandProgressPlacement: nil, targets: targets)
+                        rowActions.performBulkAction(.unpin, origin: .selection, commandProgressPlacement: nil, targets: targets)
                     }
                 }
                 if !targets.stashTabIDs.isEmpty {
@@ -861,7 +824,7 @@ struct AgentModeSessionsListView: View {
                         count: targets.stashTabIDs.count,
                         tooltip: "Stash — related sub-agent chats may also be stashed"
                     ) {
-                        performBulkAction(.stash, origin: .selection, commandProgressPlacement: nil, targets: targets)
+                        rowActions.performBulkAction(.stash, origin: .selection, commandProgressPlacement: nil, targets: targets)
                     }
                 }
                 BulkActionChip(
@@ -909,7 +872,7 @@ struct AgentModeSessionsListView: View {
                     .keyboardShortcut(.cancelAction)
                 Button("Delete", role: .destructive) {
                     showingBulkDeleteConfirmation = false
-                    performBulkAction(.delete, origin: .selection, commandProgressPlacement: nil, targets: targets)
+                    rowActions.performBulkAction(.delete, origin: .selection, commandProgressPlacement: nil, targets: targets)
                 }
             }
         }
@@ -943,39 +906,6 @@ struct AgentModeSessionsListView: View {
                 .accessibilityLabel("Dismiss action notice")
         }
         .foregroundStyle(presentation.color)
-    }
-
-    private func performSingleActiveBulkAction(
-        _ action: AgentSidebarBulkActionKind,
-        tabID: UUID,
-        workspaceID: UUID?
-    ) {
-        guard let workspaceID else { return }
-        performBulkAction(action, origin: .command, commandProgressPlacement: .row, targets: .init(
-            workspaceID: workspaceID,
-            activeDeleteTabIDs: action == .delete ? [tabID] : [],
-            archivedDeleteTargets: [],
-            stashTabIDs: action == .stash ? [tabID] : [],
-            pinTabIDs: action == .pin ? [tabID] : [],
-            unpinTabIDs: action == .unpin ? [tabID] : []
-        ))
-    }
-
-    private func performBulkAction(
-        _ action: AgentSidebarBulkActionKind,
-        origin: AgentSidebarBulkActionOrigin,
-        commandProgressPlacement: AgentSidebarCommandProgressPlacement?,
-        targets: AgentModeViewModel.SidebarBulkMutationTargets
-    ) {
-        Task {
-            await agentModeVM.performSidebarBulkAction(
-                action,
-                origin: origin,
-                commandProgressPlacement: commandProgressPlacement,
-                targets: targets,
-                promptManager: promptManager
-            )
-        }
     }
 
     #if DEBUG
@@ -1074,16 +1004,14 @@ enum AgentSidebarDateSectionBucket: CaseIterable, Hashable, Identifiable {
     }
 }
 
-struct AgentSidebarActiveDateGroup: Identifiable {
-    let id: UUID
+struct AgentSidebarActiveDateGroup {
     let bucket: AgentSidebarDateSectionBucket
     let rows: [AgentModeViewModel.SidebarSession]
 }
 
-struct AgentSidebarActiveDateSection: Identifiable {
-    let id: UUID
+struct AgentSidebarActiveDateSection {
     let bucket: AgentSidebarDateSectionBucket
-    let groups: [AgentSidebarActiveDateGroup]
+    var groups: [AgentSidebarActiveDateGroup]
 }
 
 struct AgentSidebarArchivedDateRow: Identifiable {
@@ -1095,10 +1023,53 @@ struct AgentSidebarArchivedDateRow: Identifiable {
     }
 }
 
-struct AgentSidebarArchivedDateSection: Identifiable {
-    let id: UUID
+struct AgentSidebarArchivedDateSection {
     let bucket: AgentSidebarDateSectionBucket
-    let rows: [AgentSidebarArchivedDateRow]
+    var rows: [AgentSidebarArchivedDateRow]
+}
+
+struct AgentSidebarRenderedActiveRow: Identifiable {
+    let session: AgentModeViewModel.SidebarSession
+    let showsHeader: Bool
+    let isFirstHeader: Bool
+    let headerTitle: String
+
+    var id: UUID {
+        session.tabID
+    }
+}
+
+struct AgentSidebarRenderedArchivedRow: Identifiable {
+    let row: AgentSidebarArchivedDateRow
+    let showsHeader: Bool
+    let isFirstHeader: Bool
+    let headerTitle: String
+
+    var id: UUID {
+        row.id
+    }
+}
+
+/// One flat `ForEach` keyed by each row's own ID so section or group changes
+/// don't destroy a row's SwiftUI state mid-press.
+struct AgentSidebarKeyedRowList<Item: Identifiable, Row: View>: View {
+    let items: [Item]
+    let showsHeader: (Item) -> Bool
+    let headerTitle: (Item) -> String
+    let isFirstHeader: (Item) -> Bool
+    @ViewBuilder let row: (Item) -> Row
+
+    var body: some View {
+        ForEach(items) { item in
+            if showsHeader(item) {
+                AgentSidebarDateSectionHeader(
+                    title: headerTitle(item),
+                    isFirst: isFirstHeader(item)
+                )
+            }
+            row(item)
+        }
+    }
 }
 
 enum AgentSidebarDateSectionBuilder {
@@ -1113,15 +1084,10 @@ enum AgentSidebarDateSectionBuilder {
         let groups = activeGroups(for: rows, now: now, calendar: calendar)
         var sections: [AgentSidebarActiveDateSection] = []
         for group in groups {
-            if let lastSection = sections.last, lastSection.bucket == group.bucket {
-                sections[sections.count - 1] = AgentSidebarActiveDateSection(
-                    id: lastSection.id,
-                    bucket: lastSection.bucket,
-                    groups: lastSection.groups + [group]
-                )
+            if sections.last?.bucket == group.bucket {
+                sections[sections.count - 1].groups.append(group)
             } else {
                 sections.append(AgentSidebarActiveDateSection(
-                    id: group.id,
                     bucket: group.bucket,
                     groups: [group]
                 ))
@@ -1160,7 +1126,6 @@ enum AgentSidebarDateSectionBuilder {
                 calendar: calendar
             )
             groups.append(AgentSidebarActiveDateGroup(
-                id: firstRow.id,
                 bucket: bucket,
                 rows: currentRows
             ))
@@ -1196,15 +1161,10 @@ enum AgentSidebarDateSectionBuilder {
                 calendar: calendar
             )
             let row = AgentSidebarArchivedDateRow(stashed: stashed, dateInfo: info)
-            if let lastSection = sections.last, lastSection.bucket == bucket {
-                sections[sections.count - 1] = AgentSidebarArchivedDateSection(
-                    id: lastSection.id,
-                    bucket: lastSection.bucket,
-                    rows: lastSection.rows + [row]
-                )
+            if sections.last?.bucket == bucket {
+                sections[sections.count - 1].rows.append(row)
             } else {
                 sections.append(AgentSidebarArchivedDateSection(
-                    id: stashed.id,
                     bucket: bucket,
                     rows: [row]
                 ))
@@ -1223,6 +1183,54 @@ enum AgentSidebarDateSectionBuilder {
         #endif
         return sections
     }
+
+    static func renderedActiveRows(
+        for sections: [AgentSidebarActiveDateSection]
+    ) -> [AgentSidebarRenderedActiveRow] {
+        var rendered: [AgentSidebarRenderedActiveRow] = []
+        var hasShownHeader = false
+        for section in sections {
+            var isFirstRowOfSection = true
+            for group in section.groups {
+                for session in group.rows {
+                    let showsHeader = isFirstRowOfSection
+                    rendered.append(AgentSidebarRenderedActiveRow(
+                        session: session,
+                        showsHeader: showsHeader,
+                        isFirstHeader: showsHeader && !hasShownHeader,
+                        headerTitle: section.bucket.title
+                    ))
+                    if showsHeader {
+                        hasShownHeader = true
+                        isFirstRowOfSection = false
+                    }
+                }
+            }
+        }
+        return rendered
+    }
+
+    static func renderedArchivedRows(
+        for sections: [AgentSidebarArchivedDateSection]
+    ) -> [AgentSidebarRenderedArchivedRow] {
+        var rendered: [AgentSidebarRenderedArchivedRow] = []
+        var hasShownHeader = false
+        for section in sections {
+            for (index, row) in section.rows.enumerated() {
+                let showsHeader = index == 0
+                rendered.append(AgentSidebarRenderedArchivedRow(
+                    row: row,
+                    showsHeader: showsHeader,
+                    isFirstHeader: showsHeader && !hasShownHeader,
+                    headerTitle: section.bucket.title
+                ))
+                if showsHeader {
+                    hasShownHeader = true
+                }
+            }
+        }
+        return rendered
+    }
 }
 
 // MARK: - Archived Sessions List
@@ -1235,40 +1243,12 @@ struct ArchivedSessionsList: View {
     let sessionIDByStashedTabID: [UUID: UUID]
     let workspaceID: UUID?
     let selectionState: AgentSidebarSelectionState
-    let renderedOrder: [AgentSidebarSelectionIdentity]
     let agentModeVM: AgentModeViewModel
-    @ObservedObject var promptManager: PromptViewModel
+    let rowActions: AgentSidebarRowActions
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     private var fontPreset: FontScalePreset {
         fontScale.preset
-    }
-
-    private func deleteArchived(_ stashed: StashedTab) {
-        guard let workspaceID,
-              agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-        else { return }
-        let target = PromptViewModel.ArchivedTabMutationTarget(
-            stashedTabID: stashed.id,
-            tabID: stashed.tab.id
-        )
-        let targets = AgentModeViewModel.SidebarBulkMutationTargets(
-            workspaceID: workspaceID,
-            activeDeleteTabIDs: [],
-            archivedDeleteTargets: [target],
-            stashTabIDs: [],
-            pinTabIDs: [],
-            unpinTabIDs: []
-        )
-        Task {
-            await agentModeVM.performSidebarBulkAction(
-                .delete,
-                origin: .command,
-                commandProgressPlacement: .row,
-                targets: targets,
-                promptManager: promptManager
-            )
-        }
     }
 
     var body: some View {
@@ -1276,47 +1256,26 @@ struct ArchivedSessionsList: View {
             for: tabs,
             dateInfo: { dateInfoByStashedTabID[$0.id] ?? agentModeVM.archivedSessionDateInfo(for: $0) }
         )
-        let firstSectionID = sections.first?.id
+        let renderedRows = AgentSidebarDateSectionBuilder.renderedArchivedRows(for: sections)
         VStack(spacing: fontPreset.scaledClamped(2, max: 3)) {
-            ForEach(sections) { section in
-                AgentSidebarDateSectionHeader(title: section.bucket.title, isFirst: section.id == firstSectionID)
-                ForEach(section.rows) { row in
-                    let stashed = row.stashed
-                    let identity = AgentSidebarSelectionIdentity.archived(
-                        stashedTabID: stashed.id,
-                        tabID: stashed.tab.id
-                    )
-                    AgentStashedSessionRow(
+            AgentSidebarKeyedRowList(
+                items: renderedRows,
+                showsHeader: \.showsHeader,
+                headerTitle: \.headerTitle,
+                isFirstHeader: \.isFirstHeader
+            ) { item in
+                let stashed = item.row.stashed
+                AgentSidebarArchivedRow(
+                    model: .archived(
                         stashed: stashed,
-                        isSelected: selectionState.selectedIdentities.contains(identity),
-                        showsSelectionPresentation: selectionState.showsSelectionPresentation,
-                        isInteractionEnabled: !selectionState.isMutationInFlight,
-                        commandProgressKind: selectionState.commandRowProgressOperation(
-                            for: identity,
-                            workspaceID: workspaceID
-                        )?.kind,
-                        onSelectionGesture: { gesture in
-                            agentModeVM.handleSidebarSelectionGesture(
-                                gesture,
-                                identity: identity,
-                                renderedOrder: renderedOrder,
-                                workspaceID: workspaceID
-                            )
-                        },
-                        onRestore: {
-                            Task {
-                                guard let workspaceID,
-                                      agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-                                else { return }
-                                await promptManager.unstashTab(stashed.id)
-                            }
-                        },
-                        onDelete: { deleteArchived(stashed) },
-                        sessionIDCopyAction: .systemClipboard(
-                            sessionID: sessionIDByStashedTabID[stashed.id]
-                        )
-                    )
-                }
+                        sessionID: sessionIDByStashedTabID[stashed.id],
+                        workspaceID: workspaceID,
+                        selectionState: selectionState
+                    ),
+                    stashed: stashed,
+                    actions: rowActions
+                )
+                .equatable()
             }
             if hasMore {
                 Button {
