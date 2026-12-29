@@ -338,6 +338,16 @@ import XCTest
             XCTAssertEqual(fixture.claude.sessionStartTargets, [nil, savedID])
         }
 
+        func testSavedChatKeepsItsOwnClaudeResumeID() async throws {
+            let fixture = makeFixture()
+            try await fixture.sendTurn("first")
+            let savedID = "saved-claude-session"
+            try await fixture.openChatWithSavedProviderID(in: storageRoot, providerSessionID: savedID)
+
+            XCTAssertEqual(fixture.claude.shutdownObservations.count, 1)
+            XCTAssertEqual(fixture.session.providerSessionID, savedID)
+        }
+
         func testRetirementSurvivesTimerReplacementAndStop() async throws {
             let fixture = makeFixture()
             let viewModel = fixture.viewModel

@@ -456,15 +456,60 @@ import XCTest
             }
         }
 
+        /// Let the barrier prepare the real teardown at publication, then hold its async work.
+        func holdAttemptCleanup() throws -> @MainActor () async throws -> Void {
+            let resources = try XCTUnwrap(session.runAttemptTerminalResources)
+            let hold = StartupTestHeldGate()
+            cleanup.heldGates.append(hold)
+            var finished = false
+            session.installRunAttemptTerminalResources(ownership: resources.ownership) { state in
+                let teardown = resources.claim(for: resources.ownership, terminalState: state)
+                return {
+                    await hold.wait()
+                    await teardown?()
+                    finished = true
+                }
+            }
+            return {
+                try await startupTestEventually { hold.isWaiting }
+                hold.release()
+                try await startupTestEventually { finished }
+            }
+        }
+
+        /// Claude and ACP should both use the conversation ID in the saved chat.
+        func openChatWithSavedProviderID(in directory: URL, providerSessionID: String) async throws {
+            let run = try XCTUnwrap(session.agentTask)
+            let finishCleanup = try holdAttemptCleanup()
+            let stop = Task { [viewModel, tabID] in
+                await viewModel.cancelAgentRun(tabID: tabID, completion: .terminalTeardownCompleted)
+            }
+            cleanup.join(stop)
+            try await startupTestEventually { self.session.runState == .cancelled && !self.session.terminalCommitInProgress }
+            try await openSavedChat(in: directory, providerSessionID: providerSessionID)
+            XCTAssertEqual(session.providerSessionID, providerSessionID)
+            try await finishCleanup()
+            try await startupTestJoin(stop, seconds: 15)
+            try await startupTestJoin(run)
+        }
+
         @discardableResult
-        func openSavedChat(in directory: URL, providerSessionID: String? = nil) async throws -> WorkspaceModel {
+        func openSavedChat(
+            in directory: URL,
+            providerSessionID: String? = nil,
+            codexConversationID: String? = nil
+        ) async throws -> WorkspaceModel {
             let workspace = WorkspaceModel(name: "Saved chats", repoPaths: [], customStoragePath: directory)
             let chat = AgentSession(
                 workspaceID: workspace.id,
                 composeTabID: tabID,
+                transcript: codexConversationID.map { _ in
+                    AgentTranscriptIO.buildTranscript(from: [.user("saved message", sequenceIndex: 0)], terminalState: .completed)
+                },
                 agentKind: session.selectedAgent.rawValue,
                 agentModel: session.selectedModelRaw,
-                providerSessionID: providerSessionID
+                providerSessionID: providerSessionID,
+                codexConversationID: codexConversationID
             )
             try await startupTestSettle(on: self) { [viewModel, tabID] in
                 do {

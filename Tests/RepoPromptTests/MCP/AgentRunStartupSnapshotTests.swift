@@ -422,8 +422,7 @@ import XCTest
         /// as it doesn't during a run, because the command and the thread it resumes belong to the chat
         /// that accepted it. Once the compaction has ended, the tab takes the other chat, and while it
         /// does, it accepts no `/compact` for the chat it leaves. The other chat never reached Codex, so
-        /// its own `/compact` is refused and doesn't compact the thread that Codex still holds for the
-        /// first chat.
+        /// its own `/compact` is refused.
         func testTabKeepsItsChatWhileItsCompactionWaitsForCodex() async throws {
             let fixture = makeFixture()
             let session = fixture.session
