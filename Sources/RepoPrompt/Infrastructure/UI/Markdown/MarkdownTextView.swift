@@ -199,39 +199,76 @@ enum MarkdownStreamingSegmentationPolicy {
 
 struct MarkdownStreamingFreezeBoundary: Equatable {
     let utf16Offset: Int
-    let prefixCharacterCount: Int
-    let prefixLineCount: Int
-    let tailCharacterCount: Int
-    let tailLineCount: Int
 }
 
 enum MarkdownStreamingFreezeBoundaryResolver {
     static let extremeCharacterThreshold = 20000
     static let extremeLineThreshold = 350
-    static let minimumPrefixCharacterCount = 8000
-    static let minimumTailCharacterCount = 4000
-    static let minimumTailLineCount = 120
-    static let preferredTailCharacterCount = 6000
-    static let preferredTailLineCount = 140
-    static let minimumFreezeAdvanceCharacterCount = 2500
+    static let minimumPrefixUTF8Bytes = 8000
+    static let minimumTailUTF8Bytes = 4000
+    private static let validationWindowUTF8Bytes = 32768
+
+    private struct BoundaryProbe {
+        let source: String
+        let lineStarts: [Int: Int]
+        let blankLineEnds: [Int: Int]
+    }
 
     static func shouldConsiderSegmentation(for text: String) -> Bool {
-        text.count >= extremeCharacterThreshold || lineCount(in: text) >= extremeLineThreshold
+        if text.utf8.count >= extremeCharacterThreshold,
+           hasAtLeastCharacters(extremeCharacterThreshold, in: text)
+        {
+            return true
+        }
+        return hasAtLeastLines(extremeLineThreshold, in: text)
     }
 
     static func resolveBoundary(in text: String) -> MarkdownStreamingFreezeBoundary? {
         guard shouldConsiderSegmentation(for: text) else { return nil }
-        let totalLineCount = lineCount(in: text)
-        let candidates = blankLineBoundaryOffsets(in: text)
-        guard !candidates.isEmpty else { return nil }
-
-        let boundaries = candidates.compactMap { makeBoundary(in: text, utf16Offset: $0, totalLineCount: totalLineCount) }
-        if let preferred = boundaries.reversed().first(where: {
-            $0.tailCharacterCount >= preferredTailCharacterCount || $0.tailLineCount >= preferredTailLineCount
-        }) {
-            return preferred
+        let utf8 = text.utf8
+        let total = utf8.count
+        guard total >= minimumPrefixUTF8Bytes + minimumTailUTF8Bytes,
+              let probe = boundaryProbe(in: utf8, total: total)
+        else {
+            return nil
         }
-        return boundaries.last
+
+        var lastValidUTF8Offset: Int?
+        var previous: (any Markdown.Markup)?
+        for child in Markdown.Document(parsing: probe.source).children {
+            defer { previous = child }
+            guard let previous,
+                  let previousRange = previous.range,
+                  let currentRange = child.range
+            else {
+                continue
+            }
+
+            let startLine = currentRange.lowerBound.line
+            guard startLine > previousRange.upperBound.line + 1,
+                  let offset = probe.blankLineEnds[startLine],
+                  offset >= minimumPrefixUTF8Bytes,
+                  total - offset >= minimumTailUTF8Bytes,
+                  canSplit(
+                      between: previous,
+                      previousStartLine: previousRange.lowerBound.line,
+                      and: child,
+                      currentRange: currentRange,
+                      offset: offset,
+                      utf8: utf8,
+                      probe: probe
+                  )
+            else {
+                continue
+            }
+
+            lastValidUTF8Offset = offset
+        }
+
+        guard let utf8Offset = lastValidUTF8Offset else { return nil }
+        let boundaryIndex = utf8.index(utf8.startIndex, offsetBy: utf8Offset)
+        let utf16Offset = text.utf16.distance(from: text.utf16.startIndex, to: boundaryIndex)
+        return MarkdownStreamingFreezeBoundary(utf16Offset: utf16Offset)
     }
 
     static func split(text: String, atUTF16Offset utf16Offset: Int) -> (prefix: String, tail: String)? {
@@ -243,121 +280,179 @@ enum MarkdownStreamingFreezeBoundaryResolver {
         )
     }
 
-    static func lineCount(in text: String) -> Int {
-        guard !text.isEmpty else { return 0 }
-        return text.reduce(into: 1) { count, character in
-            if character == "\n" {
-                count += 1
+    /// Scans at most 32 KiB of complete lines so the CommonMark pass stays bounded even when no cut exists.
+    private static func boundaryProbe(in utf8: String.UTF8View, total: Int) -> BoundaryProbe? {
+        let byteCount = min(total, validationWindowUTF8Bytes)
+        let startIndex = utf8.startIndex
+        let endIndex = utf8.index(startIndex, offsetBy: byteCount)
+        var offset = 0
+        var line = 1
+        var lastCompleteLineEnd = 0
+        var isBlank = true
+        var pendingCR = false
+        var hasCandidate = false
+        var lineStarts = [1: 0]
+        var blankLineEnds: [Int: Int] = [:]
+
+        for byte in utf8[startIndex ..< endIndex] {
+            // Bare CR shifts CommonMark line numbers relative to LF counting; stop at the prior complete line.
+            if pendingCR, byte != 0x0A {
+                break
+            }
+            offset += 1
+            pendingCR = byte == 0x0D
+            switch byte {
+            case 0x0A:
+                line += 1
+                lastCompleteLineEnd = offset
+                lineStarts[line] = offset
+                if isBlank {
+                    blankLineEnds[line] = offset
+                    if offset >= minimumPrefixUTF8Bytes, total - offset >= minimumTailUTF8Bytes {
+                        hasCandidate = true
+                    }
+                }
+                isBlank = true
+            case 0x09, 0x0D, 0x20:
+                break
+            default:
+                isBlank = false
             }
         }
-    }
 
-    private static func blankLineBoundaryOffsets(in text: String) -> [Int] {
-        let nsText = text as NSString
-        let fullLength = nsText.length
-        var searchLocation = 0
-        var offsets: [Int] = []
-
-        while searchLocation < fullLength {
-            let searchRange = NSRange(location: searchLocation, length: fullLength - searchLocation)
-            let range = nsText.range(of: "\n\n", options: [], range: searchRange)
-            guard range.location != NSNotFound else { break }
-            let boundaryOffset = range.location + range.length
-            offsets.append(boundaryOffset)
-            searchLocation = boundaryOffset
-        }
-
-        return offsets
-    }
-
-    private static func makeBoundary(
-        in text: String,
-        utf16Offset: Int,
-        totalLineCount: Int
-    ) -> MarkdownStreamingFreezeBoundary? {
-        guard let split = split(text: text, atUTF16Offset: utf16Offset) else { return nil }
-        let prefixCharacterCount = split.prefix.count
-        let tailCharacterCount = split.tail.count
-        guard prefixCharacterCount >= minimumPrefixCharacterCount,
-              tailCharacterCount >= minimumTailCharacterCount
-        else {
-            return nil
-        }
-
-        let tailLineCount = lineCount(in: split.tail)
-        guard tailLineCount >= minimumTailLineCount, !isFenceOpen(in: split.prefix), !startsInPipeTable(tail: split.tail, prefix: split.prefix) else { return nil }
-
-        let prefixLineCount = max(0, totalLineCount - tailLineCount)
-        return MarkdownStreamingFreezeBoundary(
-            utf16Offset: utf16Offset,
-            prefixCharacterCount: prefixCharacterCount,
-            prefixLineCount: prefixLineCount,
-            tailCharacterCount: tailCharacterCount,
-            tailLineCount: tailLineCount
+        guard hasCandidate else { return nil }
+        let completeEndIndex = utf8.index(startIndex, offsetBy: lastCompleteLineEnd)
+        return BoundaryProbe(
+            source: String(decoding: utf8[startIndex ..< completeEndIndex], as: UTF8.self),
+            lineStarts: lineStarts,
+            blankLineEnds: blankLineEnds
         )
     }
 
-    private static func isFenceOpen(in text: String) -> Bool {
-        var activeFenceMarker: String?
-        for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline }) {
-            let trimmedLine = String(rawLine).trimmingCharacters(in: .whitespaces)
-            guard let marker = fenceMarker(in: trimmedLine) else { continue }
-            if activeFenceMarker == marker {
-                activeFenceMarker = nil
-            } else if activeFenceMarker == nil {
-                activeFenceMarker = marker
-            }
-        }
-        return activeFenceMarker != nil
-    }
-
-    private static func fenceMarker(in line: String) -> String? {
-        if line.hasPrefix("```") {
-            return "```"
-        }
-        if line.hasPrefix("~~~") {
-            return "~~~"
-        }
-        return nil
-    }
-
-    private static func startsInPipeTable(tail: String, prefix: String) -> Bool {
-        guard let firstTailLine = firstNonEmptyLine(in: tail),
-              looksLikePipeTableRow(firstTailLine),
-              let lastPrefixLine = lastNonEmptyLine(in: prefix)
-        else {
+    private static func canSplit(
+        between previous: any Markdown.Markup,
+        previousStartLine: Int,
+        and current: any Markdown.Markup,
+        currentRange: Markdown.SourceRange,
+        offset: Int,
+        utf8: String.UTF8View,
+        probe: BoundaryProbe
+    ) -> Bool {
+        // Exclude cuts before tables (which drop their leading hasPredecessor newline) and before
+        // code blocks (whose -6pt top background expansion clips at y=0).
+        let currentStartLine = currentRange.lowerBound.line
+        let currentEndLine = currentRange.upperBound.line
+        let currentIsATXHeading = current is Markdown.Heading
+            && currentStartLine == currentEndLine
+            && isATXHeadingStart(in: utf8, at: offset)
+        let currentIsHeading = current is Markdown.Heading
+        let currentIsParagraph = current is Markdown.Paragraph
+        let currentIsList = current is Markdown.UnorderedList || current is Markdown.OrderedList
+        guard currentIsHeading || currentIsParagraph || currentIsList else {
             return false
         }
-        return looksLikePipeTableRow(lastPrefixLine) || looksLikePipeTableSeparator(lastPrefixLine)
+
+        // Exclude cuts after thematic breaks (extra trailing line fragment), quotes, HTML blocks,
+        // and indented code blocks.
+        let previousIsClosedFencedCode: Bool = if previous is Markdown.CodeBlock,
+                                                  let startOffset = probe.lineStarts[previousStartLine]
+        {
+            isFencedCodeStart(in: utf8, at: startOffset)
+        } else {
+            false
+        }
+        let previousIsAlwaysComplete = previousIsClosedFencedCode
+            || previous is Markdown.Heading
+            || previous is Markdown.Table
+        let previousIsParagraph = previous is Markdown.Paragraph
+        let previousIsList = previous is Markdown.UnorderedList || previous is Markdown.OrderedList
+        guard previousIsAlwaysComplete || previousIsParagraph || previousIsList else {
+            return false
+        }
+
+        if previousIsList, currentIsList || startsWithIndent(in: utf8, at: offset) {
+            return false
+        }
+        if currentIsATXHeading {
+            return true
+        }
+
+        // Require a blank line after the second block when either side is a paragraph so an
+        // unterminated trailing paragraph cannot turn into a Setext heading or table later.
+        let hasFollowingBlankLine = probe.blankLineEnds[currentEndLine + 2] != nil
+        if previousIsParagraph || currentIsParagraph {
+            return hasFollowingBlankLine
+        }
+        if previousIsAlwaysComplete {
+            return true
+        }
+        return hasFollowingBlankLine
     }
 
-    private static func firstNonEmptyLine(in text: String) -> String? {
-        text
-            .split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
-            .map { String($0).trimmingCharacters(in: .whitespaces) }
-            .first(where: { !$0.isEmpty })
+    private static func isFencedCodeStart(in utf8: String.UTF8View, at byteOffset: Int) -> Bool {
+        var index = utf8.index(utf8.startIndex, offsetBy: byteOffset)
+        var spaces = 0
+        while index < utf8.endIndex, utf8[index] == 0x20, spaces < 3 {
+            utf8.formIndex(after: &index)
+            spaces += 1
+        }
+        guard index < utf8.endIndex else { return false }
+        let marker = utf8[index]
+        guard marker == 0x60 || marker == 0x7E else { return false }
+        var run = 0
+        while index < utf8.endIndex, utf8[index] == marker {
+            run += 1
+            if run == 3 {
+                return true
+            }
+            utf8.formIndex(after: &index)
+        }
+        return false
     }
 
-    private static func lastNonEmptyLine(in text: String) -> String? {
-        text
-            .split(omittingEmptySubsequences: false, whereSeparator: { $0.isNewline })
-            .reversed()
-            .map { String($0).trimmingCharacters(in: .whitespaces) }
-            .first(where: { !$0.isEmpty })
+    private static func isATXHeadingStart(in utf8: String.UTF8View, at byteOffset: Int) -> Bool {
+        var index = utf8.index(utf8.startIndex, offsetBy: byteOffset)
+        var spaces = 0
+        while index < utf8.endIndex, utf8[index] == 0x20, spaces < 3 {
+            utf8.formIndex(after: &index)
+            spaces += 1
+        }
+        return index < utf8.endIndex && utf8[index] == 0x23
     }
 
-    private static func looksLikePipeTableRow(_ line: String) -> Bool {
-        line.hasPrefix("|") && line.contains("|")
+    private static func startsWithIndent(in utf8: String.UTF8View, at byteOffset: Int) -> Bool {
+        let index = utf8.index(utf8.startIndex, offsetBy: byteOffset)
+        guard index < utf8.endIndex else { return false }
+        let byte = utf8[index]
+        return byte == 0x20 || byte == 0x09
     }
 
-    private static func looksLikePipeTableSeparator(_ line: String) -> Bool {
-        guard line.contains("-") else { return false }
-        let stripped = line
-            .replacingOccurrences(of: "|", with: "")
-            .replacingOccurrences(of: "-", with: "")
-            .replacingOccurrences(of: ":", with: "")
-            .trimmingCharacters(in: .whitespaces)
-        return stripped.isEmpty
+    private static func hasAtLeastLines(_ threshold: Int, in text: String) -> Bool {
+        guard !text.isEmpty else { return threshold <= 0 }
+        var lines = 1
+        if lines >= threshold {
+            return true
+        }
+        for byte in text.utf8 where byte == 0x0A {
+            lines += 1
+            if lines >= threshold {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func hasAtLeastCharacters(_ threshold: Int, in text: String) -> Bool {
+        var count = 0
+        var index = text.startIndex
+        while index < text.endIndex {
+            count += 1
+            if count >= threshold {
+                return true
+            }
+            text.formIndex(after: &index)
+        }
+        return false
     }
 }
 
@@ -380,40 +475,46 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
     let suppressBareLinksTouchingEndBoundary: Bool
     let initialBoundary: MarkdownStreamingFreezeBoundary
 
-    @State private var frozenBoundaryUTF16Offset: Int?
+    /// Latched on first mount so a growing reply never moves the split and makes the text jump.
+    @State private var frozenBoundaryUTF16Offset: Int
+
+    init(
+        text: String,
+        allowInteraction: Bool,
+        forceTextColor: Color?,
+        useMonospaced: Bool,
+        bareURLLinkificationPolicy: BareURLLinkificationPolicy,
+        suppressBareLinksTouchingEndBoundary: Bool,
+        initialBoundary: MarkdownStreamingFreezeBoundary
+    ) {
+        self.text = text
+        self.allowInteraction = allowInteraction
+        self.forceTextColor = forceTextColor
+        self.useMonospaced = useMonospaced
+        self.bareURLLinkificationPolicy = bareURLLinkificationPolicy
+        self.suppressBareLinksTouchingEndBoundary = suppressBareLinksTouchingEndBoundary
+        self.initialBoundary = initialBoundary
+        _frozenBoundaryUTF16Offset = State(initialValue: initialBoundary.utf16Offset)
+    }
 
     var body: some View {
-        Group {
-            if let segments = textSegments {
-                VStack(alignment: .leading, spacing: 0) {
-                    if !segments.prefix.isEmpty {
-                        MarkdownTextView(
-                            text: segments.prefix,
-                            isMarkdown: true,
-                            allowInteraction: allowInteraction,
-                            forceTextColor: forceTextColor,
-                            useMonospaced: useMonospaced,
-                            bareURLLinkificationPolicy: bareURLLinkificationPolicy,
-                            suppressBareLinksTouchingEndBoundary: false,
-                            renderCadence: .immediate,
-                            allowsStreamingSegmentation: false
-                        )
-                    }
+        if let segments = textSegments {
+            VStack(alignment: .leading, spacing: 0) {
+                if !segments.prefix.isEmpty {
                     MarkdownTextView(
-                        text: segments.tail,
+                        text: segments.prefix,
                         isMarkdown: true,
                         allowInteraction: allowInteraction,
                         forceTextColor: forceTextColor,
                         useMonospaced: useMonospaced,
                         bareURLLinkificationPolicy: bareURLLinkificationPolicy,
-                        suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
-                        renderCadence: .streamingCoalesced,
+                        suppressBareLinksTouchingEndBoundary: false,
+                        renderCadence: .immediate,
                         allowsStreamingSegmentation: false
                     )
                 }
-            } else {
                 MarkdownTextView(
-                    text: text,
+                    text: segments.tail,
                     isMarkdown: true,
                     allowInteraction: allowInteraction,
                     forceTextColor: forceTextColor,
@@ -424,9 +525,18 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
                     allowsStreamingSegmentation: false
                 )
             }
-        }
-        .onAppear {
-            updateFrozenBoundary(using: initialBoundary)
+        } else {
+            MarkdownTextView(
+                text: text,
+                isMarkdown: true,
+                allowInteraction: allowInteraction,
+                forceTextColor: forceTextColor,
+                useMonospaced: useMonospaced,
+                bareURLLinkificationPolicy: bareURLLinkificationPolicy,
+                suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
+                renderCadence: .streamingCoalesced,
+                allowsStreamingSegmentation: false
+            )
         }
     }
 
@@ -440,17 +550,8 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
             lhs.initialBoundary == rhs.initialBoundary
     }
 
-    private var activeBoundaryOffset: Int {
-        frozenBoundaryUTF16Offset ?? initialBoundary.utf16Offset
-    }
-
     private var textSegments: (prefix: String, tail: String)? {
-        MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: activeBoundaryOffset)
-    }
-
-    private func updateFrozenBoundary(using candidate: MarkdownStreamingFreezeBoundary?) {
-        guard let candidate, frozenBoundaryUTF16Offset == nil else { return }
-        frozenBoundaryUTF16Offset = candidate.utf16Offset
+        MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: frozenBoundaryUTF16Offset)
     }
 }
 
@@ -467,9 +568,8 @@ struct MarkdownTextView: View, Equatable {
     let suppressBareLinksTouchingEndBoundary: Bool
     let renderCadence: MarkdownRenderCadence
     private let allowsStreamingSegmentation: Bool
-    /// Where to split a long streaming reply, or nil to render it whole. It decides both the renderer
-    /// and whether the single renderer keeps its state. It is resolved with the view value because the
-    /// search can take a second on a long reply, and publishing compiled text evaluates the body again.
+    /// Resolve once per view value so publishing compiled text can reevaluate the body
+    /// without searching for a split again.
     private let segmentedBoundary: MarkdownStreamingFreezeBoundary?
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @Environment(\.revealedMarkdownInstalls) private var revealedMarkdownInstalls

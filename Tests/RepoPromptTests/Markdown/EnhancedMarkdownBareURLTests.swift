@@ -588,6 +588,173 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             XCTAssertEqual(compiles, 1)
         }
 
+        func testFreezeBoundaryRespectsFenceRules() throws {
+            let longLine = String(repeating: "a", count: 60)
+            let filler200 = Array(repeating: longLine, count: 200).joined(separator: "\n")
+            let filler150 = Array(repeating: longLine, count: 150).joined(separator: "\n")
+            let laterParagraphs = (0 ..< 80)
+                .map { "Later paragraph \($0) with **bold** text and `code` after the block." }
+                .joined(separator: "\n\n")
+
+            struct FenceCase {
+                let name: String
+                let text: String
+                let expectedSplitAfter: String?
+            }
+
+            let cases: [FenceCase] = [
+                FenceCase(
+                    name: "three backticks inside open four-backtick block",
+                    text: "````\n" + filler200 + "\n```\n\n" + filler150,
+                    expectedSplitAfter: nil
+                ),
+                FenceCase(
+                    name: "closed four-backtick block followed by paragraphs",
+                    text: "````\n" + filler200 + "\n```\n\n" + filler150 + "\n````\n\n" + laterParagraphs,
+                    expectedSplitAfter: "\n````\n\n"
+                ),
+                FenceCase(
+                    name: "backticks inside open three-tilde block",
+                    text: "~~~\n" + filler200 + "\n```\n\n" + filler150,
+                    expectedSplitAfter: nil
+                ),
+                FenceCase(
+                    name: "three tildes inside open four-tilde block",
+                    text: "~~~~\n" + filler200 + "\n~~~\n\n" + filler150,
+                    expectedSplitAfter: nil
+                ),
+                FenceCase(
+                    name: "closed three-tilde block followed by paragraphs",
+                    text: "~~~\n" + filler200 + "\n```\n\n" + filler150 + "\n~~~\n\n" + laterParagraphs,
+                    expectedSplitAfter: "\n~~~\n\n"
+                ),
+                FenceCase(
+                    name: "three-space indented open fence",
+                    text: "   ```\n" + filler200 + "\n\n" + filler150,
+                    expectedSplitAfter: nil
+                ),
+                FenceCase(
+                    name: "four-space indented backticks do not open a fence",
+                    text: "    ```\n\n" + Self.paragraphs(250),
+                    expectedSplitAfter: "    ```\n\n"
+                )
+            ]
+
+            for testCase in cases {
+                let boundary = MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: testCase.text)
+                if let marker = testCase.expectedSplitAfter {
+                    let resolved = try XCTUnwrap(boundary, "\(testCase.name): expected a split boundary")
+                    let markerRange = try XCTUnwrap(testCase.text.range(of: marker))
+                    let minOffset = testCase.text.utf16.distance(from: testCase.text.startIndex, to: markerRange.upperBound)
+                    XCTAssertGreaterThanOrEqual(
+                        resolved.utf16Offset,
+                        minOffset,
+                        "\(testCase.name): split must fall at or after the closing fence"
+                    )
+                } else {
+                    XCTAssertNil(boundary, "\(testCase.name): open fence must not split")
+                }
+            }
+        }
+
+        func testFreezeBoundaryRespectsBlockBoundariesAndSpacing() throws {
+            // Loose list with blank lines must stay whole.
+            let looseList = (0 ..< 300)
+                .map { "- List item \($0) with enough prose to cross the streaming limit cleanly." }
+                .joined(separator: "\n\n")
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: looseList),
+                "Blank lines inside a loose list must not split"
+            )
+
+            // Indented block directly after a list must not split at that blank line.
+            let tightList = (0 ..< 220)
+                .map { "- Tight list item \($0) padding the list past the prefix threshold." }
+                .joined(separator: "\n")
+            let growingLines = Array(repeating: String(repeating: "g", count: 55), count: 130).joined(separator: "\n")
+            let listThenIndented = tightList + "\n\n Indented paragraph directly after list.\n\n" + growingLines
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: listThenIndented),
+                "Must not split directly after a list when the next block is indented"
+            )
+
+            // Growing last paragraph (no blank line after it) must not split before it.
+            let longParagraph = Array(repeating: String(repeating: "p", count: 60), count: 230).joined(separator: "\n")
+            let growingTailParagraph = longParagraph + "\n\n" + growingLines
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: growingTailParagraph),
+                "Must not split before an unterminated trailing paragraph"
+            )
+
+            // Before a non-indented ATX heading splits even without a trailing blank line after the heading.
+            let headingMarker = "## Next Section\n"
+            let beforeATXHeading = longParagraph + "\n\n" + headingMarker + growingLines
+            let headingBoundary = try XCTUnwrap(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: beforeATXHeading),
+                "Should split before an ATX heading"
+            )
+            let expectedHeadingOffset = try XCTUnwrap(beforeATXHeading.range(of: headingMarker)).lowerBound
+            XCTAssertEqual(
+                headingBoundary.utf16Offset,
+                beforeATXHeading.utf16.distance(from: beforeATXHeading.startIndex, to: expectedHeadingOffset)
+            )
+
+            // Never split directly before a pipe table or code block (spacing and top-border clipping).
+            let pipeTable = "| Col A | Col B |\n| --- | --- |\n" +
+                Array(repeating: "| alpha value | beta value |", count: 300).joined(separator: "\n")
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: longParagraph + "\n\n" + pipeTable),
+                "Must not split directly before a table"
+            )
+            let codeBlock = "```swift\n" + Array(repeating: "let item = computeValue(42)", count: 320).joined(separator: "\n") + "\n```"
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: longParagraph + "\n\n" + codeBlock),
+                "Must not split directly before a code block"
+            )
+
+            // Splits after a table or closed fenced code block followed by a blank line.
+            let afterTableMarker = "## After Table\n"
+            let afterTable = pipeTable + "\n\n" + afterTableMarker + growingLines
+            let tableBoundary = try XCTUnwrap(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: afterTable),
+                "Should split after a table followed by a blank line"
+            )
+            let expectedTableOffset = try XCTUnwrap(afterTable.range(of: afterTableMarker)).lowerBound
+            XCTAssertEqual(
+                tableBoundary.utf16Offset,
+                afterTable.utf16.distance(from: afterTable.startIndex, to: expectedTableOffset)
+            )
+
+            let afterCodeMarker = "## After Code\n"
+            let afterCode = codeBlock + "\n\n" + afterCodeMarker + growingLines
+            let codeBoundary = try XCTUnwrap(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: afterCode),
+                "Should split after a closed fenced code block"
+            )
+            let expectedCodeOffset = try XCTUnwrap(afterCode.range(of: afterCodeMarker)).lowerBound
+            XCTAssertEqual(
+                codeBoundary.utf16Offset,
+                afterCode.utf16.distance(from: afterCode.startIndex, to: expectedCodeOffset)
+            )
+
+            // Never split directly before or after a thematic break (extra +19pt gap).
+            let afterHR = codeBlock + "\n\n---\n\n## After HR\n" + growingLines
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: afterHR),
+                "Must not split directly before or after a thematic break"
+            )
+        }
+
+        func testFreezeBoundaryStopsAtTheLastCompleteLineInTheFirst32KiB() throws {
+            // The heading ends at byte 32,766. The next character crosses the window edge.
+            let prefix = String(repeating: "🌊", count: 8190) + "\n\n"
+            let text = prefix + "# A\n🌊\n\n" + Self.paragraphs(180)
+
+            let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text))
+
+            XCTAssertEqual(boundary.utf16Offset, prefix.utf16.count)
+        }
+
         /// Lays out the host and services the main actor until `condition` holds.
         private func waitUntil(
             _ host: MarkdownVisibilityHost,
