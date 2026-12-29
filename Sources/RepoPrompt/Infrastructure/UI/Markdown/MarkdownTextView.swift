@@ -243,7 +243,7 @@ enum MarkdownStreamingFreezeBoundaryResolver {
         return hasAtLeastLines(extremeLineThreshold, in: text)
     }
 
-    // A definition anywhere in the reply can resolve a reference on the other side of the split.
+    /// A definition anywhere in the reply can resolve a reference on the other side of the split.
     static func hasIndependentBlocks(_ text: String) -> Bool {
         text.range(of: "]:", options: .literal) == nil
     }
