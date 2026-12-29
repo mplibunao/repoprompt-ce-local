@@ -198,7 +198,16 @@ enum MarkdownStreamingSegmentationPolicy {
 }
 
 struct MarkdownStreamingFreezeBoundary: Equatable {
-    let utf16Offset: Int
+    let prefix: String
+
+    var utf16Offset: Int {
+        prefix.utf16.count
+    }
+
+    func canReuse(in text: String) -> Bool {
+        text.utf8.count - prefix.utf8.count >= MarkdownStreamingFreezeBoundaryResolver.minimumTailUTF8Bytes
+            && text.utf8.starts(with: prefix.utf8)
+    }
 }
 
 enum MarkdownStreamingFreezeBoundaryResolver {
@@ -227,7 +236,10 @@ enum MarkdownStreamingFreezeBoundaryResolver {
         guard shouldConsiderSegmentation(for: text) else { return nil }
         let utf8 = text.utf8
         let total = utf8.count
+
+        // A link definition anywhere in the reply can resolve a reference on the other side of the split.
         guard total >= minimumPrefixUTF8Bytes + minimumTailUTF8Bytes,
+              text.range(of: "]:", options: .literal) == nil,
               let probe = boundaryProbe(in: utf8, total: total)
         else {
             return nil
@@ -267,8 +279,7 @@ enum MarkdownStreamingFreezeBoundaryResolver {
 
         guard let utf8Offset = lastValidUTF8Offset else { return nil }
         let boundaryIndex = utf8.index(utf8.startIndex, offsetBy: utf8Offset)
-        let utf16Offset = text.utf16.distance(from: text.utf16.startIndex, to: boundaryIndex)
-        return MarkdownStreamingFreezeBoundary(utf16Offset: utf16Offset)
+        return MarkdownStreamingFreezeBoundary(prefix: String(text[..<boundaryIndex]))
     }
 
     static func split(text: String, atUTF16Offset utf16Offset: Int) -> (prefix: String, tail: String)? {
@@ -295,9 +306,9 @@ enum MarkdownStreamingFreezeBoundaryResolver {
         var blankLineEnds: [Int: Int] = [:]
 
         for byte in utf8[startIndex ..< endIndex] {
-            // Bare CR shifts CommonMark line numbers relative to LF counting; stop at the prior complete line.
+            // A bare CR puts CommonMark line numbers out of sync with our LF offsets.
             if pendingCR, byte != 0x0A {
-                break
+                return nil
             }
             offset += 1
             pendingCR = byte == 0x0D
@@ -475,8 +486,8 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
     let suppressBareLinksTouchingEndBoundary: Bool
     let initialBoundary: MarkdownStreamingFreezeBoundary
 
-    /// Latched on first mount so a growing reply never moves the split and makes the text jump.
-    @State private var frozenBoundaryUTF16Offset: Int
+    /// Keep the split steady as text arrives, but never cut a replacement at the old position.
+    @State private var frozenBoundary: MarkdownStreamingFreezeBoundary
 
     init(
         text: String,
@@ -494,11 +505,12 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
         self.bareURLLinkificationPolicy = bareURLLinkificationPolicy
         self.suppressBareLinksTouchingEndBoundary = suppressBareLinksTouchingEndBoundary
         self.initialBoundary = initialBoundary
-        _frozenBoundaryUTF16Offset = State(initialValue: initialBoundary.utf16Offset)
+        _frozenBoundary = State(initialValue: initialBoundary)
     }
 
     var body: some View {
-        if let segments = textSegments {
+        let boundary = frozenBoundary.canReuse(in: text) ? frozenBoundary : initialBoundary
+        if let segments = MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: boundary.utf16Offset) {
             VStack(alignment: .leading, spacing: 0) {
                 if !segments.prefix.isEmpty {
                     MarkdownTextView(
@@ -525,6 +537,9 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
                     allowsStreamingSegmentation: false
                 )
             }
+            .onChange(of: boundary) { _, current in
+                frozenBoundary = current
+            }
         } else {
             MarkdownTextView(
                 text: text,
@@ -548,10 +563,6 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
             lhs.bareURLLinkificationPolicy == rhs.bareURLLinkificationPolicy &&
             lhs.suppressBareLinksTouchingEndBoundary == rhs.suppressBareLinksTouchingEndBoundary &&
             lhs.initialBoundary == rhs.initialBoundary
-    }
-
-    private var textSegments: (prefix: String, tail: String)? {
-        MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: frozenBoundaryUTF16Offset)
     }
 }
 

@@ -745,6 +745,52 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             )
         }
 
+        func testFreezeBoundaryRequiresIndependentBlocksWithinTheWindow() {
+            let lead = String(repeating: "a", count: 9000)
+            let tail = String(repeating: "b", count: 12000)
+            let longBlock = String(repeating: "A line of a long block.\n", count: 1500)
+            let paragraphs = Self.paragraphs(450)
+            let definition = "[id]: https://example.com"
+            let cases: [(String, String, Int?)] = [
+                ("block quote", lead + "\n\n> quoted\n\n" + tail, nil),
+                ("setext heading", lead + "\n\nHeading\n===\n\n\n" + tail, lead.utf16.count + 2),
+                ("CRLF", lead + "\r\n\r\n# Next\r\n" + tail, lead.utf16.count + 4),
+                ("bare CR", lead + "\n\n# Next\ntext\r" + tail, nil),
+                ("definition first", definition + "\n\n" + paragraphs + "\n\n[text][id]", nil),
+                ("definition past the window", "[text][id]\n\n" + paragraphs + "\n\n" + definition, nil),
+                ("long first block", "```\n" + longBlock + "```\n\n" + paragraphs, nil),
+                ("long second paragraph", lead + "\n\n" + longBlock + "\n" + paragraphs, nil)
+            ]
+
+            for (name, text, offset) in cases {
+                let boundary = MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text)
+                XCTAssertEqual(boundary?.utf16Offset, offset, name)
+            }
+        }
+
+        func testReplacingStreamingTextResetsTheSplitAndKeepsItAsTheReplyGrows() async throws {
+            let first = String(repeating: "a", count: 9000) + "\n\n"
+            let replacement = String(repeating: "a", count: 12000) + "\n\n"
+            let tail = "## Next\n" + String(repeating: "b", count: 12000)
+            let growth = "\n\n## Later\n" + String(repeating: "c", count: 5000)
+            let host = MarkdownVisibilityHost(text: first + tail)
+            defer { host.close() }
+
+            let renderedTail = Self.compile(tail).string
+            let initial = [Self.compile(first).string, renderedTail].sorted()
+            try await waitUntil(host, "first split") { host.nativeStrings == initial }
+
+            host.model.text = replacement + tail
+            let prefix = Self.compile(replacement).string
+            let replaced = [prefix, renderedTail].sorted()
+            try await waitUntil(host, "replacement prefix") { host.nativeStrings != initial }
+            XCTAssertTrue(host.nativeStrings == replaced, "The old split cuts the replacement paragraph in two")
+
+            host.model.text += growth
+            let grown = [prefix, Self.compile(tail + growth).string].sorted()
+            try await waitUntil(host, "visible growth after replacement") { host.nativeStrings == grown }
+        }
+
         func testFreezeBoundaryStopsAtTheLastCompleteLineInTheFirst32KiB() throws {
             // The heading ends at byte 32,766. The next character crosses the window edge.
             let prefix = String(repeating: "🌊", count: 8190) + "\n\n"
