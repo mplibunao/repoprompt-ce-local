@@ -2462,12 +2462,14 @@ import XCTest
         }
 
         /// When a chat's Codex process ends during a run, the run fails at once and says so. What had
-        /// arrived stays, a question that the process asked closes, and no process starts by itself.
+        /// arrived stays, a question that the process asked closes, a queued message goes back to the message
+        /// box, and no process starts by itself.
         /// The next message resumes the same thread in a new process.
         func testCodexProcessEndingFailsItsRunAndTheNextMessageResumesTheThread() async throws {
             enum Work: CaseIterable {
                 case reply
                 case openQuestion
+                case queuedMessage
                 case compaction
             }
             for work in Work.allCases {
@@ -2500,6 +2502,11 @@ import XCTest
                         itemID: "command"
                     )))
                     try await eventually { session.pendingApproval != nil }
+                } else if work == .queuedMessage {
+                    try await eventually { session.codexAuthoritativeActiveTurn != nil }
+                    fixture.controller.steerError = turnIsNotSteerable
+                    XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued", tabID: fixture.tabID), .submitted)
+                    try await eventually { !session.codexFallbackQueue.isEmpty }
                 }
 
                 fixture.controller.loseTransport()
@@ -2510,10 +2517,12 @@ import XCTest
                 XCTAssertEqual(session.runState, .failed, "\(work)")
                 XCTAssertEqual(session.lastTerminalCommitRevision?.failureReason, .processCrash, "\(work)")
                 XCTAssertEqual(
-                    fixture.errorTexts,
+                    // The message that comes back has an error of its own above this one.
+                    work == .queuedMessage ? Array(fixture.errorTexts.suffix(1)) : fixture.errorTexts,
                     ["Codex's process ended before it finished. The conversation is kept. Send a message to continue."],
                     "\(work)"
                 )
+                XCTAssertEqual(session.draftText, work == .queuedMessage ? "queued" : "", "\(work)")
                 XCTAssertNil(session.pendingApproval, "\(work)")
                 XCTAssertEqual(session.items.contains { $0.text == "partial reply" }, work == .reply, "\(work)")
                 XCTAssertEqual(replacement.startOrResumeCount, 0, "\(work): a process started without a message")

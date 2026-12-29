@@ -9,6 +9,7 @@ When a chat's Codex process ends during a run, the run fails at once and says so
 | 1. A dead process ends its run | done | none, written by the orchestrator; pair, one for the review and one for the refactor pass | `fix(codex): end a run when its Codex process ends`, `refactor(codex): leave the reconnect to the stall watchdog` |
 | 2. One owner for a sign-in recovery | done | none, written by the orchestrator; pair, one for the review and one for the refactor pass | `fix(codex): finish a sign-in recovery that started in the event stream` |
 | 3. Send again only what Codex refused | done | none, written by the orchestrator; pair, one for the review and one for the refactor pass | `fix(codex): send a first message again only when Codex refused it` |
+| 4. A late Codex timeout after a provider switch | done | none, written by the orchestrator; pair, one for the review and one for the refactor pass | `fix(codex): ignore a late start after the chat left Codex` |
 
 ## 1. A dead process ends its run
 
@@ -66,3 +67,13 @@ When a chat's Codex process ends during a run, the run fails at once and says so
 - Limit: a process can exit just before the message is written. The error is the same as for one that exits afterwards, so that message isn't sent again either. Source: review.
 - Evidence: the 13 affected suites passed (245 tests). On the commit before, a message went out twice after the process had exited, a refused message stayed in the chat with the wrong notice, and Stop waited for the refresh. Without the rule for a refused resend, its case failed. With the refusal decided by the text, a refusal that mentioned a timeout wasn't sent again. With the failed reply reported as an error, the message went out twice.
 - Not checked yet: the debug app. That run comes before the pull request opens.
+
+## 4. A late Codex timeout after a provider switch
+
+- Decision: the provider check covers `/compact` too, because it shows the same error. Source: orchestrator judgment.
+- Decision: `/goal <objective>` adds its row to the chat before Codex starts, so a chat that leaves Codex first now says that the goal has no effect. The badge on the row describes the objective and no longer says that the message set a goal, because the badge is there before Codex answers. Source: review; the wording is orchestrator judgment.
+- Decision: `/goal` gives an idle chat its run state back when it ends, also after a sign-in refresh replaced its progress text. `main` leaves that chat shown as running. Source: review.
+- Decision: switching away and back to Codex before the timeout still shows the old error. It takes two switches during one start, so it isn't worth another check. Source: orchestrator judgment, against a review suggestion.
+- Limit, as on `main`: if the chat switches while it is still loading, before the command looks at the provider, the command's error row still lands in the other provider's chat. Source: review.
+- Evidence: the 13 affected suites passed (248 tests), and so did `make dev-lint`, `make guardrails` and the product build. On the commit before, `/goal` and `/compact` both left the timeout in the chat and marked it for a reconnect. Without the two later changes, the goal's row had no outcome, and the idle chat kept its running state.
+- Not checked in the debug app: the timeout takes two minutes and a Codex that doesn't answer.

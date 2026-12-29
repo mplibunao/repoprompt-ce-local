@@ -2675,8 +2675,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private static let compactionRequestedMessage = "Requested Codex context compaction."
 
     /// Runs a control-plane command. `compactionID` names the `/compact` the session accepted; the
-    /// compaction begins only while that record is still pending for the same chat. Returns nil when
-    /// the command no longer belongs to the session's chat and did nothing.
+    /// compaction begins only while that record is still pending for the same chat. Returns nil when the
+    /// result has no place in the chat any more: the compaction no longer belongs to it, or the chat left
+    /// Codex while the command ran.
     func executeNativeSlashCommand(
         _ command: NativeSlashCommand,
         argumentsText: String,
@@ -2685,7 +2686,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         selectedWorkflowForGoal: AgentWorkflowDefinition? = nil,
         semanticRunStateForControlCommand: AgentSessionRunState? = nil
     ) async -> NativeSlashCommandExecutionResult? {
-        switch command {
+        let startedOnCodex = session.selectedAgent == .codexExec
+        let result: NativeSlashCommandExecutionResult? = switch command {
         case .compact:
             await executeCompactSlashCommand(session: session, compactionID: compactionID)
         case .goal:
@@ -2698,6 +2700,11 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         case .computerUse:
             .failed("/computer-use starts a guided Codex turn and cannot be executed as a control-plane command.")
         }
+        guard startedOnCodex, session.selectedAgent != .codexExec else { return result }
+        // The chat switched to another provider meanwhile, and that conversation is gone. A new goal already
+        // has its row in the chat, so the chat says what became of it.
+        guard command == .goal, case .setObjective = Self.goalSlashAction(from: argumentsText) else { return nil }
+        return .failed("The Codex goal has no effect, because the chat switched to another provider.")
     }
 
     private func executeCompactSlashCommand(
@@ -7078,12 +7085,15 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         // A start's failure belongs to the controller and attempt it began under. Once either was
         // replaced while the start was suspended, the failure is obsolete: it reports superseded
         // and neither retires nor marks for reconnect the controller that replaced it. A candidate
-        // that was only cleared has no replacement to protect, so its failure is still reported.
+        // that was only cleared has no replacement to protect, so its failure is still reported, unless
+        // the chat left Codex.
         func failedCandidateIsCurrent(
             _ candidate: (any CodexSessionControlling)?,
             generation: UUID
         ) -> Bool {
-            guard session.activeRunAttemptID == runAttemptIDAtEntry else { return false }
+            guard session.selectedAgent == .codexExec,
+                  session.activeRunAttemptID == runAttemptIDAtEntry
+            else { return false }
             guard let installed = session.codexController else {
                 // Clearing an idle session's controller can clear its run ID as well.
                 return session.runID == nil || session.runID == runID
