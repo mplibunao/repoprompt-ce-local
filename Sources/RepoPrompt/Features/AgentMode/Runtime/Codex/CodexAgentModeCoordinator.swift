@@ -5800,6 +5800,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         codexSignInRecoveriesByTabID.removeValue(forKey: tabID)?.task.cancel()
     }
 
+    /// Nil when the caller is cancelled. The refresh itself goes on, because other chats can share it, and
+    /// it can take minutes when a sign-in is open.
+    private func refreshCodexSignInUnlessCancelled() async -> CodexManagedAuthRefreshResult? {
+        let (results, continuation) = AsyncStream<CodexManagedAuthRefreshResult>.makeStream()
+        Task { [authRecovery] in
+            await continuation.yield(authRecovery.refreshManagedAccount())
+            continuation.finish()
+        }
+        return await results.first { _ in true }
+    }
+
     /// The steps of a sign-in recovery. They handle no Codex event, because an event can wait for this
     /// recovery.
     private func resendAfterCodexSignInRefresh(
@@ -5815,8 +5826,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
 
         let conversationID = session.codexConversationID
-        let refresh = await authRecovery.refreshManagedAccount()
-        guard isOurs() else { return .notOurs }
+        guard let refresh = await refreshCodexSignInUnlessCancelled(), isOurs() else { return .notOurs }
         switch refresh {
         case let .requiresUserLogin(guidance):
             markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-required")
@@ -5879,6 +5889,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         guard let replayTurn = session.codexPendingAuthRetryTurn, replayTurn.expectedTurnID == nil else {
             return .failed(reason: "managed-auth-recovery-steer", message: failureMessage)
         }
+        let wasRefused = replayTurn.delivery?.state == .unsent
 
         do {
             let hookGateDispatchOwnerToken = try await gateFirstTurnForCodexHooks(
@@ -5906,8 +5917,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 controller: controller,
                 session: session
             ) {
-                // From here on Codex may have the message, so a failure must not return it.
-                session.startupTicket?.returnMessageOfFailedStart = nil
+                // From here on Codex may have the message, so only a refusal returns it.
+                replayTurn.delivery?.state = .uncertain
                 return try await controller.startUserTurn(
                     text: replayTurn.text,
                     images: replayTurn.images,
@@ -5917,6 +5928,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 )
             }
             dispatched = true
+            replayTurn.delivery?.state = .accepted
             if isOurs(), session.codexController === controller {
                 await applySuccessfulCodexNativeSend(
                     for: session,
@@ -5927,6 +5939,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             return .resent
         } catch {
+            if wasRefused, CodexAppServerClient.isRefusal(error) {
+                replayTurn.delivery?.state = .unsent
+            }
             // A watchdog that replaced the silent connection reads the thread and settles the run. Its key
             // has the run ID of this reconnect, so it isn't one that waits for this recovery.
             if let runID = session.runID, isOurs(), session.codexController !== controller {
@@ -7501,6 +7516,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             reasoningEffort: selection.reasoningEffort,
             serviceTier: selection.serviceTier,
             attachmentReservationID: attachmentReservationID,
+            delivery: delivery,
             expectedTurnID: wasRunAlreadyActive
                 ? session.codexAuthoritativeActiveTurn?.turnID
                 : nil,
@@ -7651,6 +7667,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             )
         }
 
+        var startMayHaveArrived = false
         do {
             setRunningStatus("Sending message…", source: .transport, session: session, urgent: true)
             switch dispatchPlan {
@@ -7678,6 +7695,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                         session: session
                     ) {
                         detachCodexFallbackAttachmentReservation(attachmentReservationID, session: session)
+                        startMayHaveArrived = true
                         delivery?.state = .uncertain
                         return try await controller.startUserTurn(
                             text: text,
@@ -7788,9 +7806,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     return .sent
                 case .cancelled:
                     return .cancelled
+                case .notOurs where delivery?.state == .unsent && !(ownsAttempt() && session.runState.isActive):
+                    return .preDispatchRejected(message: "Codex send was cancelled before provider dispatch.")
                 case .failed, .notOurs:
                     return .failed(message: "Codex native send failed after managed authentication recovery.")
                 }
+            }
+            // The controller changes before a recovery that the event task started sends the message again.
+            if !wasRunAlreadyActive, session.codexController === controller, CodexAppServerClient.isRefusal(error) {
+                startMayHaveArrived = false
+                delivery?.state = .unsent
             }
             // The event task can have reported the same failure first.
             if !wasRunAlreadyActive, let recovery = signInRetry.recovery {
@@ -7820,7 +7845,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             session.codexPendingTurnKind = nil
             logCodex("[AgentModeVM] sendCodexNativeMessage: error - \(error)")
-            if !wasRunAlreadyActive, let end = await recoverCodexSignIn(
+            // Codex can have acted on a message that it didn't refuse, so that one isn't sent again. The
+            // error of a process that exited doesn't tell whether the message went out, and it can quote a
+            // sign-in failure from the process's output.
+            if !wasRunAlreadyActive, !startMayHaveArrived, let end = await recoverCodexSignIn(
                 for: session,
                 issue: nil,
                 message: error.localizedDescription,

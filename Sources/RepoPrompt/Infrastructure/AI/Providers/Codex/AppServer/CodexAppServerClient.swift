@@ -112,6 +112,8 @@ actor CodexAppServerClient {
         let code: Int?
         let message: String
         let data: CodexJSONValue?
+        /// Codex sent this error, so it didn't act on the request. After a timeout it still can.
+        var isAnswer = false
 
         var userFacingMessage: String {
             guard ["initialize", "thread/resume"].contains(method),
@@ -404,6 +406,11 @@ actor CodexAppServerClient {
         return candidates.contains(where: isTimeoutErrorMessage)
     }
 
+    static func isRefusal(_ error: Error) -> Bool {
+        guard case let .requestFailed(failure)? = error as? ClientError else { return false }
+        return failure.isAnswer
+    }
+
     static func isAmbiguousMutationError(_ error: Error) -> Bool {
         error is AmbiguousMutationError
     }
@@ -433,7 +440,8 @@ actor CodexAppServerClient {
             method: method,
             code: code,
             message: message,
-            data: errorObject["data"].flatMap(CodexJSONValue.from)
+            data: errorObject["data"].flatMap(CodexJSONValue.from),
+            isAnswer: true
         )
     }
 
@@ -2379,12 +2387,12 @@ actor CodexAppServerClient {
             serverRequestContinuations.count
         }
 
-        func debugBeginTransportFailure() {
+        func debugBeginTransportFailure(_ failure: ClientError = .processNotRunning) {
             let generation = transportGeneration
             beginTransportTermination(
                 flushStdout: false,
                 expectedGeneration: generation,
-                requestFailure: .processNotRunning,
+                requestFailure: failure,
                 reason: .stdoutEOF
             )
         }

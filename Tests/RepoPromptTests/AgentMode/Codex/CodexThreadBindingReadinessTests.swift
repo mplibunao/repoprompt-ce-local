@@ -105,34 +105,7 @@ import XCTest
         /// expected-PID registration, and leaves the controller able to start again.
         func testRequestBackedBindingFailureCleansUpAndAllowsARetry() async throws {
             let registrations = PIDRegistrationRecorder()
-            let client = CodexAppServerClient(
-                livenessProbe: { _ in true },
-                // A real app-server must never be spawned; the installed test transport stands in.
-                processSpawnPreparation: { throw RealAppServerSpawnAttempted() },
-                runtimeStatePreparer: { _ in },
-                expectedAgentPIDRegistrar: .init(
-                    register: { pid, _, _ in registrations.record("register \(pid)") },
-                    clear: { pid, _, _ in registrations.record("clear \(pid)") }
-                )
-            )
-            var options = CodexNativeSessionController.Options.agentModeDefault(goalSupportEnabledProvider: { false })
-            options.repoPromptMCPProvisioner = { _ in }
-            // The launch policy startup applies, applied first: a policy change would otherwise
-            // terminate the test transport.
-            await client.updateProcessLaunchPolicy(
-                featurePolicy: .resolved(goalsEnabled: false, memoriesEnabled: false, computerUseEnabled: false, capabilities: .disabled),
-                modelReasoningSummary: options.processModelReasoningSummary
-            )
-            await client.debugInstallPreparedRuntime(CodexRuntimeAuthority.Runtime(
-                executableURL: storageRoot.appendingPathComponent("codex"),
-                version: .init(major: 0, minor: 149, patch: 0),
-                source: .externalOverride,
-                statePaths: .init(
-                    codexHome: storageRoot.appendingPathComponent("codex-home"),
-                    sqliteHome: storageRoot.appendingPathComponent("codex-sqlite")
-                )
-            ))
-            await client.debugInstallTestTransport()
+            let (client, options) = await makeStartableClient(registrations: registrations)
             let transportGeneration = await client.debugTransportGeneration()
 
             let requests = ThreadRequestScript(responses: [
@@ -196,6 +169,105 @@ import XCTest
             let generationAfterStarts = await client.debugTransportGeneration()
             XCTAssertEqual(generationAfterStarts, transportGeneration, "startup replaced the test transport")
             await shutDown()
+        }
+
+        /// A client whose process is a test transport, and the options its controller starts with.
+        private func makeStartableClient(
+            registrations: PIDRegistrationRecorder
+        ) async -> (CodexAppServerClient, CodexNativeSessionController.Options) {
+            let client = CodexAppServerClient(
+                // Nobody reads the test transport's pipe, and writing to it would end the test process.
+                writeFrameHandler: { _, _ in },
+                livenessProbe: { _ in true },
+                // A real app-server must never be spawned; the installed test transport stands in.
+                processSpawnPreparation: { throw RealAppServerSpawnAttempted() },
+                runtimeStatePreparer: { _ in },
+                expectedAgentPIDRegistrar: .init(
+                    register: { pid, _, _ in registrations.record("register \(pid)") },
+                    clear: { pid, _, _ in registrations.record("clear \(pid)") }
+                )
+            )
+            var options = CodexNativeSessionController.Options.agentModeDefault(goalSupportEnabledProvider: { false })
+            options.repoPromptMCPProvisioner = { _ in }
+            // The launch policy startup applies, applied first: a policy change would otherwise
+            // terminate the test transport.
+            await client.updateProcessLaunchPolicy(
+                featurePolicy: .resolved(goalsEnabled: false, memoriesEnabled: false, computerUseEnabled: false, capabilities: .disabled),
+                modelReasoningSummary: options.processModelReasoningSummary
+            )
+            await client.debugInstallPreparedRuntime(CodexRuntimeAuthority.Runtime(
+                executableURL: storageRoot.appendingPathComponent("codex"),
+                version: .init(major: 0, minor: 149, patch: 0),
+                source: .externalOverride,
+                statePaths: .init(
+                    codexHome: storageRoot.appendingPathComponent("codex-home"),
+                    sqliteHome: storageRoot.appendingPathComponent("codex-sqlite")
+                )
+            ))
+            await client.debugInstallTestTransport()
+            return (client, options)
+        }
+
+        /// Codex took the message, so nothing sends it again, also when its process ends before the app could
+        /// answer a request and what the process wrote last reads like a sign-in failure.
+        func testProcessEndingBeforeAReplyDoesNotSendTheMessageAgain() async throws {
+            let (client, defaults) = await makeStartableClient(registrations: PIDRegistrationRecorder())
+            let exited = CodexAppServerClient.ClientError.processExited(.init(
+                executablePath: "/usr/local/bin/codex",
+                launchDirectory: "/tmp",
+                pid: 4242,
+                status: .exited(code: 1),
+                stderrTail: Data("external auth is active".utf8),
+                stderrWasTruncated: false,
+                stderrWasSettled: true
+            ))
+            var options = defaults
+            options.authTokensRefreshHandler = { _ in
+                await client.debugBeginTransportFailure(exited)
+                return .init(accessToken: "token", chatgptAccountID: "account", chatgptPlanType: nil)
+            }
+            let turns = ThreadRequestScript(responses: [["turn": ["id": "turn-1"]], ["turn": ["id": "turn-2"]]])
+            let controller = CodexNativeSessionController(
+                client: client,
+                runID: UUID(),
+                tabID: UUID(),
+                windowID: 1,
+                workspacePaths: .uniform(storageRoot.path),
+                options: options,
+                requestExecutor: { method, params, _ in
+                    switch method {
+                    case "thread/start":
+                        // The conversation that a replacement controller resumes as well.
+                        return ["thread": ["id": "startup-ticket-test"]]
+                    case "hooks/list":
+                        let cwd = (params?["cwds"] as? [String])?.first ?? ""
+                        return ["data": [["cwd": cwd, "hooks": [[String: Any]](), "errors": [String](), "warnings": [String]()]]]
+                    case "turn/start":
+                        return turns.next()
+                    default:
+                        return [:]
+                    }
+                }
+            )
+            let recovery = GatedAuthRecovery(result: .recovered(account: nil))
+            recovery.gate.release()
+            let fixture = makeFixture(authRecovery: recovery, firstController: controller)
+            let first = try fixture.submit("first")
+            try await startupTestJoin(first.task)
+            XCTAssertEqual(turns.count, 1)
+            XCTAssertEqual(fixture.session.runState, .running)
+
+            await client.debugIngestRawStdoutLine(Data(
+                #"{"id":7,"method":"account/chatgptAuthTokens/refresh","params":{"reason":"unauthorized"}}"#.utf8
+            ))
+            let ended = await startupTestWaitBounded { !fixture.session.runState.isActive }
+            XCTAssertTrue(ended, "the run went on without its process")
+            XCTAssertEqual(fixture.session.lastTerminalCommitRevision?.failureReason, .processCrash)
+            XCTAssertEqual(fixture.errorTexts, [
+                "Codex's process ended before it finished. The conversation is kept. Send a message to continue."
+            ])
+            XCTAssertEqual(turns.count, 1)
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, [], "the message went out again")
         }
 
         /// Runs a fresh start as a joined task, so a start that never returns fails the test.
@@ -853,15 +925,21 @@ import XCTest
         private func makeFixture(
             gatesStartup: Bool = false,
             authRecovery: (any CodexManagedAuthRecovering)? = nil,
-            controllers: StartupTestCodexControllerRecorder? = nil
+            controllers: StartupTestCodexControllerRecorder? = nil,
+            firstController: CodexNativeSessionController? = nil
         ) -> StartupTestSessionFixture {
+            var firstController = firstController
             let readiness = StartupTestGatedReadiness(gatedCalls: [])
             let controller = StartupTestCodexController(gatesStartup: gatesStartup)
             let viewModel = AgentModeViewModel(
                 testWorkspacePath: storageRoot.path,
                 testWorkspaceDirectory: storageRoot,
                 codexControllerFactory: { runID, _, _, _, _, _ in
-                    controllers.map { recorder in
+                    if let first = firstController {
+                        firstController = nil
+                        return first
+                    }
+                    return controllers.map { recorder in
                         MainActor.assumeIsolated {
                             recorder.makeController(
                                 runID: runID,

@@ -374,6 +374,7 @@ final class AgentTabSession: ObservableObject {
         var reasoningEffort: String?
         var serviceTier: String?
         var attachmentReservationID: UUID?
+        var delivery: CodexDelivery?
         var expectedTurnID: String?
         let retry: CodexAgentModeCoordinator.CodexSignInRetry
     }

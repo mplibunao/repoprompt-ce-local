@@ -5095,7 +5095,7 @@ final class CodexNativeSessionController {
                     } ?? "Unsupported approval request payload for method: \(method)"
                 )
             } catch {
-                await emit(.error("Codex approval request response failed: \(error.localizedDescription)"))
+                await emitReplyFailure(error)
                 return
             }
             await emit(.error(
@@ -5210,8 +5210,15 @@ final class CodexNativeSessionController {
         do {
             try await client.respondToServerRequest(id: id, result: result)
         } catch {
-            await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
+            await emitReplyFailure(error)
         }
+    }
+
+    /// The event stream ends with the connection and reports that itself. The text of a lost connection
+    /// holds the process's stderr, which reads like an error that Codex sent.
+    private func emitReplyFailure(_ error: Error) async {
+        guard !(error is CodexAppServerClient.ClientError) else { return }
+        await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
     }
 
     private func buildApprovalRequest(
@@ -5272,7 +5279,7 @@ final class CodexNativeSessionController {
         do {
             try await client.respondToServerRequest(id: requestID, result: response.payload)
         } catch {
-            await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
+            await emitReplyFailure(error)
         }
     }
 
@@ -5464,7 +5471,7 @@ final class CodexNativeSessionController {
                 message: message
             )
         } catch {
-            await emit(.error("Codex server request response failed: \(error.localizedDescription)"))
+            await emitReplyFailure(error)
             return
         }
         await emit(.serverRequestIssue(.init(requestID: requestID, method: method, kind: kind, message: message)))

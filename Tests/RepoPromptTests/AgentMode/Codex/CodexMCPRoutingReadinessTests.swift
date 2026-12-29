@@ -30,7 +30,7 @@ import XCTest
             message: "token refresh failed"
         ))
         private let signInRefusal = CodexAppServerClient.ClientError.requestFailed(
-            .init(method: "turn/start", code: -32600, message: "external auth is active", data: nil)
+            .init(method: "turn/start", code: -32600, message: "external auth is active", data: nil, isAnswer: true)
         )
         private var storageRoot: URL!
 
@@ -873,6 +873,86 @@ import XCTest
                 XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["stopped"])
                 XCTAssertEqual(session.runState, .failed)
                 XCTAssertEqual(fixture.errorTexts, ["token refresh failed"])
+            }
+        }
+
+        /// A first message that Codex refuses with a sign-in error goes out again after the refresh. It
+        /// comes back to the message box if the refresh fails or Codex refuses it again. When the process
+        /// exits instead of answering, Codex may have acted on the message, so it isn't sent again,
+        /// whatever the process printed last.
+        func testFirstMessageGoesOutAgainOnlyIfCodexRefusedIt() async throws {
+            typealias ClientError = CodexAppServerClient.ClientError
+            let exited = ClientError.processExited(.init(
+                executablePath: "/usr/local/bin/codex",
+                launchDirectory: "/tmp",
+                pid: 4242,
+                status: .exited(code: 1),
+                stderrTail: Data("external auth is active".utf8),
+                stderrWasTruncated: false,
+                stderrWasSettled: true
+            ))
+            // Read from Codex's own answer, whose text names a timeout of its own.
+            let refusedForATimeout = try ClientError.requestFailed(XCTUnwrap(CodexAppServerClient.requestFailure(
+                method: "turn/start",
+                errorObject: ["code": -32600, "message": "external auth is active, account lookup timed out after 5s"]
+            )))
+            // The client's own error when no answer came. Its text names the sign-in, so that only the missing
+            // answer keeps the message from going out again.
+            let noAnswer = ClientError.requestFailed(.init(
+                method: "turn/start",
+                code: nil,
+                message: "Request timed out after 120.0s, external auth is active",
+                data: nil
+            ))
+            let mayHaveArrived = "Codex may have received this message."
+            let signIn = "Sign in to Codex again."
+            let cases: [(label: String, error: ClientError, refresh: CodexManagedAuthRefreshResult, sent: [[String]], draft: String, shownError: String?)] = [
+                ("refused", signInRefusal, .recovered(account: nil), [["first"], ["first"]], "", nil),
+                ("refused for a timeout", refusedForATimeout, .recovered(account: nil), [["first"], ["first"]], "", nil),
+                ("refused twice", signInRefusal, .recovered(account: nil), [["first"], ["first"]], "first", CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage),
+                ("refused, sign-in needed", signInRefusal, .requiresUserLogin(message: signIn), [["first"]], "first", signIn),
+                ("process exited", exited, .recovered(account: nil), [["first"]], "", mayHaveArrived),
+                ("no answer in time", noAnswer, .recovered(account: nil), [["first"]], "", mayHaveArrived)
+            ]
+            for (label, error, refresh, sent, draft, shownError) in cases {
+                let controllers = StartupTestCodexControllerRecorder()
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: true,
+                    controllers: controllers,
+                    authRecovery: CountingAuthRecovery(result: refresh)
+                ) { fixture in
+                    controllers.configure = { [first = fixture.controller] controller in
+                        controller.startUserTurnError = controller === first || label == "refused twice" ? error : nil
+                    }
+                    let first = try fixture.submit("first")
+                    try await startupTestJoin(first.task)
+                    XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts), sent, label)
+                    XCTAssertEqual(fixture.session.runState, shownError == nil ? .running : .failed, label)
+                    XCTAssertEqual(fixture.session.draftText, draft, label)
+                    XCTAssertEqual(fixture.errorTexts.contains { $0 == shownError }, shownError != nil, "\(label): \(fixture.errorTexts)")
+                    XCTAssertEqual(fixture.errorTexts.contains(mayHaveArrived), shownError == mayHaveArrived, label)
+                }
+            }
+        }
+
+        /// Codex never got a message that it refused, so Stop during the refresh that follows returns it,
+        /// and doesn't wait for the refresh, which can take minutes.
+        func testStopDuringTheRefreshReturnsARefusedMessage() async throws {
+            let refreshGate = StartupTestHeldGate()
+            try await withRoutingFixture(
+                routesOnPolicyInstall: true,
+                authRecovery: CountingAuthRecovery(gate: refreshGate)
+            ) { fixture in
+                fixture.cleanup.heldGates.append(refreshGate)
+                fixture.controller.startUserTurnError = signInRefusal
+                let first = try fixture.submit("first")
+                try await startupTestEventually { refreshGate.isWaiting }
+                try await startupTestSettle(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                try await startupTestJoin(first.task)
+                XCTAssertTrue(refreshGate.isWaiting)
+                XCTAssertEqual(fixture.session.runState, .cancelled)
+                XCTAssertEqual(fixture.session.draftText, "first")
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
             }
         }
 

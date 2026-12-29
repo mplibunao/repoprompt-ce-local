@@ -8,6 +8,7 @@ When a chat's Codex process ends during a run, the run fails at once and says so
 | --- | --- | --- | --- |
 | 1. A dead process ends its run | done | none, written by the orchestrator; pair, one for the review and one for the refactor pass | `fix(codex): end a run when its Codex process ends`, `refactor(codex): leave the reconnect to the stall watchdog` |
 | 2. One owner for a sign-in recovery | done | none, written by the orchestrator; pair, one for the review and one for the refactor pass | `fix(codex): finish a sign-in recovery that started in the event stream` |
+| 3. Send again only what Codex refused | done | none, written by the orchestrator; pair, one for the review and one for the refactor pass | `fix(codex): send a first message again only when Codex refused it` |
 
 ## 1. A dead process ends its run
 
@@ -50,4 +51,18 @@ When a chat's Codex process ends during a run, the run fails at once and says so
 - Evidence: each protection was switched off once, and its test failed each time: the cancel at the end of a run, the watchdog's marker, the exception for a changed setting, Stop forgetting the message, the check for the new connection, the refused follow-up, the send that waits for a running recovery, `stop()` leaving recoveries and watchdogs alone, the result that stays after the recovery has ended, the check for the conversation, the send that waits for the watchdog, the check that the chat is still in its tab, and the check for a turn after an unanswered message. The new watchdog after a cancelled one was switched off together with `stop()` leaving watchdogs alone, because no test reaches it otherwise. The stalled compaction then never ended.
 - Evidence: on the code that the outside reviews read, the four tests for their findings failed. The run was given up when the first request failed late, a hidden view left an unanswered message without a watchdog, the message went into another conversation, and a stalled compaction never ended. On the code of their second reading, an archived chat sent its message again, and an unreadable thread counted as delivery.
 - Not covered by a test: closing the hook review that a resend waits for, and a sign-in recovery that starts after a watchdog was stopped in the middle of its reconnect. Both were checked only by reading the code.
+- Not checked yet: the debug app. That run comes before the pull request opens.
+
+## 3. Send again only what Codex refused
+
+- Decision: a message counts as refused only when Codex answered its request with an error. After a timeout or a process exit, Codex may have acted on it. Source: approved plan.
+- Decision: a message whose delivery is unknown stays in the chat with "Codex may have received this message.", as on `main`. The issue's comment asked for it to go back to the message box, but text there invites the second send. Source: coordinator's ruling on the plan.
+- Decision: a refused first message goes back to the message box when it isn't sent again, also when Codex refuses it twice or Stop comes during the refresh. Source: approved plan and review.
+- Decision: Stop doesn't wait for the sign-in refresh, which can take minutes when a sign-in is open. The refresh goes on, because other chats can share it. Source: review.
+- Decision: the client marks an error that Codex sent, and only that counts as a refusal. The text decided before, so a refusal that mentioned a timeout of Codex's own didn't count. Source: review.
+- Decision: if the connection is lost while the app answers a request from Codex, the controller reports only the end of the connection. The error it added before quoted the process's last output, and a sign-in text there sent the message again. Source: review.
+- Deferred to [#731](https://github.com/mplibunao/repoprompt-ce-local/issues/731): if an agent sent the message and the run is stopped during the refresh, the refused text lands in the user's message box. `main` already does that when an agent's start is stopped before its message goes out.
+- Limit, as on `main`: if the event stream starts the recovery and Codex's refusal of the first request arrives after the connection was replaced, that refusal isn't counted. If Codex refuses the message again, it stays in the chat with "Codex may have received this message." Source: review.
+- Limit: a process can exit just before the message is written. The error is the same as for one that exits afterwards, so that message isn't sent again either. Source: review.
+- Evidence: the 13 affected suites passed (245 tests). On the commit before, a message went out twice after the process had exited, a refused message stayed in the chat with the wrong notice, and Stop waited for the refresh. Without the rule for a refused resend, its case failed. With the refusal decided by the text, a refusal that mentioned a timeout wasn't sent again. With the failed reply reported as an error, the message went out twice.
 - Not checked yet: the debug app. That run comes before the pull request opens.
