@@ -74,25 +74,51 @@ final class AgentModeWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvi
         self.agentModeViewModel = agentModeViewModel
     }
 
-    func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
-        let count = agentModeViewModel?.tabsWithActiveAgentRun.count ?? 0
-        return count > 0 ? [Self.activity(count: count)] : []
+    private var tabsWithWork: Set<UUID> {
+        guard let agentModeViewModel else { return [] }
+        var tabs = agentModeViewModel.tabsWithActiveAgentRun
+        for session in agentModeViewModel.sessions.values {
+            // A first send can mark two tabs as preparing a worktree. Only the source owns the send.
+            if session.hasPendingStartup || session.activeRunOwnership != nil
+                || (session.selectedAgent == .codexExec && session.hasCodexSendInFlight)
+                || (session.isPreparingInitialWorktree && session.isComposerSubmissionInFlight)
+            {
+                tabs.insert(session.tabID)
+            }
+        }
+        return tabs
     }
 
-    static func activity(count: Int) -> WorkspaceSwitchSessionItem {
-        WorkspaceSwitchSessionItem(
+    func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
+        let count = tabsWithWork.count
+        guard count > 0 else { return [] }
+        return [WorkspaceSwitchSessionItem(
             id: "agent-mode",
             count: count,
             singularLabel: "active agent session",
             pluralLabel: "active agent sessions"
-        )
+        )]
     }
 
     func cancelSwitchSessions() async {
         guard let agentModeViewModel else { return }
-        let activeTabs = agentModeViewModel.tabsWithActiveAgentRun
-        for tabID in activeTabs {
-            await agentModeViewModel.cancelAgentRun(tabID: tabID, completion: .terminalPublished)
+        for tabID in tabsWithWork {
+            guard let session = agentModeViewModel.sessions[tabID] else { continue }
+            if session.isPreparingInitialWorktree, let attempt = session.activeComposerSubmitAttempt {
+                // The send checks its claim again when worktree creation finishes.
+                agentModeViewModel.releaseComposerSubmitClaim(.init(
+                    attempt: attempt,
+                    sourceSession: session,
+                    draftMutationGeneration: session.draftMutationGeneration
+                ))
+            } else if session.runState.isTerminalForCommit, !session.hasPendingStartup,
+                      session.activeRunOwnership == nil, session.hasCodexSendInFlight
+            {
+                // Cancelling the finished turn would wait for publication and let the next turn start.
+                agentModeViewModel.codexCoordinator.returnMessagesBeforeDrop(session)
+            } else {
+                await agentModeViewModel.cancelAgentRun(tabID: tabID, completion: .terminalPublished)
+            }
         }
     }
 }

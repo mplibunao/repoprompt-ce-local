@@ -75,6 +75,20 @@ import XCTest
             XCTAssertEqual(fixture.viewModel.mcpSnapshot(sessionID: fixture.sessionID)?.status, .running)
         }
 
+        func testSwitchCancelsAStartWaitingForCodex() async throws {
+            let fixture = makeFixture(gatedReadinessCalls: [1])
+            try await fixture.activateMCPControl(startPending: true)
+            let ticket = try fixture.submit("waiting at readiness")
+            try await eventually { fixture.readiness.isWaiting(1) }
+            let provider = AgentModeWorkspaceSwitchSessionProvider(agentModeViewModel: fixture.viewModel)
+
+            try await settleWithin(on: fixture) { await provider.cancelSwitchSessions() }
+            fixture.readiness.release(1, ready: true)
+            try await startupTestJoin(ticket.task)
+
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, [], "The switch must cancel the pending start")
+        }
+
         func testNewerUndispatchedSubmissionDoesNotReportThePreviousCompletion() async throws {
             let fixture = makeFixture()
             startupTestInstallRestoredState(
@@ -788,14 +802,7 @@ import XCTest
             )
         }
 
-        /// `/compact` waits for a follow-up that is queued behind a finished turn whose result is
-        /// still being published, also once the pending-start flag stopped masking that gap,
-        /// because a compaction would strand the follow-up. The follow-up then reaches Codex once.
-        /// `/compact` is accepted when the follow-up's turn has ended and its request has returned, also
-        /// when the turn's events carry no ID. Until the request returns, its failure would end the
-        /// run that is current then. Afterward the idle chat's Codex process can be stopped, too.
-        func testCompactWaitsForAQueuedFollowUp() async throws {
-            let fixture = makeFixture()
+        private func holdPublicationWithQueuedFollowUp(on fixture: Fixture) async throws -> StartupTestHeldGate {
             let session = fixture.session
             let coordinator = fixture.viewModel.test_codexCoordinator
             try await queueFollowUp(behindTurn: "turn-1", on: fixture)
@@ -816,6 +823,37 @@ import XCTest
             try await eventually { publication.isWaiting }
             XCTAssertFalse(session.runState.isActive)
             XCTAssertFalse(session.codexFallbackQueue.isEmpty)
+            return publication
+        }
+
+        func testSwitchCountsAndReturnsTheQueuedCodexFollowUpWhileTheTurnPublishes() async throws {
+            let fixture = makeFixture()
+            let publication = try await holdPublicationWithQueuedFollowUp(on: fixture)
+            let provider = AgentModeWorkspaceSwitchSessionProvider(agentModeViewModel: fixture.viewModel)
+            XCTAssertEqual(
+                provider.switchSessionItems().map { $0.formattedCount() },
+                ["1 active agent session"],
+                "A queued Codex follow-up must count while the result is being published"
+            )
+
+            try await settleWithin(on: fixture) { await provider.cancelSwitchSessions() }
+            XCTAssertEqual(fixture.session.draftText, "queued follow-up", "The switch must return the queued message")
+            publication.release()
+            try await eventually { !fixture.session.terminalCommitInProgress }
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+        }
+
+        /// `/compact` waits for a follow-up that is queued behind a finished turn whose result is
+        /// still being published, also once the pending-start flag stopped masking that gap,
+        /// because a compaction would strand the follow-up. The follow-up then reaches Codex once.
+        /// `/compact` is accepted when the follow-up's turn has ended and its request has returned, also
+        /// when the turn's events carry no ID. Until the request returns, its failure would end the
+        /// run that is current then. Afterward the idle chat's Codex process can be stopped, too.
+        func testCompactWaitsForAQueuedFollowUp() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let coordinator = fixture.viewModel.test_codexCoordinator
+            let publication = try await holdPublicationWithQueuedFollowUp(on: fixture)
             session.mcpFollowUpRunPendingUpdatedAt = Date().addingTimeInterval(-20)
 
             XCTAssertEqual(

@@ -166,6 +166,11 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
             XCTAssertEqual(agent.submitUserTurn(text: "Check the diff", tabID: session.tabID), .submitted)
             XCTAssertTrue(session.hasPendingStartup)
             XCTAssertFalse(agent.tabsWithActiveAgentRun.contains(session.tabID))
+            XCTAssertEqual(
+                state.workspaceManager.activeSessionSnapshot().items.map { $0.formattedCount() },
+                ["1 active agent session"],
+                "Switching before startup must ask"
+            )
 
             window.performClose(nil)
             XCTAssertEqual(prompt, activeWorkConfirmation("1 active agent session"), "Closing before startup must ask")
@@ -192,6 +197,13 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
             await agent.submitUserTurnCreatingSessionIfNeeded(text: "Check the diff", sourceTabID: source.tabID) {
                 destination.isPreparingInitialWorktree = true
                 snapshot = state.makeCloseImpactSnapshot()
+                XCTAssertEqual(
+                    state.workspaceManager.activeSessionSnapshot().items.map { $0.formattedCount() },
+                    ["1 active agent session"],
+                    "Switching during worktree creation must count the send once"
+                )
+                await state.workspaceManager.cancelActiveSessions()
+                XCTAssertFalse(source.isComposerSubmissionInFlight, "The switch must withdraw the send before the worktree is ready")
                 destination.isPreparingInitialWorktree = false
                 return nil
             }

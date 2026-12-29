@@ -864,21 +864,7 @@ class WindowState: ObservableObject {
 
     func makeCloseImpactSnapshot() -> WindowCloseImpactSnapshot {
         let manager = windowStatesManager ?? WindowStatesManager.shared
-        var items = workspaceManager.activeSessionSnapshot().items
-        let running = agentModeViewModel.tabsWithActiveAgentRun
-        let starting = agentModeViewModel.sessions.values.count { session in
-            guard !running.contains(session.tabID) else { return false }
-            // First send marks both tabs during worktree creation. Only the source owns the submission.
-            return session.hasPendingStartup || session.activeRunOwnership != nil
-                || (session.isPreparingInitialWorktree && session.isComposerSubmissionInFlight)
-        }
-        if starting > 0 {
-            let agents = AgentModeWorkspaceSwitchSessionProvider.activity(count: running.count + starting)
-            items.removeAll { $0.id == agents.id }
-            items.append(agents)
-        }
-
-        let activityItems = items.map {
+        let activityItems = workspaceManager.activeSessionSnapshot().items.map {
             WindowCloseActivityItem(
                 id: $0.id,
                 count: $0.count,
