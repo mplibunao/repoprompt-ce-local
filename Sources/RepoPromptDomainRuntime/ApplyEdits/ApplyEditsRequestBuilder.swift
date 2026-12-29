@@ -5,70 +5,40 @@ import MCP
 package struct ApplyEditsRequestBuilder {
     package init() {}
 
-    package func build(from args: [String: Value]) throws -> ApplyEditsRequest {
-        let normalized = MCPToolArgsNormalizer.normalize(
-            params: args,
-            originalToolName: "apply_edits",
-            canonicalToolName: "apply_edits"
-        )
-        return try buildFromPayload(normalized.payload)
-    }
-
     package func buildFromNormalizedPayload(_ payload: [String: Value]) throws -> ApplyEditsRequest {
-        try buildFromPayload(payload)
-    }
-
-    private func buildFromPayload(_ payload: [String: Value]) throws -> ApplyEditsRequest {
         guard let path = Self.coercePathArg(payload) else {
             throw ApplyEditsError.invalidParams("missing path")
         }
+        let mode = try mode(of: payload)
+        let replacements = switch mode {
+        case let .rewrite(newText, _): [newText]
+        case let .single(_, replace, _): [replace]
+        case let .batch(edits): edits.map(\.replace)
+        }
+        for replacement in replacements {
+            try ApplyEditsEchoGuard.validate(replacement: replacement, path: path)
+        }
+        return ApplyEditsRequest(path: path, mode: mode, verbose: payload["verbose"]?.boolValue ?? false)
+    }
 
-        let verbose = payload["verbose"]?.boolValue ?? false
-
-        let rewriteText: String? = payload["rewrite"]?.stringValue.map { cleanText($0) }
-        let onMissing = parseOnMissing(from: payload)
-
+    /// What a request asks for. Only values of the right type count, so a `rewrite` that is null doesn't make it a
+    /// rewrite. The permission check reads the kind of the request from here too.
+    package func mode(of payload: [String: Value]) throws -> ApplyEditsMode {
+        let rewriteText = payload["rewrite"]?.stringValue.map { cleanText($0) }
         let single = try parseSingleEdit(from: payload)
         let batch = try parseBatchEdits(from: payload)
-
-        let shapeCount = (rewriteText != nil ? 1 : 0) + (single != nil ? 1 : 0) + (batch != nil ? 1 : 0)
-        if shapeCount == 0 {
+        let modes: [ApplyEditsMode] = [
+            rewriteText.map { .rewrite(newText: $0, onMissing: parseOnMissing(from: payload)) },
+            single.map { .single(search: $0.search, replace: $0.replace, replaceAll: $0.replaceAll) },
+            batch.map { .batch($0) }
+        ].compactMap(\.self)
+        guard let mode = modes.first else {
             throw ApplyEditsError.invalidParams("Provide exactly one of: `rewrite`, `replace`, or `edits`.")
         }
-        if shapeCount > 1 {
+        guard modes.count == 1 else {
             throw ApplyEditsError.invalidParams("Multiple edit shapes provided. Use only one of: `rewrite`, `replace`, or `edits`.")
         }
-
-        if let rewriteText {
-            try ApplyEditsEchoGuard.validate(replacement: rewriteText, path: path)
-            return ApplyEditsRequest(
-                path: path,
-                mode: .rewrite(newText: rewriteText, onMissing: onMissing),
-                verbose: verbose
-            )
-        }
-
-        if let single {
-            try ApplyEditsEchoGuard.validate(replacement: single.replace, path: path)
-            return ApplyEditsRequest(
-                path: path,
-                mode: .single(search: single.search, replace: single.replace, replaceAll: single.replaceAll),
-                verbose: verbose
-            )
-        }
-
-        if let batch {
-            for op in batch {
-                try ApplyEditsEchoGuard.validate(replacement: op.replace, path: path)
-            }
-            return ApplyEditsRequest(
-                path: path,
-                mode: .batch(batch),
-                verbose: verbose
-            )
-        }
-
-        throw ApplyEditsError.internalError("Internal error: no valid edit shape found")
+        return mode
     }
 
     private func parseSingleEdit(from payload: [String: Value]) throws -> ApplyEditsOperation? {

@@ -156,12 +156,11 @@ package struct MCPDomainProtectedMutationToolProvider: Sendable {
             let action = normalizedOperation(arguments["action"], fallback: "")
             return action.isEmpty ? nil : .init(toolName: toolName, action: action)
         case "apply_edits":
-            let action: String = if arguments["rewrite"] != nil {
-                "rewrite"
-            } else if arguments["edits"] != nil {
-                "batch"
-            } else {
-                "replace"
+            // A request that the tool refuses counts as `replace`.
+            let action = switch try? ApplyEditsRequestBuilder().mode(of: arguments) {
+            case .rewrite: "rewrite"
+            case .batch: "batch"
+            case .single, nil: "replace"
             }
             return .init(toolName: toolName, action: action)
         case "manage_worktree":
