@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 @testable import RepoPromptDomainRuntime
 import XCTest
 
@@ -59,6 +60,41 @@ final class DomainReadSideEffectRecoveryTests: XCTestCase {
     }
 
     #if DEBUG
+        func testExportsAndSelectedDiffsWaitForPendingSelection() async throws {
+            let identity = makeIdentity()
+            let handle = makeHandle(identity: identity)
+            let coordinator = DomainReadSideEffectCoordinator(identity: identity)
+            let calls: [(String, [String: Value])] = [
+                ("prompt", ["op": .string("export")]),
+                ("workspace_context", ["op": .string("export")]),
+                ("git", ["op": .string("diff"), "artifacts": .bool(true), "scope": .string(" Selected ")])
+            ]
+            for (tool, arguments) in calls {
+                let events = EventLog()
+                let pending = HeldEffect()
+                let provider = MCPDomainReadToolProvider(
+                    resolveContext: { _, _ in DomainReadInvocationContext(handle: handle, connectionID: handle.connectionID) },
+                    backend: MCPDomainReadToolBackend { _, _, _, _ in
+                        events.append(tool)
+                        return .null
+                    },
+                    sideEffects: coordinator
+                )
+                let call = try XCTUnwrap(provider.binding(named: tool))
+                let receipt = try await coordinator.submit(
+                    handle: handle, effectClass: .selection, operationID: UUID(), fingerprint: "select"
+                ) {
+                    await pending.enterAndWait()
+                    events.append("selection")
+                }
+                let read = Task { try await call(arguments) }
+                await waitUntilParkedOrRecorded(coordinator, handle: handle, target: receipt.revision, events: events)
+                await pending.release()
+                _ = try await read.value
+                XCTAssertEqual(events.snapshot(), ["selection", tool], tool)
+            }
+        }
+
         /// Cancelling a read's wait without revoking its fence leaves its effect in the lane, so the next effect
         /// still runs after it.
         func testACancelledWaitWithoutRevocationKeepsTheLaneInOrder() async throws {

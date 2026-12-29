@@ -187,6 +187,12 @@ package struct MCPDomainReadToolProvider {
         context initialContext: DomainReadInvocationContext
     ) async throws -> Value {
         var context = initialContext
+        // The wait, the tab snapshot and the published diff must all use the same scope.
+        var arguments = arguments
+        if toolName == "git", let scope = arguments["scope"]?.stringValue {
+            arguments["scope"] = .string(scope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+
         if let handle = context.handle,
            Self.requiresSelectionSideEffectDrain(toolName: toolName, arguments: arguments)
         {
@@ -298,22 +304,19 @@ package struct MCPDomainReadToolProvider {
         toolName: String,
         arguments: [String: Value]
     ) -> Bool {
-        func word(_ key: String) -> String? {
-            arguments[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        }
-        return switch toolName {
+        switch toolName {
         case "get_code_structure":
-            arguments["paths"] == nil
+            return arguments["paths"] == nil
         case "get_file_tree":
-            arguments["mode"]?.stringValue?.lowercased() == "selected"
-        case "workspace_context":
-            MCPPromptContextOperation.parse(toolName: toolName, arguments: arguments) == .snapshot
-        case "prompt":
-            MCPPromptContextOperation.parse(toolName: toolName, arguments: arguments) == .export
+            return arguments["mode"]?.stringValue?.lowercased() == "selected"
+        case "workspace_context", "prompt":
+            let operation = MCPPromptContextOperation.parse(toolName: toolName, arguments: arguments)
+            return operation == .export || (toolName == "workspace_context" && operation == .snapshot)
         case "git":
-            word("op") == "diff" && arguments["artifacts"]?.boolValue == true && word("scope") == "selected"
+            let operation = arguments["op"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return operation == "diff" && arguments["artifacts"]?.boolValue == true && arguments["scope"]?.stringValue == "selected"
         default:
-            false
+            return false
         }
     }
 }

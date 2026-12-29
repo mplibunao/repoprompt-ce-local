@@ -707,6 +707,33 @@ import XCTest
             }
         }
 
+        func testGitPublishesTheSelectedFileWithSpacesAroundTheScope() async throws {
+            let provider = ContextBuilderRoutedReplyProvider(reply: "")
+            try await withReviewGitRoots(provider) { fixture, endpoint, roots in
+                let context = fixture.contextA
+                let tabID = UUID()
+                try Self.appendBackgroundTab(tabID, to: context)
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint, bindTab: false)
+                await Self.seedSelection([roots.fileA], tabID: tabID, context: context)
+                try await Self.bindTab(tabID, endpoint: endpoint, context: context)
+
+                let repo = try await roots.descriptors().a
+                let response = try await endpoint.callTool(name: MCPWindowToolName.git, arguments: [
+                    "op": "diff", "artifacts": true, "scope": " Selected ", "repo_key": repo.repoKey
+                ])
+                XCTAssertFalse(response.rawJSON.contains("\"isError\":true"), response.rawJSON)
+
+                let manager = context.window.workspaceManager
+                let workspace = try XCTUnwrap(manager.workspace(withID: context.workspaceID))
+                let directory = manager.workspaceDirectory(for: workspace)
+                let store = GitDiffSnapshotStore()
+                let id = try XCTUnwrap(store.readCurrentSnapshotID(workspaceDirectory: directory, repoKey: repo.repoKey), response.rawJSON)
+                let manifest = try XCTUnwrap(store.readManifest(workspaceDirectory: directory, repoKey: repo.repoKey, snapshotID: id))
+                XCTAssertEqual(manifest.scope, .selected)
+                XCTAssertEqual(manifest.files.map(\.gitPath), ["A.swift"])
+            }
+        }
+
         /// A `context_builder` call from outside Agent Mode freezes the repository of the tab's
         /// starting files as the default for discovery's `git` calls. Repository A is the first
         /// loaded Git root and the starting file is in repository B. The second row calls with a

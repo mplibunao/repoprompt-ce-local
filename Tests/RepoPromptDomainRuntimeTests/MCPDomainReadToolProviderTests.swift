@@ -11,8 +11,9 @@ final class MCPDomainReadToolProviderTests: XCTestCase {
             ("prompt", ["op": .string(" Get ")], false),
             ("workspace_context", ["op": .string(" Snapshot ")], true),
             ("workspace_context", [:], true),
-            ("workspace_context", ["op": .string(" Export ")], false),
-            ("git", ["op": .string(" Diff "), "artifacts": .bool(true), "scope": .string(" Selected ")], true),
+            ("workspace_context", ["op": .string(" Export ")], true),
+            ("workspace_context", ["op": .string(" list_presets ")], false),
+            ("git", ["op": .string(" Diff "), "artifacts": .bool(true), "scope": .string("selected")], true),
             ("git", ["op": .string(" Diff "), "artifacts": .bool(true), "scope": .string("all")], false)
         ]
         for call in calls {

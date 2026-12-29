@@ -132,8 +132,10 @@ final class DirectHeadlessCompositionTests: XCTestCase {
                 do {
                     _ = try await MCPDomainInvocationSecurityContext.$current.withValue(caller) { try await applyEdits(arguments) }
                     XCTFail("The fixture has no workspace for the edit")
-                } catch {
-                    XCTAssertEqual(error as? DomainMutationPolicyError == .grantMissing, isRefused, "\(granted): \(error)")
+                } catch DomainMutationPolicyError.grantMissing {
+                    XCTAssertTrue(isRefused, granted)
+                } catch DirectHeadlessDomainContext.Error.routingUnavailable {
+                    XCTAssertFalse(isRefused, granted)
                 }
             }
         }
