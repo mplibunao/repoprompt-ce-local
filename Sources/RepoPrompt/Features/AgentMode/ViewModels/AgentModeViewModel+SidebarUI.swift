@@ -125,15 +125,16 @@ extension AgentModeViewModel {
     func handleSidebarSelectionGesture(
         _ gesture: AgentSidebarSelectionGesture,
         identity: AgentSidebarSelectionIdentity,
-        renderedOrder: [AgentSidebarSelectionIdentity],
+        projection: SidebarListProjection,
         workspaceID: UUID?
     ) -> AgentSidebarSelectionGestureDisposition {
         guard let workspaceID, workspaceManager?.activeWorkspaceID == workspaceID else { return .ignored }
         return ui.sessionSidebar.handleSelectionGesture(
             gesture,
             identity: identity,
-            renderedOrder: renderedOrder,
-            workspaceID: workspaceID
+            renderedOrder: projection.renderedSelectionOrder,
+            workspaceID: workspaceID,
+            projection: projection
         )
     }
 
@@ -181,19 +182,28 @@ extension AgentModeViewModel {
         ) else { return }
 
         let workspaceID = targets.workspaceID
-        var pendingRow = commandProgressPlacement == .row ? presentationTargets.first : nil
+        var pendingRows: [(row: AgentSidebarSelectionIdentity, sessionID: UUID?)] = commandProgressPlacement == .archivedHeader
+            ? [] : presentationTargets.map { ($0, targets.sessionIDs[$0] ?? nil) }
+        let onCascadeResolved: @MainActor (PromptViewModel.AgentSessionCascadePlan) -> Void = { plan in
+            for (tabID, sessionIDs) in plan.composeSessionIDs {
+                for id in sessionIDs {
+                    pendingRows.append((.active(tabID: tabID), id))
+                }
+            }
+            for target in plan.archivedTargets {
+                let row = AgentSidebarSelectionIdentity.archived(stashedTabID: target.stashedTabID, tabID: target.tabID)
+                pendingRows.append((row, plan.stashedSessionIDs[target.stashedTabID]))
+            }
+        }
         let contextIsCurrent: @MainActor () -> Bool = { [weak self] in
             guard let self, workspaceManager?.activeWorkspaceID == workspaceID,
                   ui.sessionSidebar.isCurrentBulkAction(token: token, workspaceID: workspaceID)
             else { return false }
-            guard let pendingRow else { return true }
-            return sidebarRowIsCurrent(pendingRow, workspaceID: workspaceID, sessionID: targets.commandSessionID)
+            return pendingRows.allSatisfy { self.sidebarRowIsCurrent($0.row, workspaceID: workspaceID, sessionID: $0.sessionID) }
         }
         let onProjectionRemovalCommitted: PromptViewModel.ComposeTabsProjectionRemovalCallback = { [weak self] tabIDs in
-            // Once this row is gone, its archived children can still need cleanup.
-            if let row = pendingRow, tabIDs.contains(row.tabID) {
-                pendingRow = nil
-            }
+            // Removed rows must not block cleanup of their archived children.
+            pendingRows.removeAll { tabIDs.contains($0.row.tabID) }
             self?.ui.sessionSidebar.retireCommandRowProgress(
                 token: token,
                 forRemovedTabIDs: tabIDs,
@@ -216,6 +226,7 @@ extension AgentModeViewModel {
             let report = await promptManager.deleteComposeAndStashedTabs(
                 composeTabIDs: targets.activeDeleteTabIDs,
                 archivedTargets: targets.archivedDeleteTargets,
+                onCascadeResolved: onCascadeResolved,
                 isMutationContextCurrent: contextIsCurrent,
                 onProjectionRemovalCommitted: onProjectionRemovalCommitted
             )
@@ -223,6 +234,7 @@ extension AgentModeViewModel {
         case .stash:
             let report = await promptManager.stashComposeTabs(
                 withIDs: targets.stashTabIDs,
+                onCascadeResolved: onCascadeResolved,
                 isMutationContextCurrent: contextIsCurrent,
                 onProjectionRemovalCommitted: onProjectionRemovalCommitted
             )
@@ -552,6 +564,7 @@ extension AgentModeViewModel {
                     lastActivityAt: session.lastActivityAt,
                     lastUserMessageAt: session.lastUserMessageAt,
                     worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
+                    hasLiveMergeOperations: !session.worktreeMergeOperations.isEmpty,
                     worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(in: session.worktreeMergeOperations)
                 )
             }
@@ -767,6 +780,7 @@ extension AgentModeViewModel {
                     changed = true
                 }
                 if previousSession.worktreeBindingSummaries != currentSession.worktreeBindingSummaries
+                    || previousSession.hasLiveMergeOperations != currentSession.hasLiveMergeOperations
                     || previousSession.worktreeMergeAttention != currentSession.worktreeMergeAttention
                 {
                     categories.insert("session.worktree")

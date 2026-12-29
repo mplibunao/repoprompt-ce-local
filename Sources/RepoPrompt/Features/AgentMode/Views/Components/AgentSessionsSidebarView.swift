@@ -477,6 +477,8 @@ struct AgentModeSessionsListView: View, Equatable {
         let selectionState = sidebarUI.selectionState
         let showsSelectionPresentation = selectionState.showsSelectionPresentation
         let isInteractionEnabled = !selectionState.isMutationInFlight
+        let selectionChangedChat = isInteractionEnabled && showsSelectionPresentation
+            && snapshot.sessionIDs(for: selectionState.selectedIdentities).contains { selectionState.selectedSessionIDs[$0.key] != $0.value }
         let allowsDirectMutations = !showsSelectionPresentation && isInteractionEnabled
         let archivedHeaderProgressOperation = selectionState.archivedHeaderCommandProgressOperation.flatMap {
             $0.workspaceID == snapshot.workspaceID ? $0 : nil
@@ -491,15 +493,13 @@ struct AgentModeSessionsListView: View, Equatable {
             renderedIdentities: Set(renderedProgressRowIdentities),
             workspaceID: snapshot.workspaceID
         )
-        let _ = rowActions.bind(agentModeVM: agentModeVM, promptManager: promptManager)
-        let _ = rowActions.updateRenderedSelectionOrder(snapshot.renderedSelectionOrder)
+        let _ = rowActions.bind(agentModeVM: agentModeVM, promptManager: promptManager, projection: snapshot)
         VStack(spacing: 4) {
             if showsSelectionPresentation {
                 if let operation = selectionState.inFlightAction {
                     inFlightBulkActionBar(selectionState: selectionState, operation: operation)
                 } else if let bulkTargets = agentModeVM.sidebarBulkMutationTargets(
-                    selection: selectionState.selectedIdentities,
-                    selectionWorkspaceID: selectionState.workspaceID,
+                    selectionState: selectionState,
                     projection: snapshot,
                     composeTabs: activeWorkspaceSnapshot?.composeTabs ?? [],
                     stashedTabs: activeWorkspaceSnapshot?.stashedTabs ?? []
@@ -714,6 +714,12 @@ struct AgentModeSessionsListView: View, Equatable {
         .task(id: defaultCollapseSeedKeys) {
             agentModeVM.seedDefaultCollapsedSidebarThreads(defaultCollapseSeedKeys)
         }
+        .onChange(of: selectionChangedChat, initial: true) { _, changed in
+            guard changed else { return }
+            showingBulkDeleteConfirmation = false
+            sidebarUI.clearSelection()
+            sidebarUI.showStaleChatNotice()
+        }
         .task(id: selectionRenderIdentity) {
             sidebarUI.reconcileSelection(
                 renderedOrder: selectionRenderIdentity.renderedOrder,
@@ -803,7 +809,8 @@ struct AgentModeSessionsListView: View, Equatable {
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
                 Button("Select All") {
-                    sidebarUI.selectAll(renderedOrder: renderedOrder, workspaceID: targets.workspaceID)
+                    guard let projection = rowActions.projection, projection.workspaceID == targets.workspaceID else { return }
+                    sidebarUI.selectAll(renderedOrder: projection.renderedSelectionOrder, workspaceID: targets.workspaceID, projection: projection)
                 }
                 .buttonStyle(.plain)
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))

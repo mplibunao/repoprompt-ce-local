@@ -3928,7 +3928,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         promptManager.stashedTabCascadeResolver = { [weak self] stashedTabIDs in
             guard let self else { return .init() }
             return await MainActor.run {
-                self.sessionTreeCascadePlan(forStashedTabIDs: stashedTabIDs)
+                self.sessionTreeCascadePlan(forComposeTabIDs: [], stashedTabIDs: stashedTabIDs, reason: .close)
             }
         }
         promptManager.agentSessionCascadeSnapshotResolver = makeAgentSessionCascadeSnapshotResolver()
@@ -3937,13 +3937,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func makeAgentSessionCascadeSnapshotResolver() -> PromptViewModel.AgentSessionCascadeSnapshotResolver {
         { [weak self] composeTabIDs, archivedTargets, reason in
             guard let self else { return .init() }
-            var plan = sessionTreeCascadePlan(forComposeTabIDs: composeTabIDs, reason: reason)
-            let archivedPlan = sessionTreeCascadePlan(
-                forStashedTabIDs: Set(archivedTargets.map(\.stashedTabID))
+            return sessionTreeCascadePlan(
+                forComposeTabIDs: composeTabIDs, stashedTabIDs: Set(archivedTargets.map(\.stashedTabID)), reason: reason
             )
-            plan.composeTabIDs.formUnion(archivedPlan.composeTabIDs)
-            plan.archivedTargets.formUnion(archivedPlan.archivedTargets)
-            return plan
         }
     }
 
@@ -3990,51 +3986,31 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func sessionTreeCascadePlan(
         forComposeTabIDs tabIDs: Set<UUID>,
+        stashedTabIDs: Set<UUID> = [],
         reason: PromptViewModel.ComposeTabRemovalReason
     ) -> PromptViewModel.AgentSessionCascadePlan {
-        let rootSessionIDs = sessionTreeRootSessionIDs(composeTabIDs: tabIDs, stashedTabIDs: [])
+        let rootSessionIDs = sessionTreeRootSessionIDs(composeTabIDs: tabIDs, stashedTabIDs: stashedTabIDs)
         guard !rootSessionIDs.isEmpty else {
             return .init()
         }
         let nodes = sessionTreeNodes()
         let descendantSessionIDs = descendantSessionTreeIDs(startingWith: rootSessionIDs, nodes: nodes)
-        var composeDescendantTabIDs: Set<UUID> = []
-        var stashedDescendantTabIDs: Set<UUID> = []
+        var plan = PromptViewModel.AgentSessionCascadePlan()
         for sessionID in descendantSessionIDs {
             guard let node = nodes[sessionID] else { continue }
-            composeDescendantTabIDs.formUnion(node.composeTabIDs)
+            // A tab can occur under more than one saved chat. Keep every claim for the command to check.
+            for tabID in node.composeTabIDs where !tabIDs.contains(tabID) {
+                plan.composeSessionIDs[tabID, default: []].insert(sessionID)
+            }
             if reason == .close {
-                stashedDescendantTabIDs.formUnion(node.stashedTabIDs)
+                for id in node.stashedTabIDs where !stashedTabIDs.contains(id) {
+                    plan.stashedSessionIDs[id] = sessionID
+                }
             }
         }
-        composeDescendantTabIDs.subtract(tabIDs)
-        return .init(
-            composeTabIDs: composeDescendantTabIDs,
-            archivedTargets: archivedMutationTargets(for: stashedDescendantTabIDs)
-        )
-    }
-
-    private func sessionTreeCascadePlan(
-        forStashedTabIDs stashedTabIDs: Set<UUID>
-    ) -> PromptViewModel.AgentSessionCascadePlan {
-        let rootSessionIDs = sessionTreeRootSessionIDs(composeTabIDs: [], stashedTabIDs: stashedTabIDs)
-        guard !rootSessionIDs.isEmpty else {
-            return .init()
-        }
-        let nodes = sessionTreeNodes()
-        let descendantSessionIDs = descendantSessionTreeIDs(startingWith: rootSessionIDs, nodes: nodes)
-        var composeDescendantTabIDs: Set<UUID> = []
-        var stashedDescendantTabIDs: Set<UUID> = []
-        for sessionID in descendantSessionIDs {
-            guard let node = nodes[sessionID] else { continue }
-            composeDescendantTabIDs.formUnion(node.composeTabIDs)
-            stashedDescendantTabIDs.formUnion(node.stashedTabIDs)
-        }
-        stashedDescendantTabIDs.subtract(stashedTabIDs)
-        return .init(
-            composeTabIDs: composeDescendantTabIDs,
-            archivedTargets: archivedMutationTargets(for: stashedDescendantTabIDs)
-        )
+        plan.composeTabIDs = Set(plan.composeSessionIDs.keys)
+        plan.archivedTargets = archivedMutationTargets(for: Set(plan.stashedSessionIDs.keys))
+        return plan
     }
 
     private func archivedMutationTargets(

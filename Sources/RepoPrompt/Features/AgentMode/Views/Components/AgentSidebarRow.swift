@@ -126,38 +126,51 @@ struct AgentSidebarRowModel: Equatable {
 final class AgentSidebarRowActions {
     private weak var agentModeVM: AgentModeViewModel?
     private weak var promptManager: PromptViewModel?
-    private(set) var renderedSelectionOrder: [AgentSidebarSelectionIdentity] = []
+    private(set) var projection: AgentModeViewModel.SidebarListProjection?
 
-    func bind(agentModeVM: AgentModeViewModel, promptManager: PromptViewModel) {
+    func bind(agentModeVM: AgentModeViewModel, promptManager: PromptViewModel, projection: AgentModeViewModel.SidebarListProjection) {
         self.agentModeVM = agentModeVM
         self.promptManager = promptManager
-    }
-
-    func updateRenderedSelectionOrder(_ order: [AgentSidebarSelectionIdentity]) {
-        renderedSelectionOrder = order
+        self.projection = projection
     }
 
     func isCurrent(_ model: AgentSidebarRowModel) -> Bool {
         agentModeVM?.sidebarRowIsCurrent(model.identity, workspaceID: model.workspaceID, sessionID: model.sessionID) == true
     }
 
+    private func refreshIfStale(_ model: AgentSidebarRowModel, warn: Bool) -> Bool {
+        guard !isCurrent(model) else { return false }
+        if let workspace = agentModeVM?.workspaceManager?.activeWorkspace, workspace.id == model.workspaceID {
+            promptManager?.loadComposeTabsFromWorkspace(workspace)
+            if warn {
+                agentModeVM?.ui.sessionSidebar.showStaleChatNotice()
+            }
+        }
+        return true
+    }
+
     func handleSelectionGesture(
         _ gesture: AgentSidebarSelectionGesture,
         for model: AgentSidebarRowModel
     ) -> AgentSidebarSelectionGestureDisposition {
-        guard let agentModeVM, isCurrent(model) else { return .ignored }
+        guard let agentModeVM, let projection else { return .ignored }
+        let activates = gesture == .primary && !agentModeVM.ui.sessionSidebar.selectionState.showsSelectionPresentation
+        let restoring = activates && model.stashedTabID != nil
+        if refreshIfStale(model, warn: restoring), !activates || restoring {
+            return .ignored
+        }
         return agentModeVM.handleSidebarSelectionGesture(
             gesture,
             identity: model.identity,
-            renderedOrder: renderedSelectionOrder,
+            projection: projection,
             workspaceID: model.workspaceID
         )
     }
 
     func select(_ model: AgentSidebarRowModel) {
-        guard let promptManager else { return }
+        guard let agentModeVM, let promptManager else { return }
         Task {
-            guard isCurrent(model) else { return }
+            guard agentModeVM.workspaceManager?.activeWorkspaceID == model.workspaceID else { return }
             await promptManager.switchComposeTab(model.tabID)
         }
     }
@@ -192,7 +205,7 @@ final class AgentSidebarRowActions {
     func rename(_ model: AgentSidebarRowModel, to newName: String) {
         guard let workspaceID = model.workspaceID, let agentModeVM,
               agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID),
-              isCurrent(model) else { return }
+              !refreshIfStale(model, warn: true) else { return }
         agentModeVM.renameSession(tabID: model.tabID, to: newName)
     }
 
@@ -207,7 +220,7 @@ final class AgentSidebarRowActions {
               let stashedTabID = model.stashedTabID
         else { return }
         Task {
-            guard agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID), isCurrent(model) else { return }
+            guard agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID), !refreshIfStale(model, warn: true) else { return }
             await promptManager.unstashTab(stashedTabID)
         }
     }
@@ -233,7 +246,7 @@ final class AgentSidebarRowActions {
                 stashTabIDs: [],
                 pinTabIDs: [],
                 unpinTabIDs: [],
-                commandSessionID: model.sessionID
+                sessionIDs: [model.identity: model.sessionID]
             )
         )
     }
@@ -251,7 +264,7 @@ final class AgentSidebarRowActions {
             stashTabIDs: action == .stash ? [tabID] : [],
             pinTabIDs: action == .pin ? [tabID] : [],
             unpinTabIDs: action == .unpin ? [tabID] : [],
-            commandSessionID: model.sessionID
+            sessionIDs: [model.identity: model.sessionID]
         ))
     }
 

@@ -662,15 +662,15 @@ extension AgentModeViewModel {
     }
 
     func sidebarBulkMutationTargets(
-        selection: Set<AgentSidebarSelectionIdentity>,
-        selectionWorkspaceID: UUID?,
+        selectionState: AgentSidebarSelectionState,
         projection: SidebarListProjection,
         composeTabs: [ComposeTabState],
         stashedTabs: [StashedTab]
     ) -> SidebarBulkMutationTargets? {
         guard let workspaceID = projection.workspaceID,
-              selectionWorkspaceID == workspaceID
+              selectionState.workspaceID == workspaceID
         else { return nil }
+        let selection = selectionState.selectedIdentities
         let validSelection = selection.intersection(projection.renderedSelectionOrder)
         guard validSelection == selection else { return nil }
         let activeRowsByID = Dictionary(uniqueKeysWithValues: projection.pagedSessions.map { ($0.tabID, $0) })
@@ -707,7 +707,8 @@ extension AgentModeViewModel {
             archivedDeleteTargets: archivedTargets,
             stashTabIDs: stashIDs,
             pinTabIDs: pinIDs,
-            unpinTabIDs: unpinIDs
+            unpinTabIDs: unpinIDs,
+            sessionIDs: selectionState.selectedSessionIDs
         )
     }
 

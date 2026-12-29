@@ -130,10 +130,12 @@
             let oldRename = try XCTUnwrap(currentRow?.onRename)
 
             let replacement = UUID()
-            fixture.replaceSecondChat(with: replacement)
-            try await waitUntil(in: host, label: "replacement chat") { displayedSessionID == replacement }
+            fixture.replaceSecondChat(with: replacement, refreshList: false)
             oldRename("Title for the original chat")
             XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.last?.name, "Replacement", "An old rename must leave the replacement alone")
+            XCTAssertEqual(fixture.viewModel.ui.sessionSidebar.selectionState.notice?.severity, .warning, "A stale rename must warn")
+            XCTAssertEqual(fixture.prompt.sidebarWorkspaceSnapshot?.composeTabs.last?.activeAgentSessionID, replacement, "A stale rename must refresh the list")
+            try await waitUntil(in: host, label: "replacement chat") { displayedSessionID == replacement }
 
             currentRow?.onRename("New title")
             XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.last?.name, "New title")
@@ -168,6 +170,155 @@
             let retained = fixture.manager.activeWorkspace?.composeTabs.first { $0.id == tabID }
             XCTAssertEqual(retained?.activeAgentSessionID, replacement, "Delete must spare the replacement chat")
             XCTAssertEqual(sidebar.selectionState.notice?.severity, .warning)
+        }
+
+        func testBulkDeleteRefusesTheWholeSelectionWhenOneChatChanges() async throws {
+            for (duringPreflight, initiallyBound) in [(false, true), (true, true), (false, false)] {
+                let fixture = Fixture(chatCount: 3)
+                fixture.enableRowCommands()
+                let tabIDs = fixture.workspace.composeTabs.map(\.id)
+                if !initiallyBound {
+                    let original = try XCTUnwrap(fixture.workspace.composeTabs[1].activeAgentSessionID)
+                    fixture.workspace.composeTabs[1].activeAgentSessionID = nil
+                    fixture.installIndex(fixture.viewModel.ownerValidatedSessionIndex.filter { $0.key != original })
+                    fixture.publishTabs()
+                }
+                let sidebar = fixture.viewModel.ui.sessionSidebar
+                let displayed = fixture.projection()
+                for id in tabIDs.suffix(2) {
+                    let result = fixture.viewModel.handleSidebarSelectionGesture(
+                        .toggle, identity: .active(tabID: id), projection: displayed, workspaceID: fixture.workspace.id
+                    )
+                    XCTAssertEqual(result, .selectionChanged)
+                }
+                let replacement = UUID()
+                if !duringPreflight {
+                    // Another window changed the tab. The confirmation rebuilds before the selection clears.
+                    fixture.replaceSecondChat(with: replacement, refreshList: false)
+                }
+                let targets = try XCTUnwrap(fixture.viewModel.sidebarBulkMutationTargets(
+                    selectionState: sidebar.selectionState,
+                    projection: fixture.projection(),
+                    composeTabs: fixture.workspace.composeTabs,
+                    stashedTabs: []
+                ))
+                XCTAssertEqual(targets.activeDeleteTabIDs, Set(tabIDs.suffix(2)))
+                fixture.prompt.agentSessionCascadeSnapshotResolver = { _, _, _ in .init() }
+                var reachedPreflight = false
+                let token = fixture.prompt.setComposeTabsRemovalPreflight { _, _, _ in
+                    reachedPreflight = true
+                    if duringPreflight {
+                        fixture.replaceSecondChat(with: replacement, refreshList: false)
+                    }
+                    return .proceed
+                }
+                defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
+                try await perform(.delete, targets: targets, in: fixture)
+                XCTAssertEqual(reachedPreflight, duringPreflight, "A replacement before confirmation must stop Delete before preflight")
+                XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.map(\.id), tabIDs, "Delete must keep both selected tabs (during preflight \(duringPreflight), initially bound \(initiallyBound))")
+                XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.first { $0.id == tabIDs[1] }?.activeAgentSessionID, replacement)
+                XCTAssertEqual(sidebar.selectionState.notice?.severity, .warning)
+            }
+        }
+
+        func testReplacementClearsTheSelectionWhenTheListRefreshes() async throws {
+            let fixture = Fixture(chatCount: 2)
+            let sidebar = fixture.viewModel.ui.sessionSidebar
+            let tabID = fixture.workspace.composeTabs[1].id
+            var secondRow: AgentSessionRow?
+            AgentSidebarRowRenderProbe.onActiveRowBody = { model, row in
+                if model.tabID == tabID {
+                    secondRow = row
+                }
+            }
+            let host = fixture.host()
+            try await waitUntil(in: host, label: "second chat") { secondRow != nil }
+            XCTAssertEqual(secondRow?.onSelectionGesture(.toggle), .selectionChanged)
+            try await waitUntil(in: host, label: "row selected") { secondRow?.isSelected == true }
+            fixture.replaceSecondChat(with: UUID())
+            try await waitUntil(in: host, label: "stale selection dismissed") { sidebar.selectionState.notice != nil }
+            XCTAssertTrue(sidebar.selectionState.selectedIdentities.isEmpty, "A replacement must clear the selection")
+            XCTAssertEqual(sidebar.selectionState.notice?.severity, .warning)
+        }
+
+        func testParentRemovalRefusesAnOlderChildsTabShowingAnUnrelatedChat() async throws {
+            let fixture = Fixture(chatCount: 3)
+            fixture.enableRowCommands()
+            fixture.viewModel.test_setSidebarAutoArchiveDependencies(promptManager: fixture.prompt, workspaceManager: fixture.manager)
+            let tabs = fixture.workspace.composeTabs
+            let parent = try XCTUnwrap(tabs[2].activeAgentSessionID)
+            let current = try XCTUnwrap(tabs[1].activeAgentSessionID)
+            let older = UUID()
+            var entries = fixture.viewModel.ownerValidatedSessionIndex
+            entries[older] = AgentSessionIndexEntry(
+                id: older, tabID: tabs[1].id, name: "Old child", lastUserMessageAt: .distantPast, savedAt: .distantPast,
+                lastRunStateRaw: nil, itemCount: 1, agentKindRaw: nil, agentModelRaw: nil, agentReasoningEffortRaw: nil,
+                autoEditEnabled: false, parentSessionID: parent, hasUnknownConversationContent: false, isMCPOriginated: false,
+                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+            )
+            fixture.workspace.composeTabs[1].activeAgentSessionID = nil
+            fixture.installIndex(entries)
+            fixture.publishTabs()
+            let projection = fixture.projection()
+            XCTAssertEqual(projection.pagedSessions.first { $0.tabID == tabs[1].id }?.sessionID, current)
+            let plan = fixture.viewModel.test_sessionTreeCascadePlan(forComposeTabIDs: [tabs[2].id], reason: .close)
+            XCTAssertEqual(plan.composeTabIDs, [tabs[1].id])
+            let targets = AgentModeViewModel.SidebarBulkMutationTargets(
+                workspaceID: fixture.workspace.id, activeDeleteTabIDs: [tabs[2].id], archivedDeleteTargets: [],
+                stashTabIDs: [tabs[2].id], pinTabIDs: [], unpinTabIDs: [], sessionIDs: [.active(tabID: tabs[2].id): parent]
+            )
+            for action in [AgentSidebarBulkActionKind.delete, .stash] {
+                try await perform(action, targets: targets, in: fixture, origin: .command)
+                XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.map(\.id), tabs.map(\.id), "A parent action must spare an unrelated chat: \(action)")
+                XCTAssertEqual(fixture.viewModel.ui.sessionSidebar.selectionState.notice?.severity, .warning)
+            }
+        }
+
+        func testClickOnStaleRowRefreshesTheListAndActivatesTheTab() async throws {
+            let fixture = Fixture(chatCount: 2)
+            fixture.enableRowCommands()
+            let tabID = fixture.workspace.composeTabs[1].id
+            var row: AgentSessionRow?
+            AgentSidebarRowRenderProbe.onActiveRowBody = { model, current in
+                if model.tabID == tabID {
+                    row = current
+                }
+            }
+            let host = fixture.host()
+            try await waitUntil(in: host, label: "original chat") { row != nil }
+            let old = try XCTUnwrap(row)
+            let replacement = UUID()
+            fixture.replaceSecondChat(with: replacement, refreshList: false)
+            XCTAssertEqual(old.onSelectionGesture(.primary), .activate, "A stale click must activate the tab")
+            XCTAssertEqual(fixture.prompt.sidebarWorkspaceSnapshot?.composeTabs.last?.activeAgentSessionID, replacement, "A stale click must refresh the list")
+            old.onSelect()
+            try await waitUntil(in: host, label: "replacement tab opens") { fixture.manager.activeWorkspace?.activeComposeTabID == tabID }
+            XCTAssertEqual(fixture.manager.activeWorkspace?.activeComposeTabID, tabID, "Opening must follow the tab")
+        }
+
+        func testStaleRestoreRefreshesTheArchiveAndWarns() async throws {
+            let fixture = Fixture(chatCount: 2)
+            fixture.enableRowCommands()
+            let archived = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+            fixture.workspace.stashedTabs = [archived]
+            fixture.publishTabs()
+            let actions = AgentSidebarRowActions()
+            actions.bind(agentModeVM: fixture.viewModel, promptManager: fixture.prompt, projection: fixture.projection())
+            let model = AgentSidebarRowModel.archived(
+                stashed: archived, sessionID: archived.tab.activeAgentSessionID,
+                workspaceID: fixture.workspace.id, selectionState: fixture.viewModel.ui.sessionSidebar.selectionState
+            )
+            let host = fixture.host()
+            let replacement = UUID()
+            fixture.workspace.stashedTabs[0].tab.activeAgentSessionID = replacement
+            fixture.publishTabs(refreshList: false)
+            actions.restoreArchived(model)
+            let sidebar = fixture.viewModel.ui.sessionSidebar
+            try await waitUntil(in: host, label: "restore refused") {
+                sidebar.selectionState.notice != nil || fixture.manager.activeWorkspace?.stashedTabs.isEmpty == true
+            }
+            XCTAssertEqual(sidebar.selectionState.notice?.severity, .warning, "A stale restore must warn")
+            XCTAssertEqual(fixture.prompt.sidebarWorkspaceSnapshot?.stashedTabs.first?.tab.activeAgentSessionID, replacement, "Restore must leave the replacement archived")
         }
 
         func testDayChangeMovesAnIdleChatFromTodayToYesterday() async throws {
@@ -209,17 +360,40 @@
             XCTAssertEqual(bound.worktree?.rawLabel, "Topic", "A live binding must update the worktree marker")
             XCTAssertNil(bound.worktreeMergeAttention)
 
+            session.worktreeMergeOperations = [mergeOperation(.conflicted)]
+            XCTAssertEqual(try refreshRow().worktreeMergeAttention?.kind, .conflicted, "A merge conflict must update the badge")
+        }
+
+        func testCompletedLiveMergeHidesAnIndexedConflict() throws {
+            let fixture = Fixture(chatCount: 1)
+            let tab = fixture.workspace.composeTabs[0]
+            let id = try XCTUnwrap(tab.activeAgentSessionID)
+            let session = AgentModeViewModel.TabSession(tabID: tab.id)
+            session.hasLoadedPersistedState = true
+            XCTAssertNotNil(fixture.viewModel.test_installPersistentSessionBinding(sessionID: id, on: session))
+            fixture.viewModel.test_installLiveSession(session)
+            var entries = fixture.viewModel.ownerValidatedSessionIndex
+            entries[id]?.activeWorktreeMergeSummaries = [.init(operation: mergeOperation(.conflicted))]
+            fixture.installIndex(entries)
+            fixture.publishTabs()
+            XCTAssertEqual(fixture.projection().pagedSessions.first?.worktreeMergeAttention?.kind, .conflicted)
+            session.worktreeMergeOperations = [mergeOperation(.completed)]
+            fixture.viewModel.syncSidebarUIState(refresh: true, reason: .metadataUpdated, sidebarTabs: [tab])
+            let row = try XCTUnwrap(fixture.projection().pagedSessions.first)
+            XCTAssertNil(row.worktreeMergeAttention, "A completed live merge must clear the indexed conflict")
+        }
+
+        private func mergeOperation(_ status: AgentSessionWorktreeMergeOperation.Status) -> AgentSessionWorktreeMergeOperation {
             func endpoint(_ name: String) -> GitWorktreeMergeEndpoint {
                 GitWorktreeMergeEndpoint(
                     worktreeID: name, repositoryID: "project", repoKey: "app", path: "/tmp/\(name)",
                     name: name, branch: name, head: name, isMain: name == "main"
                 )
             }
-            session.worktreeMergeOperations = [.init(
+            return .init(
                 id: "merge", source: endpoint("topic"), target: endpoint("main"), mergeBase: "base",
-                sourceHead: "topic", targetHeadBefore: "main", status: .conflicted
-            )]
-            XCTAssertEqual(try refreshRow().worktreeMergeAttention?.kind, .conflicted, "A merge conflict must update the badge")
+                sourceHead: "topic", targetHeadBefore: "main", status: status
+            )
         }
 
         func testRowViewStateSurvivesReorderAndSectionFirstRowChange() throws {
@@ -355,13 +529,11 @@
                 manager.activeWorkspace = workspace
                 viewModel.workspaceManager = manager
 
-                let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
-                viewModel.test_installSessionIndexSnapshot(
-                    entries,
-                    owner: owner,
-                    latestOwner: owner,
-                    activeWorkspace: workspace
-                )
+                self.viewModel = viewModel
+                self.manager = manager
+                self.prompt = prompt
+                self.workspace = workspace
+                installIndex(entries)
 
                 for _ in 0 ..< chatCount {
                     guard viewModel.ui.sessionSidebar.snapshot.visibleSessionCount < chatCount else { break }
@@ -369,11 +541,6 @@
                 }
                 prompt.loadComposeTabsFromWorkspace(workspace)
                 viewModel.syncSidebarUIState(refresh: true, reason: .sessionList, sidebarTabs: workspace.composeTabs)
-
-                self.viewModel = viewModel
-                self.manager = manager
-                self.prompt = prompt
-                self.workspace = workspace
             }
 
             func host(initialDay: Date = Date(), parentTracker: ParentUpdateTracker? = nil) -> NSHostingView<HostedSidebarListParent> {
@@ -391,23 +558,41 @@
                 return host
             }
 
+            func projection() -> AgentModeViewModel.SidebarListProjection {
+                viewModel.sidebarListProjection(
+                    workspaceID: workspace.id,
+                    composeTabs: workspace.composeTabs,
+                    stashedTabs: workspace.stashedTabs,
+                    currentTabID: workspace.activeComposeTabID,
+                    sidebarSnapshot: viewModel.ui.sessionSidebar.snapshot,
+                    archivedSessionsExpanded: true,
+                    showComposeTabsWithoutAgentSessions: true
+                )
+            }
+
+            func installIndex(_ entries: [UUID: AgentSessionIndexEntry]) {
+                let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+                viewModel.test_installSessionIndexSnapshot(entries, owner: owner, latestOwner: owner, activeWorkspace: workspace)
+            }
+
             func enableRowCommands() {
                 viewModel.promptManager = prompt
                 prompt.attachWorkspaceManager(manager)
             }
 
-            func replaceSecondChat(with sessionID: UUID) {
+            func replaceSecondChat(with sessionID: UUID, refreshList: Bool = true) {
                 let session = AgentModeViewModel.TabSession(tabID: workspace.composeTabs[1].id)
                 XCTAssertNotNil(viewModel.test_installPersistentSessionBinding(sessionID: sessionID, on: session))
                 viewModel.test_installLiveSession(session)
                 workspace.composeTabs[1].activeAgentSessionID = sessionID
                 workspace.composeTabs[1].name = "Replacement"
-                publishTabs()
+                publishTabs(refreshList: refreshList)
             }
 
-            func publishTabs() {
+            func publishTabs(refreshList: Bool = true) {
                 manager.workspaces[0] = workspace
                 manager.activeWorkspace = workspace
+                guard refreshList else { return }
                 prompt.loadComposeTabsFromWorkspace(workspace)
                 viewModel.syncSidebarUIState(refresh: true, reason: .metadataUpdated, sidebarTabs: workspace.composeTabs)
             }
@@ -449,15 +634,32 @@
             return nil
         }
 
+        private func perform(
+            _ action: AgentSidebarBulkActionKind,
+            targets: AgentModeViewModel.SidebarBulkMutationTargets,
+            in fixture: Fixture,
+            origin: AgentSidebarBulkActionOrigin = .selection
+        ) async throws {
+            var finished = false
+            Task {
+                await fixture.viewModel.performSidebarBulkAction(
+                    action, origin: origin, commandProgressPlacement: origin == .command ? .row : nil,
+                    targets: targets, promptManager: fixture.prompt
+                )
+                finished = true
+            }
+            try await waitUntil(label: "sidebar action completed") { finished }
+        }
+
         private func waitUntil(
-            in host: NSView,
+            in host: NSView? = nil,
             timeout: TimeInterval = 5,
             label: String,
             _ condition: () -> Bool
         ) async throws {
             let deadline = ProcessInfo.processInfo.systemUptime + timeout
             while ProcessInfo.processInfo.systemUptime < deadline {
-                host.layoutSubtreeIfNeeded()
+                host?.layoutSubtreeIfNeeded()
                 if condition() {
                     return
                 }
