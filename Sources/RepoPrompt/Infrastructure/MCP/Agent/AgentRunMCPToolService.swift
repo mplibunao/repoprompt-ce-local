@@ -1044,20 +1044,118 @@ struct AgentRunMCPToolService {
         return decoratedMultiPollValue(sessionIDs: sessionIDs, snapshots: snapshots)
     }
 
+    static let cancelStoppedNothing = "The requested run is no longer current. This call stopped nothing. Nothing is active now."
+    static let cancelLeftLaterWork = "The requested run is no longer current. This call stopped nothing. "
+        + "A run or start is active now. Call cancel again to stop it."
+
+    /// What a session was doing when a call arrived: a run, a start that was still pending, or, with neither, a pending
+    /// follow-up.
+    @MainActor
+    private struct AcceptedWork {
+        private struct FollowUp {
+            let raisedAt: Date?
+            let owner: UUID?
+            let submissionID: UUID?
+            let codexQueueID: UUID?
+        }
+
+        let wasActive: Bool
+        private let session: AgentModeViewModel.TabSession
+        private let activationID: UUID?
+        private let wasRunning: Bool
+        private let attemptID: UUID?
+        private let runID: UUID?
+        private let start: AgentRunStartupTicket?
+        private let followUp: FollowUp?
+
+        init(_ session: AgentModeViewModel.TabSession) {
+            self.session = session
+            activationID = session.mcpControlContext?.activationID
+            wasActive = Self.isActive(session)
+            wasRunning = session.runState.isActive
+            attemptID = session.activeRunAttemptID
+            runID = session.runID
+            start = session.unresolvedStartupTicket
+            followUp = if !session.runState.isActive, !session.hasPendingStartup, session.mcpFollowUpRunPending {
+                FollowUp(
+                    raisedAt: session.mcpFollowUpRunPendingUpdatedAt,
+                    owner: session.mcpPendingStartOwner,
+                    submissionID: session.pendingInstructions.first?.submissionID,
+                    codexQueueID: session.codexFallbackQueue.first?.id
+                )
+            } else {
+                nil
+            }
+        }
+
+        static func isActive(_ session: AgentModeViewModel.TabSession) -> Bool {
+            session.runState.isActive || session.mcpFollowUpRunPending || session.hasPendingStartup
+        }
+
+        /// The start that the call found, or the one that the pending follow-up became. A follow-up without an owner or
+        /// a queued message can't be told from other work, so it has none.
+        private var acceptedStart: AgentRunStartupTicket? {
+            if let start {
+                return start
+            }
+            guard let followUp, let ticket = session.startupTicket else { return nil }
+            let isFromOwner = followUp.owner != nil && ticket.pendingStartOwner == followUp.owner
+            let isFromQueue = followUp.submissionID != nil && ticket.optimisticUserItemID == followUp.submissionID
+            return isFromOwner || isFromQueue ? ticket : nil
+        }
+
+        /// The run that began with the queued Codex message that the call found. Codex begins it without a start.
+        private var codexFollowUpAttemptID: UUID? {
+            guard let queueID = followUp?.codexQueueID, let successor = session.codexFallbackSuccessor,
+                  successor.queueID == queueID
+            else { return nil }
+            return successor.attemptID
+        }
+
+        /// Whether a stop of `current` would stop this work and nothing later.
+        func isStillActive(in current: AgentModeViewModel.TabSession) -> Bool {
+            guard current === session, session.mcpControlContext?.activationID == activationID else { return false }
+            let running = session.activeRunAttemptID
+            if let running, running != attemptID, running != acceptedStart?.ownership?.attemptID,
+               running != codexFollowUpAttemptID
+            {
+                return false
+            }
+            if let pending = session.unresolvedStartupTicket {
+                return pending === acceptedStart && session.isStartupTicketCurrent(pending)
+            }
+            if session.runState.isActive {
+                return running != nil || (wasRunning && attemptID == nil && session.runID == runID)
+            }
+            guard let followUp else { return false }
+            return session.mcpFollowUpRunPending && session.mcpFollowUpRunPendingUpdatedAt == followUp.raisedAt
+        }
+    }
+
     private func executeCancel(args: [String: Value]) async throws -> Value {
         let targetWindow = try requireTargetWindow()
-        let agentModeVM = targetWindow.agentModeViewModel
+        let agentModeVM = resolvedAgentModeViewModel(targetWindow)
         let sessionID = try await resolveControlSessionID(args, targetWindow: targetWindow, agentModeVM: agentModeVM)
+        let accepted = agentModeVM.mcpControlledSession(sessionID: sessionID).map(AcceptedWork.init)
+        let metadata = await captureRequestMetadata()
+        try await agentModeVM.mcpRequireSession(sessionID, below: callingAgent(metadata)?.sessionID)
+        guard let accepted else {
+            throw MCPError.invalidParams(agentRunExpiredHandleRecoveryNote)
+        }
         let initialSnapshot = await currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM)
+        // Nothing waits between this check and the stop, or the point where the stop's target is fixed.
+        let current = agentModeVM.mcpControlledSession(sessionID: sessionID)
+        let isStillActive = current.map(accepted.isStillActive) ?? false
+        if !isStillActive, accepted.wasActive || current.map(AcceptedWork.isActive) == true {
+            return await stoppedNothingValue(sessionID: sessionID, agentModeVM: agentModeVM)
+        }
         if initialSnapshot.status == .expired {
             throw MCPError.invalidParams(agentRunExpiredHandleRecoveryNote)
         }
         if initialSnapshot.status.isTerminal {
             throw MCPError.invalidParams("The run is not currently active (status: \(initialSnapshot.status.rawValue)) and cannot be cancelled.")
         }
-        guard let session = agentModeVM.mcpControlledSession(sessionID: sessionID),
-              session.runState.isActive || session.mcpFollowUpRunPending || session.hasPendingStartup
-        else {
+        guard let session = current, isStillActive else {
             throw MCPError.invalidParams("The run is not currently active and cannot be cancelled.")
         }
         let target = session.runState.isActive && session.runID != nil
@@ -1071,25 +1169,46 @@ struct AgentRunMCPToolService {
                 if !session.runState.isActive {
                     agentModeVM.setMCPFollowUpRunPending(sessionID: sessionID, false)
                 }
+                // This stops whatever the tab has, so nothing may wait between the check above and this call.
                 await agentModeVM.cancelAgentRun(tabID: session.tabID)
             }
             return await decoratedRunValue(snapshot: currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM))
         }
-        let metadata = await captureRequestMetadata()
         let cancelResult = try await withHeartbeat(
             metadata.connectionID,
             toolName,
             "cancelling",
             "Cancelling the agent run..."
         ) {
-            await agentModeVM.cancelAgentRun(target: target, completion: .terminalPublished)
+            guard await stopRun(target, of: accepted, sessionID: sessionID, agentModeVM: agentModeVM) else { return .null }
             await Task.yield()
             return await currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM).toValue()
         }
-        if let object = cancelResult.objectValue {
-            return try decoratedRunValue(snapshot: snapshot(from: object))
+        guard let object = cancelResult.objectValue else {
+            return await stoppedNothingValue(sessionID: sessionID, agentModeVM: agentModeVM)
         }
-        return cancelResult
+        return try decoratedRunValue(snapshot: snapshot(from: object))
+    }
+
+    /// Stops the run if the session still has the work that the call found. Nothing waits between the check and the stop.
+    private func stopRun(
+        _ target: AgentRunCancelTarget, of accepted: AcceptedWork, sessionID: UUID, agentModeVM: AgentModeViewModel
+    ) async -> Bool {
+        guard let current = agentModeVM.mcpControlledSession(sessionID: sessionID), accepted.isStillActive(in: current) else {
+            return false
+        }
+        return await agentModeVM.cancelAgentRun(target: target, completion: .terminalPublished)
+    }
+
+    /// The answer of a cancel that left everything as it was. Its note is in the text that agents read, too.
+    private func stoppedNothingValue(sessionID: UUID, agentModeVM: AgentModeViewModel) async -> Value {
+        let value = await decoratedRunValue(snapshot: currentSnapshot(sessionID: sessionID, agentModeVM: agentModeVM))
+        // The advice comes from the live state, read in the same main-actor turn as a live snapshot. A stored result
+        // comes before the live state in `currentSnapshot`, so the snapshot's status can still differ from the advice.
+        let isActive = agentModeVM.mcpControlledSession(sessionID: sessionID).map(AcceptedWork.isActive) ?? false
+        var object = value.objectValue ?? [:]
+        object["status_text"] = .string(isActive ? Self.cancelLeftLaterWork : Self.cancelStoppedNothing)
+        return .object(object)
     }
 
     private func executeSteer(args: [String: Value]) async throws -> Value {
@@ -1097,6 +1216,7 @@ struct AgentRunMCPToolService {
         let agentModeVM = resolvedAgentModeViewModel(targetWindow)
         let expectedWorkspaceID = targetWindow.workspaceManager.activeWorkspaceID
         let sessionID = try await resolveControlSessionID(args, targetWindow: targetWindow, agentModeVM: agentModeVM)
+        try await agentModeVM.mcpRequireSession(sessionID, below: callingAgent(captureRequestMetadata())?.sessionID)
         let text = try resolveMessage(args["message"], name: "message")
         let workflow = try resolveWorkflow(args: args)
         if let controlledSession = agentModeVM.mcpControlledSession(sessionID: sessionID) {
@@ -1430,6 +1550,7 @@ struct AgentRunMCPToolService {
         let targetWindow = try requireTargetWindow()
         let agentModeVM = targetWindow.agentModeViewModel
         let sessionID = try await resolveControlSessionID(args, targetWindow: targetWindow, agentModeVM: agentModeVM)
+        try await agentModeVM.mcpRequireSession(sessionID, below: callingAgent(captureRequestMetadata())?.sessionID)
         let interactionID = try requireUUID(args["interaction_id"], name: "interaction_id")
         let workflow = try resolveWorkflow(args: args)
         let payload = try parseResponsePayload(args: args)

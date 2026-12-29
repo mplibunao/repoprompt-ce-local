@@ -1326,8 +1326,8 @@ final class MCPServerViewModel: ObservableObject {
                     for: Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentManage)
                 )
             },
-            resolveSpawnParentSessionID: { metadata, _ in
-                try await Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentManage)?.sessionID
+            callingAgent: { metadata in
+                try await Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentManage)
             },
             bindCurrentRequestToTab: { [self] tabID, metadata in
                 try bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: metadata)

@@ -132,7 +132,7 @@ struct AgentExploreMCPToolService {
             requireTargetWindow: requireTargetWindow,
             resolveRequestedTabID: { _ in nil },
             resolveSpawnParentSourceTabID: resolveSpawnSourceTabID,
-            // `executeControl` doesn't start anything.
+            // `executeControl` starts nothing and accepts only the caller's explore children.
             callingAgent: { _ in nil },
             withHeartbeat: withHeartbeat,
             beginAgentRunWait: beginAgentRunWait,
