@@ -149,9 +149,8 @@ import XCTest
         }
 
         /// A resumed thread whose route never confirms replaces nothing: what a save would write
-        /// still names the saved thread, and the run fails once without a first turn. A caller
-        /// outside startup that already installed a policy for its run still stages its start behind
-        /// one routing wait of its own.
+        /// still names the saved thread, and the run fails once without a first turn. A restart
+        /// outside a send, as a recovery makes, also stages its start behind one routing wait.
         func testUnroutedResumePublishesNothing() async throws {
             try await withRoutingFixture(routesOnPolicyInstall: false) { fixture in
                 installSavedThread(on: fixture.session)
@@ -170,7 +169,7 @@ import XCTest
             }
 
             try await withRoutingFixture(routesOnPolicyInstall: false, routingTimeoutMs: 60000) { fixture in
-                let label = "policy already installed"
+                let label = "restart outside a send"
                 installSavedThread(on: fixture.session)
                 fixture.session.runState = .running
                 fixture.session.beginRunAttempt(source: "codex-routing-readiness-restart")
@@ -178,7 +177,6 @@ import XCTest
                 let restart = Task {
                     await coordinator.ensureCodexNativeSession(
                         session: fixture.session,
-                        policyAlreadyInstalled: true,
                         preserveExistingRunID: true
                     )
                 }

@@ -519,20 +519,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private var pendingCodexStartsByTabID: [UUID: PendingCodexStart] = [:]
     private var codexStartupClaimsByTabID: [UUID: (sessionID: ObjectIdentifier, token: UUID)] = [:]
 
-    private enum CodexRecoveryTrigger: Equatable {
-        case unexpectedStreamEnd
-        case stallWatchdog
-
-        var reconnectSource: String {
-            switch self {
-            case .unexpectedStreamEnd:
-                "unexpected-stream-end-recovery"
-            case .stallWatchdog:
-                "stall-watchdog-recovery"
-            }
-        }
-    }
-
     private enum CodexRecoveryOutcome {
         case recovered
         case skipped
@@ -5047,22 +5033,11 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private static let codexProcessEndedMessage =
         "Codex's process ended before it finished. The conversation is kept. Send a message to continue."
 
-    private func recoveryFailureMessage(
-        for trigger: CodexRecoveryTrigger,
-        recoveryAlreadyAttempted: Bool = false
-    ) -> String {
-        switch trigger {
-        case .unexpectedStreamEnd:
-            if recoveryAlreadyAttempted {
-                return "Codex events stream ended unexpectedly after an automatic recovery attempt. The run may need to be restarted."
-            }
-            return "Codex events stream ended unexpectedly. The run may need to be restarted."
-        case .stallWatchdog:
-            if recoveryAlreadyAttempted {
-                return "Repo Prompt could not verify Codex's state after an automatic reconnect. Reconnect required."
-            }
-            return "Repo Prompt could not verify whether the Codex run is still active. Reconnect required."
+    private func recoveryFailureMessage(recoveryAlreadyAttempted: Bool = false) -> String {
+        if recoveryAlreadyAttempted {
+            return "Repo Prompt could not verify Codex's state after an automatic reconnect. Reconnect required."
         }
+        return "Repo Prompt could not verify whether the Codex run is still active. Reconnect required."
     }
 
     private func beginCodexReattachReconciliation(
@@ -5213,7 +5188,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         if compactionTurnWasReported,
            recoveryTurnID == nil || snapshot.latestTerminalTurnID != recoveryTurnID
         {
-            return .unrecoverable(recoveryFailureMessage(for: .stallWatchdog))
+            return .unrecoverable(recoveryFailureMessage())
         }
         let settlement: (
             statusField: String,
@@ -5294,29 +5269,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
     private func attemptCodexRecovery(
         session: AgentTabSession,
-        trigger: CodexRecoveryTrigger,
-        sourceController: (any CodexSessionControlling)?,
         expectedRunAttemptID: UUID
     ) async -> CodexRecoveryOutcome {
         // A startup that holds the claim owns the tab's controller until it publishes or fails.
         guard session.selectedAgent == .codexExec,
               session.runState.isActive,
               session.activeRunAttemptID == expectedRunAttemptID,
-              !hasCodexStartupClaim(for: session)
+              !hasCodexStartupClaim(for: session),
+              !hasPendingCodexInteraction(for: session)
         else {
             return .skipped
-        }
-        if trigger == .stallWatchdog {
-            guard !hasPendingCodexInteraction(for: session) else {
-                return .skipped
-            }
-        }
-        if let sourceController {
-            guard let activeController = session.codexController,
-                  Self.sameCodexControllerInstance(activeController, sourceController)
-            else {
-                return .skipped
-            }
         }
         let expectedRunID = session.runID
         let recoveryTurnKind: AgentTabSession.CodexTurnKind = session.codexAuthoritativeActiveTurn?.turnKind
@@ -5330,105 +5292,121 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         // Read before a reconnect, which clears the tracked turn.
         let compactionTurnWasReported = session.isCodexCompactionInFlight && hasCurrentCodexTurn(session)
-        var stallRecoveryReason: CodexStallRecoveryReason?
-        if trigger == .stallWatchdog {
-            let referenceDate = codexWatchdogReferenceDate(for: session)
-            let expectedProgressGeneration = session.codexWatchdogState.progressGeneration
-            let hardToolReasonsBeforeProbe = hardLocalToolLivenessReasons(for: session)
-            if !hardToolReasonsBeforeProbe.isEmpty {
+        let stallRecoveryReason: CodexStallRecoveryReason
+        let referenceDate = codexWatchdogReferenceDate(for: session)
+        let expectedProgressGeneration = session.codexWatchdogState.progressGeneration
+        let hardToolReasonsBeforeProbe = hardLocalToolLivenessReasons(for: session)
+        if !hardToolReasonsBeforeProbe.isEmpty {
+            recordCodexWatchdogProgress(for: session)
+            recordCodexWatchdogTransition(
+                "toolExempt",
+                session: session,
+                fields: ["reasonCount": String(hardToolReasonsBeforeProbe.count)]
+            )
+            logCodex("[AgentModeVM][CodexWatchdog] suppressing watchdog for tab \(session.tabID) while strong local tool liveness remains active reasons=\(hardToolReasonsBeforeProbe.joined(separator: ","))")
+            return .skipped
+        }
+        guard let probeController = session.codexController else {
+            return .unrecoverable(recoveryFailureMessage())
+        }
+        do {
+            let snapshot: CodexNativeSessionController.ThreadSnapshot = if hasSoftLocalToolLiveness(for: session),
+                                                                           let toolTurnID = currentAuthoritativeNativeToolTurnID(for: session)
+            {
+                try await probeController.readNativeToolProbeSnapshot(
+                    expectedTurnID: toolTurnID,
+                    timeout: codexRecoveryProbeTimeout
+                )
+            } else {
+                try await probeController.readWatchdogProbeSnapshot(timeout: codexRecoveryProbeTimeout)
+            }
+            guard codexWatchdogAttemptRemainsCurrent(
+                session: session,
+                controller: probeController,
+                expectedRunID: expectedRunID,
+                expectedRunAttemptID: expectedRunAttemptID,
+                expectedProgressGeneration: expectedProgressGeneration,
+                checkpoint: "after-snapshot"
+            ) else {
+                return .skipped
+            }
+            let reportsPendingInteraction = snapshot.activeFlags.contains(where: Self.isCodexWaitingOnUserInputFlag)
+                || snapshot.activeFlags.contains(where: Self.isCodexWaitingOnApprovalFlag)
+            if reportsPendingInteraction {
+                recordCodexWatchdogProgress(for: session)
+                reconcileCodexReportedWaitingFlags(snapshot.activeFlags, session: session)
+                recordCodexWatchdogTransition(
+                    "interactionExempt",
+                    session: session,
+                    fields: ["activeFlagCount": String(snapshot.activeFlags.count)]
+                )
+                return .skipped
+            }
+
+            let blockingNativeToolNames = await probeController.outstandingBlockingNativeToolCallNames()
+            guard codexWatchdogAttemptRemainsCurrent(
+                session: session,
+                controller: probeController,
+                expectedRunID: expectedRunID,
+                expectedRunAttemptID: expectedRunAttemptID,
+                expectedProgressGeneration: expectedProgressGeneration,
+                checkpoint: "after-blocking-native-tool-probe"
+            ) else {
+                return .skipped
+            }
+            if !blockingNativeToolNames.isEmpty {
                 recordCodexWatchdogProgress(for: session)
                 recordCodexWatchdogTransition(
                     "toolExempt",
                     session: session,
-                    fields: ["reasonCount": String(hardToolReasonsBeforeProbe.count)]
+                    fields: [
+                        "reasonCount": String(blockingNativeToolNames.count),
+                        "source": "persisted-native-call"
+                    ]
                 )
-                logCodex("[AgentModeVM][CodexWatchdog] suppressing watchdog for tab \(session.tabID) while strong local tool liveness remains active reasons=\(hardToolReasonsBeforeProbe.joined(separator: ","))")
+                logCodex(
+                    "[AgentModeVM][CodexWatchdog] suppressing watchdog for tab \(session.tabID) while blocking native tool calls remain active names=\(blockingNativeToolNames.joined(separator: ","))"
+                )
                 return .skipped
             }
-            guard let probeController = sourceController ?? session.codexController else {
-                return .unrecoverable(recoveryFailureMessage(for: trigger))
+
+            reconcileTerminalNativeToolItems(snapshot, session: session)
+            if probeCorroboratesOpenNativeTool(snapshot, session: session) {
+                recordCodexWatchdogProgress(for: session)
+                recordCodexWatchdogTransition(
+                    "toolExempt",
+                    session: session,
+                    fields: ["reasonCount": "1"]
+                )
+                logCodex(
+                    "[AgentModeVM][CodexWatchdog] active snapshot corroborated native tool liveness for tab \(session.tabID)"
+                )
+                return .skipped
             }
-            do {
-                let snapshot: CodexNativeSessionController.ThreadSnapshot = if hasSoftLocalToolLiveness(for: session),
-                                                                               let toolTurnID = currentAuthoritativeNativeToolTurnID(for: session)
-                {
-                    try await probeController.readNativeToolProbeSnapshot(
-                        expectedTurnID: toolTurnID,
-                        timeout: codexRecoveryProbeTimeout
-                    )
-                } else {
-                    try await probeController.readWatchdogProbeSnapshot(timeout: codexRecoveryProbeTimeout)
-                }
+
+            let fingerprint = Self.codexWatchdogProbeFingerprint(snapshot)
+            if !snapshot.hasActiveTurn {
+                logCodex("[AgentModeVM][CodexWatchdog] stall probe found no active turn for tab \(session.tabID)")
+                let activeTurnID = session.codexAuthoritativeActiveTurn?.turnID
+                let pendingFailure = await probeController.pendingTurnFailure(
+                    turnID: activeTurnID
+                )
                 guard codexWatchdogAttemptRemainsCurrent(
                     session: session,
                     controller: probeController,
                     expectedRunID: expectedRunID,
                     expectedRunAttemptID: expectedRunAttemptID,
                     expectedProgressGeneration: expectedProgressGeneration,
-                    checkpoint: "after-snapshot"
+                    checkpoint: "after-pending-failure"
                 ) else {
                     return .skipped
                 }
-                let reportsPendingInteraction = snapshot.activeFlags.contains(where: Self.isCodexWaitingOnUserInputFlag)
-                    || snapshot.activeFlags.contains(where: Self.isCodexWaitingOnApprovalFlag)
-                if reportsPendingInteraction {
-                    recordCodexWatchdogProgress(for: session)
-                    reconcileCodexReportedWaitingFlags(snapshot.activeFlags, session: session)
-                    recordCodexWatchdogTransition(
-                        "interactionExempt",
-                        session: session,
-                        fields: ["activeFlagCount": String(snapshot.activeFlags.count)]
-                    )
-                    return .skipped
-                }
-
-                let blockingNativeToolNames = await probeController.outstandingBlockingNativeToolCallNames()
-                guard codexWatchdogAttemptRemainsCurrent(
-                    session: session,
-                    controller: probeController,
-                    expectedRunID: expectedRunID,
-                    expectedRunAttemptID: expectedRunAttemptID,
-                    expectedProgressGeneration: expectedProgressGeneration,
-                    checkpoint: "after-blocking-native-tool-probe"
-                ) else {
-                    return .skipped
-                }
-                if !blockingNativeToolNames.isEmpty {
-                    recordCodexWatchdogProgress(for: session)
-                    recordCodexWatchdogTransition(
-                        "toolExempt",
-                        session: session,
-                        fields: [
-                            "reasonCount": String(blockingNativeToolNames.count),
-                            "source": "persisted-native-call"
-                        ]
-                    )
-                    logCodex(
-                        "[AgentModeVM][CodexWatchdog] suppressing watchdog for tab \(session.tabID) while blocking native tool calls remain active names=\(blockingNativeToolNames.joined(separator: ","))"
-                    )
-                    return .skipped
-                }
-
-                reconcileTerminalNativeToolItems(snapshot, session: session)
-                if probeCorroboratesOpenNativeTool(snapshot, session: session) {
-                    recordCodexWatchdogProgress(for: session)
-                    recordCodexWatchdogTransition(
-                        "toolExempt",
-                        session: session,
-                        fields: ["reasonCount": "1"]
-                    )
-                    logCodex(
-                        "[AgentModeVM][CodexWatchdog] active snapshot corroborated native tool liveness for tab \(session.tabID)"
-                    )
-                    return .skipped
-                }
-
-                let fingerprint = Self.codexWatchdogProbeFingerprint(snapshot)
-                if !snapshot.hasActiveTurn {
-                    logCodex("[AgentModeVM][CodexWatchdog] stall probe found no active turn for tab \(session.tabID)")
-                    let activeTurnID = session.codexAuthoritativeActiveTurn?.turnID
-                    let pendingFailure = await probeController.pendingTurnFailure(
-                        turnID: activeTurnID
+                if let failure = pendingFailure {
+                    let recovered = await attemptManagedCodexAuthRecovery(
+                        for: session,
+                        issue: nil,
+                        message: failure.message,
+                        sourceController: probeController
                     )
                     guard codexWatchdogAttemptRemainsCurrent(
                         session: session,
@@ -5436,141 +5414,116 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                         expectedRunID: expectedRunID,
                         expectedRunAttemptID: expectedRunAttemptID,
                         expectedProgressGeneration: expectedProgressGeneration,
-                        checkpoint: "after-pending-failure"
+                        checkpoint: "after-auth-recovery"
                     ) else {
                         return .skipped
                     }
-                    if let failure = pendingFailure {
-                        let recovered = await attemptManagedCodexAuthRecovery(
-                            for: session,
-                            issue: nil,
-                            message: failure.message,
-                            sourceController: probeController
-                        )
-                        guard codexWatchdogAttemptRemainsCurrent(
-                            session: session,
-                            controller: probeController,
-                            expectedRunID: expectedRunID,
-                            expectedRunAttemptID: expectedRunAttemptID,
-                            expectedProgressGeneration: expectedProgressGeneration,
-                            checkpoint: "after-auth-recovery"
-                        ) else {
-                            return .skipped
-                        }
-                        if recovered {
-                            return .skipped
-                        }
-                        await finalizeCodexRun(
-                            session,
-                            turnStatus: .failed,
-                            reason: "stall-watchdog-explicit-error",
-                            errorMessage: failure.message,
-                            notifyOnCompleted: false,
-                            deleteDeferredFilesWhenFailureHasNoInFlight: true
-                        )
-                        await probeController.acknowledgePendingTurnFailure(
-                            turnID: activeTurnID,
-                            failure: failure
-                        )
+                    if recovered {
                         return .skipped
                     }
-                    if ambiguousCodexProbeShouldDefer(
-                        fingerprint: fingerprint,
-                        kind: "no-active-turn",
-                        session: session,
-                        referenceDate: referenceDate
-                    ) {
-                        return .skipped
-                    }
-                    if expectedRunID == nil {
-                        return await settleCodexIdleRecovery(
-                            session: session,
-                            snapshot: snapshot,
-                            recoveryTurnID: recoveryTurnID,
-                            compactionTurnWasReported: compactionTurnWasReported,
-                            droppedQueuedSteer: false
-                        )
-                    }
-                    stallRecoveryReason = .idle
-                    recordCodexWatchdogTransition(
-                        "idleRecoveryStarted",
-                        session: session
+                    await finalizeCodexRun(
+                        session,
+                        turnStatus: .failed,
+                        reason: "stall-watchdog-explicit-error",
+                        errorMessage: failure.message,
+                        notifyOnCompleted: false,
+                        deleteDeferredFilesWhenFailureHasNoInFlight: true
                     )
-                } else {
-                    reconcileCodexReportedWaitingFlags(snapshot.activeFlags, session: session)
-                    if snapshot.hasPaginatedHistory, snapshot.runtimeStatus.isActive {
-                        // The snapshot can't show whether a tool call or a model response is still
-                        // running, and a reattach would end it. Codex answered that the turn is
-                        // active, so keep waiting.
-                        recordCodexWatchdogProgress(for: session)
-                        recordCodexWatchdogTransition("activeTurnAnswered", session: session)
-                        return .skipped
-                    }
-                    guard activeCodexProbeShouldReattach(
-                        fingerprint: fingerprint,
-                        session: session,
-                        referenceDate: referenceDate
-                    ) else {
-                        return .skipped
-                    }
-                    guard expectedRunID != nil else {
-                        return .unrecoverable(recoveryFailureMessage(for: trigger))
-                    }
-                    stallRecoveryReason = .activeReattach
-                    recordCodexWatchdogTransition(
-                        "activeReattachStarted",
-                        session: session
+                    await probeController.acknowledgePendingTurnFailure(
+                        turnID: activeTurnID,
+                        failure: failure
                     )
-                }
-            } catch {
-                guard codexWatchdogAttemptRemainsCurrent(
-                    session: session,
-                    controller: probeController,
-                    expectedRunID: expectedRunID,
-                    expectedRunAttemptID: expectedRunAttemptID,
-                    expectedProgressGeneration: expectedProgressGeneration,
-                    checkpoint: "after-probe-failure"
-                ) else {
                     return .skipped
                 }
-                logCodex("[AgentModeVM][CodexWatchdog] stall probe failed for tab \(session.tabID): \(error.localizedDescription)")
                 if ambiguousCodexProbeShouldDefer(
-                    fingerprint: "probe-failed",
-                    kind: "probe-failed",
+                    fingerprint: fingerprint,
+                    kind: "no-active-turn",
                     session: session,
                     referenceDate: referenceDate
                 ) {
                     return .skipped
                 }
-                guard expectedRunID != nil else {
-                    return .unrecoverable(recoveryFailureMessage(for: trigger))
+                if expectedRunID == nil {
+                    return await settleCodexIdleRecovery(
+                        session: session,
+                        snapshot: snapshot,
+                        recoveryTurnID: recoveryTurnID,
+                        compactionTurnWasReported: compactionTurnWasReported,
+                        droppedQueuedSteer: false
+                    )
                 }
-                stallRecoveryReason = .probeFailure
+                stallRecoveryReason = .idle
                 recordCodexWatchdogTransition(
-                    "probeRecoveryStarted",
+                    "idleRecoveryStarted",
+                    session: session
+                )
+            } else {
+                reconcileCodexReportedWaitingFlags(snapshot.activeFlags, session: session)
+                if snapshot.hasPaginatedHistory, snapshot.runtimeStatus.isActive {
+                    // The snapshot can't show whether a tool call or a model response is still
+                    // running, and a reattach would end it. Codex answered that the turn is
+                    // active, so keep waiting.
+                    recordCodexWatchdogProgress(for: session)
+                    recordCodexWatchdogTransition("activeTurnAnswered", session: session)
+                    return .skipped
+                }
+                guard activeCodexProbeShouldReattach(
+                    fingerprint: fingerprint,
                     session: session,
-                    fields: ["kind": "probe-failed"]
+                    referenceDate: referenceDate
+                ) else {
+                    return .skipped
+                }
+                guard expectedRunID != nil else {
+                    return .unrecoverable(recoveryFailureMessage())
+                }
+                stallRecoveryReason = .activeReattach
+                recordCodexWatchdogTransition(
+                    "activeReattachStarted",
+                    session: session
                 )
             }
-        }
-        if let sourceController {
-            guard let activeController = session.codexController,
-                  Self.sameCodexControllerInstance(activeController, sourceController)
-            else {
+        } catch {
+            guard codexWatchdogAttemptRemainsCurrent(
+                session: session,
+                controller: probeController,
+                expectedRunID: expectedRunID,
+                expectedRunAttemptID: expectedRunAttemptID,
+                expectedProgressGeneration: expectedProgressGeneration,
+                checkpoint: "after-probe-failure"
+            ) else {
                 return .skipped
             }
+            logCodex("[AgentModeVM][CodexWatchdog] stall probe failed for tab \(session.tabID): \(error.localizedDescription)")
+            if ambiguousCodexProbeShouldDefer(
+                fingerprint: "probe-failed",
+                kind: "probe-failed",
+                session: session,
+                referenceDate: referenceDate
+            ) {
+                return .skipped
+            }
+            guard expectedRunID != nil else {
+                return .unrecoverable(recoveryFailureMessage())
+            }
+            stallRecoveryReason = .probeFailure
+            recordCodexWatchdogTransition(
+                "probeRecoveryStarted",
+                session: session,
+                fields: ["kind": "probe-failed"]
+            )
         }
         // The stall probe suspends, and a startup can take the claim meanwhile.
         guard !hasCodexStartupClaim(for: session) else { return .skipped }
 
         guard let runID = expectedRunID else {
-            return .unrecoverable(recoveryFailureMessage(for: trigger))
+            return .unrecoverable(recoveryFailureMessage())
         }
         let recoveryAttemptKey = CodexRecoveryAttemptKey(
             runID: runID,
             runAttemptID: expectedRunAttemptID
         )
-        if trigger == .stallWatchdog, stallRecoveryReason == .activeReattach {
+        if stallRecoveryReason == .activeReattach {
             guard codexActiveReattachAttemptKeys.insert(recoveryAttemptKey).inserted else {
                 setRunningStatus("Waiting for response…", source: .transport, session: session, urgent: true)
                 _ = deferCodexWatchdogUntilNextProbeWindow(
@@ -5585,12 +5538,11 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
         } else {
             guard codexRecoveryAttemptKeys.insert(recoveryAttemptKey).inserted else {
-                return .unrecoverable(recoveryFailureMessage(for: trigger, recoveryAlreadyAttempted: true))
+                return .unrecoverable(recoveryFailureMessage(recoveryAlreadyAttempted: true))
             }
         }
 
-        let reattachReconciliationToken: UUID? = if trigger == .stallWatchdog,
-                                                    stallRecoveryReason == .activeReattach,
+        let reattachReconciliationToken: UUID? = if stallRecoveryReason == .activeReattach,
                                                     let recoveryTurnID
         {
             beginCodexReattachReconciliation(
@@ -5619,31 +5571,15 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         viewModel?.setAgentRunActive(session.tabID, isActive: true)
         viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
 
-        let cancelEventTask = switch trigger {
-        case .unexpectedStreamEnd:
-            false
-        case .stallWatchdog:
-            true
-        }
         // The reconnect gives up the queue before this recovery can end the run.
         let queueHeldSteer = session.codexFallbackQueue.contains(where: \.origin.isMCP)
-        let invalidated = invalidateCodexControllerForReconnect(
+        invalidateCodexControllerForReconnect(
             session: session,
-            expectedController: sourceController,
-            source: trigger.reconnectSource,
-            cancelEventTask: cancelEventTask,
-            cancelStallWatchdog: trigger != .stallWatchdog,
+            expectedController: probeController,
+            source: "stall-watchdog-recovery",
+            cancelStallWatchdog: false,
             preserveRunID: true
         )
-        if !invalidated {
-            if let sourceController,
-               let activeController = session.codexController,
-               !Self.sameCodexControllerInstance(activeController, sourceController)
-            {
-                return .skipped
-            }
-            _ = markCodexReconnectNeeded(for: session, source: trigger.reconnectSource)
-        }
 
         let readiness = await ensureCodexNativeSession(
             session: session,
@@ -5674,7 +5610,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             case .cancelled, .superseded, .startupInProgress:
                 return .skipped
             case .ready:
-                return .unrecoverable(recoveryFailureMessage(for: trigger))
+                return .unrecoverable(recoveryFailureMessage())
             }
         }
 
@@ -5682,33 +5618,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         session.codexLastEventAt = recoveredAt
         recordCodexWatchdogProgress(for: session, at: recoveredAt)
 
-        // A compaction ends with the Codex process that ran it, and each chat has its own. The new
-        // process never reports that end, so the run fails here unless that process already runs a turn.
-        if trigger == .unexpectedStreamEnd, session.isCodexCompactionInFlight, !hasCurrentCodexTurn(session) {
-            return .unrecoverable(recoveryFailureMessage(for: trigger))
-        }
-
-        if trigger == .stallWatchdog {
-            let recoveredSnapshot: CodexNativeSessionController.ThreadSnapshot
-            do {
-                recoveredSnapshot = try await recoveredController.readThreadSnapshot(
-                    includeTurns: true,
-                    timeout: codexRecoveryProbeTimeout
-                )
-            } catch {
-                logCodex(
-                    "[AgentModeVM][CodexWatchdog] could not reconcile thread after reconnect for tab \(session.tabID): \(error.localizedDescription)"
-                )
-                if await replayBufferedCodexTurnCompletionIfNeeded(
-                    reconciliationToken: reattachReconciliationToken,
-                    session: session,
-                    controller: recoveredController
-                ) {
-                    return .recovered
-                }
-                updateCodexStallWatchdogState(for: session)
-                return .recovered
-            }
+        let recoveredSnapshot: CodexNativeSessionController.ThreadSnapshot
+        do {
+            recoveredSnapshot = try await recoveredController.readThreadSnapshot(
+                includeTurns: true,
+                timeout: codexRecoveryProbeTimeout
+            )
+        } catch {
+            logCodex(
+                "[AgentModeVM][CodexWatchdog] could not reconcile thread after reconnect for tab \(session.tabID): \(error.localizedDescription)"
+            )
             if await replayBufferedCodexTurnCompletionIfNeeded(
                 reconciliationToken: reattachReconciliationToken,
                 session: session,
@@ -5716,64 +5635,67 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             ) {
                 return .recovered
             }
-            guard session.runID == runID,
-                  session.activeRunAttemptID == expectedRunAttemptID,
-                  session.runState.isActive,
-                  let activeController = session.codexController,
-                  Self.sameCodexControllerInstance(activeController, recoveredController)
-            else {
-                return .skipped
-            }
-            if recoveredSnapshot.hasActiveTurn {
-                session.codexPendingTurnKind = recoveryTurnKind
-                _ = installAuthoritativeCodexTurnForStart(
-                    turnID: recoveredSnapshot.currentTurnID ?? recoveredSnapshot.activeTurnIDs.last,
-                    session: session,
-                    sourceController: recoveredController
-                )
-                if await replayBufferedCodexTurnCompletionIfNeeded(
-                    reconciliationToken: reattachReconciliationToken,
-                    session: session,
-                    controller: recoveredController
-                ) {
-                    return .recovered
-                }
-                let transition = switch stallRecoveryReason {
-                case .some(.activeReattach):
-                    "activeReattachCompleted"
-                case .some(.idle):
-                    "idleRecoverySuperseded"
-                case .some(.probeFailure):
-                    "probeRecoveryCompleted"
-                case nil:
-                    "stallRecoveryCompleted"
-                }
-                setRunningStatus("Waiting for response…", source: .transport, session: session, urgent: true)
-                recordCodexWatchdogTransition(
-                    transition,
-                    session: session
-                )
-                updateCodexStallWatchdogState(for: session)
+            updateCodexStallWatchdogState(for: session)
+            return .recovered
+        }
+        if await replayBufferedCodexTurnCompletionIfNeeded(
+            reconciliationToken: reattachReconciliationToken,
+            session: session,
+            controller: recoveredController
+        ) {
+            return .recovered
+        }
+        guard session.runID == runID,
+              session.activeRunAttemptID == expectedRunAttemptID,
+              session.runState.isActive,
+              let activeController = session.codexController,
+              Self.sameCodexControllerInstance(activeController, recoveredController)
+        else {
+            return .skipped
+        }
+        if recoveredSnapshot.hasActiveTurn {
+            session.codexPendingTurnKind = recoveryTurnKind
+            _ = installAuthoritativeCodexTurnForStart(
+                turnID: recoveredSnapshot.currentTurnID ?? recoveredSnapshot.activeTurnIDs.last,
+                session: session,
+                sourceController: recoveredController
+            )
+            if await replayBufferedCodexTurnCompletionIfNeeded(
+                reconciliationToken: reattachReconciliationToken,
+                session: session,
+                controller: recoveredController
+            ) {
                 return .recovered
             }
-            if let reattachReconciliationToken {
-                clearCodexReattachReconciliation(
-                    for: session.tabID,
-                    token: reattachReconciliationToken
-                )
+            let transition = switch stallRecoveryReason {
+            case .activeReattach:
+                "activeReattachCompleted"
+            case .idle:
+                "idleRecoverySuperseded"
+            case .probeFailure:
+                "probeRecoveryCompleted"
             }
-            return await settleCodexIdleRecovery(
-                session: session,
-                snapshot: recoveredSnapshot,
-                recoveryTurnID: recoveryTurnID,
-                compactionTurnWasReported: compactionTurnWasReported,
-                droppedQueuedSteer: queueHeldSteer
+            setRunningStatus("Waiting for response…", source: .transport, session: session, urgent: true)
+            recordCodexWatchdogTransition(
+                transition,
+                session: session
+            )
+            updateCodexStallWatchdogState(for: session)
+            return .recovered
+        }
+        if let reattachReconciliationToken {
+            clearCodexReattachReconciliation(
+                for: session.tabID,
+                token: reattachReconciliationToken
             )
         }
-
-        updateCodexStallWatchdogState(for: session)
-        viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
-        return .recovered
+        return await settleCodexIdleRecovery(
+            session: session,
+            snapshot: recoveredSnapshot,
+            recoveryTurnID: recoveryTurnID,
+            compactionTurnWasReported: compactionTurnWasReported,
+            droppedQueuedSteer: queueHeldSteer
+        )
     }
 
     private func clearCodexPendingAuthRetryTurn(_ session: AgentTabSession) {
@@ -6770,13 +6692,11 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 startupClaimToken: claimToken
             )
         }
-        // The lease-holding call below recurses with `policyAlreadyInstalled`, deferring publication
-        // for an active run and passing its inactive run state otherwise; neither installs a second
-        // lease. A caller that passes `policyAlreadyInstalled` for an active run without deferring,
-        // like the event-stream restart, starts a new process and so installs its own.
+        // The lease-holding call below recurses with `policyAlreadyInstalled`, so the inner call
+        // doesn't install a second lease.
         let shouldInstallPolicy = shouldManageCodexTooling
             && shouldBootstrapSessionInitialization
-            && (!policyAlreadyInstalled || (!deferPublicationUntilRouting && effectiveRunState.isActive))
+            && !policyAlreadyInstalled
             && requiresTransportStart
         let shouldWaitForRouting = requiresTransportStart
         if shouldInstallPolicy {
@@ -6805,10 +6725,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             await lease.providerInitializationStarted(provider: AgentProviderKind.codexExec.rawValue)
             session.codexNativeStartupDisposition = nil
             // Only a start whose routing wait runs is staged. An inactive caller awaits no routing and
-            // publishes its start as it always has; its run state is passed down unchanged so the
-            // recursion cannot take it for an active one and install a second lease. Without the
-            // caller's run ID, recovery takes a reconnect that timed out for a stale one and never
-            // ends the run.
+            // publishes its start as it always has. Without the caller's run ID, recovery takes a
+            // reconnect that timed out for a stale one and never ends the run.
             let defersPublication = effectiveRunState.isActive
             let nativeStartup = await ensureCodexNativeSession(
                 session: session,
@@ -10293,8 +10211,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             guard let runAttemptID = session.activeRunAttemptID else { return false }
             return switch await attemptCodexRecovery(
                 session: session,
-                trigger: .stallWatchdog,
-                sourceController: session.codexController,
                 expectedRunAttemptID: runAttemptID
             ) {
             case .unrecoverable:
@@ -10633,8 +10549,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     }
                     switch await attemptCodexRecovery(
                         session: session,
-                        trigger: .stallWatchdog,
-                        sourceController: session.codexController,
                         expectedRunAttemptID: watchdogRunAttemptID
                     ) {
                     case .recovered, .skipped:
