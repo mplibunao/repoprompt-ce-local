@@ -585,22 +585,6 @@ import XCTest
                     code: "selection_prerequisite_deferred"
                 )
 
-                let oracleSends = OracleSendCounter()
-                held.server.setOracleChatSendOverrideForTesting { _, _, _, _ in
-                    oracleSends.count += 1
-                    return [:]
-                }
-                defer { held.server.setOracleChatSendOverrideForTesting(nil) }
-                // Over the socket, ask_oracle needs a discovery or Agent Mode grant, so this row calls it in process.
-                let oracleError = try await held.inProcessCallError(
-                    MCPWindowToolName.askOracle,
-                    ["message": .string("selection prerequisite regression")]
-                )
-                let oracleText = oracleError?.localizedDescription ?? "ask_oracle completed"
-                XCTAssertTrue(oracleText.hasPrefix("selection_prerequisite_deferred:"), oracleText)
-                XCTAssertEqual(oracleSends.count, 0, "A refused ask_oracle sent an Oracle request")
-                XCTAssertEqual(held.storedSelection, held.expectedSelection, "ask_oracle changed the selection")
-
                 let operationID = "selection-prerequisite-export-\(UUID().uuidString)"
                 let exportURL = held.context.rootURL.appendingPathComponent("\(operationID).md")
                 _ = try await held.refusalText(
@@ -612,6 +596,26 @@ import XCTest
                 let journal = try await AppDomainRuntimeComposition.shared.runtime.mutationJournal.snapshot()
                 let records = journal.recordSnapshots.filter { $0.operationID == operationID }
                 XCTAssertEqual(records.map(\.status), [.failedBeforeCommit])
+            }
+        }
+
+        func testAskOracleReportsADeferredSelectionPrerequisiteInTheAgentsTab() async throws {
+            try await withHeldMirrorRead(label: "deferred-oracle", mirrorWaitTimeout: .zero, agentModeRunID: UUID()) { held in
+                let oracleSends = OracleSendCounter()
+                held.server.setOracleChatSendOverrideForTesting { _, _, _, _ in
+                    oracleSends.count += 1
+                    return [:]
+                }
+                defer { held.server.setOracleChatSendOverrideForTesting(nil) }
+                // The test calls the window tool directly because the fixture doesn't grant `ask_oracle` over the socket.
+                let oracleError = try await held.inProcessCallError(
+                    MCPWindowToolName.askOracle,
+                    ["message": .string("selection prerequisite regression")]
+                )
+                let oracleText = oracleError?.localizedDescription ?? "ask_oracle completed"
+                XCTAssertTrue(oracleText.hasPrefix("selection_prerequisite_deferred:"), oracleText)
+                XCTAssertEqual(oracleSends.count, 0, "A refused ask_oracle sent an Oracle request")
+                XCTAssertEqual(held.storedSelection, held.expectedSelection, "ask_oracle changed the selection")
             }
         }
 
@@ -782,6 +786,7 @@ import XCTest
         private func withHeldMirrorRead(
             label: String,
             mirrorWaitTimeout: Duration,
+            agentModeRunID: UUID? = nil,
             _ body: @MainActor (HeldRead) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -823,7 +828,11 @@ import XCTest
                 do {
                     try await fixture.registerDomainWorkspace(context)
                     try await Self.activateWorkspace(context)
-                    let caller = try await Self.makeBoundEndpoint(label: "prerequisite-\(label)", fixture: fixture)
+                    let caller = try await Self.makeBoundEndpoint(
+                        label: "prerequisite-\(label)",
+                        fixture: fixture,
+                        agentModeRunID: agentModeRunID
+                    )
                     endpoint = caller
                     _ = try await caller.callTool(name: MCPWindowToolName.manageSelection, arguments: ["op": "clear"])
                     MCPReadFileAutoSelectionDiagnosticTracer.setTestSink { probe.record($0) }
@@ -946,10 +955,11 @@ import XCTest
 
         /// Opens a socket client and binds it to `contextA`'s tab. With `agentModeRunID`, the
         /// connection is an Agent Mode run's, whose reads reply before their selection lands.
-        private static func makeBoundEndpoint(
+        static func makeBoundEndpoint(
             label: String,
             fixture: PersistentMCPTestFixture,
-            agentModeRunID: UUID? = nil
+            agentModeRunID: UUID? = nil,
+            additionalTools: Set<String> = []
         ) async throws -> PersistentMCPTestEndpoint {
             let manager = fixture.networkManager
             let context = fixture.contextA
@@ -961,7 +971,7 @@ import XCTest
                     restrictedTools: [],
                     tabID: context.tabID,
                     runID: agentModeRunID,
-                    additionalTools: [],
+                    additionalTools: additionalTools,
                     purpose: .agentModeRun
                 )
             }
@@ -1024,7 +1034,7 @@ import XCTest
             )
         }
 
-        private static func cleanupEndpoint(
+        static func cleanupEndpoint(
             _ endpoint: PersistentMCPTestEndpoint,
             manager: ServerNetworkManager
         ) async {

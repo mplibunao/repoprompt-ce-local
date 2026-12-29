@@ -901,6 +901,7 @@ final class MCPServerViewModel: ObservableObject {
                 )
             },
             requireCurrentTabContext: { [self] toolName in try await requireCurrentTabContext(toolName: toolName) },
+            requireAgentRunTabContext: { [self] toolName in try await requireAgentRunTabContext(toolName: toolName) },
             stabilizedVirtualContext: { [self] context in
                 await followingLiveSource(stabilizedVirtualContext(for: context))
             },
@@ -931,11 +932,8 @@ final class MCPServerViewModel: ObservableObject {
                     startsNewChat: startsNewChat
                 )
             },
-            resolveTabIDForAgentMode: { [self] args, connectionID in
-                try await resolveTabIDForAgentMode(args: args, connectionID: connectionID)
-            },
+            resolveRequestedTabID: { [self] args in try resolveRequestedTabIDForAgentControl(args: args) },
             requireTargetWindow: { [self] in try requireTargetWindow() },
-            rawExplicitTabID: { [self] args in rawExplicitTabID(args: args) },
             sendStageProgress: { [self] connectionID, tool, stage, message in
                 await sendStageProgress(connectionID: connectionID, tool: tool, stage: stage, message: message)
             },
@@ -1566,6 +1564,7 @@ final class MCPServerViewModel: ObservableObject {
         },
         executeAskOracle: { [weak self] args in
             guard let self else { throw MCPError.internalError("Window deallocated while executing ask_oracle") }
+            _ = try await requireAgentRunTabContext(toolName: MCPWindowToolName.askOracle)
             let metadata = await captureRequestMetadata()
             try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
                 try await self.drainReadFileAutoSelection(
@@ -4451,55 +4450,6 @@ final class MCPServerViewModel: ObservableObject {
             targetTabID: sessionTabID,
             targetWorkspaceID: sessionWorkspaceID
         )
-    }
-
-    /// Resolve the tab ID for agent mode MCP tool calls.
-    /// Uses explicit _tabID arg, then MCP tab context binding, then falls back to active compose tab.
-    private func resolveTabIDForAgentMode(
-        args: [String: Value],
-        connectionID: UUID?
-    ) async throws -> UUID {
-        // Oracle tools use this only to anchor context packaging to a compose tab;
-        // they do not mutate or start the tab's Agent session identity.
-        let explicitRaw = rawExplicitTabID(args: args)
-        let workspaceTabIDs = Set(workspaceManager?.activeWorkspace?.composeTabs.map(\.id) ?? [])
-        let availableTabIDs = workspaceTabIDs.isEmpty
-            ? Set(promptVM.currentComposeTabs.map(\.id))
-            : workspaceTabIDs
-        if let explicitUUID = try Self.resolveExplicitTabIDForAgentMode(
-            rawTabID: explicitRaw,
-            availableTabIDs: availableTabIDs
-        ) {
-            return explicitUUID
-        }
-
-        let resolvedConnectionID: UUID? = if let connectionID {
-            connectionID
-        } else {
-            await service.currentRequestConnectionID()
-        }
-        if let resolvedConnectionID,
-           let boundTab = boundTabID(forConnection: resolvedConnectionID),
-           composeTabExists(boundTab)
-        {
-            return boundTab
-        }
-
-        if let activeTab = promptVM.activeComposeTabID,
-           composeTabExists(activeTab)
-        {
-            return activeTab
-        }
-
-        if let newTab = await promptVM.ensureActiveComposeTab(
-            nil,
-            creationStrategy: .blank,
-            name: nil
-        ) {
-            return newTab.id
-        }
-
-        throw MCPError.invalidParams("No active compose tab available; open or create a tab first.")
     }
 
     private func resolveAgentSessionLifecycleMutationTarget(

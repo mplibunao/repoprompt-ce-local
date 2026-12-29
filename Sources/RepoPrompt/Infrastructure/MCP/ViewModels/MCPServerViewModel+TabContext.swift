@@ -3730,6 +3730,38 @@ extension MCPServerViewModel {
         return context
     }
 
+    /// The tab of the agent run that makes the call, in the window of that run. Another tab or window that the call
+    /// names can't stand in for it. After a refusal, the connection is back in the run's window.
+    @MainActor
+    func requireAgentRunTabContext(toolName: String) async throws -> TabContextSnapshot {
+        let metadata = await captureRequestMetadata()
+        let networkManager = ServerNetworkManager.shared
+        let resolved = try? resolveTabContextSnapshot(from: metadata, toolName: toolName)
+        var runWindowID: Int?
+        if let runID = resolved?.snapshot.runID {
+            runWindowID = await networkManager.cachedRunPolicyWindowID(for: runID)
+        }
+        // Without a record of the run's window, a call may not name one.
+        let isInRunWindow = runWindowID.map { $0 == windowID } ?? (metadata.explicitWindowRoutingHint == nil)
+        guard let resolved,
+              isInRunWindow,
+              Self.isExactRunScopedTabContext(resolved),
+              workspaceManager?.composeTab(with: resolved.snapshot.tabID) != nil
+        else {
+            if let connectionID = metadata.connectionID {
+                await networkManager.rehydrateRunTabContextForConnectionIfPossible(connectionID)
+            }
+            let namesTabOrWindow = metadata.tabContextHint != nil || metadata.explicitWindowRoutingHint != nil
+            throw MCPError.invalidParams(
+                namesTabOrWindow
+                    ? "\(toolName) works only in the agent's own tab, and this call named a tab or window. "
+                    + "No question was asked. Tell the user."
+                    : Self.agentModeRoutingRecoveryMessage(toolName: toolName)
+            )
+        }
+        return resolved.snapshot
+    }
+
     @MainActor
     func commitPrimaryGitArtifactsToCurrentTab(
         toolName: String,

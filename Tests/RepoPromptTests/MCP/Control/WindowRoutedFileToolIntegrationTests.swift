@@ -8,6 +8,105 @@ import XCTest
     /// `bind_context`, through the production domain-routing read path.
     @MainActor
     final class WindowRoutedFileToolIntegrationTests: XCTestCase {
+        /// An agent asks in the window of its run. After a call in another window, one question is refused there and the
+        /// next one is asked in the agent's own window.
+        func testAnAgentAsksOnlyInTheWindowOfItsRun() async throws {
+            try await withAgentBesideAnotherWindow(additionalTools: [MCPWindowToolName.askOracle]) { fixture, agent, _ in
+                let own = fixture.contextA
+                let other = fixture.contextB
+                var askedIn: [Int] = []
+                for window in [own.window, other.window] {
+                    window.mcpServer.setOracleChatSendOverrideForTesting { _, _, _, _ in
+                        askedIn.append(window.windowID)
+                        return ["chat_id": .string("own-window"), "response": .string("Answer")]
+                    }
+                }
+                defer {
+                    for window in [own.window, other.window] {
+                        window.mcpServer.setOracleChatSendOverrideForTesting(nil)
+                    }
+                }
+                @MainActor
+                func ask(_ named: [String: Any] = [:]) async throws -> String {
+                    try await MCPWindowTestSupport.toolResultText(agent.callTool(
+                        name: MCPWindowToolName.askOracle, arguments: ["message": "Question"].merging(named) { $1 }
+                    ))
+                }
+                let otherWindow: [String: Any] = ["_windowID": other.window.windowID]
+
+                let named = try await ask(otherWindow)
+                XCTAssertTrue(named.contains("this call named a tab or window. No question was asked."), named)
+                XCTAssertEqual(askedIn, [])
+                for ownNames in [[:], ["_windowID": own.window.windowID]] {
+                    let answer = try await ask(ownNames)
+                    XCTAssertTrue(answer.contains("Answer"), answer)
+                }
+                XCTAssertEqual(askedIn, [own.window.windowID, own.window.windowID])
+
+                let history = try await agent.callTool(
+                    name: MCPWindowToolName.history, arguments: ["op": "list_sessions"].merging(otherWindow) { $1 }
+                )
+                XCTAssertFalse(history.rawJSON.contains("\"isError\":true"), history.rawJSON)
+                let afterHistory = try await ask()
+                XCTAssertTrue(afterHistory.contains("Retry the tool call once"), afterHistory)
+                XCTAssertEqual(askedIn.count, 2)
+                let retry = try await ask()
+                XCTAssertTrue(retry.contains("Answer"), retry)
+                XCTAssertEqual(askedIn, [Int](repeating: own.window.windowID, count: 3))
+            }
+        }
+
+        /// Runs `body` with two windows that show different projects, and an agent whose run has the tab of `contextA`.
+        /// As in the app, the other window has the agent's workspace stored too.
+        private func withAgentBesideAnotherWindow(
+            additionalTools: Set<String> = [],
+            _ body: @MainActor (_ fixture: PersistentMCPTestFixture, _ agent: PersistentMCPTestEndpoint, _ runID: UUID) async throws -> Void
+        ) async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease,
+                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let contexts = [fixture.contextA, fixture.contextB]
+                var endpoint: PersistentMCPTestEndpoint?
+                @MainActor
+                func cleanup() async {
+                    if let endpoint {
+                        await MCPReadAutoSelectionRecoveryIntegrationTests.cleanupEndpoint(endpoint, manager: fixture.networkManager)
+                    }
+                    for context in contexts {
+                        _ = await context.window.mcpServer.setWindowToolsEnabled(false)
+                    }
+                    await fixture.cleanup()
+                }
+                do {
+                    let ownWorkspace = try XCTUnwrap(
+                        fixture.contextA.window.workspaceManager.workspaces.first { $0.id == fixture.contextA.workspaceID }
+                    )
+                    fixture.contextB.window.workspaceManager.workspaces.append(ownWorkspace)
+                    for context in contexts {
+                        try await fixture.registerDomainWorkspace(context)
+                        try await MCPWindowTestSupport.activateWorkspace(context, reason: "WindowRoutedFileToolIntegrationTests")
+                        let toolsEnabled = await context.window.mcpServer.setWindowToolsEnabled(true)
+                        XCTAssertTrue(toolsEnabled)
+                    }
+                    let runID = UUID()
+                    let agent = try await MCPReadAutoSelectionRecoveryIntegrationTests.makeBoundEndpoint(
+                        label: "own-tab", fixture: fixture, agentModeRunID: runID, additionalTools: additionalTools
+                    )
+                    endpoint = agent
+                    // The first call of a run binds its tab in its own window.
+                    _ = try await agent.callTool(name: MCPWindowToolName.manageSelection, arguments: ["op": "clear"])
+                    XCTAssertNotNil(fixture.contextA.window.mcpServer.tabContextByConnectionID[agent.connectionID]?.runID)
+                    try await body(fixture, agent, runID)
+                    await cleanup()
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+            }
+        }
+
         func testWindowRoutedFileToolsSucceedWithoutConnectionBinding() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(
