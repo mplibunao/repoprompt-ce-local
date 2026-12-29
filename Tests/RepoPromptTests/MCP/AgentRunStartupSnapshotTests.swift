@@ -2532,7 +2532,8 @@ import XCTest
         /// When a compaction's turn stops reporting and the watchdog finds the thread idle, the run takes
         /// the result of the compaction's own turn, and the chat then shows that its context was
         /// compacted. An earlier turn's success doesn't count, and neither does any result when Codex never
-        /// gave the compaction's turn an ID. The run then fails with an error.
+        /// gave the compaction's turn an ID. The run then fails with an error. It also ends when the Agent
+        /// Mode view disappears while the watchdog reconnects.
         func testStalledCompactionTakesOnlyTheResultOfItsOwnTurn() async throws {
             enum LatestTurn: CaseIterable {
                 case compaction
@@ -2560,9 +2561,18 @@ import XCTest
                     sourceController: fixture.controller
                 )
 
+                let snapshotHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(snapshotHold)
+                fixture.controller.snapshotHold = snapshotHold
                 try await startupTestLetWatchdogRecover(session)
+                try await eventually { snapshotHold.isWaiting }
+                fixture.viewModel.setAgentModeActive(false)
+                snapshotHold.release()
                 try await eventually {
-                    !session.runState.isActive && session.activeRunOwnership == nil && !session.terminalCommitInProgress
+                    // Whichever watchdog covers the run now finds it silent, and doesn't wait for its second probe.
+                    session.codexWatchdogState.lastProgressAt = .distantPast
+                    session.codexWatchdogState.suppressUntil = nil
+                    return !session.runState.isActive && session.activeRunOwnership == nil && !session.terminalCommitInProgress
                 }
 
                 XCTAssertEqual(session.runState, latest == .compaction ? .completed : .failed, "\(latest)")

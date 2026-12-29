@@ -262,6 +262,8 @@ import XCTest
         private(set) var events: [Event] = []
         /// When set, every controller's `shutdown()` waits for it.
         var shutdownHold: StartupTestHeldGate?
+        /// Prepares each controller made from now on, before its start.
+        var configure: (StartupTestCodexController) -> Void = { _ in }
         /// The `scriptedStarts` of each controller made from now on, in creation order.
         var scriptedStartsByController: [[StartupTestCodexController.ScriptedStart]] = []
 
@@ -274,6 +276,7 @@ import XCTest
             if !scriptedStartsByController.isEmpty {
                 controller.scriptedStarts = scriptedStartsByController.removeFirst()
             }
+            configure(controller)
             controller.shutdownHold = { [weak self] in self?.shutdownHold }
             controller.onShutdownFinished = { [weak self] in
                 self?.events.append(.shutdownFinished(controller: index))
@@ -1311,6 +1314,8 @@ import XCTest
         var compactHold: StartupTestHeldGate?
         /// Answers hook discovery when set; otherwise discovery reports an empty inventory.
         var hookList: (() throws -> CodexHookInventory)?
+        /// Holds each hook discovery until the test releases it.
+        var hookListHold: StartupTestHeldGate?
         /// Answers a hook-trust write with the verified inventory when set; otherwise the write
         /// fails as unsupported, like a controller without hook trust.
         var hookTrust: (([CodexHookTrustCandidate], String) throws -> CodexHookInventory)?
@@ -1481,6 +1486,7 @@ import XCTest
         func setThreadName(_: String, threadID _: String?) async throws {}
 
         func listHooksForCurrentWorkspace() async throws -> CodexHookInventory {
+            await hookListHold?.wait()
             if let hookList {
                 return try hookList()
             }

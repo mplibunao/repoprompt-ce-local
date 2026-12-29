@@ -367,7 +367,7 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
-    struct CodexPendingAuthRetryTurn: Equatable {
+    struct CodexPendingAuthRetryTurn {
         var text: String
         var images: [AgentImageAttachment]
         var model: String?
@@ -375,7 +375,7 @@ final class AgentTabSession: ObservableObject {
         var serviceTier: String?
         var attachmentReservationID: UUID?
         var expectedTurnID: String?
-        var retryAttempted: Bool = false
+        let retry: CodexAgentModeCoordinator.CodexSignInRetry
     }
 
     enum CodexTurnKind: String {

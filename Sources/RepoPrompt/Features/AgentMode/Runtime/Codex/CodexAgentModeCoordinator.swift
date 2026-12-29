@@ -510,8 +510,13 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private let codexRecoveryProbeTimeout: TimeInterval
     private var codexRecoveryAttemptKeys: Set<CodexRecoveryAttemptKey> = []
     private var codexActiveReattachAttemptKeys: Set<CodexRecoveryAttemptKey> = []
+    /// The watchdog that is recovering a run, by tab.
+    private var codexWatchdogRecoveryTokensByTabID: [UUID: UUID] = [:]
     private var codexReattachReconciliationsByTabID: [UUID: CodexReattachReconciliation] = [:]
-    private var codexAuthRecoveryAttemptedRunIDs: Set<UUID> = []
+    /// The run attempts that used their one sign-in refresh, because a recovery changes the run ID. An
+    /// idle `/goal` has no attempt and counts by its run ID.
+    private var codexSignInRefreshedAttemptIDs: Set<UUID> = []
+    private var codexSignInRecoveriesByTabID: [UUID: CodexSignInRecovery] = [:]
     private var pendingCodexThreadNameSyncByTabID: [UUID: PendingCodexThreadNameSync] = [:]
     private var codexThreadNameSyncTaskByTabID: [UUID: (generation: UUID, task: Task<Void, Never>)] = [:]
     private var codexControllerRetirementTaskByTabID: [UUID: (generation: UUID, task: Task<Void, Never>)] = [:]
@@ -523,6 +528,32 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         case recovered
         case skipped
         case unrecoverable(String?)
+    }
+
+    /// What a sign-in recovery did for the run it belongs to.
+    enum CodexSignInRecoveryEnd {
+        /// The message went out again, and the run goes on or has completed.
+        case resent
+        /// The hook review that the message waited for was closed.
+        case cancelled
+        /// The run fails with this message.
+        case failed(reason: String, message: String, failureReason: AgentRunMCPSnapshot.FailureReason? = nil)
+        /// Nothing is left for this recovery to do: the run ended or was replaced, or a startup settles it.
+        case notOurs
+    }
+
+    /// Leads the send of a message to the recovery that sends it again. Codex can answer the first request
+    /// long after that recovery has ended.
+    final class CodexSignInRetry {
+        var recovery: Task<CodexSignInRecoveryEnd, Never>?
+    }
+
+    /// The one sign-in recovery of a run attempt. It has a task of its own, because replacing the
+    /// controller cancels the event task that can have asked for it. Only what ends the run cancels it.
+    private struct CodexSignInRecovery {
+        let ownership: AgentRunOwnership
+        let failedController: ObjectIdentifier
+        let task: Task<CodexSignInRecoveryEnd, Never>
     }
 
     private enum CodexNativeSessionFallbackReason {
@@ -2079,9 +2110,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         #endif
     }
 
+    /// Also runs when the Agent Mode view disappears. The runs go on then, so their watchdogs and
+    /// sign-in recoveries stay. Whatever ends a run or takes its chat away cancels them.
     func stop() {
         stopCodexModelsSubscription()
-        stopRuntimeTasksForManagedLogout()
+        stopAllCodexIdleShutdownTasks()
+        stopAllCodexThreadNameSyncTasks()
     }
 
     func stopRuntimeTasksForManagedLogout() {
@@ -3705,7 +3739,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             await applySuccessfulCodexNativeSend(
                 for: session,
-                runID: session.runID ?? head.originRunID,
                 attachments: head.images,
                 attachmentReservationID: head.attachmentReservationID
             )
@@ -4385,8 +4418,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         if oldAgent == .codexExec, newAgent != .codexExec {
             cancelCodexThreadNameSync(for: session.tabID)
-            cancelCodexIdleShutdown(for: session.tabID)
-            stopCodexStallWatchdog(for: session.tabID)
+            cancelCodexTabScopedControllerTasks(for: session.tabID)
             if let controller = session.codexController {
                 retireCodexController(
                     controller,
@@ -4833,42 +4865,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         for task in tasks {
             task.cancel()
         }
-    }
-
-    /// Returns `true` if the caller still owns the run and should proceed with finalization.
-    /// Returns `false` if a newer run has started and the caller should silently exit.
-    private func shouldFinalizeAfterRecovery(
-        session: AgentTabSession,
-        expectedRunID: UUID?,
-        expectedRunAttemptID: UUID? = nil,
-        source: String
-    ) -> Bool {
-        if let expectedRunID {
-            guard session.runID == expectedRunID,
-                  session.activeRunAttemptID == expectedRunAttemptID,
-                  session.runState.isActive
-            else {
-                if session.runID != expectedRunID {
-                    clearCodexRecoveryAttempt(
-                        for: expectedRunID,
-                        runAttemptID: expectedRunAttemptID
-                    )
-                }
-                let currentRunID = session.runID?.uuidString ?? "nil"
-                logCodex("[AgentModeVM][CodexRecovery] ignoring stale \(source) recovery result for tab \(session.tabID); run/attempt moved on from \(expectedRunID.uuidString) to \(currentRunID)")
-                return false
-            }
-            return true
-        }
-
-        guard let expectedRunAttemptID,
-              session.runID == nil,
-              session.activeRunAttemptID == expectedRunAttemptID,
-              session.runState.isActive
-        else {
-            return false
-        }
-        return true
     }
 
     /// Whether an `ensureCodexNativeSession` call for this session is still deciding whether its
@@ -5402,7 +5398,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     return .skipped
                 }
                 if let failure = pendingFailure {
-                    let recovered = await attemptManagedCodexAuthRecovery(
+                    let recovery = await recoverCodexSignIn(
                         for: session,
                         issue: nil,
                         message: failure.message,
@@ -5418,7 +5414,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     ) else {
                         return .skipped
                     }
-                    if recovered {
+                    if recovery != nil {
                         return .skipped
                     }
                     await finalizeCodexRun(
@@ -5577,7 +5573,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             session: session,
             expectedController: probeController,
             source: "stall-watchdog-recovery",
-            cancelStallWatchdog: false,
             preserveRunID: true
         )
 
@@ -5604,14 +5599,11 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
               let recoveredController = session.codexController,
               recoveredController.hasActiveThread
         else {
-            switch readiness {
-            case let .failed(failure):
+            if let failure = readiness.failure {
                 return .unrecoverable(failure.isSettled ? nil : failure.message)
-            case .cancelled, .superseded, .startupInProgress:
-                return .skipped
-            case .ready:
-                return .unrecoverable(recoveryFailureMessage())
             }
+            // The old controller is gone, so nobody else ends a run that is still this attempt's.
+            return .unrecoverable(recoveryFailureMessage())
         }
 
         let recoveredAt = Date()
@@ -5702,14 +5694,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         session.codexPendingAuthRetryTurn = nil
     }
 
-    private func clearCodexAuthRecoveryAttempt(for runID: UUID?) {
-        guard let runID else { return }
-        codexAuthRecoveryAttemptedRunIDs.remove(runID)
-    }
-
     private func applySuccessfulCodexNativeSend(
         for session: AgentTabSession,
-        runID: UUID,
         attachments: [AgentImageAttachment],
         attachmentReservationID: UUID?
     ) async {
@@ -5721,71 +5707,129 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         updateCodexStallWatchdogState(for: session)
     }
 
-    @discardableResult
-    private func attemptManagedCodexAuthRecovery(
+    /// Refreshes an expired sign-in, reconnects and sends the run's message again, then ends the run if
+    /// that failed. Returns nil for a failure it can't repair, which its caller settles.
+    private func recoverCodexSignIn(
         for session: AgentTabSession,
         issue: CodexNativeSessionController.ServerRequestIssue?,
         message: String,
-        sourceController: (any CodexSessionControlling)?,
-        onReplayAccepted: (() -> Void)? = nil
-    ) async -> Bool {
-        guard session.selectedAgent == .codexExec, session.runState.isActive else { return false }
+        sourceController: (any CodexSessionControlling)?
+    ) async -> CodexSignInRecoveryEnd? {
+        guard session.selectedAgent == .codexExec, session.runState.isActive,
+              let failedController = sourceController ?? session.codexController,
+              let ownership = session.activeRunOwnership
+        else { return nil }
+        if let end = await runningCodexSignInRecoveryEnd(for: session, ownership: ownership, failedController: failedController) {
+            return end
+        }
         // A startup that holds the claim owns its provider response, and reports any auth failure itself.
-        if hasCodexStartupClaim(for: session) {
-            return true
-        }
-        guard session.pendingApproval == nil, session.runState != .waitingForApproval else { return false }
+        guard !hasCodexStartupClaim(for: session) else { return .notOurs }
+        guard session.pendingApproval == nil, session.runState != .waitingForApproval else { return nil }
         if let issue {
-            guard CodexManagedAuthRecoveryClassifier.isRecoverable(issue: issue) else { return false }
+            guard CodexManagedAuthRecoveryClassifier.isRecoverable(issue: issue) else { return nil }
         } else {
-            guard CodexManagedAuthRecoveryClassifier.isRecoverable(message: message) else { return false }
+            guard CodexManagedAuthRecoveryClassifier.isRecoverable(message: message) else { return nil }
         }
-        guard let runID = session.runID,
-              var pendingTurn = session.codexPendingAuthRetryTurn,
-              !pendingTurn.retryAttempted,
-              codexAuthRecoveryAttemptedRunIDs.insert(runID).inserted
-        else {
-            return false
-        }
+        guard let retry = session.codexPendingAuthRetryTurn?.retry,
+              codexSignInRefreshedAttemptIDs.insert(ownership.attemptID).inserted
+        else { return nil }
 
-        pendingTurn.retryAttempted = true
-        session.codexPendingAuthRetryTurn = pendingTurn
-        let ownershipBeforeRefresh = session.activeRunOwnership
         setRunningStatus("Refreshing Codex authentication…", source: .reconnect, session: session, urgent: true)
         viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
 
+        let task = Task { [weak self] () -> CodexSignInRecoveryEnd in
+            guard let self else { return .notOurs }
+            let end = await resendAfterCodexSignInRefresh(
+                for: session,
+                ownership: ownership,
+                failedController: failedController,
+                failureMessage: message
+            )
+            if codexSignInRecoveriesByTabID[session.tabID]?.ownership == ownership {
+                codexSignInRecoveriesByTabID.removeValue(forKey: session.tabID)
+            }
+            switch end {
+            case .resent, .notOurs:
+                break
+            case .cancelled:
+                await finalizeCodexRun(
+                    session,
+                    turnStatus: .interrupted,
+                    reason: "managed-auth-recovery-cancelled",
+                    notifyOnCompleted: false,
+                    expectedOwnership: ownership
+                )
+            case let .failed(reason, message, failureReason):
+                await finalizeCodexRun(
+                    session,
+                    turnStatus: .failed,
+                    reason: reason,
+                    errorMessage: message,
+                    failureReason: failureReason,
+                    notifyOnCompleted: false,
+                    deleteDeferredFilesWhenFailureHasNoInFlight: true,
+                    expectedOwnership: ownership
+                )
+            }
+            return end
+        }
+        retry.recovery = task
+        codexSignInRecoveriesByTabID[session.tabID] = .init(
+            ownership: ownership,
+            failedController: ObjectIdentifier(failedController),
+            task: task
+        )
+        return await task.value
+    }
+
+    /// Waits for the recovery that already handles a failure of this controller. A failure of the
+    /// controller that the recovery installed isn't covered: the run has used its retry, so it ends.
+    private func runningCodexSignInRecoveryEnd(
+        for session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        failedController: any CodexSessionControlling
+    ) async -> CodexSignInRecoveryEnd? {
+        guard let running = codexSignInRecoveriesByTabID[session.tabID],
+              running.ownership == ownership,
+              running.failedController == ObjectIdentifier(failedController)
+        else { return nil }
+        return await running.task.value
+    }
+
+    private func cancelCodexSignInRecovery(for tabID: UUID) {
+        codexSignInRecoveriesByTabID.removeValue(forKey: tabID)?.task.cancel()
+    }
+
+    /// The steps of a sign-in recovery. They handle no Codex event, because an event can wait for this
+    /// recovery.
+    private func resendAfterCodexSignInRefresh(
+        for session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        failedController: any CodexSessionControlling,
+        failureMessage: String
+    ) async -> CodexSignInRecoveryEnd {
+        func isOurs() -> Bool {
+            // An archive takes its chats out of their tabs before it ends their runs one by one.
+            !Task.isCancelled && session.runState.isActive && session.activeRunOwnership == ownership
+                && viewModel?.sessions[session.tabID] === session
+        }
+
+        let conversationID = session.codexConversationID
         let refresh = await authRecovery.refreshManagedAccount()
-        // The run can end during each wait below, and another can take the chat.
-        guard session.activeRunOwnership == ownershipBeforeRefresh else { return true }
+        guard isOurs() else { return .notOurs }
         switch refresh {
         case let .requiresUserLogin(guidance):
-            _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-required")
-            await finalizeCodexRun(
-                session,
-                turnStatus: .failed,
-                reason: "managed-auth-recovery-required",
-                errorMessage: guidance,
-                notifyOnCompleted: false,
-                deleteDeferredFilesWhenFailureHasNoInFlight: true
-            )
-            return true
+            markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-required")
+            return .failed(reason: "managed-auth-recovery-required", message: guidance)
         case let .executableUnavailable(message):
-            await finalizeCodexRun(
-                session,
-                turnStatus: .failed,
-                reason: "codex-executable-unavailable",
-                errorMessage: message,
-                notifyOnCompleted: false,
-                deleteDeferredFilesWhenFailureHasNoInFlight: true
-            )
-            return true
+            return .failed(reason: "codex-executable-unavailable", message: message)
         case .recovered:
             break
         }
 
         _ = invalidateCodexControllerForReconnect(
             session: session,
-            expectedController: sourceController,
+            expectedController: failedController,
             source: "managed-auth-recovery"
         )
         let readiness = await ensureCodexNativeSession(
@@ -5793,59 +5837,50 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             policyAlreadyInstalled: false,
             allowMissingRolloutFallback: false
         )
+        guard isOurs() else { return .notOurs }
         switch readiness {
-        case .cancelled, .superseded:
-            // Cancellation and supersession own the run's result; recovery adds no failure.
-            return true
         case .startupInProgress:
             // Another startup took the claim while the refresh was suspended. Its controller isn't
-            // published, so the pending turn can't be replayed onto it; fail the run visibly rather
-            // than report the turn handled. A run that was replaced during the refresh is left alone.
-            await finalizeCodexRun(
-                session,
-                turnStatus: .failed,
+            // published, so the message can't be sent on it.
+            return .failed(
                 reason: "managed-auth-recovery-startup-in-progress",
-                errorMessage: Self.managedAuthReplayBlockedByStartupMessage,
-                notifyOnCompleted: false,
-                deleteDeferredFilesWhenFailureHasNoInFlight: true,
-                expectedOwnership: ownershipBeforeRefresh
+                message: Self.managedAuthReplayBlockedByStartupMessage
             )
-            return true
+        case .cancelled, .superseded:
+            return .failed(
+                reason: "managed-auth-recovery-superseded",
+                message: Self.managedAuthReplaySupersededMessage
+            )
         case .ready, .failed:
             break
         }
-        guard session.activeRunOwnership == ownershipBeforeRefresh,
-              session.runState.isActive,
-              let controller = session.codexController,
-              controller.hasActiveThread,
-              let replayTurn = session.codexPendingAuthRetryTurn
+        guard let controller = session.codexController,
+              controller.hasActiveThread
         else {
-            // A failure its own path settled, or a run that took the session during the refresh or
-            // the reconnect, is not this recovery's to mark or finish.
-            if readiness.failure?.isSettled == true || session.activeRunOwnership != ownershipBeforeRefresh {
-                return true
-            }
-            _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-no-controller")
+            markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-no-controller")
             // The refresh succeeded, so a reconnect that timed out reports the timeout rather than
             // asking the user to sign in.
             let timedOutReconnect = readiness.failure.flatMap { $0.failureReason == .resumeTimedOut ? $0 : nil }
-            await finalizeCodexRun(
-                session,
-                turnStatus: .failed,
+            return .failed(
                 reason: "managed-auth-recovery-no-controller",
-                errorMessage: timedOutReconnect?.message ?? CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage,
-                failureReason: timedOutReconnect?.failureReason,
-                notifyOnCompleted: false,
-                deleteDeferredFilesWhenFailureHasNoInFlight: true,
-                expectedOwnership: ownershipBeforeRefresh
+                message: timedOutReconnect?.message ?? CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage,
+                failureReason: timedOutReconnect?.failureReason
             )
-            return true
+        }
+        // Another start during the refresh can have opened a new conversation.
+        guard session.codexConversationID == conversationID else {
+            return .failed(
+                reason: "managed-auth-recovery-other-conversation",
+                message: Self.managedAuthReplaySupersededMessage
+            )
+        }
+        // A message that joined a turn isn't sent again, because its turn is gone. If Codex refused it
+        // meanwhile, no message is left.
+        guard let replayTurn = session.codexPendingAuthRetryTurn, replayTurn.expectedTurnID == nil else {
+            return .failed(reason: "managed-auth-recovery-steer", message: failureMessage)
         }
 
         do {
-            guard replayTurn.expectedTurnID == nil else {
-                return false
-            }
             let hookGateDispatchOwnerToken = try await gateFirstTurnForCodexHooks(
                 session: session,
                 controller: controller
@@ -5859,6 +5894,13 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     )
                 }
             }
+            guard isOurs() else { return .notOurs }
+            // Codex can leave the request unanswered. The reconnect stopped the watchdog, or a watchdog
+            // that asked for this recovery waits for it, so a new one starts.
+            beginTrackedCodexUserTurn(session)
+            recordCodexWatchdogProgress(for: session)
+            stopCodexStallWatchdog(for: session.tabID)
+            updateCodexStallWatchdogState(for: session)
             try await startCodexHookGateOwnerTurn(
                 ownerToken: hookGateDispatchOwnerToken,
                 controller: controller,
@@ -5875,29 +5917,44 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 )
             }
             dispatched = true
-            onReplayAccepted?()
-            guard session.activeRunOwnership == ownershipBeforeRefresh, session.runState.isActive,
-                  session.codexController === controller else { return true }
-            await applySuccessfulCodexNativeSend(
-                for: session,
-                runID: runID,
-                attachments: replayTurn.images,
-                attachmentReservationID: replayTurn.attachmentReservationID
-            )
-            viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
-            return true
+            if isOurs(), session.codexController === controller {
+                await applySuccessfulCodexNativeSend(
+                    for: session,
+                    attachments: replayTurn.images,
+                    attachmentReservationID: replayTurn.attachmentReservationID
+                )
+                viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
+            }
+            return .resent
         } catch {
-            guard session.activeRunOwnership == ownershipBeforeRefresh else { return true }
-            _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-replay-failed")
-            await finalizeCodexRun(
-                session,
-                turnStatus: .failed,
+            // A watchdog that replaced the silent connection reads the thread and settles the run. Its key
+            // has the run ID of this reconnect, so it isn't one that waits for this recovery.
+            if let runID = session.runID, isOurs(), session.codexController !== controller {
+                let key = CodexRecoveryAttemptKey(runID: runID, runAttemptID: ownership.attemptID)
+                if codexRecoveryAttemptKeys.contains(key) || codexActiveReattachAttemptKeys.contains(key) {
+                    if let token = codexWatchdogRecoveryTokensByTabID[session.tabID] {
+                        await codexStallWatchdogTasksByTabID.task(for: session.tabID, token: token)?.value
+                    }
+                    if isOurs() {
+                        // Only a turn on the new connection shows that Codex has the message.
+                        if hasCurrentCodexTurn(session) {
+                            return .resent
+                        }
+                        markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-unconfirmed")
+                        return .failed(reason: "managed-auth-recovery-unconfirmed", message: recoveryFailureMessage())
+                    }
+                }
+            }
+            // A run that somebody else completed had the message.
+            guard isOurs() else { return session.runState == .completed ? .resent : .notOurs }
+            if session.codexController === controller, error is CancellationError {
+                return .cancelled
+            }
+            markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-replay-failed")
+            return .failed(
                 reason: "managed-auth-recovery-replay-failed",
-                errorMessage: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage,
-                notifyOnCompleted: false,
-                deleteDeferredFilesWhenFailureHasNoInFlight: true
+                message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage
             )
-            return true
         }
     }
 
@@ -5990,6 +6047,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private func cancelCodexTabScopedControllerTasks(for tabID: UUID) {
         cancelCodexIdleShutdown(for: tabID)
         stopCodexStallWatchdog(for: tabID)
+        cancelCodexSignInRecovery(for: tabID)
     }
 
     /// Mechanically retires per-controller runtime state on the session — the
@@ -6121,7 +6179,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         expectedController: (any CodexSessionControlling)?,
         source: String,
         cancelEventTask: Bool = true,
-        cancelStallWatchdog: Bool = true,
         preserveRunID: Bool = false
     ) -> Bool {
         let controllerToShutdown: (any CodexSessionControlling)?
@@ -6136,10 +6193,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             controllerToShutdown = session.codexController
         }
         markCodexReconnectNeeded(for: session, source: source)
-        if cancelStallWatchdog {
-            cancelCodexTabScopedControllerTasks(for: session.tabID)
-        } else {
-            cancelCodexIdleShutdown(for: session.tabID)
+        cancelCodexIdleShutdown(for: session.tabID)
+        // The watchdog's recovery can replace several controllers, so this doesn't stop it.
+        if codexWatchdogRecoveryTokensByTabID[session.tabID] == nil {
+            stopCodexStallWatchdog(for: session.tabID)
         }
         clearCodexControllerRuntimeState(for: session, cancelEventTask: cancelEventTask)
         abandonCodexFallbackQueue(
@@ -7074,9 +7131,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             // What the user sees instead when a refresh couldn't restore the sign-in.
             var signInGuidance: Error?
             if session.runState.isActive,
-               let runID = session.runID,
                CodexManagedAuthRecoveryClassifier.isRecoverable(message: error.localizedDescription),
-               codexAuthRecoveryAttemptedRunIDs.insert(runID).inserted
+               codexSignInRefreshedAttemptIDs.insert(runAttemptIDAtEntry ?? runID).inserted
             {
                 setRunningStatus("Refreshing Codex authentication…", source: .reconnect, session: session, urgent: true)
                 viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
@@ -7269,7 +7325,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         // the session meanwhile keeps its own recovery state, attachments, and result.
         guard session.activeRunOwnership == ownership else { return .failed(message: failure.message) }
         markCodexReconnectNeeded(for: session, source: "send-startup-\(failure.phase.rawValue)")
-        clearCodexAuthRecoveryAttempt(for: session.runID)
         clearCodexPendingAuthRetryTurn(session)
         if terminalizeRejectedSend {
             // A send with no attempt of its own has nothing to settle.
@@ -7322,6 +7377,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private static let startupInProgressSendMessage =
         "Codex did not send because thread routing is still being confirmed."
 
+    private static let signInRefreshSendMessage =
+        "Codex did not send because its sign-in is being refreshed. Send it again in a moment."
+
     /// The outcome of a send turned away because another startup holds the tab's startup claim. A
     /// submission into an active run is only rejected. A new initial attempt fails, and its runner
     /// commits that failure. `finalizeCodexRun` isn't used, because it also resets the tab-wide
@@ -7342,6 +7400,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private static let managedAuthReplayBlockedByStartupMessage =
         "Codex authentication was refreshed, but the message was not resent because another Codex startup was still confirming thread routing. Send it again."
 
+    private static let managedAuthReplaySupersededMessage =
+        "Codex authentication was refreshed, but the chat changed before the message was resent. Send it again."
+
     @discardableResult
     func sendCodexNativeMessage(
         session: AgentTabSession,
@@ -7353,8 +7414,19 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         terminalizeRejectedSend: Bool = true
     ) async -> NativeSendOutcome {
         logCodex("[AgentModeVM] sendCodexNativeMessage called for tab \(session.tabID)")
-        if hasCodexStartupClaim(for: session) {
-            return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
+        // Another startup has not published its thread yet, or a sign-in recovery still has to send the
+        // run's message again. This send changes nothing, and the user resends once that settles.
+        func outcomeWhileCodexIsBusy() -> NativeSendOutcome? {
+            if hasCodexStartupClaim(for: session) {
+                return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
+            }
+            if let recovery = codexSignInRecoveriesByTabID[session.tabID], recovery.ownership == session.activeRunOwnership {
+                return .preDispatchRejected(message: Self.signInRefreshSendMessage)
+            }
+            return nil
+        }
+        if let outcome = outcomeWhileCodexIsBusy() {
+            return outcome
         }
         let wasRunAlreadyActive = session.runState.isActive
         let runAttemptIDAtSendEntry = session.activeRunAttemptID
@@ -7402,10 +7474,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 return .preDispatchRejected(message: message)
             }
         }
-        // Another startup has not published its thread yet; this send changes nothing and the user
-        // resends once it settles.
-        if hasCodexStartupClaim(for: session) {
-            return startupInProgressSendOutcome(for: session, terminalizeRejectedSend: terminalizeRejectedSend)
+        if let outcome = outcomeWhileCodexIsBusy() {
+            return outcome
         }
         let hadResumeEligibleCodexHistoryBeforeSend = Self.hasResumeEligibleCodexHistory(
             session.items,
@@ -7423,6 +7493,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         cancelCodexIdleShutdown(for: session.tabID)
 
         let selection = effectiveCodexSelection(for: session)
+        let signInRetry = CodexSignInRetry()
         session.codexPendingAuthRetryTurn = .init(
             text: text,
             images: attachments,
@@ -7432,11 +7503,11 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             attachmentReservationID: attachmentReservationID,
             expectedTurnID: wasRunAlreadyActive
                 ? session.codexAuthoritativeActiveTurn?.turnID
-                : nil
+                : nil,
+            retry: signInRetry
         )
-        let installedAuthRetryTurn = session.codexPendingAuthRetryTurn
         func clearInstalledRetry() {
-            if session.codexPendingAuthRetryTurn == installedAuthRetryTurn {
+            if session.codexPendingAuthRetryTurn?.retry === signInRetry {
                 session.codexPendingAuthRetryTurn = nil
             }
         }
@@ -7673,7 +7744,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             guard current() else { return .sent }
             await applySuccessfulCodexNativeSend(
                 for: session,
-                runID: sendRunID,
                 attachments: attachments,
                 attachmentReservationID: attachmentReservationID
             )
@@ -7711,6 +7781,21 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 controller: controller
             )
         } catch {
+            func outcome(of end: CodexSignInRecoveryEnd) -> NativeSendOutcome {
+                switch end {
+                case .resent:
+                    accepted(.startAccepted)
+                    return .sent
+                case .cancelled:
+                    return .cancelled
+                case .failed, .notOurs:
+                    return .failed(message: "Codex native send failed after managed authentication recovery.")
+                }
+            }
+            // The event task can have reported the same failure first.
+            if !wasRunAlreadyActive, let recovery = signInRetry.recovery {
+                return await outcome(of: recovery.value)
+            }
             guard current() else {
                 if let delivery, delivery.state == .unsent, delivery.matches(session) {
                     return .preDispatchRejected(message: "Codex send was cancelled before provider dispatch.")
@@ -7735,19 +7820,15 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
             session.codexPendingTurnKind = nil
             logCodex("[AgentModeVM] sendCodexNativeMessage: error - \(error)")
-            if !wasRunAlreadyActive, await attemptManagedCodexAuthRecovery(
+            if !wasRunAlreadyActive, let end = await recoverCodexSignIn(
                 for: session,
                 issue: nil,
                 message: error.localizedDescription,
-                sourceController: controller,
-                onReplayAccepted: { accepted(.startAccepted) }
+                sourceController: controller
             ) {
-                return delivery.map { $0.state == .accepted } ?? session.runState.isActive
-                    ? .sent
-                    : .failed(message: "Codex native send failed after managed authentication recovery.")
+                return outcome(of: end)
             }
             markCodexReconnectNeeded(for: session, source: "send-error")
-            clearCodexAuthRecoveryAttempt(for: session.runID)
             clearCodexPendingAuthRetryTurn(session)
             let message = "Codex native send failed: \(error.localizedDescription)"
             if terminalizeRejectedSend {
@@ -8565,7 +8646,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             for: session.runID,
             runAttemptID: ownership.attemptID
         )
-        clearCodexAuthRecoveryAttempt(for: session.runID)
+        codexSignInRefreshedAttemptIDs.remove(ownership.attemptID)
         clearCodexPendingAuthRetryTurn(session)
         resetTrackedCodexTurns(session)
         let droppedQueuedSteer = abandonCodexFallbackQueueAtRunEnd(session: session) || droppedQueuedSteer
@@ -8626,6 +8707,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
         )
         _ = await terminalCommitBarrier.commit(request)
+        // After the commit, because a start that settles its own failure runs inside its recovery.
+        if codexSignInRecoveriesByTabID[session.tabID]?.ownership == ownership {
+            cancelCodexSignInRecovery(for: session.tabID)
+        }
         if let providerSuccessor {
             scheduleCodexFallbackSuccessorRetryIfNeeded(
                 session: session,
@@ -8864,12 +8949,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             viewModel?.reconcileInteractiveRunState(session)
             viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
         case let .serverRequestIssue(issue):
-            if await attemptManagedCodexAuthRecovery(
+            if await recoverCodexSignIn(
                 for: session,
                 issue: issue,
                 message: issue.message,
                 sourceController: sourceController
-            ) {
+            ) != nil {
                 return
             }
             await finalizeCodexRun(
@@ -9143,12 +9228,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 ? (failure?.message ?? "Codex turn failed.")
                 : nil
             if let failureMessage,
-               await attemptManagedCodexAuthRecovery(
+               await recoverCodexSignIn(
                    for: session,
                    issue: nil,
                    message: failureMessage,
                    sourceController: sourceController
-               )
+               ) != nil
             {
                 return
             }
@@ -9236,12 +9321,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true, scope: .runtimeMetrics)
                 return
             }
-            if await attemptManagedCodexAuthRecovery(
+            if await recoverCodexSignIn(
                 for: session,
                 issue: nil,
                 message: notification.message,
                 sourceController: sourceController
-            ) {
+            ) != nil {
                 return
             }
             await handleTerminalCodexError(notification.message, session: session)
@@ -9262,12 +9347,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true, scope: .runtimeMetrics)
                 return
             }
-            if await attemptManagedCodexAuthRecovery(
+            if await recoverCodexSignIn(
                 for: session,
                 issue: nil,
                 message: message,
                 sourceController: sourceController
-            ) {
+            ) != nil {
                 return
             }
             // The controller ends its event stream right after this error, which ends an active run.
@@ -10289,6 +10374,11 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
 
         @_spi(TestSupport)
+        public func test_hasCodexStartupClaim(for session: AgentTabSession) -> Bool {
+            hasCodexStartupClaim(for: session)
+        }
+
+        @_spi(TestSupport)
         public func test_hasCodexToolTracking(for tabID: UUID) -> Bool {
             toolTrackingByTabID[tabID] != nil
         }
@@ -10473,6 +10563,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     }
 
     private func updateCodexStallWatchdogState(for session: AgentTabSession) {
+        // While the watchdog reconnects a run, the chat has no controller.
+        if session.codexController == nil, session.runState.isActive, codexWatchdogRecoveryTokensByTabID[session.tabID] != nil {
+            return
+        }
         guard codexStallWatchdogProbeThreshold > 0, codexStallWatchdogRecoveryThreshold > 0,
               session.selectedAgent == .codexExec,
               session.codexController != nil,
@@ -10504,28 +10598,22 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private func ensureCodexStallWatchdog(for session: AgentTabSession) {
         guard !codexStallWatchdogTasksByTabID.hasTask(for: session.tabID) else { return }
         let tabID = session.tabID
+        let token = UUID()
         codexStallWatchdogTasksByTabID.set(
             tabID,
+            token: token,
             task: Task { [weak self, weak session] in
-                var removedTaskEntry = false
-                defer {
-                    if let self, !removedTaskEntry {
-                        self.codexStallWatchdogTasksByTabID.remove(tabID)
-                    }
-                }
+                // A recovery can have started the next watchdog already.
+                defer { self?.codexStallWatchdogTasksByTabID.remove(tabID, ifToken: token) }
                 while !Task.isCancelled {
                     guard let self else { return }
                     try? await Task.sleep(nanoseconds: codexStallWatchdogPollIntervalNanos)
-                    guard !Task.isCancelled, let session else { return }
-                    guard session.selectedAgent == .codexExec,
+                    guard !Task.isCancelled, let session,
+                          session.selectedAgent == .codexExec,
                           session.codexController != nil,
                           session.runState.isActive,
                           !hasPendingCodexInteraction(for: session)
-                    else {
-                        codexStallWatchdogTasksByTabID.remove(tabID)
-                        removedTaskEntry = true
-                        return
-                    }
+                    else { return }
                     let now = Date()
                     if shouldSuppressCodexWatchdog(for: session, now: now) {
                         continue
@@ -10541,45 +10629,36 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                         continue
                     }
                     logCodex("[AgentModeVM][CodexWatchdog] probe threshold reached for tab \(tabID); evaluating recovery")
-                    let watchdogRunID = session.runID
-                    guard let watchdogRunAttemptID = session.activeRunAttemptID else {
-                        codexStallWatchdogTasksByTabID.remove(tabID)
-                        removedTaskEntry = true
+                    guard let ownership = session.activeRunOwnership else { return }
+                    codexWatchdogRecoveryTokensByTabID[tabID] = token
+                    let outcome = await attemptCodexRecovery(
+                        session: session,
+                        expectedRunAttemptID: ownership.attemptID
+                    )
+                    if codexWatchdogRecoveryTokensByTabID[tabID] == token {
+                        codexWatchdogRecoveryTokensByTabID[tabID] = nil
+                    }
+                    guard !Task.isCancelled else {
+                        // The run can go on with the new connection, and then it needs a watchdog.
+                        if session.activeRunOwnership == ownership {
+                            updateCodexStallWatchdogState(for: session)
+                        }
                         return
                     }
-                    switch await attemptCodexRecovery(
-                        session: session,
-                        expectedRunAttemptID: watchdogRunAttemptID
-                    ) {
-                    case .recovered, .skipped:
-                        codexStallWatchdogTasksByTabID.remove(tabID)
-                        removedTaskEntry = true
-                        updateCodexStallWatchdogState(for: session)
-                        return
-                    case let .unrecoverable(errorMessage):
-                        guard shouldFinalizeAfterRecovery(
-                            session: session,
-                            expectedRunID: watchdogRunID,
-                            expectedRunAttemptID: watchdogRunAttemptID,
-                            source: "stall-watchdog"
-                        ) else {
-                            codexStallWatchdogTasksByTabID.remove(tabID)
-                            removedTaskEntry = true
-                            updateCodexStallWatchdogState(for: session)
-                            return
-                        }
+                    if case let .unrecoverable(errorMessage) = outcome, session.runState.isActive {
                         await finalizeCodexRun(
                             session,
                             turnStatus: .failed,
                             reason: "stall-watchdog",
                             errorMessage: errorMessage,
                             notifyOnCompleted: false,
-                            deleteDeferredFilesWhenFailureHasNoInFlight: true
+                            deleteDeferredFilesWhenFailureHasNoInFlight: true,
+                            expectedOwnership: ownership
                         )
-                        codexStallWatchdogTasksByTabID.remove(tabID)
-                        removedTaskEntry = true
-                        return
                     }
+                    codexStallWatchdogTasksByTabID.remove(tabID, ifToken: token)
+                    updateCodexStallWatchdogState(for: session)
+                    return
                 }
             }
         )
@@ -10587,10 +10666,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
     private func stopCodexStallWatchdog(for tabID: UUID) {
         codexStallWatchdogTasksByTabID.cancel(tabID)
+        codexWatchdogRecoveryTokensByTabID[tabID] = nil
     }
 
     private func stopAllCodexStallWatchdogTasks() {
         codexStallWatchdogTasksByTabID.cancelAll()
+        codexWatchdogRecoveryTokensByTabID.removeAll()
     }
 
     private static func runningBashProcessScan(in items: [AgentChatItem]) -> RunningBashProcessScan {
@@ -11300,6 +11381,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         cancelCodexThreadNameSync(for: session.tabID)
         cancelCodexTabScopedControllerTasks(for: session.tabID)
+        // A later `/compact` keeps this message, and its own sign-in recovery would send it.
+        clearCodexPendingAuthRetryTurn(session)
         clearCodexControllerRuntimeState(for: session)
         // Force reset: user cancel is decided synchronously (expectedRunID was
         // captured by the caller in the same main-actor region).

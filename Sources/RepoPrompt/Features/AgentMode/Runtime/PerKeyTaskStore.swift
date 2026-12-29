@@ -13,6 +13,11 @@ final class PerKeyTaskStore<Key: Hashable> {
         tasks[key]?.token == token
     }
 
+    /// The task stored under `key`, if it is the one stored with `token`.
+    func task(for key: Key, token: UUID) -> Task<Void, Never>? {
+        tasks[key].flatMap { $0.token == token ? $0.task : nil }
+    }
+
     /// Stores `task` under `key`, cancelling any task already stored there. A task that
     /// removes its own entry when it finishes passes the same token to `remove(_:ifToken:)`,
     /// so a replaced task that finishes late can't remove its successor.
