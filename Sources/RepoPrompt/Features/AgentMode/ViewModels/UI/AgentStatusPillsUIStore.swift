@@ -24,6 +24,8 @@ struct AgentStatusPillsSnapshot: Equatable {
     let executionLocation: AgentExecutionLocationProps?
     let activeAgentSessionID: UUID?
     let activeRunID: UUID?
+    /// Refresh the drawer when bindings change even if the session stays the same.
+    let contextLookupIdentity: AgentWorkspaceLookupContextIdentity
 
     static let empty = AgentStatusPillsSnapshot(
         currentTabID: nil,
@@ -36,7 +38,8 @@ struct AgentStatusPillsSnapshot: Equatable {
         interviewFirst: false,
         executionLocation: nil,
         activeAgentSessionID: nil,
-        activeRunID: nil
+        activeRunID: nil,
+        contextLookupIdentity: AgentWorkspaceLookupContextSource(activeAgentSessionID: nil, worktreeBindings: []).identity
     )
 }
 

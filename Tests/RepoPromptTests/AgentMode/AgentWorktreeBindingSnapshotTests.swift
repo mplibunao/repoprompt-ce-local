@@ -187,6 +187,127 @@
             XCTAssertEqual(snapshot.composeTabIDs, [target])
         }
 
+        func testTranscriptUpdatesKeepOnlyTheCurrentTabsSelection() {
+            let fixture = makeFixture()
+            let viewModel = fixture.viewModel
+            let tabID = fixture.targetTabID
+            let workspace = fixture.manager.workspaces[0]
+            var tab = workspace.composeTabs[fixture.targetComposeIndex]
+            tab.selection = StoredSelection(
+                selectedPaths: ["Full.swift", "Slice.swift"],
+                manualCodemapPaths: ["Outline.swift"],
+                slices: ["Slice.swift": [LineRange(start: 4, end: 8)]]
+            )
+            fixture.manager.updateComposeTabStoredOnly(tab, inWorkspaceID: workspace.id)
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            viewModel.syncRuntimeMetricsUIState()
+            let metrics = viewModel.ui.runtimeMetrics.runtimeVM
+            let summary = AgentContextExportResolver.selectionSummary(for: tab.selection)
+
+            let previous = AgentModePerfDiagnostics.debugProcessOverrideEnabled
+            AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(true)
+            defer { AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(previous) }
+            func summaryCount() -> Int {
+                let counters = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int]
+                return counters?["context.selectionSummary.compute"] ?? 0
+            }
+
+            let initialCount = summaryCount()
+            for tokens in [100, 200] {
+                fixture.liveSession.transcriptAnalyticsSnapshot = .init(estimatedTranscriptTokens: tokens)
+                viewModel.test_publishTranscriptPresentation(tabID: tabID, forceRevision: true)
+                XCTAssertEqual(metrics.snapshot.estimatedTranscriptTokens, tokens)
+                XCTAssertEqual(metrics.snapshot.selectionSummary, summary)
+            }
+            XCTAssertEqual(summaryCount(), initialCount)
+
+            viewModel.test_setCurrentTabIDOverride(workspace.composeTabs[0].id)
+            viewModel.syncRuntimeMetricsUIState()
+            XCTAssertEqual(metrics.snapshot.selectionFileCount, 0)
+            XCTAssertGreaterThan(summaryCount(), initialCount)
+
+            tab.selection = StoredSelection()
+            fixture.manager.updateComposeTabStoredOnly(tab, inWorkspaceID: workspace.id)
+            viewModel.test_setCurrentTabIDOverride(tabID)
+            viewModel.syncRuntimeMetricsUIState()
+            XCTAssertEqual(metrics.snapshot.selectionSummary, .filesOnly(0))
+        }
+
+        func testTaggingAFileUpdatesThePillBeforeSending() async throws {
+            let fixture = makeFixture()
+            let root = try makeTestDirectory()
+            let file = root.appendingPathComponent("Tagged.swift")
+            try "let tagged = true".write(to: file, atomically: true, encoding: .utf8)
+            _ = try await fixture.prompt.workspaceFileContextStore.loadRoot(path: root.path)
+            fixture.prompt.loadComposeTabsFromWorkspace(fixture.manager.workspaces[0])
+            fixture.viewModel.promptManager = fixture.prompt
+            fixture.viewModel.syncRuntimeMetricsUIState()
+
+            await fixture.viewModel.promoteSelectionPathsToFullContext(
+                tabID: fixture.targetTabID,
+                rawPaths: [file.lastPathComponent]
+            )
+
+            let tab = try XCTUnwrap(fixture.manager.composeTabSnapshot(for: fixture.targetTabID))
+            XCTAssertEqual(tab.selection.selectedPaths, [file.path])
+            XCTAssertEqual(fixture.viewModel.ui.runtimeMetrics.runtimeVM.snapshot.selectionSummary, .filesOnly(1))
+        }
+
+        func testMetricsFollowAProjectedSelectionWithoutALocalWrite() {
+            let fixture = makeFixture()
+            let manager = fixture.manager
+            let index = fixture.targetComposeIndex
+            manager.workspaces[0].isEphemeral = false
+            manager.workspaces[0].composeTabs[index].selection = StoredSelection(selectedPaths: ["File.swift"])
+            fixture.viewModel.test_setCurrentTabIDOverride(fixture.targetTabID)
+            fixture.viewModel.syncRuntimeMetricsUIState()
+
+            var incoming = manager.workspaces[0]
+            incoming.composeTabs[index].selection = StoredSelection(manualCodemapPaths: ["File.swift"])
+            manager.applyDomainWorkspaceProjection(
+                [incoming],
+                fileURLsByWorkspaceID: [:],
+                revisionsByWorkspaceID: [:],
+                digestsByWorkspaceID: [:],
+                healthByWorkspaceID: [:],
+                catalogRevision: 1,
+                preferredActiveWorkspaceID: incoming.id,
+                publicationSequence: 1
+            )
+            fixture.viewModel.test_publishTranscriptPresentation(tabID: fixture.targetTabID, forceRevision: true)
+            let summary = fixture.viewModel.ui.runtimeMetrics.runtimeVM.snapshot.selectionSummary
+            XCTAssertEqual(summary?.fullFileCount, 0)
+            XCTAssertEqual(summary?.codemapFileCount, 1)
+        }
+
+        func testDrawerSummarySkipsTheBindingLookupNeededForExport() {
+            let fixture = makeFixture()
+            let selection = StoredSelection(selectedPaths: ["Target.swift"])
+            fixture.manager.workspaces[0].composeTabs[fixture.targetComposeIndex].selection = selection
+            let coordinator = WorkspaceSelectionCoordinator(
+                workspaceManager: fixture.manager,
+                store: fixture.prompt.workspaceFileContextStore
+            )
+            var lookups = 0
+            let context = AgentContextExportViewContext(
+                promptManager: fixture.prompt,
+                selectionCoordinator: coordinator,
+                currentTabID: fixture.targetTabID,
+                activeAgentSessionID: fixture.sessionID,
+                worktreeBindingsProvider: { sessionID, tabID in
+                    XCTAssertEqual(sessionID, fixture.sessionID)
+                    XCTAssertEqual(tabID, fixture.targetTabID)
+                    lookups += 1
+                    return []
+                }
+            )
+
+            XCTAssertEqual(context.selectionSummary, .filesOnly(1))
+            XCTAssertEqual(lookups, 0)
+            XCTAssertEqual(context.makeExportSource(flushPendingUI: false).selection, selection)
+            XCTAssertEqual(lookups, 1)
+        }
+
         private func makeFixture() -> Fixture {
             let fileManager = WorkspaceFilesViewModel()
             let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))

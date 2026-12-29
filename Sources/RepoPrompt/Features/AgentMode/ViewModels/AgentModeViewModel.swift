@@ -19371,6 +19371,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard updatedSelection != tab.selection else { return }
         tab.selection = updatedSelection
         workspaceManager.updateComposeTabStoredOnly(tab)
+        if tabID == currentTabID {
+            syncRuntimeMetricsUIState()
+        }
     }
 
     static func shouldAttemptTaggedFileAutoSelection(

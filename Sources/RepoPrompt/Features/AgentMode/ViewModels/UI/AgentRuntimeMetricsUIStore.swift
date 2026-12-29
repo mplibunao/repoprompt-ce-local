@@ -5,6 +5,24 @@ final class AgentRuntimeMetricsUIStore: ObservableObject {
     let runtimeVM = AgentRuntimeSidebarViewModel()
     @Published private(set) var revision: Int = 0
 
+    private var liveSelection: (selection: StoredSelection, summary: AgentContextSelectionSummary)?
+
+    func selectionSummary(for selection: StoredSelection?) -> AgentContextSelectionSummary? {
+        guard let selection else {
+            liveSelection = nil
+            return nil
+        }
+
+        // A save from another window can replace the selection without advancing the local revision.
+        if let liveSelection, liveSelection.selection == selection {
+            return liveSelection.summary
+        }
+
+        let summary = AgentContextExportResolver.selectionSummary(for: selection)
+        liveSelection = (selection, summary)
+        return summary
+    }
+
     func update(
         transcriptSnapshot: AgentTranscriptAnalyticsSnapshot,
         codexUsage: AgentContextUsage?,
