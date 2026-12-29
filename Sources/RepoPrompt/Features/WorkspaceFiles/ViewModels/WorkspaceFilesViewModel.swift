@@ -552,7 +552,7 @@ class WorkspaceFilesViewModel: ObservableObject {
     private var newlyCreatedFilePaths = Set<String>()
     private weak var workspaceManager: WorkspaceManagerViewModel?
     private(set) var currentWorkspaceID: UUID?
-    private var currentTabID: UUID?
+    private(set) var currentTabID: UUID?
 
     /// Tracks root shells currently attached in `rootFolders`; descendants remain store-owned.
     private var rootShellLoadedPaths = Set<String>()
@@ -594,7 +594,8 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     typealias LookupRootScope = WorkspaceLookupRootScope
 
-    // Cache expanded folder paths to avoid recursive traversal
+    // Cache expanded folder paths to avoid recursive traversal. A root is shown before its subfolders are loaded, so
+    // this also has the open folders of the tab that aren't loaded yet. They open once they are.
     private var expandedFolderPaths: Set<String> = []
     private var expansionSubscriptions: [UUID: AnyCancellable] = [:]
     private var isApplyingExpansionState = false
@@ -2678,6 +2679,9 @@ class WorkspaceFilesViewModel: ObservableObject {
     ) {
         guard visitedFolderIDs.insert(folder.id).inserted else { return }
         if expansionSubscriptions[folder.id] == nil {
+            if expandedFolderPaths.contains(folder.standardizedFullPath) {
+                folder.setExpanded(true)
+            }
             if folder.isExpanded {
                 expandedFolderPaths.insert(folder.standardizedFullPath)
             }
@@ -2770,19 +2774,24 @@ class WorkspaceFilesViewModel: ObservableObject {
         #endif
         let normalizedPaths = paths.map { normalizeUserInputPath($0) }.filter { !$0.isEmpty }
         var targetFullPaths = Set<String>()
+        var pathsToLoad = Set<String>()
 
         for path in normalizedPaths {
             let standardized = (path as NSString).standardizingPath
             if path.hasPrefix("/") {
                 if fileHierarchyIndex.foldersByFullPath[standardized] != nil {
                     targetFullPaths.insert(standardized)
+                } else if rootFolders.contains(where: { standardized.hasPrefix($0.standardizedFullPath + "/") }) {
+                    pathsToLoad.insert(standardized)
                 }
             } else if let folder = findFolderByRelativePath(standardized) {
                 targetFullPaths.insert(folder.standardizedFullPath)
             }
         }
 
+        expandedFolderPaths = expandedFolderPaths.filter { fileHierarchyIndex.foldersByFullPath[$0] != nil }
         let currentExpanded = Set(expandedFolderPaths.map { ($0 as NSString).standardizingPath })
+        expandedFolderPaths.formUnion(pathsToLoad)
         let toCollapse = currentExpanded.subtracting(targetFullPaths)
         let toExpand = targetFullPaths.subtracting(currentExpanded)
         #if DEBUG

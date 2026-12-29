@@ -955,11 +955,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         let mutation: AgentAdmissionRecoveryMutation
     }
 
-    /// The tab in front that isn't loaded yet. The file view may still show the files of the tab that was there
-    /// before, so no snapshot of this tab reads it.
+    /// The tab in front that still needs a load. The file view may be empty or still show the tab that was there
+    /// before, so a snapshot of this tab reads it only if `tabInFileView` is this tab too.
     private var tabToLoad: UUID?
     /// The tab that the file view was last loaded for, or nil if a load is running or was cut short.
     private var tabInFileView: UUID?
+    /// False while a workspace switch replaces the folders. No tab can be loaded then, so none stores the file view.
+    private var areFoldersShown = true
     private var tabLoadTask: Task<Void, Never>?
     private var agentAdmissionRecoveryTasks: [AgentAdmissionRecoveryKey: (
         token: UUID,
@@ -1692,6 +1694,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         private var workspaceSwitchReadinessDidInvalidateHandlerForTesting: (@MainActor () async -> Void)?
         private var workspaceHydrationGenerationDidAdvanceHandlerForTesting: (@MainActor () -> Void)?
         private var workspaceRootHydrationWillSpawnHandlerForTesting: (@MainActor (UUID) async -> Void)?
+        private var workspaceFoldersDidShowHandlerForTesting: (@MainActor () async -> Void)?
         private var workspaceRootCatalogDidCaptureRootsHandlerForTesting: (@MainActor () async -> Void)?
         private var workspaceSwitchTargetDidLoadHandlerForTesting: (@MainActor () async -> Void)?
     #endif
@@ -3676,6 +3679,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         activeWorkspaceSwitch = nil
         isSwitchingWorkspace = false
+        foldersDidChange()
         Task { await loadTabInFront() }
         drainPendingRepoPathSyncIfNeeded()
         notifySwitchingComplete()
@@ -4165,6 +4169,10 @@ class WorkspaceManagerViewModel: ObservableObject {
     #if DEBUG
         var workspaceSearchReadinessWaiterCountForTesting: Int {
             workspaceSearchReadinessWaiters.count
+        }
+
+        func setWorkspaceFoldersDidShowHandlerForTesting(_ handler: (@MainActor () async -> Void)?) {
+            workspaceFoldersDidShowHandlerForTesting = handler
         }
 
         func setWorkspaceSwitchPhaseDidChangeHandlerForTesting(
@@ -4696,6 +4704,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             #if DEBUG
                 let preloadUnloadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             #endif
+            foldersWillChange()
             await fileManager.unloadAllRootFolders()
             rootsUnloadedBeforeFolderLoad = true
             markWorkspaceSwitchRootsUnloaded(operationID)
@@ -4797,6 +4806,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             return .blocked("Workspace \"\(loadedWorkspace.name)\" could not be verified for activation. Refresh or restore it first.")
         }
         activeWorkspaceID = loadedWorkspace.id // Set the active ID
+        foldersWillChange()
         let diskLoadDuration = Date().timeIntervalSince(diskLoadStart)
         logWorkspaceSwitch("workspace disk load END target=\"\(newWorkspace.name)\" duration=\(String(format: "%.3f", diskLoadDuration))s")
         #if DEBUG
@@ -4825,12 +4835,12 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         let loadSignpost = WorkspaceExitPerf.begin("switchWorkspace.loadWorkspace")
         defer { WorkspaceExitPerf.end("switchWorkspace.loadWorkspace", loadSignpost) }
-        let restoredHeavyFileState = activeComposeTabHeavyFileStateSnapshot(in: activeWS)
-        if let restoredTabID = restoredHeavyFileState?.tabID {
+        let restoredTabID = activeWS.activeComposeTabID
+        if let restoredTabID {
             activationSnapshotSuspendedTabIDs.insert(restoredTabID)
         }
         defer {
-            if let restoredTabID = restoredHeavyFileState?.tabID {
+            if let restoredTabID {
                 activationSnapshotSuspendedTabIDs.remove(restoredTabID)
             }
         }
@@ -4849,7 +4859,8 @@ class WorkspaceManagerViewModel: ObservableObject {
                 onInitialRootUnloadCompleted: { [weak self] in
                     self?.markWorkspaceSwitchRootsUnloaded(operationID)
                 },
-                onAllPrimaryRootsVisible: {
+                onAllPrimaryRootsVisible: { [weak self] in
+                    self?.foldersDidChange()
                     overlayVisibilityGate.markPrimaryRootsVisible()
                 }
             )
@@ -4967,7 +4978,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             return .cancelled("Workspace switch to \"\(newWorkspace.name)\" was superseded during root hydration.")
         }
 
-        await replayActiveComposeTabHeavyFileStateAfterHydration(restoredHeavyFileState, workspaceID: activeWS.id)
+        await loadFilesOfTabInFrontAfterHydration()
         if let cancellation = cancellationResult(
             operationID: operationID,
             targetWorkspace: newWorkspace,
@@ -6263,7 +6274,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         // A clicked tab is in front at once, but the file view still shows the tab before it. A load goes on with a
         // token count after its files are shown, and the user can already change them then.
         let isLoading = promptViewModel.isSwitchingComposeTab || (tabToLoad != nil && base?.id == tabToLoad)
-        let hasLiveState = base?.id == promptViewModel.activeComposeTabID
+        let hasLiveState = areFoldersShown && base?.id == promptViewModel.activeComposeTabID
             && (!isLoading || base?.id == tabInFileView)
 
         if hasLiveState {
@@ -6631,43 +6642,54 @@ class WorkspaceManagerViewModel: ObservableObject {
         await fileManager.restoreExpansionState(from: tab.expandedFolders)
         guard fileManager.isNewest(load) else { return }
         await fileManager.onActiveTabChangedHeavy(for: tab.id, selection: tab.selection)
-        // Files that weren't found stay in the stored selection at least until the load is over.
-        if fileManager.isNewest(load), fileManager.snapshotSelection().isEquivalent(to: tab.selection) {
+        // The end of a workspace switch clears the file view's tab. A load that still runs then stops without the files.
+        if fileManager.isNewest(load), fileManager.currentTabID == nil, activeWorkspace?.activeComposeTabID == tab.id {
+            tabToLoad = tab.id
+            Task { await loadTabInFront() }
+        }
+        // Files that weren't found stay in the stored selection at least until the load is over. So do files that a
+        // merge has stored since.
+        if fileManager.isNewest(load), areFoldersShown, let stored = composeTabSnapshot(for: tab.id)?.selection,
+           fileManager.snapshotSelection().isEquivalent(to: stored)
+        {
             tabInFileView = tab.id
+            if tabToLoad == tab.id {
+                tabToLoad = nil
+            }
         }
         selectionCoordinator?.refreshDeferredUISelectionFence(forTabID: tab.id)
     }
 
-    private struct ComposeTabHeavyFileStateSnapshot {
-        let tabID: UUID
+    /// Call this before a workspace switch unloads folders. A load that still runs would find only some files.
+    private func foldersWillChange() {
+        areFoldersShown = false
+        tabInFileView = nil
+        _ = fileManager.beginLoad()
     }
 
-    private func activeComposeTabHeavyFileStateSnapshot(
-        in workspace: WorkspaceModel
-    ) -> ComposeTabHeavyFileStateSnapshot? {
-        guard let activeTabID = workspace.activeComposeTabID,
-              workspace.composeTabs.contains(where: { $0.id == activeTabID })
-        else { return nil }
-        return ComposeTabHeavyFileStateSnapshot(tabID: activeTabID)
+    /// Every tab that was loaded before this had no folders. The one in front needs its load again.
+    private func foldersDidChange() {
+        guard !areFoldersShown else { return }
+        areFoldersShown = true
+        tabToLoad = activeWorkspace?.activeComposeTabID
+        _ = fileManager.beginLoad()
     }
 
+    /// A click after the folders were shown loads its tab itself, and the user can have changed the files since. If a
+    /// merge brought another tab to the front, the end of the switch loads all of it.
     @MainActor
-    private func replayActiveComposeTabHeavyFileStateAfterHydration(
-        _ snapshot: ComposeTabHeavyFileStateSnapshot?,
-        workspaceID: UUID
-    ) async {
-        guard let snapshot,
-              let workspace = activeWorkspace, workspace.id == workspaceID,
-              workspace.activeComposeTabID == snapshot.tabID,
-              let currentTab = workspace.composeTabs.first(where: { $0.id == snapshot.tabID })
-        else { return }
-
-        beginApplyingTabContext(forTabID: snapshot.tabID)
-        defer { endApplyingTabContext(forTabID: snapshot.tabID) }
+    private func loadFilesOfTabInFrontAfterHydration() async {
+        foldersDidChange()
+        guard let tab = activeComposeTabContext().1, tabToLoad == tab.id, fileManager.currentTabID == tab.id else { return }
+        beginApplyingTabContext(forTabID: tab.id)
+        defer { endApplyingTabContext(forTabID: tab.id) }
         await fileManager.withDeferredSelectionSliceSnapshotRebuild(reason: "workspaceRestore.postHydrationReplay") {
-            await fileManager.restoreExpansionState(from: currentTab.expandedFolders)
-            await fileManager.onActiveTabChangedHeavy(for: currentTab.id, selection: currentTab.selection)
-            selectionCoordinator?.refreshDeferredUISelectionFence(forTabID: currentTab.id)
+            await applyComposeTabHeavyFileState(tab)
+        }
+        // Files that weren't found leave the mark set, and another load wouldn't find them either. After a merge or a
+        // cancelled switch, the end of the switch does load the tab once more.
+        if tabToLoad == tab.id, !Task.isCancelled, activeComposeTabContext().1?.selection == tab.selection {
+            tabToLoad = nil
         }
     }
 
@@ -11513,6 +11535,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             onAllPrimaryRootsVisible?()
         }
         #if DEBUG
+            await workspaceFoldersDidShowHandlerForTesting?()
             let postCatalogRootWorkTaskCount = postCatalogRootWorkTasks[hydrationGeneration]?.count ?? 0
             let postCatalogRootWorkStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
