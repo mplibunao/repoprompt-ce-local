@@ -130,6 +130,48 @@ final class DomainContextRevisionTests: XCTestCase {
             XCTAssertEqual(journal.texts, ["mine"])
         }
 
+        func testASaveDuringACommitDoesNotLookLikeAnOutsideEdit() async throws {
+            let stage = try await Stage(self, texts: ["old", "before"])
+            let runtime = try await stage.startRuntime()
+            let store = runtime.workspaceStore
+            try await stage.commit(["saved", "also saved"], on: runtime, from: 1)
+            await store.testSetBeforeWorkingPersistence { _ in
+                let saved = await stage.save(on: runtime, from: 2)
+                XCTAssertEqual(saved.disposition, .applied)
+            }
+            let edit = try DomainWorkspaceCommandEnvelope(
+                operationID: UUID(),
+                expectedWorkspaceRevision: 2,
+                origin: .standalone,
+                command: .replaceWorkingDocument(stage.document(["saved", "later"]))
+            )
+            let applied = await store.execute(edit)
+            await store.testSetBeforeWorkingPersistence(nil)
+            XCTAssertEqual(applied.disposition, .applied, applied.diagnostic ?? "")
+
+            let journal = stage.runtimeRoot.appendingPathComponent("working-journals/\(stage.workspaceID.uuidString).json")
+            let before = try Data(contentsOf: journal)
+            let snapshot = await store.snapshot()
+            let workspace = try XCTUnwrap(snapshot.workspaces.first)
+            XCTAssertEqual(workspace.revisions.savedRevision, 2)
+            XCTAssertEqual(workspace.contexts.map(\.revisions.savedRevision), [2, 2])
+            XCTAssertEqual(workspace.contexts.map(\.revisions.dirtyRevision), [nil, 3])
+
+            let activity = await store.reloadExternalChanges()
+            let after = await store.snapshot()
+            XCTAssertEqual(activity, .unchanged, "Polling mistook our save for an outside edit")
+            XCTAssertEqual(after.publicationSequence, snapshot.publicationSequence)
+            XCTAssertEqual(try Data(contentsOf: journal), before, "Polling rewrote the journal")
+
+            let reopened = try await stage.startRuntime()
+            let replay = await reopened.workspaceStore.execute(edit)
+            XCTAssertEqual(replay.disposition, .deduplicated)
+            XCTAssertEqual(replay.before, DomainRevisionState(workingRevision: 2, savedRevision: 2, dirtyRevision: nil))
+            XCTAssertEqual(replay.before, applied.before)
+            XCTAssertEqual(applied.after, workspace.revisions)
+            XCTAssertEqual(replay.after, applied.after, "A retry must report the edit with the saved revision")
+        }
+
         /// A writer that names a later revision than the runtime knows has seen a newer document.
         func testARuntimeReadsTheJournalBeforeItRefusesANewerRevision() async throws {
             let stage = try await Stage(self)

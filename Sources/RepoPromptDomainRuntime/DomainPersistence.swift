@@ -678,7 +678,8 @@ package struct DomainPersistenceCoordinator {
         newRevision: DomainRevisionState,
         contextRevisions: [UUID: DomainRevisionState],
         contextTombstones: [UUID: UInt64],
-        operations: [DomainRecordedOperation],
+        operationID: UUID,
+        fingerprint: String,
         requiresMatchingConsolidationLifecycle: Bool,
         now: Date
     ) async throws -> DomainPersistenceWorkingCommit {
@@ -689,7 +690,8 @@ package struct DomainPersistenceCoordinator {
                 newRevision: newRevision,
                 contextRevisions: contextRevisions,
                 contextTombstones: contextTombstones,
-                operations: operations,
+                operationID: operationID,
+                fingerprint: fingerprint,
                 requiresMatchingConsolidationLifecycle: requiresMatchingConsolidationLifecycle,
                 now: now
             )
@@ -1505,7 +1507,8 @@ package struct DomainPersistenceCoordinator {
         newRevision: DomainRevisionState,
         contextRevisions: [UUID: DomainRevisionState],
         contextTombstones: [UUID: UInt64],
-        operations: [DomainRecordedOperation],
+        operationID: UUID,
+        fingerprint: String,
         requiresMatchingConsolidationLifecycle: Bool,
         now: Date
     ) throws -> DomainPersistenceWorkingCommit {
@@ -1521,18 +1524,44 @@ package struct DomainPersistenceCoordinator {
             if requiresMatchingConsolidationLifecycle {
                 try requireConsolidationLifecycleMatch(document: document, durable: durable)
             }
+            // A save can advance the saved revision while leaving the expected working revision unchanged.
+            let revisions = DomainRevisionState(
+                workingRevision: newRevision.workingRevision,
+                savedRevision: durable.revisions.savedRevision,
+                dirtyRevision: newRevision.dirtyRevision
+            )
+            var contexts = contextRevisions
+            if revisions.savedRevision != newRevision.savedRevision {
+                for (id, saved) in durable.contextRevisions {
+                    guard let current = contexts[id] else { continue }
+                    contexts[id] = current.workingRevision == saved.workingRevision ? saved : DomainRevisionState(
+                        workingRevision: current.workingRevision,
+                        savedRevision: saved.savedRevision,
+                        dirtyRevision: current.dirtyRevision
+                    )
+                }
+            }
+            let outcome = DomainCommandOutcome(
+                operationID: operationID,
+                disposition: .applied,
+                before: durable.revisions,
+                after: revisions,
+                catalogRevision: catalogRevision,
+                resultingDigest: document.contentDigest
+            )
+            let operation = DomainRecordedOperation(fingerprint: fingerprint, recordedAt: now, outcome: outcome)
             let journal = DomainWorkingJournal(
                 workspaceID: document.workspaceID,
                 fileURL: document.fileURL,
-                revisions: newRevision,
+                revisions: revisions,
                 savedDigest: durable.savedDigest,
                 workingDocument: newRevision.dirtyRevision == nil ? nil : document.documentBytes,
-                contextRevisions: contextRevisions,
+                contextRevisions: contexts,
                 contextDigests: Dictionary(uniqueKeysWithValues: document.metadata.contexts.map {
                     ($0.identity.contextID, $0.contentDigest)
                 }),
                 contextTombstones: contextTombstones,
-                operations: Self.trimmedOperations(operations, now: now),
+                operations: Self.trimmedOperations(durable.operations + [operation], now: now),
                 updatedAt: now
             )
             try DomainPersistenceLock.atomicWrite(encoder.encode(journal), to: journalURL(document.workspaceID))
