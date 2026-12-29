@@ -68,7 +68,7 @@ enum ClaudeCompatibleModelCatalogAdapter {
 
     private static func discoveredOptions(includeEffortVariants: Bool) -> [AgentModelOption] {
         ClaudeDiscoveredModelStore.current.models.entries.flatMap { entry -> [AgentModelOption] in
-            let efforts: [ClaudeCodeEffortLevel?] = includeEffortVariants && !entry.efforts.isEmpty ? entry.efforts : [nil]
+            let efforts: [ClaudeCodeEffortLevel?] = includeEffortVariants && !entry.menuEfforts.isEmpty ? entry.menuEfforts : [nil]
             return efforts.map { effort in
                 AgentModelOption(
                     rawValue: effort.map { ClaudeModelSpecifier.encodedRaw(baseModelRaw: entry.id, effort: $0) } ?? entry.id,
@@ -87,9 +87,12 @@ enum ClaudeCompatibleModelCatalogAdapter {
     static func isUnsupportedNativeSelection(_ rawModel: String, for agentKind: AgentProviderKind) -> Bool {
         guard agentKind == .claudeCode else { return false }
         let selection = ClaudeModelSpecifier(raw: rawModel)
-        guard let base = selection.baseModel, ClaudeDiscoveredModels.isUnknownConcreteID(base) else { return false }
-        guard let entry = ClaudeDiscoveredModelStore.current.models.entry(for: base) else { return true }
-        return selection.effortLevel.map { !entry.efforts.contains($0) } ?? false
+        guard let base = selection.baseModel else { return false }
+        let models = ClaudeDiscoveredModelStore.current.models
+        if ClaudeDiscoveredModels.isUnknownConcreteID(base), models.entry(for: base) == nil {
+            return true
+        }
+        return models.supportedEffort(selection.effortLevel, for: base) != selection.effortLevel
     }
 
     static func pluginModelOption(from option: AgentModelOption) -> ClaudeCompatiblePluginModelOption {
@@ -243,8 +246,9 @@ enum ClaudeCompatibleModelCatalogAdapter {
         if agentKind == .claudeCode, ClaudeDiscoveredModels.isUnknownConcreteID(baseModel) {
             return true
         }
+        // Saved aliases use the built-in efforts. Only a new request must match the latest report.
         if let effort = specifier.effortLevel,
-           !claudeEffort(effort, isSupportedForBaseModelRaw: baseModel, agentKind: agentKind)
+           !claudeEffort(effort, isSupportedForBaseModelRaw: baseModel, agentKind: nil)
         {
             return false
         }
@@ -261,11 +265,11 @@ enum ClaudeCompatibleModelCatalogAdapter {
             return false
         }
         if agentKind == .claudeCode, let baseModelRaw,
-           let entry = ClaudeDiscoveredModelStore.current.models.entry(
+           let efforts = ClaudeDiscoveredModelStore.current.models.reportedEfforts(
                for: baseModelRaw.trimmingCharacters(in: .whitespacesAndNewlines)
            )
         {
-            return entry.efforts.contains(effort)
+            return efforts.contains(effort)
         }
         guard effort == .xhigh else { return true }
         if let agentKind, compatibleBackendID(for: agentKind) != nil {
@@ -462,6 +466,8 @@ enum ClaudeCompatibleModelCatalogAdapter {
         AgentModel.claudeFable51.rawValue.lowercased(),
         AgentModel.claudeFable5.rawValue.lowercased(),
         AgentModel.claudeMythos51.rawValue.lowercased(),
+        AgentModel.claudeHaiku.rawValue,
+        AgentModel.claudeSonnet.rawValue,
         AgentModel.claudeSonnet56.rawValue.lowercased(),
         AgentModel.claudeSonnet55.rawValue.lowercased(),
         AgentModel.claudeSonnet5.rawValue.lowercased(),

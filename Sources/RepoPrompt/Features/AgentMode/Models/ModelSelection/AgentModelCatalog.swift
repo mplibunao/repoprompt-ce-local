@@ -472,8 +472,14 @@ enum AgentModelCatalog {
                 return baseName
             }
             guard includeEffortSuffix else { return baseName }
-            if let effort = specifier.effortLevel {
+            func nameWithEffort(_ effort: ClaudeCodeEffortLevel) -> String {
+                if agentKind == .claudeCode, ClaudeDiscoveredModelStore.current.models.supportedEffort(effort, for: baseRaw) == nil {
+                    return baseName
+                }
                 return "\(baseName) \(effort.displayName)"
+            }
+            if let effort = specifier.effortLevel {
+                return nameWithEffort(effort)
             }
             let defaultRaw = defaultModelRaw(for: agentKind, availability: availability, codexDynamicModels: codexDynamicModels)
             let isStandardDefaultDisplay = defaults === UserDefaults.standard
@@ -485,7 +491,7 @@ enum AgentModelCatalog {
                 defaults: defaults,
                 includeLegacyFallback: false
             ) {
-                return "\(baseName) \(storedEffort.displayName)"
+                return nameWithEffort(storedEffort)
             }
             return baseName
         }

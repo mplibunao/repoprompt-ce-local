@@ -296,6 +296,14 @@ struct AgentComposerProps: Equatable {
     let draftRestorationEvent: AgentDraftRestorationProps?
     let fileTagLookupContextIdentity: AgentWorkspaceLookupContextIdentity
 
+    /// An encoded effort takes precedence over the saved preference. Claude chooses the default if it dropped that effort.
+    var selectedClaudeEffort: ClaudeCodeEffortLevel? {
+        let stored = providerControls?.claudeTools?.effortLevel
+        guard selectedAgent == .claudeCode else { return stored }
+        let requested = ClaudeModelSpecifier(raw: selectedModelRaw).explicitEffortLevel ?? stored
+        return requested.flatMap { claudeEfforts.contains($0) ? $0 : nil }
+    }
+
     static let empty = AgentComposerProps(
         currentTabID: nil,
         agentSessionID: nil,

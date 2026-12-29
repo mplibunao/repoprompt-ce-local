@@ -1,18 +1,22 @@
 import Combine
 import Foundation
 
-/// What native Claude Code's own model list adds to the built-in catalog: concrete models the app
-/// doesn't ship, and the version each "Latest" alias resolves to.
+/// Models outside the built-in catalog and the targets and efforts of Claude Code's "Latest" aliases.
 struct ClaudeDiscoveredModels: Equatable, Sendable {
     struct Entry: Equatable, Sendable {
         let id: String
         let displayName: String
         let description: String?
-        let efforts: [ClaudeCodeEffortLevel]
+        let efforts: [ClaudeCodeEffortLevel]?
+
+        var menuEfforts: [ClaudeCodeEffortLevel] {
+            efforts ?? AgentModelCatalog.claudeMenuEffortOrder
+        }
     }
 
     private(set) var entries: [Entry] = []
     private(set) var aliasTargets: [String: String] = [:]
+    private(set) var aliasEfforts: [String: [ClaudeCodeEffortLevel]] = [:]
     private(set) var aliasVersions: [String: String] = [:]
 
     init() {}
@@ -30,7 +34,13 @@ struct ClaudeDiscoveredModels: Equatable, Sendable {
                 aliasVersions[alias] = parsed.version
                 guard !namesOnly else { continue }
                 aliasTargets[alias] = Self.strippingDate(id)
+                if let levels = list.reportedEfforts[alias] ?? list.reportedEfforts[id] {
+                    aliasEfforts[alias] = AgentModelCatalog.claudeMenuEffortOrder.filter { levels.contains($0.rawValue) }
+                }
             }
+        }
+        for alias in ["opus[1m]", "sonnet[1m]"] where aliasEfforts[alias] == nil {
+            aliasEfforts[alias] = aliasEfforts[ClaudeCompatiblePluginNativeModelList.strippingLongContext(alias)]
         }
         entries = list.models.compactMap { model in
             guard Self.isUnknownConcreteID(model.id), !Self.isFormOfShippedModel(model.id) else { return nil }
@@ -38,7 +48,7 @@ struct ClaudeDiscoveredModels: Equatable, Sendable {
                 id: model.id,
                 displayName: Self.derivedName(model.id) ?? model.displayName ?? model.id,
                 description: model.description,
-                efforts: AgentModelCatalog.claudeMenuEffortOrder.filter { model.supportedEffortLevels.contains($0.rawValue) }
+                efforts: namesOnly ? nil : AgentModelCatalog.claudeMenuEffortOrder.filter { model.supportedEffortLevels.contains($0.rawValue) }
             )
         }
     }
@@ -47,10 +57,14 @@ struct ClaudeDiscoveredModels: Equatable, Sendable {
         entries.first { $0.id.caseInsensitiveCompare(baseModelRaw) == .orderedSame }
     }
 
+    func reportedEfforts(for baseModelRaw: String) -> [ClaudeCodeEffortLevel]? {
+        aliasEfforts[baseModelRaw.lowercased()] ?? entry(for: baseModelRaw)?.efforts
+    }
+
     /// A saved selection can outlive the list, so only a model the list describes constrains its effort.
     func supportedEffort(_ effort: ClaudeCodeEffortLevel?, for baseModelRaw: String?) -> ClaudeCodeEffortLevel? {
-        guard let baseModelRaw, let effort, let entry = entry(for: baseModelRaw) else { return effort }
-        return entry.efforts.contains(effort) ? effort : nil
+        guard let baseModelRaw, let effort, let efforts = reportedEfforts(for: baseModelRaw) else { return effort }
+        return efforts.contains(effort) ? effort : nil
     }
 
     /// "Opus Latest High" becomes "Opus Latest (5.6) High" once the alias has a known version.

@@ -1098,9 +1098,8 @@ struct AgentComposerView: View, Equatable {
     private var claudeEffortPicker: some View {
         // A model with no efforts is launched without one, so a disabled chip that still reads
         // "High" would be wrong.
-        if !props.claudeEfforts.isEmpty,
-           let claudeTools = props.providerControls?.claudeTools
-        {
+        if !props.claudeEfforts.isEmpty, props.providerControls?.claudeTools != nil {
+            let selectedEffort = props.selectedClaudeEffort
             Menu {
                 ForEach(props.claudeEfforts, id: \.rawValue) { level in
                     Button {
@@ -1108,7 +1107,7 @@ struct AgentComposerView: View, Equatable {
                     } label: {
                         HStack {
                             Text(level.displayName)
-                            if claudeTools.effortLevel == level {
+                            if selectedEffort == level {
                                 Spacer()
                                 Image(systemName: "checkmark")
                             }
@@ -1117,7 +1116,7 @@ struct AgentComposerView: View, Equatable {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Text(claudeTools.effortLevel.displayName)
+                    Text(selectedEffort?.displayName ?? "Default")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                 }
                 .foregroundColor(.secondary)

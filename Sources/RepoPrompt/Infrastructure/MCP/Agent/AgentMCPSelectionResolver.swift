@@ -134,6 +134,9 @@ enum AgentMCPSelectionResolver {
             guard AgentModelCatalog.isValid(rawModel: parsed.modelRaw, for: agent, availability: availability),
                   !ClaudeCompatibleModelCatalogAdapter.isUnsupportedNativeSelection(parsed.modelRaw, for: agent)
             else {
+                if agent == .claudeCode, let message = unsupportedEffortMessage(parsed.modelRaw, availability: availability) {
+                    throw MCPError.invalidParams(message)
+                }
                 throw MCPError.invalidParams(
                     "Model '\(parsed.modelRaw)' is not valid for agent '\(parsed.agentRaw)'. Use agent_manage op=list_agents."
                 )
@@ -146,6 +149,19 @@ enum AgentMCPSelectionResolver {
             taskLabelKind: nil,
             modelParameterSelections: []
         )
+    }
+
+    private static func unsupportedEffortMessage(_ raw: String, availability: AgentModelCatalog.AvailabilityContext) -> String? {
+        let selection = ClaudeModelSpecifier(raw: raw)
+        guard let base = selection.baseModel, !base.contains(":"), let effort = selection.effortLevel,
+              AgentModelCatalog.isValid(rawModel: base, for: .claudeCode, availability: availability)
+        else { return nil }
+        let offered = AgentModelCatalog.supportedClaudeEfforts(forSelectedModelRaw: base, agentKind: .claudeCode)
+        guard !offered.contains(effort) else { return nil }
+        let correction = offered.isEmpty
+            ? "Use 'claudeCode:\(base)' without an effort."
+            : "Choose one of \(offered.map(\.rawValue).joined(separator: ", "))."
+        return "Model '\(base)' doesn't offer effort '\(effort.rawValue)'. \(correction)"
     }
 
     @MainActor
