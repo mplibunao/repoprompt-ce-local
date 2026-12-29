@@ -5,6 +5,7 @@
 | 1. Bound the search and respect code fences | Implemented | Two builders | `fix(markdown): bound the search for a split in streaming replies` |
 | 2. Cancel a skipped reveal | Implemented | Two builders | `fix(markdown): clear the pending reveal when the text reverts` |
 | 3. Keep links intact and recheck the split on replacement | Implemented | Second builder | `fix(markdown): keep reference links intact and recheck the frozen text` |
+| 4. Preserve paragraph breaks and check the entire reply on replacement | Implemented | Second builder | `fix(markdown): preserve paragraph breaks and refresh the split on replacement` |
 
 ## 1. Search and fences
 
@@ -17,9 +18,15 @@
 
 - #466 is local. If a hidden edit reverts before the view displays it, the view cancels the queued compile and clears the pending reveal. The next visible edit used to send one extra scroll signal. The hosted test now sees zero signals for that edit and one when the view displays a later hidden edit.
 
-## 3. Reference links and replacements
+## 3. Reference links and split limits
 
-A definition at the end of a reply can resolve a link at the start. Like upstream PR 2049, the resolver scans the entire reply once for `]:`. It skips the split on any match, even inside a code example. The view reuses a split only if the frozen bytes still match and at least 4,000 bytes remain. Otherwise it uses the new search result. The hosted replacement test checks that the split no longer moves as more text arrives in the visible window.
+A definition at the end of a reply can resolve a link at the start. Like upstream PR 2049, the resolver scans the entire reply once for `]:`. It skips the split on any match, even inside a code example. The split leaves at least 8,000 UTF-8 bytes before it and 4,000 after it. The old search also required 120 lines in the tail. Now a reply with just a few long paragraphs can split.
+
+## 4. Paragraph breaks and changes to the tail
+
+The compiler normally drops the break after the last paragraph. In a split reply another block follows it in a second view. Like upstream PR 2049, the compiler now preserves the break after a top-level paragraph at the end of the frozen part. The test compares the joined text with the same paragraphs compiled together.
+
+The view checks whether the new text starts with every byte of the previous reply. It reuses the split on an append and takes the fresh search result on a replacement. Checking only the frozen part missed a fence inserted at the start of the tail. The hosted test changes the first paragraph, inserts that fence and then appends text with the window visible.
 
 ## Limits
 

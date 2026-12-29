@@ -349,6 +349,14 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         XCTAssertEqual(textView.contentVersion, version + 1, "An attribute-only change replaces text storage once")
     }
 
+    func testFrozenParagraphKeepsTheBreakBeforeTheNextParagraph() {
+        let first = "First paragraph.\n\n"
+        let next = "Next paragraph."
+        let prefix = Self.compile(first, frozen: true).string
+
+        XCTAssertEqual(prefix + Self.compile(next).string, Self.compile(first + next).string)
+    }
+
     #if DEBUG
         func testHiddenCompileCancellationRevealsOnlyLatestSignature() async throws {
             var compiles = 0
@@ -407,7 +415,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
                 let parts = try XCTUnwrap(
                     MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: boundary.utf16Offset)
                 )
-                return [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted()
+                return [Self.compile(parts.prefix, frozen: true).string, Self.compile(parts.tail).string].sorted()
             }
             let segmented = MarkdownVisibilityHost(text: longBase)
             defer { segmented.close() }
@@ -499,7 +507,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             host.model.text = long
             host.layout()
             XCTAssertTrue(
-                host.nativeStrings == [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted(),
+                host.nativeStrings == [Self.compile(parts.prefix, frozen: true).string, Self.compile(parts.tail).string].sorted(),
                 "Single to segmented: the view shows \(host.nativeStrings == [parts.prefix, parts.tail].sorted() ? "the parts' source text" : "other text")"
             )
 
@@ -523,7 +531,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             let long = Self.paragraphs(300)
             let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
             let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
-            let partOutputs = [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted()
+            let partOutputs = [Self.compile(parts.prefix, frozen: true).string, Self.compile(parts.tail).string].sorted()
 
             // The reply ends while the window is hidden, after the parts cleared the single renderer.
             let host = MarkdownVisibilityHost(text: long)
@@ -777,17 +785,27 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             defer { host.close() }
 
             let renderedTail = Self.compile(tail).string
-            let initial = [Self.compile(first).string, renderedTail].sorted()
+            let initial = [Self.compile(first, frozen: true).string, renderedTail].sorted()
             try await waitUntil(host, "first split") { host.nativeStrings == initial }
 
             host.model.text = replacement + tail
-            let prefix = Self.compile(replacement).string
+            let prefix = Self.compile(replacement, frozen: true).string
             let replaced = [prefix, renderedTail].sorted()
             try await waitUntil(host, "replacement prefix") { host.nativeStrings != initial }
-            XCTAssertTrue(host.nativeStrings == replaced, "The old split cuts the replacement paragraph in two")
+            guard host.nativeStrings == replaced else {
+                return XCTFail("The old split cuts the replacement paragraph in two")
+            }
+
+            let withFence = replacement + "~~~\nx\n~~~\n\n"
+            host.model.text = withFence + tail
+            let afterFence = Self.compile(withFence, frozen: true).string
+            try await waitUntil(host, "replacement fence") { host.nativeStrings != replaced }
+            guard host.nativeStrings == [afterFence, renderedTail].sorted() else {
+                return XCTFail("The split must move past the fence")
+            }
 
             host.model.text += growth
-            let grown = [prefix, Self.compile(tail + growth).string].sorted()
+            let grown = [afterFence, Self.compile(tail + growth).string].sorted()
             try await waitUntil(host, "visible growth after replacement") { host.nativeStrings == grown }
         }
 
@@ -879,9 +897,10 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         }
     #endif
 
-    private static func compile(_ markdown: String, useMonospaced: Bool = false) -> NSAttributedString {
+    private static func compile(_ markdown: String, useMonospaced: Bool = false, frozen: Bool = false) -> NSAttributedString {
         var compiler = EnhancedMarkdownCompiler()
         compiler.useMonospaced = useMonospaced
+        compiler.preservesTrailingParagraphBreak = frozen
         return compiler.attributedString(from: Document(parsing: markdown))
     }
 }
