@@ -75,14 +75,17 @@ final class AgentModeWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvi
     }
 
     func switchSessionItems() -> [WorkspaceSwitchSessionItem] {
-        let count = activeAgentCount()
-        guard count > 0 else { return [] }
-        return [WorkspaceSwitchSessionItem(
+        let count = agentModeViewModel?.tabsWithActiveAgentRun.count ?? 0
+        return count > 0 ? [Self.activity(count: count)] : []
+    }
+
+    static func activity(count: Int) -> WorkspaceSwitchSessionItem {
+        WorkspaceSwitchSessionItem(
             id: "agent-mode",
             count: count,
             singularLabel: "active agent session",
             pluralLabel: "active agent sessions"
-        )]
+        )
     }
 
     func cancelSwitchSessions() async {
@@ -91,9 +94,5 @@ final class AgentModeWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvi
         for tabID in activeTabs {
             await agentModeViewModel.cancelAgentRun(tabID: tabID, completion: .terminalPublished)
         }
-    }
-
-    private func activeAgentCount() -> Int {
-        agentModeViewModel?.tabsWithActiveAgentRun.count ?? 0
     }
 }

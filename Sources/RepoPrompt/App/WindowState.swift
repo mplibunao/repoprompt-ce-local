@@ -486,6 +486,7 @@ class WindowState: ObservableObject {
         chatDataService = composition.chatDataService
         workspaceManager = composition.workspaceManager
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
+        closeCoordinator.windowState = self
 
         // Set up additional actions
         setupSendPromptAction()
@@ -865,7 +866,21 @@ class WindowState: ObservableObject {
         let manager = windowStatesManager ?? WindowStatesManager.shared
         let allWindows = manager.allWindows
         let mcpEnabledWindowIDs = Set(manager.mcpEnabledWindowIDs())
-        let activityItems = workspaceManager.activeSessionSnapshot().items.map {
+        var items = workspaceManager.activeSessionSnapshot().items
+        let running = agentModeViewModel.tabsWithActiveAgentRun
+        let starting = agentModeViewModel.sessions.values.count { session in
+            guard !running.contains(session.tabID) else { return false }
+            // First send marks both tabs during worktree creation. Only the source owns the submission.
+            return session.hasPendingStartup || session.activeRunOwnership != nil
+                || (session.isPreparingInitialWorktree && session.isComposerSubmissionInFlight)
+        }
+        if starting > 0 {
+            let agents = AgentModeWorkspaceSwitchSessionProvider.activity(count: running.count + starting)
+            items.removeAll { $0.id == agents.id }
+            items.append(agents)
+        }
+
+        let activityItems = items.map {
             WindowCloseActivityItem(
                 id: $0.id,
                 count: $0.count,
@@ -907,10 +922,8 @@ class WindowState: ObservableObject {
     }
 
     func requestClose(authorization: WindowCloseAuthorization? = nil) {
-        if let authorization {
-            closeCoordinator.enqueueAuthorization(authorization)
-        }
-        nsWindow?.performClose(nil)
+        guard let nsWindow else { return }
+        closeCoordinator.requestClose(for: nsWindow, authorization: authorization)
     }
 
     // MARK: - Agent Mode Titlebar Accessory
@@ -1898,8 +1911,8 @@ class WindowState: ObservableObject {
             keepingActiveWorkspaceTabs: false
         )
 
-        // Cancel any ongoing AI query
-        aiQueriesService.cancelQuery()
+        // A reply can finish streaming before its last save reaches disk.
+        await oracleViewModel.stopAnswersForTermination()
 
         await workspaceFileContextStore.stopWatchingForWindowClose()
 

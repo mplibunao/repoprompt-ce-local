@@ -54,12 +54,19 @@ struct WindowCloseConfirmation: Equatable {
 
 @MainActor
 final class WindowCloseCoordinator {
+    typealias ConfirmationPresenter = @MainActor (
+        WindowCloseConfirmation,
+        NSWindow,
+        @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) -> NSAlert?
+
     private struct PendingCloseAttempt {
         let id: UUID
         let confirmation: WindowCloseConfirmation
     }
 
     weak var windowState: WindowState?
+    var presentConfirmation: ConfirmationPresenter = WindowCloseCoordinator.presentConfirmationSheet
     private var pendingAuthorization: WindowCloseAuthorization?
     private var pendingConfirmation: PendingCloseAttempt?
     private var presentedAlert: NSAlert?
@@ -68,8 +75,11 @@ final class WindowCloseCoordinator {
         self.windowState = windowState
     }
 
-    func enqueueAuthorization(_ authorization: WindowCloseAuthorization) {
+    func requestClose(for window: NSWindow, authorization: WindowCloseAuthorization?) {
         pendingAuthorization = authorization
+        // AppKit can refuse the close before it asks the delegate.
+        defer { pendingAuthorization = nil }
+        window.performClose(nil)
     }
 
     func handleCloseAttempt(for window: NSWindow) -> WindowCloseDecision {
@@ -128,15 +138,6 @@ final class WindowCloseCoordinator {
             return .confirm(activeWorkConfirmation(activeItems: activeItems))
         }
 
-        if snapshot.isLastMCPEnabledWindow {
-            if snapshot.isLastAppWindow, snapshot.mcp.toolsEnabled {
-                return .confirm(lastWindowMCPContinuityConfirmation(connectionCount: snapshot.mcp.liveConnectionCount))
-            }
-            if snapshot.mcp.hasIdleLiveConnections {
-                return .confirm(mcpContinuityConfirmation(connectionCount: snapshot.mcp.liveConnectionCount))
-            }
-        }
-
         return .allow
     }
 
@@ -146,6 +147,38 @@ final class WindowCloseCoordinator {
         return authorization
     }
 
+    static func makeConfirmationAlert(for confirmation: WindowCloseConfirmation) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = confirmation.title
+        alert.informativeText = confirmation.message
+        alert.alertStyle = .warning
+        let confirmButton = alert.addButton(withTitle: confirmation.confirmButtonTitle)
+        confirmButton.hasDestructiveAction = true
+        // Clear Return so a reflex keypress does not terminate running sessions.
+        confirmButton.keyEquivalent = ""
+        if let secondaryButtonTitle = confirmation.secondaryButtonTitle {
+            alert.addButton(withTitle: secondaryButtonTitle)
+        }
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        cancelButton.keyEquivalent = "\u{1b}"
+        alert.window.preventsApplicationTerminationWhenModal = false
+        return alert
+    }
+
+    private static func presentConfirmationSheet(
+        _ confirmation: WindowCloseConfirmation,
+        for window: NSWindow,
+        completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) -> NSAlert? {
+        let alert = makeConfirmationAlert(for: confirmation)
+        alert.beginSheetModal(for: window) { response in
+            Task { @MainActor in
+                completion(response)
+            }
+        }
+        return alert
+    }
+
     private func presentConfirmationIfNeeded(_ confirmation: WindowCloseConfirmation, for window: NSWindow) -> Bool {
         guard pendingConfirmation == nil else {
             return false
@@ -153,51 +186,43 @@ final class WindowCloseCoordinator {
 
         let attempt = PendingCloseAttempt(id: UUID(), confirmation: confirmation)
         pendingConfirmation = attempt
-
-        let alert = NSAlert()
-        alert.messageText = confirmation.title
-        alert.informativeText = confirmation.message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: confirmation.confirmButtonTitle)
         let hasSecondaryAction = confirmation.secondaryButtonTitle != nil && confirmation.secondaryAction != nil
-        if let secondaryButtonTitle = confirmation.secondaryButtonTitle {
-            alert.addButton(withTitle: secondaryButtonTitle)
-        }
-        alert.addButton(withTitle: "Cancel")
-        presentedAlert = alert
 
-        alert.beginSheetModal(for: window) { [weak self, weak windowState] response in
-            Task { @MainActor in
-                guard let self, self.pendingConfirmation?.id == attempt.id else { return }
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak windowState] response in
+            guard let self, pendingConfirmation?.id == attempt.id else { return }
 
-                self.pendingConfirmation = nil
-                self.presentedAlert = nil
+            pendingConfirmation = nil
+            presentedAlert = nil
 
-                guard let windowState,
-                      windowState.nsWindow != nil,
-                      !windowState.isClosing
-                else {
-                    return
-                }
-
-                if response == .alertFirstButtonReturn {
-                    windowState.requestClose(
-                        authorization: WindowCloseAuthorization(
-                            source: .userConfirmed,
-                            bypassConfirmation: true,
-                            bypassBackgroundPreservation: true
-                        )
-                    )
-                    return
-                }
-
-                if hasSecondaryAction,
-                   response == .alertSecondButtonReturn,
-                   let action = confirmation.secondaryAction
-                {
-                    self.performSecondaryAction(action, for: windowState)
-                }
+            guard let windowState,
+                  windowState.nsWindow != nil,
+                  !windowState.isClosing
+            else {
+                return
             }
+
+            if response == .alertFirstButtonReturn {
+                windowState.requestClose(
+                    authorization: WindowCloseAuthorization(
+                        source: .userConfirmed,
+                        bypassConfirmation: true,
+                        bypassBackgroundPreservation: true
+                    )
+                )
+                return
+            }
+
+            if hasSecondaryAction,
+               response == .alertSecondButtonReturn,
+               let action = confirmation.secondaryAction
+            {
+                performSecondaryAction(action, for: windowState)
+            }
+        }
+
+        let alert = presentConfirmation(confirmation, window, handleResponse)
+        if pendingConfirmation?.id == attempt.id {
+            presentedAlert = alert
         }
 
         return true
