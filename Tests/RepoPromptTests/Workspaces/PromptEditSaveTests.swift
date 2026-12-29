@@ -743,6 +743,8 @@ import XCTest
             try await runQuitRow("a journal that can't be written") { row in
                 let target = try await addUnshownWorkspace(on: row.stage)
                 try await waitUntil("the search to be ready") { row.manager.workspaceSearchReadinessState.isSearchAdmissible }
+                // A switch cancels a load of `_git_data`, the app's own folder, that is still running.
+                await row.manager.waitUntilPostSwitchGitDataLoadComplete()
                 let folders = row.stage.window.workspaceFilesViewModel.rootFolders.map(\.fullPath)
                 try setJournalFolder(of: row, isWritable: false)
                 defer { try? setJournalFolder(of: row, isWritable: true) }
