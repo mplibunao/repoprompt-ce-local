@@ -374,6 +374,34 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
         XCTAssertEqual(OracleViewModel.lifecycleActivityKind(for: reasoningOutput), .streamActivity)
     }
 
+    func testQuitWaitsForTheProviderToEndButNotPastItsLimit() async throws {
+        let provider = SlowlyEndingProvider()
+        let oracle = makeOracleViewModel { _ in provider }
+        let service = oracle.aiQueriesService
+        let message = AIMessage(systemPrompt: "", userMessage: "Question")
+        let (_, stream) = try await service.sendPrompt(message, model: .gpt5)
+        var answer = stream.makeAsyncIterator()
+        _ = try await answer.next()
+
+        await oracle.stopAnswersForTermination(limit: .milliseconds(100))
+        await provider.disposal.waitUntilEntered()
+        let runsOn = await service.hasLiveStreams
+        XCTAssertTrue(runsOn)
+        do {
+            _ = try await service.sendPrompt(message, model: .gpt5)
+            XCTFail("A quit started another provider")
+        } catch is CancellationError {}
+
+        let ending = Task {
+            try? await Task.sleep(for: .milliseconds(100))
+            await provider.disposal.open()
+        }
+        await oracle.stopAnswersForTermination(limit: .seconds(30))
+        let isLeft = await service.hasLiveStreams
+        XCTAssertFalse(isLeft)
+        await ending.value
+    }
+
     // MARK: - Claude stream-json completion
 
     func testClaudeStreamJSONPreservesOrderedTopLevelText() throws {
@@ -669,11 +697,11 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
     }
 
     @MainActor
-    private func makeOracleViewModel() -> OracleViewModel {
+    private func makeOracleViewModel(createProvider: AIQueriesService.CreateProviderOverride? = nil) -> OracleViewModel {
         let keyManager = KeyManager(
             secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())
         )
-        let aiQueriesService = AIQueriesService(keyManager: keyManager)
+        let aiQueriesService = AIQueriesService(keyManager: keyManager, createProviderOverride: createProvider)
         let fileManager = WorkspaceFilesViewModel()
         let apiSettings = APISettingsViewModel(
             aiQueriesService: aiQueriesService,
@@ -697,6 +725,23 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
             workspaceManager: workspaceManager,
             chatData: ChatDataService()
         )
+    }
+}
+
+/// Answers until it's stopped, and then holds its disposal, as a provider does while its process ends.
+private struct SlowlyEndingProvider: AIProvider {
+    let disposal = ContextBuilderTestGate()
+
+    func streamMessage(_: AIMessage, model _: AIModel, maxTokens _: Int?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
+        AsyncThrowingStream { $0.yield(AIStreamResult(type: "status", text: nil)) }
+    }
+
+    func completeMessage(_: AIMessage, model _: AIModel, maxTokens _: Int?) async throws -> AICompletionResult {
+        throw CancellationError()
+    }
+
+    func dispose() async {
+        await disposal.wait()
     }
 }
 

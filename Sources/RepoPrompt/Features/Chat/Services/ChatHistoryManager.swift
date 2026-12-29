@@ -410,7 +410,11 @@ actor ChatDataService {
                     copy.fileURL = url
                     copy.messageCount = nil
                     if copy != file {
-                        copy.savedAt = onlyDetails ? copy.savedAt : Date()
+                        // Chats that are loaded again take their time from here, so only a question, an answer or the end of a
+                        // group's turn moves it. A chat without a file keeps its own time.
+                        if let file, copy.oracleLaneOutcome != file.oracleLaneOutcome || !copy.messages.allSatisfy(file.messages.contains) {
+                            copy.savedAt = Date()
+                        }
                         try JSONEncoder().encode(copy).write(to: url, options: .atomic)
                     }
                     session.fileRecord.update(from: session, includingMessages: !onlyDetails)

@@ -525,6 +525,7 @@ class OracleViewModel: ObservableObject {
     /// An empty set means all lanes finished but the group is still saving.
     @Published var answeringOracleLanes: [UUID: Set<UUID>] = [:]
     private var oracleLaneQueryIDs: Set<UUID> = []
+    private var isStoppingForTermination = false
 
     // Sessions pinned in memory (e.g. MCP tool calls building a reply).
     /// Kept across a workspace switch, because every holder still releases its own pin afterwards.
@@ -2705,7 +2706,7 @@ class OracleViewModel: ObservableObject {
             // The agent's popover offers the fork. Without a run ID, the agent's next question never continues it.
             agentModeSessionID: originalSession.agentModeSessionID,
             name: newName,
-            savedAt: Date(), // Will be updated on save
+            savedAt: Date(),
             fileURL: nil, // New session, no file yet
             messages: messagesToCopy,
             selectedFilePaths: originalSession.selectedFilePaths, // Or maybe capture current selection? Decide based on desired UX
@@ -3215,7 +3216,8 @@ class OracleViewModel: ObservableObject {
 
         // A file can hold an empty list of paths where a save writes none, so both sides are built the same way.
         let storedMessages = Self.storedMessages(from: liveMessages)
-        let messagesUnchanged = storedMessages == Self.storedMessages(from: session.messages.map(Self.parseSingleRawMessage))
+        let rowMessages = Self.storedMessages(from: session.messages.map(Self.parseSingleRawMessage))
+        let messagesUnchanged = storedMessages == rowMessages
         // A file can go missing while its chat is open.
         let lacksFile = !liveMessages.isEmpty && !oracleChatStillExists(session)
 
@@ -3278,7 +3280,10 @@ class OracleViewModel: ObservableObject {
         // ------------------------------------------------------------------
         var sessionCopy = session
         sessionCopy.messages = storedMessages
-        sessionCopy.savedAt = Date()
+        // An agent's next question goes to its chat with the newest time, so only a question or an answer moves it.
+        if !storedMessages.allSatisfy(rowMessages.contains) {
+            sessionCopy.savedAt = Date()
+        }
         sessionCopy.selectedFilePaths = sessionSelectedFilePaths
         sessionCopy.selectedPromptIDs = sessionSelectedPromptIDs
         sessionCopy.preferredAIModel = selectedModelName
@@ -3537,7 +3542,8 @@ class OracleViewModel: ObservableObject {
             }
             guard isOracleLane ? !Task.isCancelled : !MCPToolCallStop.isRequested else { return nil }
         }
-        guard !isOracleLane || !Task.isCancelled, sessions.contains(where: { $0.id == targetSessionID }) else { return nil }
+        guard !isStoppingForTermination, !isOracleLane || !Task.isCancelled,
+              sessions.contains(where: { $0.id == targetSessionID }) else { return nil }
 
         let presetModel = promptViewModel.modelFromCurrentChatPreset()
         let model = overrideModel ?? presetModel ?? promptViewModel.preferredAIModel
@@ -4255,6 +4261,28 @@ class OracleViewModel: ObservableObject {
     @MainActor
     func cancelAllActiveSessionStreams(skipPartialParseAndSave: Bool = false) async {
         await cancelSessionStreams(in: streamingSessions, skipPartialParseAndSave: skipPartialParseAndSave)
+    }
+
+    /// Stops every answer in this window the way Stop does, which saves the question and the part that had arrived.
+    /// Then waits until the providers' processes have ended and the chats are saved. At `limit` the quit goes on.
+    func stopAnswersForTermination(limit: Duration = .seconds(2)) async {
+        isStoppingForTermination = true
+        let deadline = ContinuousClock.now.advanced(by: limit)
+        await cancelAllActiveSessionStreams()
+        await aiQueriesService.beginShutdown()
+        while true {
+            let isProviderRunning = await aiQueriesService.hasLiveStreams
+            let groups = answeringOracleLanes.count
+            let saves = autosaveTasksByWorkspaceID.values.map(\.count).reduce(0, +)
+            guard isProviderRunning || groups + saves > 0 else { return }
+            guard ContinuousClock.now < deadline else {
+                Logger(subsystem: "com.repoprompt.chat", category: "OracleQuit").warning(
+                    "Quitting before every Oracle has stopped. Provider still running: \(isProviderRunning). Groups not saved: \(groups). Chat saves left: \(saves)."
+                )
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
     }
 
     private func cancelSessionStreams(in targets: Set<UUID>, skipPartialParseAndSave: Bool = false) async {

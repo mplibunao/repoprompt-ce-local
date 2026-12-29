@@ -1291,7 +1291,7 @@ class WindowStatesManager: ObservableObject {
         managers.forEach { $0.cancelSavesLeftAtQuit() }
     }
 
-    /// Shuts down all agent processes (Claude CLI, Codex app-server) across every window.
+    /// Shuts down all agent processes (Claude CLI, Codex app-server) and stops every Oracle across every window.
     /// Called during app termination to prevent orphaned child processes.
     /// Safe to call after `signalTermination()` — fences new work and joins provider/process
     /// teardown before MCP servers stop.
@@ -1302,6 +1302,15 @@ class WindowStatesManager: ObservableObject {
         )
         defer { terminationWindowSnapshot.removeAll() }
         let participatingWindowIdentities = Set(windows.map(ObjectIdentifier.init))
+
+        // Runs beside everything below, so an Oracle that is slow to stop doesn't add to the longest quit.
+        async let oracles: Void = withTaskGroup(of: Void.self) { group in
+            for window in windows {
+                group.addTask { @MainActor [window] in
+                    await window.oracleViewModel.stopAnswersForTermination()
+                }
+            }
+        }
 
         // The strong snapshot owns every participant until both independently scheduled shutdown
         // paths have joined. A cancellation-ignoring Context Builder operation must not prevent
@@ -1326,7 +1335,7 @@ class WindowStatesManager: ObservableObject {
         async let openCode: Void = OpenCodeACPModelPollingService.shared.shutdown()
         async let cursor: Void = CursorACPModelPollingService.shared.shutdown()
         async let grokBuild: Void = GrokBuildACPModelPollingService.shared.shutdown()
-        _ = await (openCode, cursor, grokBuild)
+        _ = await (openCode, cursor, grokBuild, oracles)
     }
 
     private func deduplicatedWindows(_ windows: [WindowState]) -> [WindowState] {

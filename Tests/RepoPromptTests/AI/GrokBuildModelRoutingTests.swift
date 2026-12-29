@@ -1,4 +1,5 @@
 import Foundation
+import os
 @_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
@@ -68,6 +69,37 @@ final class GrokBuildModelRoutingTests: XCTestCase {
         )
         XCTAssertTrue(provider is GrokBuildCLIProvider)
         await provider.dispose()
+    }
+
+    func testEveryDisposalWaitsForTheRunToEnd() async throws {
+        let run = ContextBuilderTestGate()
+        let provider = GrokBuildOneShotHeadlessAgentProvider(
+            config: GrokBuildCLIProvider.test_makeHeadlessConfig(modelName: nil),
+            launchResolver: GrokBuildACPLaunchResolver(environmentProvider: { _ in
+                await run.wait()
+                return [:]
+            }),
+            apiKeyProvider: { nil }
+        )
+        let answer = try await provider.streamAgentMessage(AgentMessage(userMessage: "Question"))
+        await run.waitUntilEntered()
+
+        let mayEnd = OSAllocatedUnfairLock(initialState: false)
+        let disposals = (1 ... 2).map { _ in
+            Task {
+                await provider.dispose()
+                return mayEnd.withLock { $0 }
+            }
+        }
+        // A disposal that doesn't wait returns in this time.
+        try await Task.sleep(for: .milliseconds(100))
+        mayEnd.withLock { $0 = true }
+        await run.open()
+        for disposal in disposals {
+            let waited = await disposal.value
+            XCTAssertTrue(waited, "A disposal returned while the run was still going")
+        }
+        withExtendedLifetime(answer) {}
     }
 
     func testNonAgentAdapterDisablesRepoPromptToolsAndPreservesModel() {

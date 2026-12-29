@@ -1086,41 +1086,53 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         }
 
         func testStopLeavesTheSiblingAndTheNextQueryAnswering() async throws {
-            let fixture = try await makeFixture()
-            defer { fixture.cleanup() }
-            let oracle = fixture.oracleViewModel
-            let (laterRun, group) = installGroup(in: fixture)
-            let primary = oracle.sessions[0]
-            let selected = oracle.sessions[1]
-            let pill = AgentOraclePill(
-                oracleViewModel: oracle, windowID: 1, currentTabID: fixture.tabID,
-                activeAgentSessionID: selected.agentModeSessionID, activeRunID: selected.agentModeRunID
-            )
-            let choice = AgentOraclePill.PopoverPresentation(anchor: selected, isExplicit: false, route: .standard)
-            oracle.currentSessionID = primary.id
-            let models = group.members.map { AIModel.openaiCustom(name: $0.modelRaw) }
-            let streams = installStreams(in: fixture, models: models)
-            defer { streams.forEach { $0.finish() } }
+            for (isGroup, hasOwner) in [(true, true), (false, true), (false, false)] {
+                let fixture = try await makeFixture()
+                defer { fixture.cleanup() }
+                let oracle = fixture.oracleViewModel
+                // The pill belongs to a later run of the agent that asked.
+                let (pill, group) = installGroup(in: fixture)
+                for index in oracle.sessions.indices {
+                    if !isGroup {
+                        oracle.sessions[index].oracleGroup = nil
+                    }
+                    if !hasOwner {
+                        oracle.sessions[index].agentModeSessionID = nil
+                        oracle.sessions[index].agentModeRunID = nil
+                    }
+                }
+                let primary = oracle.sessions[0]
+                let selected = oracle.sessions[1]
+                let otherAgent = AgentOraclePill(
+                    oracleViewModel: oracle, windowID: 1, currentTabID: fixture.tabID,
+                    activeAgentSessionID: UUID(), activeRunID: selected.agentModeRunID
+                )
+                let choice = AgentOraclePill.PopoverPresentation(anchor: selected, isExplicit: false, route: .standard)
+                oracle.currentSessionID = primary.id
+                let models = group.members.map { AIModel.openaiCustom(name: $0.modelRaw) }
+                let streams = installStreams(in: fixture, models: models)
+                defer { streams.forEach { $0.finish() } }
 
-            let continued = XCTestExpectation(description: "The primary received another word after Stop")
-            await oracle.sendMessage("Question", sessionID: primary.id, overrideModel: models[0]) { _, _ in continued.fulfill() }
-            await oracle.sendMessage("Question", sessionID: selected.id, overrideModel: models[1])
-            XCTAssertEqual(oracle.streamingSessions, [primary.id, selected.id])
-            XCTAssertNil(laterRun.stopAction(for: choice))
-            XCTAssertNil(pill.stopAction(for: .init(anchor: selected, isExplicit: true, route: .generatedAnswerReadOnly)))
-            let stop = try XCTUnwrap(pill.stopAction(for: choice))
-            await stop()
-            XCTAssertNil(pill.stopAction(for: choice))
-            XCTAssertEqual(oracle.streamingSessions, [primary.id])
-            streams[0].yield(ChatStreamOutput(text: "Still answering", reasoning: nil, tokens: ChatTokenInfo()))
-            await fulfillment(of: [continued], timeout: 5)
-            XCTAssertEqual(oracle.messagesSnapshot(for: primary.id).last?.content, "Still answering")
+                let continued = XCTestExpectation(description: "The primary received another word after Stop")
+                await oracle.sendMessage("Question", sessionID: primary.id, overrideModel: models[0]) { _, _ in continued.fulfill() }
+                await oracle.sendMessage("Question", sessionID: selected.id, overrideModel: models[1])
+                XCTAssertEqual(oracle.streamingSessions, [primary.id, selected.id])
+                XCTAssertEqual(otherAgent.stopAction(for: choice) == nil, hasOwner)
+                XCTAssertNil(pill.stopAction(for: .init(anchor: selected, isExplicit: true, route: .generatedAnswerReadOnly)))
+                let stop = try XCTUnwrap(pill.stopAction(for: choice), "group: \(isGroup), owner: \(hasOwner)")
+                await stop()
+                XCTAssertNil(pill.stopAction(for: choice))
+                XCTAssertEqual(oracle.streamingSessions, [primary.id])
+                streams[0].yield(ChatStreamOutput(text: "Still answering", reasoning: nil, tokens: ChatTokenInfo()))
+                await fulfillment(of: [continued], timeout: 5)
+                XCTAssertEqual(oracle.messagesSnapshot(for: primary.id).last?.content, "Still answering")
 
-            await oracle.sendMessage("Next", sessionID: selected.id, overrideModel: models[2])
-            let replacement = try XCTUnwrap(oracle.activeQueryId(for: selected.id))
-            await stop()
-            XCTAssertEqual(oracle.activeQueryId(for: selected.id), replacement)
-            await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+                await oracle.sendMessage("Next", sessionID: selected.id, overrideModel: models[2])
+                let replacement = try XCTUnwrap(oracle.activeQueryId(for: selected.id))
+                await stop()
+                XCTAssertEqual(oracle.activeQueryId(for: selected.id), replacement)
+                await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+            }
         }
 
         /// Detached token estimates can publish while the test is waiting for a word.
