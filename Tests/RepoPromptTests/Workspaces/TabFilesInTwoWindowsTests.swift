@@ -133,6 +133,174 @@ import XCTest
             try await assertFiles([stage.files[1]], ofTab: stage.tabs[1], in: stage)
         }
 
+        /// During a workspace switch, the file view is empty until the folders are shown. A click must not store that.
+        /// Once they are, the user can change the files of the tab in front while the rest of the switch still runs. The
+        /// end of the switch clears the file view's tab, which must not leave a click without its files.
+        func testClickingATabWhileItsWorkspaceOpensOrClosesKeepsBothTabs() async throws {
+            enum Moment {
+                case closing, beforeTheFolders, afterTheFolders, afterTheFoldersAndBack, asTheSwitchEnds
+            }
+            for (moment, fileCount) in [
+                (Moment.closing, 1), (.beforeTheFolders, 1), (.beforeTheFolders, 0), (.afterTheFolders, 1), (.afterTheFoldersAndBack, 1),
+                (.asTheSwitchEnds, 1)
+            ] {
+                let label = "\(moment), \(fileCount) files in tab One"
+                let stage = try await makeStage(selecting: fileCount)
+                let (manager, prompts) = (stage.first.workspaceManager, stage.first.promptManager)
+                let system = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
+                let fileView = stage.first.workspaceFilesViewModel
+                let store = fileView.workspaceFileContextStore
+                let front = moment == .afterTheFoldersAndBack ? 0 : 1
+                var expected = stage.tabs.map(\.selection.selectedPaths)
+                var click: Task<Void, Never>?
+                var isTabCleared = false
+                let clickTabTwo = { @MainActor in click = Task { await prompts.switchComposeTab(stage.tabs[1].id) } }
+                let folderHold = WindowRestoreHold()
+                defer {
+                    Task { await folderHold.open() }
+                    manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting(nil)
+                    manager.setComposeTabFastStateDidApplyHandlerForTesting(nil)
+                    manager.setWorkspaceFoldersDidShowHandlerForTesting(nil)
+                }
+                switch moment {
+                case .closing:
+                    // While the next workspace is read, the old one's tab is in front without its folders.
+                    manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting { phase in
+                        if phase == .loadingTargetWorkspace, click == nil {
+                            clickTabTwo()
+                        }
+                    }
+                case .beforeTheFolders:
+                    let (workspaceID, folder) = (stage.workspaceID, stage.tabs[0].expandedFolders[0])
+                    await store.setRootLoadWillStartHandler { path in
+                        if path == folder {
+                            await folderHold.enterAndWait(workspaceID: workspaceID)
+                        }
+                    }
+                    // Tab One's state is in place, and its files come next. The click runs this for tab Two as well.
+                    manager.setComposeTabFastStateDidApplyHandlerForTesting { tabID in
+                        guard tabID == stage.tabs[0].id, click == nil else { return }
+                        clickTabTwo()
+                        await click?.value
+                        await folderHold.open()
+                    }
+                case .afterTheFolders, .afterTheFoldersAndBack:
+                    expected[front].append(stage.files[2])
+                    manager.setWorkspaceFoldersDidShowHandlerForTesting {
+                        guard click == nil, manager.activeWorkspaceID == stage.workspaceID else { return }
+                        clickTabTwo()
+                        await click?.value
+                        if front == 0 {
+                            await prompts.switchComposeTab(stage.tabs[0].id)
+                        }
+                        await fileView.findFiles(atPaths: [stage.files[2]]).values.first?.setIsChecked(true)
+                    }
+                case .asTheSwitchEnds:
+                    manager.setWorkspaceFoldersDidShowHandlerForTesting {
+                        if click == nil, manager.activeWorkspaceID == stage.workspaceID {
+                            clickTabTwo()
+                        }
+                    }
+                    // The file view shows tab Two next, but its files are only loaded after this.
+                    manager.setComposeTabFastStateDidApplyHandlerForTesting { tabID in
+                        guard tabID == stage.tabs[1].id, !isTabCleared else { return }
+                        isTabCleared = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) { fileView.currentTabID == nil }
+                    }
+                }
+                await startupTestAwaitBounded("closing didn't finish: \(label)", seconds: 30) {
+                    try? await self.switchWindow(stage.first, to: system.id)
+                }
+                await startupTestAwaitBounded("opening didn't finish: \(label)", seconds: 30) {
+                    try? await self.switchWindow(stage.first, to: stage.workspaceID)
+                }
+                await store.setRootLoadWillStartHandler(nil)
+                let didHold = await folderHold.workspaceID != nil
+                XCTAssertEqual(didHold, moment == .beforeTheFolders, "the folders waited for the click: \(label)")
+                let started = try XCTUnwrap(click, label)
+                await startupTestAwaitBounded("the click didn't finish: \(label)", seconds: 30) { await started.value }
+                XCTAssertEqual(isTabCleared, moment == .asTheSwitchEnds, "the click waited for the end of the switch: \(label)")
+
+                XCTAssertEqual(prompts.activeComposeTabID, stage.tabs[front].id, label)
+                let isShown = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                    Set(self.shownFiles(in: stage.first)) == Set(expected[front])
+                }
+                XCTAssertTrue(isShown, "the shown files: \(label)")
+                try await typeAndSave(in: stage.first, tab: stage.tabs[front], of: stage)
+                let saved = try savedWorkspace(at: stage.fileURL)
+                let arrived = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                    stage.storedTab(stage.tabs[front], in: stage.second)?.promptText == prompts.promptText
+                }
+                XCTAssertTrue(arrived, "the save in the second window: \(label)")
+                for (tab, files) in zip(stage.tabs, expected) {
+                    for (place, copy) in [
+                        ("the first window", stage.storedTab(tab, in: stage.first)),
+                        ("the file", saved.composeTabs.first { $0.id == tab.id }),
+                        ("the second window", stage.storedTab(tab, in: stage.second))
+                    ] {
+                        XCTAssertEqual(copy.map { Set($0.selection.selectedPaths) }, Set(files), "\(tab.name) in \(place): \(label)")
+                        // The app opens its own folder `_git_data` as well.
+                        let closed = copy.map { Set(tab.expandedFolders).subtracting($0.expandedFolders) }
+                        XCTAssertEqual(closed, [], "folders of \(tab.name) that aren't open in \(place): \(label)")
+                    }
+                }
+            }
+        }
+
+        /// The load that follows the folders can have started with the older files. The newer ones still need theirs.
+        func testFilesThatTheOtherWindowSavesWhileAWorkspaceOpensAreShown() async throws {
+            let stage = try await makeStage()
+            let manager = stage.first.workspaceManager
+            let system = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
+            try await switchWindow(stage.first, to: system.id)
+            var (areFoldersShown, hasSaved, hasArrived) = (false, false, false)
+            manager.setWorkspaceFoldersDidShowHandlerForTesting { areFoldersShown = true }
+            manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { tabID in
+                guard areFoldersShown, !hasSaved, tabID == stage.tabs[0].id else { return }
+                hasSaved = true
+                try? await self.select([stage.files[2]], in: stage.second, of: stage)
+                try? await self.save(stage.second)
+                hasArrived = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                    stage.storedTab(stage.tabs[0], in: stage.first)?.selection.selectedPaths == [stage.files[2]]
+                }
+            }
+            defer {
+                manager.setWorkspaceFoldersDidShowHandlerForTesting(nil)
+                manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting(nil)
+            }
+            await startupTestAwaitBounded("opening didn't finish", seconds: 30) {
+                try? await self.switchWindow(stage.first, to: stage.workspaceID)
+            }
+            XCTAssertTrue(hasArrived, "the other window's save during the load after the folders")
+            try await waitUntil("the other window's file") { shownFiles(in: stage.first) == [stage.files[2]] }
+            try await typeAndSave(in: stage.first, tab: stage.tabs[0], of: stage)
+            try await assertFiles([stage.files[2]], ofTab: stage.tabs[0], in: stage)
+        }
+
+        /// The file view still belongs to the closed tab when the load after the folders starts.
+        func testATabClosedElsewhereWhileAWorkspaceOpensGivesWayToTheNextOne() async throws {
+            let stage = try await makeStage()
+            let manager = stage.first.workspaceManager
+            let system = try XCTUnwrap(manager.workspaces.first(where: \.isSystemWorkspace))
+            try await switchWindow(stage.first, to: system.id)
+            var isClosed = false
+            manager.setWorkspaceFoldersDidShowHandlerForTesting {
+                _ = await stage.second.promptManager.closeComposeTab(stage.tabs[0].id)
+                try? await self.save(stage.second)
+                isClosed = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                    stage.storedTab(stage.tabs[0], in: stage.first) == nil
+                }
+            }
+            defer { manager.setWorkspaceFoldersDidShowHandlerForTesting(nil) }
+            await startupTestAwaitBounded("opening didn't finish", seconds: 30) {
+                try? await self.switchWindow(stage.first, to: stage.workspaceID)
+            }
+            XCTAssertTrue(isClosed, "the other window's save before the load after the folders")
+            try await waitUntil("the next tab's files") { shownFiles(in: stage.first) == [stage.files[1]] }
+            XCTAssertEqual(stage.first.promptManager.promptText, "Second")
+            try await typeAndSave(in: stage.first, tab: stage.tabs[1], of: stage)
+            try await assertFiles([stage.files[1]], ofTab: stage.tabs[1], in: stage)
+        }
+
         // MARK: - Helpers
 
         @MainActor
@@ -149,20 +317,29 @@ import XCTest
             }
         }
 
-        /// Tab One is in front in both windows, with the first files. Tab Two has the second file.
+        /// Tab One is in front in both windows, with the first files. Tab Two has the second file. Both have the folder and
+        /// its subfolder `src` open, which has the second file and is only loaded together with it.
         private func makeStage(selecting count: Int = 1) async throws -> Stage {
             let storage = try makeDomainRuntimeStorage()
             let runtime = try await startDomainRuntime(on: storage)
             // A window that opens later could already start in the test's workspace.
             let windows = await [makeDomainRuntimeWindow(on: runtime), makeDomainRuntimeWindow(on: runtime)]
             let root = try makeTestDirectory(name: "TabFiles")
-            let files = (1 ... 8).map { root.appendingPathComponent("\($0).txt").path }
+            let source = root.appendingPathComponent("src", isDirectory: true)
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            let files = (1 ... 8).map { ($0 == 2 ? source : root).appendingPathComponent("\($0).txt").path }
             for file in files {
                 try "first\nsecond\nthird\n".write(toFile: file, atomically: true, encoding: .utf8)
             }
             let tabs = [
-                ComposeTabState(name: "One", selection: StoredSelection(selectedPaths: Array(files.prefix(count))), promptText: "First"),
-                ComposeTabState(name: "Two", selection: StoredSelection(selectedPaths: [files[1]]), promptText: "Second")
+                ComposeTabState(
+                    name: "One", selection: StoredSelection(selectedPaths: Array(files.prefix(count))),
+                    expandedFolders: [root.path, source.path], promptText: "First"
+                ),
+                ComposeTabState(
+                    name: "Two", selection: StoredSelection(selectedPaths: [files[1]]),
+                    expandedFolders: [root.path, source.path], promptText: "Second"
+                )
             ]
             let workspace = WorkspaceModel(
                 name: "Shared \(UUID().uuidString)", repoPaths: [root.path], composeTabs: tabs, activeComposeTabID: tabs[0].id
