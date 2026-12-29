@@ -188,7 +188,7 @@ package struct MCPDomainReadToolProvider {
     ) async throws -> Value {
         var context = initialContext
         if let handle = context.handle,
-           requiresSelectionSideEffectDrain(toolName: toolName, arguments: arguments)
+           Self.requiresSelectionSideEffectDrain(toolName: toolName, arguments: arguments)
         {
             let revision = try await sideEffects.highWaterRevision(
                 for: handle,
@@ -294,23 +294,24 @@ package struct MCPDomainReadToolProvider {
         }
     }
 
-    private func requiresSelectionSideEffectDrain(
+    static func requiresSelectionSideEffectDrain(
         toolName: String,
         arguments: [String: Value]
     ) -> Bool {
-        switch toolName {
+        func word(_ key: String) -> String? {
+            arguments[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        return switch toolName {
         case "get_code_structure":
             arguments["paths"] == nil
         case "get_file_tree":
             arguments["mode"]?.stringValue?.lowercased() == "selected"
         case "workspace_context":
-            (arguments["op"]?.stringValue ?? "snapshot").lowercased() == "snapshot"
+            MCPPromptContextOperation.parse(toolName: toolName, arguments: arguments) == .snapshot
         case "prompt":
-            arguments["op"]?.stringValue?.lowercased() == "export"
+            MCPPromptContextOperation.parse(toolName: toolName, arguments: arguments) == .export
         case "git":
-            arguments["op"]?.stringValue?.lowercased() == "diff"
-                && arguments["artifacts"]?.boolValue == true
-                && arguments["scope"]?.stringValue?.lowercased() == "selected"
+            word("op") == "diff" && arguments["artifacts"]?.boolValue == true && word("scope") == "selected"
         default:
             false
         }

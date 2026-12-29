@@ -16,8 +16,11 @@ final class DomainProtectedMutationSecurityTests: XCTestCase {
         XCTAssertEqual(operation("bind_context", ["op": .string("bind")])?.action, "bind")
         XCTAssertEqual(operation("manage_workspaces", ["action": .string("create")])?.action, "create")
         XCTAssertEqual(operation("file_actions", ["action": .string("create")])?.action, "create")
+        XCTAssertEqual(operation("file_actions", ["action": .string("Delete")])?.action, "delete")
         XCTAssertEqual(operation("apply_edits", ["path": .string("file.swift")])?.action, "replace")
         XCTAssertEqual(operation("manage_worktree", ["op": .string("create")])?.action, "create")
+        XCTAssertNil(operation("manage_worktree", ["op": .string("List")]))
+        XCTAssertEqual(operation("manage_worktree", ["op": .string("List"), "persist_visuals": .bool(true)])?.action, "list")
     }
 
     func testPromptContextClassifierPreservesToolDefaultsMalformedAndUnknownOperations() {
@@ -199,6 +202,40 @@ final class DomainProtectedMutationSecurityTests: XCTestCase {
         }
         let callCount = await calls.value
         XCTAssertEqual(callCount, 1)
+    }
+
+    /// The app's tools accept an operation in any case, so it needs the same permission in any case.
+    func testAnOperationNeedsItsPermissionRegardlessOfCase() async throws {
+        let fixture = try RuntimeFixture(mode: .standalone)
+        let cases: [(toolName: String, arguments: [String: Value], operation: String)] = [
+            ("manage_selection", ["op": .string("SET")], "manage_selection.set"),
+            ("manage_workspaces", ["action": .string("Delete")], "manage_workspaces.delete"),
+            ("bind_context", ["op": .string(" Bind ")], "bind_context.bind"),
+            ("manage_worktree", ["op": .string(" Unbind ")], "manage_worktree.unbind")
+        ]
+        for testCase in cases {
+            let calls = CallCounter()
+            let binding = fixture.protectedBinding(toolName: testCase.toolName, calls: calls)
+            for (granted, expectedCalls) in [(Set<String>(), 0), ([testCase.operation], 1)] {
+                let context = fixture.context(
+                    kind: .runScoped,
+                    assurance: .verifiedProcess,
+                    ephemeralGrantedToolNames: [],
+                    ephemeralGrantedOperations: granted
+                )
+                do {
+                    _ = try await MCPDomainInvocationSecurityContext.$current.withValue(context) {
+                        try await binding(testCase.arguments)
+                    }
+                    XCTAssertFalse(granted.isEmpty, testCase.toolName)
+                } catch {
+                    XCTAssertEqual(error as? DomainMutationPolicyError, .grantMissing, testCase.toolName)
+                    XCTAssertTrue(granted.isEmpty, testCase.toolName)
+                }
+                let callCount = await calls.value
+                XCTAssertEqual(callCount, expectedCalls, testCase.toolName)
+            }
+        }
     }
 
     func testVersionedGrantReloadsAcrossRunningPolicyStoresAndRevocationIsImmediate() async throws {
