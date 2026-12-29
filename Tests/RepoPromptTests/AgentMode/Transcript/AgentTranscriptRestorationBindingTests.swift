@@ -9,7 +9,8 @@
     /// These tests cover what the transcript publishes while that load runs and after it ends: the
     /// saved rows, which state the pane shows, and Retry after a load that failed. Several start the
     /// load from a workspace switch while the prompt doesn't show a tab, then select the tab. They also
-    /// cover the saved Auto Edit setting, which the session and the approval store share. The last group
+    /// cover the saved Auto Edit setting, which the session and the approval store share, and that a
+    /// picked model is saved. The last group
     /// covers how MCP callers resume, list and clean up saved chats, and what they and archiving do with
     /// a chat that isn't loaded.
     @MainActor
@@ -977,8 +978,9 @@
             }
         }
 
-        /// A load replaces the chat's model parameters with the saved ones, so the composer doesn't
-        /// accept a choice until the chat has loaded. One made after that reaches the file.
+        /// A load replaces the chat's provider, model, effort, and model parameters with the saved ones,
+        /// so the composer doesn't accept a choice until the chat has loaded. One made after that
+        /// reaches the file.
         func testModelParametersAreLockedUntilTheChatHasLoaded() async throws {
             func effort(_ value: String) -> ACPModelParameterSelection {
                 ACPModelParameterSelection(
@@ -989,12 +991,15 @@
                     valueRaw: value
                 )
             }
+            restoreRememberedPicksAfterTest()
             AgentACPModelRegistry.shared.test_reset(providerID: .cursor)
             defer { AgentACPModelRegistry.shared.test_reset(providerID: .cursor) }
             try await withSavedTabFixture(selectsTab: true, savedCursorEffort: effort("medium")) { fixture in
                 let viewModel = fixture.viewModel
                 viewModel.test_agentAvailabilityContextOverride = .init(cursorAvailable: true)
                 let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                XCTAssertEqual(held.session.selectedAgent, .claudeCode, "Precondition: a chat without model parameters.")
+                XCTAssertTrue(viewModel.makeComposerProps(tabID: fixture.tabID).areModelControlsDisabled)
                 // The sidebar's saved entry gives an unloaded chat its agent, model, and parameters.
                 held.session.selectedAgent = .cursor
                 held.session.selectedModelRaw = "grok-4.6"
@@ -1006,9 +1011,21 @@
                 viewModel.selectACPModelParameter(effort("high"))
                 await viewModel.clearSavedACPModelParameter(providerID: .cursor, baseModelRaw: "grok-4.6", kind: .thinking)
                 XCTAssertEqual(held.session.acpModelParameterSelections, [effort("medium")], "The chat isn't loaded yet.")
+                let picks: [(label: String, pick: () -> Void)] = [
+                    ("a provider", { viewModel.selectAgentAndModel(agent: .claudeCode, rawModel: "claude-opus-5-5") }),
+                    ("a model", { viewModel.selectModel(rawModel: "composer-2.5") }),
+                    ("an effort", { viewModel.selectReasoningEffort(.high) })
+                ]
+                for (label, pick) in picks {
+                    pick()
+                    XCTAssertEqual([held.session.selectedAgent, viewModel.selectedAgent], [.cursor, .cursor], label)
+                    XCTAssertEqual([held.session.selectedModelRaw, viewModel.selectedModelRaw], ["grok-4.6", "grok-4.6"], label)
+                    XCTAssertEqual([held.session.selectedReasoningEffortRaw, viewModel.selectedReasoningEffortRaw], [nil, nil], label)
+                }
 
                 fixture.gate.open()
                 await waitForActivations(1, in: fixture, description: "the held load finishes")
+                XCTAssertFalse(held.session.needsSave, "Opening the chat changes nothing in it.")
                 XCTAssertEqual(held.session.acpModelParameterSelections, [effort("medium")], "The load applied the saved value.")
                 XCTAssertFalse(viewModel.ui.composer.props.areModelControlsDisabled)
                 viewModel.selectACPModelParameter(effort("high"))
@@ -1016,6 +1033,191 @@
                 await viewModel.flushSave(for: fixture.tabID)
                 let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: fixture.workspace)
                 XCTAssertEqual(saved?.acpModelParameterSelections, [effort("high")])
+            }
+        }
+
+        /// A pick changes nothing else in the chat, so no other change gets it into the file. That goes
+        /// for a pick in the composer and for one by an agent through `agent_manage`.
+        func testAPickedProviderModelOrEffortReachesTheChatsFile() async throws {
+            struct Selection: Equatable {
+                var agent: AgentProviderKind
+                var model: String
+                var effort: String?
+            }
+            typealias Pick = (_ viewModel: AgentModeViewModel, _ tabID: UUID) async throws -> Void
+            let cases: [(label: String, saved: Selection?, pick: Pick, picked: Selection)] = [
+                (
+                    "a provider with the same model",
+                    .init(agent: .claudeCode, model: "default"),
+                    { viewModel, _ in viewModel.selectAgentAndModel(agent: .openCode, rawModel: "default") },
+                    .init(agent: .openCode, model: "default")
+                ),
+                (
+                    "a model",
+                    .init(agent: .claudeCode, model: "claude-opus-5-5"),
+                    { viewModel, _ in viewModel.selectAgentAndModel(agent: .claudeCode, rawModel: "claude-opus-4-6") },
+                    .init(agent: .claudeCode, model: "claude-opus-4-6")
+                ),
+                (
+                    "a model that left the list while the menu was open",
+                    .init(agent: .cursor, model: "grok-4.6"),
+                    { viewModel, _ in viewModel.selectAgentAndModel(agent: .cursor, rawModel: "no-longer-listed") },
+                    .init(agent: .cursor, model: "no-longer-listed")
+                ),
+                (
+                    "a Codex effort",
+                    .init(agent: .codexExec, model: "gpt-5.4", effort: "medium"),
+                    { viewModel, _ in viewModel.selectReasoningEffort(.high) },
+                    .init(agent: .codexExec, model: "gpt-5.4", effort: "high")
+                ),
+                (
+                    "a Claude effort, for a model ID that names another one",
+                    .init(agent: .claudeCode, model: "claude-sonnet-5-6:high"),
+                    { viewModel, _ in viewModel.setClaudeEffortLevel(.low) },
+                    .init(agent: .claudeCode, model: "claude-sonnet-5-6")
+                ),
+                (
+                    "a model by an agent",
+                    .init(agent: .claudeCode, model: "claude-opus-5-5"),
+                    { viewModel, tabID in
+                        try await viewModel.mcpConfigureSession(
+                            tabID: tabID, agentRaw: "claudeCode", modelRaw: "claude-opus-4-6", reasoningEffortRaw: nil
+                        )
+                    },
+                    .init(agent: .claudeCode, model: "claude-opus-4-6")
+                ),
+                (
+                    "an effort by an agent",
+                    .init(agent: .codexExec, model: "gpt-5.4", effort: "medium"),
+                    { viewModel, tabID in
+                        try await viewModel.mcpConfigureSession(tabID: tabID, agentRaw: nil, modelRaw: nil, reasoningEffortRaw: "high")
+                    },
+                    .init(agent: .codexExec, model: "gpt-5.4", effort: "high")
+                ),
+                (
+                    "the model that a new chat has already, by an agent",
+                    nil,
+                    { viewModel, tabID in
+                        try await viewModel.mcpConfigureSession(
+                            tabID: tabID, agentRaw: "claudeCode", modelRaw: "default", reasoningEffortRaw: nil
+                        )
+                    },
+                    .init(agent: .claudeCode, model: "default")
+                )
+            ]
+            try await withLightViewModel { viewModel, workspace in
+                @MainActor func savedSelection(_ sessionID: UUID) async throws -> Selection? {
+                    let chat = try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
+                    return try chat.map {
+                        try Selection(
+                            agent: XCTUnwrap($0.agentKind.flatMap(AgentProviderKind.init(rawValue:))),
+                            model: XCTUnwrap($0.agentModel),
+                            effort: $0.agentReasoningEffort
+                        )
+                    }
+                }
+                var picked: [(label: String, session: AgentModeViewModel.TabSession, selection: Selection)] = []
+                for testCase in cases {
+                    let shown = testCase.saved ?? testCase.picked
+                    let session = showChat(in: viewModel, agent: shown.agent, model: shown.model, effort: shown.effort)
+                    let sessionID = try XCTUnwrap(session.activeAgentSessionID)
+                    if testCase.saved != nil {
+                        session.isDirty = true
+                        await viewModel.flushSave(for: session.tabID)
+                    }
+                    let before = try await savedSelection(sessionID)
+                    XCTAssertEqual(before, testCase.saved, "Precondition: \(testCase.label)")
+                    XCTAssertFalse(session.needsSave, "Precondition: \(testCase.label)")
+
+                    try await testCase.pick(viewModel, session.tabID)
+                    picked.append((testCase.label, session, testCase.picked))
+                }
+                // Read only now, because the Claude effort schedules the saves of all Claude chats again.
+                for (label, session, selection) in picked {
+                    try await XCTUnwrap(session.saveDebounceTask, label).value
+                    let saved = try await savedSelection(XCTUnwrap(session.activeAgentSessionID))
+                    XCTAssertEqual(saved, selection, label)
+                }
+            }
+        }
+
+        /// An agent resumes a Codex chat with an effort that is never remembered for a model, and once more
+        /// with only its ID before the first call is saved. The second call names no selection, so it
+        /// changes none.
+        func testASecondResumeWithoutASelectionKeepsTheCodexEffort() async throws {
+            let discovery = CodexDiscoveryTestState.capture()
+            defer { discovery.restore() }
+            let model = "gpt-6.3-astra"
+            CodexDiscoveryTestState.setDiscoveredModels([
+                CodexDiscoveryTestState.remoteModel(model, efforts: ["low", "high", "persistent"], defaultEffort: "low", isDefault: true)
+            ])
+            try await withLightViewModel { viewModel, workspace in
+                let session = showChat(in: viewModel, agent: .codexExec, model: model, effort: "persistent")
+                viewModel.test_codexCoordinator.recordLastUsedReasoningEffort(.high, forModelRaw: model)
+                session.isDirty = true
+                await viewModel.flushSave(for: session.tabID)
+
+                try await viewModel.mcpConfigureSession(
+                    tabID: session.tabID, agentRaw: "codexExec", modelRaw: "\(model)-persistent", reasoningEffortRaw: "persistent"
+                )
+                XCTAssertTrue(session.needsSave, "Precondition: the first call isn't saved yet.")
+                try await viewModel.mcpConfigureSession(tabID: session.tabID, agentRaw: nil, modelRaw: nil, reasoningEffortRaw: nil)
+
+                XCTAssertEqual(session.selectedReasoningEffortRaw, "persistent")
+                await viewModel.flushSave(for: session.tabID)
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(
+                    id: XCTUnwrap(session.activeAgentSessionID), for: workspace
+                )
+                XCTAssertEqual(saved?.agentModel, model)
+                XCTAssertEqual(saved?.agentReasoningEffort, "persistent")
+            }
+        }
+
+        /// Resuming a chat through `agent_manage` saves the model it names, and doesn't change who created
+        /// the chat.
+        func testResumeSavesItsModelAndKeepsWhoCreatedTheChat() async throws {
+            restoreRememberedPicksAfterTest()
+            for createdByAgent in [false, true] {
+                let label = "created by an agent: \(createdByAgent)"
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    var chat = try savedChat(fixture)
+                    chat.isMCPOriginated = createdByAgent
+                    chat.agentKind = AgentProviderKind.claudeCode.rawValue
+                    chat.agentModel = "claude-opus-5-5"
+                    try JSONEncoder().encode(chat).write(to: fixture.savedFileURL)
+                    fixture.window.apiSettingsViewModel.isClaudeCodeConnected = true
+                    _ = try await loadSavedChat(fixture)
+                    indexSavedChat(fixture.sessionID, tabID: fixture.tabID, name: "Saved session", in: viewModel)
+
+                    _ = try await makeAgentManageService(fixture.window).execute(args: [
+                        "op": .string("resume_session"),
+                        "session_id": .string(fixture.sessionID.uuidString),
+                        "model_id": .string("claudeCode:claude-opus-4-6")
+                    ])
+                    await viewModel.flushSave(for: fixture.tabID)
+                    await viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
+
+                    let saved = try savedChat(fixture)
+                    XCTAssertEqual(saved.agentModel, "claude-opus-4-6", label)
+                    XCTAssertEqual(saved.isMCPOriginated, createdByAgent, label)
+                }
+            }
+        }
+
+        /// A chat with messages keeps its provider. A menu that was open before the first message can
+        /// still offer another one, and the chat must not get that provider's model either.
+        func testALockedChatTakesNoModelOfAnotherProvider() async throws {
+            try await withLightViewModel { viewModel, _ in
+                let session = showChat(in: viewModel, agent: .codexExec, model: "gpt-5.4", effort: "medium")
+                session.hasSentFirstMessage = true
+
+                viewModel.selectAgentAndModel(agent: .claudeCode, rawModel: "claude-opus-5-5")
+
+                XCTAssertEqual([session.selectedAgent, viewModel.selectedAgent], [.codexExec, .codexExec])
+                XCTAssertEqual([session.selectedModelRaw, viewModel.selectedModelRaw], ["gpt-5.4", "gpt-5.4"])
+                XCTAssertEqual([session.selectedReasoningEffortRaw, viewModel.selectedReasoningEffortRaw], ["medium", "medium"])
+                XCTAssertFalse(session.needsSave)
             }
         }
 
@@ -4202,6 +4404,62 @@
                 }
             }
             try await body()
+        }
+
+        /// The app also remembers picks for new chats, in preferences that every test run on this Mac
+        /// shares. This puts them back after the test.
+        private func restoreRememberedPicksAfterTest() {
+            let keys = [
+                "agentMode.lastUsedAgent", "agentMode.lastUsedModelsByAgent",
+                "codexAgent.reasoning.lastUsedEffort", "codexAgent.reasoning.lastUsedEffortByModelSlug"
+            ]
+            let values = keys.map { UserDefaults.standard.object(forKey: $0) }
+            addTeardownBlock {
+                zip(keys, values).forEach { UserDefaults.standard.set($1, forKey: $0) }
+            }
+        }
+
+        /// A view model without a window, so a Codex chat starts no model polling. It saves chats to a
+        /// temporary workspace.
+        private func withLightViewModel(
+            _ body: (_ viewModel: AgentModeViewModel, _ workspace: WorkspaceModel) async throws -> Void
+        ) async throws {
+            let suiteName = "AgentTranscriptRestorationBindingTests-\(UUID().uuidString)"
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
+            let preferences = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+            restoreRememberedPicksAfterTest()
+            defer {
+                preferences.removePersistentDomain(forName: suiteName)
+                try? FileManager.default.removeItem(at: folder)
+            }
+            var workspace = WorkspaceModel(name: "Light", repoPaths: [])
+            workspace.customStoragePath = folder
+            let viewModel = AgentModeViewModel(
+                codexControllerFactory: { _, _, _, _, _, _ in preconditionFailure("No run starts here.") },
+                testProviderPreferencesDefaults: preferences
+            )
+            viewModel.test_setPersistenceWorkspace(workspace)
+            viewModel.test_agentAvailabilityContextOverride = .init(cursorAvailable: true)
+            defer { viewModel.test_setCurrentTabIDOverride(nil) }
+            try await body(viewModel, workspace)
+        }
+
+        /// Shows a new chat with this selection. It has no file until it's saved.
+        private func showChat(
+            in viewModel: AgentModeViewModel,
+            agent: AgentProviderKind,
+            model: String,
+            effort: String?
+        ) -> AgentModeViewModel.TabSession {
+            let session = AgentModeViewModel.TabSession(tabID: UUID())
+            session.selectedAgent = agent
+            session.selectedModelRaw = model
+            session.selectedReasoningEffortRaw = effort
+            viewModel.test_installLiveSession(session)
+            _ = viewModel.test_installPersistentSessionBinding(sessionID: UUID(), on: session)
+            viewModel.test_setCurrentTabIDOverride(session.tabID)
+            viewModel.applySessionToBindings(session)
+            return session
         }
 
         private func withSavedTabFixture(

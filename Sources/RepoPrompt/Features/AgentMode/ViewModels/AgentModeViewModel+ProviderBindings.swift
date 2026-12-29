@@ -142,9 +142,7 @@ extension AgentModeViewModel {
     /// handoff's destination, would keep its old effort after the user picks another. The composer
     /// selects bare Claude models, so the suffix is dropped and the preference just stored applies.
     /// An MCP-controlled tab keeps the ID its controller chose; activation sets the control context
-    /// before the tab joins `mcpControlledTabIDs`, so both are checked. Like any other model choice,
-    /// the change doesn't mark the session for saving, so the session's file keeps the suffix until
-    /// another change saves it. Returns the tab it changed.
+    /// before the tab joins `mcpControlledTabIDs`, so both are checked. Returns the tab it changed.
     private func dropClaudeEffortSuffixForComposerChoice() -> UUID? {
         guard let session = activeSession,
               session.selectedAgent == .claudeCode,
@@ -155,7 +153,7 @@ extension AgentModeViewModel {
         }
         let specifier = ClaudeModelSpecifier(raw: session.selectedModelRaw)
         guard specifier.explicitEffortLevel != nil else { return nil }
-        selectModelDroppingEffortSuffix(specifier.baseModel ?? AgentModel.defaultModel.rawValue)
+        selectModel(rawModel: specifier.baseModel ?? AgentModel.defaultModel.rawValue)
         return session.tabID
     }
 

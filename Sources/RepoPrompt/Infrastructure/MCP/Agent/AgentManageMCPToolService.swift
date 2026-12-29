@@ -837,6 +837,7 @@ struct AgentManageMCPToolService {
                     originatingConnectionID: metadata.connectionID,
                     taskLabelKind: selection.taskLabelKind,
                     startPending: false,
+                    // Resuming a chat doesn't change who created it.
                     markSessionAsMCPOriginated: false,
                     requireInactiveRunState: hasExplicitConfigurationChange
                 )

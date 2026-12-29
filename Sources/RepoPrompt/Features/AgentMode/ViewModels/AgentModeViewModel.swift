@@ -308,21 +308,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard selectedAgent != oldValue, !isRestoringState else { return }
             if let session = activeSession,
                !canSelectAgent(selectedAgent, for: session)
+               || (session.hasPendingStartup && selectedAgent != session.selectedAgent)
             {
-                isRestoringState = true
-                selectedAgent = session.selectedAgent
-                selectedModelRaw = session.selectedModelRaw
-                selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
-                isRestoringState = false
-                return
-            }
-            if let session = activeSession,
-               session.hasPendingStartup,
-               selectedAgent != session.selectedAgent
-            {
-                isRestoringState = true
-                selectedAgent = session.selectedAgent
-                isRestoringState = false
+                refusePick(in: session)
                 return
             }
             if usesProductionAgentDefaultsAndModelPolling {
@@ -346,7 +334,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
                 refreshActiveContextUsage(from: session)
                 updatePermissionBindingState(from: session)
-                scheduleSave(for: session.tabID)
+                savePick(in: session)
             }
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
             refreshAutoEditPermissionGuidanceForActiveSession()
@@ -359,21 +347,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @Published var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             guard selectedModelRaw != oldValue, !isRestoringState else { return }
-            if let session = activeSession,
-               !canSelectModel(selectedModelRaw, for: session)
-            {
-                isRestoringState = true
-                selectedModelRaw = session.selectedModelRaw
-                isRestoringState = false
+            if let session = activeSession, !session.canBeSaved {
+                refusePick(in: session)
                 syncComposerUIState()
                 syncRuntimeMetricsUIState()
                 syncRunInteractionUIState()
                 return
-            }
-            if !isModelRawValid(selectedModelRaw, for: selectedAgent, availability: effortOnlyModelEditAvailability) {
-                isRestoringState = true
-                selectedModelRaw = defaultModelRaw(for: selectedAgent)
-                isRestoringState = false
             }
             // Persist last-used model for this agent so it survives app reboot
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
@@ -382,7 +361,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
                 refreshActiveContextUsage(from: session)
                 updatePermissionBindingState(from: session)
-                scheduleSave(for: session.tabID)
+                savePick(in: session)
                 claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
                     for: session,
                     reason: "selected_model_changed"
@@ -402,6 +381,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 syncRunInteractionUIState()
             }
             guard let session = activeSession else { return }
+            guard session.canBeSaved else {
+                refusePick(in: session)
+                return
+            }
             session.selectedReasoningEffortRaw = selectedReasoningEffortRaw
             codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
             if session.selectedAgent == .codexExec,
@@ -413,8 +396,24 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 )
                 codexCoordinator.recordLastUsedReasoningEffort(effort, forModelRaw: session.selectedModelRaw)
             }
-            scheduleSave(for: session.tabID)
+            savePick(in: session)
         }
+    }
+
+    /// Saves a provider, model, or effort that the user or an agent picked. When the app changes a
+    /// chat's selection by itself, that alone doesn't rewrite the chat's file.
+    private func savePick(in session: TabSession) {
+        session.isDirty = true
+        scheduleSave(for: session)
+    }
+
+    /// Shows the chat's own selection again.
+    private func refusePick(in session: TabSession) {
+        isRestoringState = true
+        selectedAgent = session.selectedAgent
+        selectedModelRaw = session.selectedModelRaw
+        selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
+        isRestoringState = false
     }
 
     var selectedModel: AgentModel {
@@ -462,11 +461,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return "Fork (⑂) or start a new chat to switch from \(session.selectedAgent.displayName)."
     }
 
-    private func canSelectModel(_ rawModel: String, for session: TabSession) -> Bool {
-        true
-    }
-
+    /// Until a chat has loaded, its load would undo a pick.
     private func canSelectAgent(_ candidate: AgentProviderKind, for session: TabSession) -> Bool {
+        guard session.canBeSaved else { return false }
         guard session.isProviderSelectionLocked else { return true }
         if candidate == session.selectedAgent {
             return true
@@ -645,8 +642,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private let acpIdleClock: AgentProviderIdleClock
 
     private var isRestoringState = false
-    /// The availability the model setter checks against during `selectModelDroppingEffortSuffix(_:)`.
-    private var effortOnlyModelEditAvailability: AgentModelCatalog.AvailabilityContext?
     private var activeUISyncSuppressionDepth = 0
     private var isActiveUISyncSuppressed: Bool {
         activeUISyncSuppressionDepth > 0
@@ -1527,13 +1522,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func selectAgentAndModel(agent: AgentProviderKind, rawModel: String) {
-        if let session = activeSession,
-           session.hasPendingStartup,
-           agent != session.selectedAgent
-        {
-            return
-        }
         selectedAgent = agent
+        // The chat can refuse another provider, and then that provider's model doesn't fit either.
+        guard selectedAgent == agent else { return }
         selectModel(rawModel: rawModel)
     }
 
@@ -1711,15 +1702,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         isRestoringState = false
     }
 
-    /// Selects `modelRaw` for an edit that only drops its effort suffix. The model stays the same, so
-    /// it stays selected while its provider is disconnected, when the setter's check would replace
-    /// it with the default.
-    func selectModelDroppingEffortSuffix(_ modelRaw: String) {
-        effortOnlyModelEditAvailability = agentAvailabilityContext.assumingAvailable(selectedAgent)
-        defer { effortOnlyModelEditAvailability = nil }
-        selectedModelRaw = modelRaw
-    }
-
     private func persistLastUsedModelIfNeeded(agent: AgentProviderKind, modelRaw: String) {
         #if DEBUG
             test_lastUsedModelObserver?(agent, modelRaw)
@@ -1892,15 +1874,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return "\((session?.selectedAgent ?? selectedAgent).displayName) is not connected. \(wayToSwitch), or connect it in Settings."
     }
 
-    private func isModelRawValid(
-        _ rawModel: String,
-        for agent: AgentProviderKind,
-        availability: AgentModelCatalog.AvailabilityContext? = nil
-    ) -> Bool {
+    private func isModelRawValid(_ rawModel: String, for agent: AgentProviderKind) -> Bool {
         AgentModelCatalog.isValid(
             rawModel: rawModel,
             for: agent,
-            availability: availability ?? agentAvailabilityContext,
+            availability: agentAvailabilityContext,
             codexDynamicModels: codexDynamicModels
         )
     }
@@ -10181,11 +10159,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 allowMatchingControlledSession: workspaceAuthority.allowMatchingControlledSession
             )
         }
-        let normalized = normalizedSelection(
-            agentRaw: agentRaw ?? session.selectedAgent.rawValue,
-            modelRaw: modelRaw ?? session.selectedModelRaw,
-            preserveUnavailableAgent: true
-        )
+        // A call that names none of them leaves the chat's own selection alone.
+        let namesSelection = agentRaw != nil || modelRaw != nil || reasoningEffortRaw != nil
+        let normalized = namesSelection
+            ? normalizedSelection(
+                agentRaw: agentRaw ?? session.selectedAgent.rawValue,
+                modelRaw: modelRaw ?? session.selectedModelRaw,
+                preserveUnavailableAgent: true
+            )
+            : .init(agent: session.selectedAgent, modelRaw: session.selectedModelRaw)
         if session.activeAgentSessionID != nil,
            normalized.agent != session.selectedAgent,
            !canSelectAgent(normalized.agent, for: session)
@@ -10240,10 +10222,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // tri-state policy's per-provider override never goes stale on an already-active
         // MCP-controlled session (sub-agent or top-level).
         _ = refreshMCPPermissionProfileIfNeeded(for: session)
-        codexCoordinator.normalizeCodexSelectionForSession(
-            session,
-            preservingExplicitEffort: reasoningEffortRaw != nil
-        )
+        if namesSelection {
+            codexCoordinator.normalizeCodexSelectionForSession(
+                session,
+                preservingExplicitEffort: reasoningEffortRaw != nil
+            )
+        }
         // Record last-used effort for the MCP path so the in-memory fallback
         // used by `normalizeCodexSelectionForSession` stays current.  The UI path
         // records this via the `@Published selectedReasoningEffortRaw` didSet, but
@@ -10265,8 +10249,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if tabID == currentTabID {
             applySessionToBindings(session)
         }
-        if session.activeAgentSessionID != nil {
-            scheduleSave(for: tabID)
+        // Also if the chat had the named selection already: a new chat's file doesn't exist yet.
+        if namesSelection {
+            savePick(in: session)
         }
         handleObservedMCPStateChange(for: session)
     }
