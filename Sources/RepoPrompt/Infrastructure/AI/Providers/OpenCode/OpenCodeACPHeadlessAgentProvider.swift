@@ -69,6 +69,7 @@ final class OpenCodeACPHeadlessAgentProvider: HeadlessAgentProvider {
                 try parameterReport.validateNoSkippedSelections()
                 try await controller.setSessionMode(config.sessionModeID)
             },
+            requiresSetModel: true,
             approvalPolicy: .declineUnsupported
         )
     }

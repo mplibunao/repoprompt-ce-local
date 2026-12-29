@@ -1090,6 +1090,26 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         backgroundPlanUIRefreshTask = nil
     }
 
+    /// Why the chosen agent and model can't run, for the text below them.
+    var selectionProblem: String? {
+        promptManager.apiSettingsViewModel?.shownContextBuilderProblem(
+            in: settingsManager.effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
+        )
+    }
+
+    /// The agent and model in the header. With nothing chosen and no agent ready, a run still has to find
+    /// its agent, so no agent is named.
+    var selectionTitle: String {
+        guard resolvedPersistedContextBuilderSelection() != nil else { return "Automatic" }
+        return "\(selectedAgent.displayName) · \(selectedModelDisplayName)"
+    }
+
+    /// The same for the tab's last run.
+    var runTitle: String {
+        guard let runAgentKind else { return selectionTitle }
+        return "\(runAgentKind.displayName) · \(runModelDisplayName)"
+    }
+
     var selectedModelDisplayName: String {
         AgentModelCatalog.displayName(
             for: selectedModelRaw,
@@ -1118,12 +1138,22 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         )
     }
 
-    func selectModel(rawModel: String) {
+    /// Saves a click in the model menu as the user's choice, also on the row that is already shown.
+    ///
+    /// The model list can change while the menu is open. Setting the agent and the model one after the
+    /// other would check the clicked model against the new list and could save a default instead.
+    func selectModel(_ rawModel: String, of agent: AgentProviderKind) {
+        let changesAgent = agent != selectedAgent
+        isRestoringState = true
+        selectedAgent = agent
         selectedModelRaw = rawModel
-        AgentModelCatalog.updateLastUsedEffortIfEncoded(
-            agentKind: selectedAgent,
-            rawModel: selectedModelRaw
-        )
+        selectedModel = AgentModel.resolvedModel(forRaw: rawModel, agentKind: agent) ?? .defaultModel
+        isRestoringState = false
+        AgentModelCatalog.updateLastUsedEffortIfEncoded(agentKind: agent, rawModel: rawModel)
+        if changesAgent {
+            updateDynamicModelPolling()
+        }
+        persistAgentModelToEffectiveProfile()
     }
 
     // MARK: - Dependencies
@@ -1160,8 +1190,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     /// Execution root for the Context Builder effort chooser's demand-scoped probe.
     /// Worktree-aware only during a run; the chooser edits future configuration, so the active
     /// workspace root is the honest preview context (the composer's fallback tier).
-    var chooserProbeWorkspacePath: String? {
-        currentWorkspacePath
+    var chooserProbeContext: ACPModelParameterProbeContext {
+        .init(workspacePath: currentWorkspacePath, agent: selectedAgent, availability: agentAvailabilityContext)
     }
 
     /// Track which agents are running (for cleanup)
@@ -1434,13 +1464,18 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func resolvedPersistedContextBuilderSelection(workspaceID: UUID? = nil) -> AgentModelCatalog.NormalizedAgentSelection? {
+        contextBuilderSelection(in: settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID ?? currentWorkspaceID))
+    }
+
+    private func contextBuilderSelection(in profile: AgentModelsSettingsProfile) -> AgentModelCatalog.NormalizedAgentSelection? {
+        let agentRaw = profile.contextBuilderAgentRaw
+        // A recommendation needs the checks at launch. A saved choice doesn't.
         guard let apiSettingsViewModel = promptManager.apiSettingsViewModel,
-              apiSettingsViewModel.isContextBuilderProviderValidationComplete
+              agentRaw.flatMap(AgentProviderKind.init) != nil
+              || apiSettingsViewModel.isContextBuilderProviderValidationComplete
         else {
             return nil
         }
-        let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: workspaceID ?? currentWorkspaceID)
-        let agentRaw = profile.contextBuilderAgentRaw
         let modelRaw = agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
         return AutoRecommendationEngine.resolveContextBuilderSelection(
             persistedAgentRaw: agentRaw,
@@ -1448,6 +1483,32 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
             enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
         )
+    }
+
+    /// The agent and model for a run that is about to start. With nothing chosen, it waits for the
+    /// checks at launch, because the recommendation needs to know which agents work.
+    private func selectionForRun(in profile: AgentModelsSettingsProfile) async throws -> AgentModelCatalog.NormalizedAgentSelection {
+        guard let apiSettingsViewModel = promptManager.apiSettingsViewModel else {
+            throw ContextBuilderSelectionProblem.launchCheckRunning
+        }
+        if contextBuilderSelection(in: profile) == nil {
+            _ = await APISettingsViewModel.finishes(within: APISettingsViewModel.contextBuilderCheckLimit) {
+                await apiSettingsViewModel.checkContextBuilderAgentsForRecommendation()
+            }
+            try Task.checkCancellation()
+            guard apiSettingsViewModel.isContextBuilderProviderValidationComplete else {
+                throw ContextBuilderSelectionProblem.launchCheckRunning
+            }
+        }
+        guard let selection = contextBuilderSelection(in: profile) else {
+            throw ContextBuilderSelectionProblem.noAgentReady
+        }
+        let problem = await apiSettingsViewModel.contextBuilderProblemAfterCheck(with: selection)
+        try Task.checkCancellation()
+        if let problem {
+            throw problem
+        }
+        return selection
     }
 
     private func handleAgentModelsSettingsDidChange(_ notification: Notification) {
@@ -1477,6 +1538,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     private func handleAgentProviderAvailabilityChanged() {
         refreshAvailableAgents()
         guard let normalized = resolvedPersistedContextBuilderSelection(), normalized.agent != selectedAgent || normalized.modelRaw.caseInsensitiveCompare(selectedModelRaw) != .orderedSame else {
+            // The agent that is shown may have been connected or disconnected.
+            updateDynamicModelPolling(startCursorPolling: false)
             return
         }
         isRestoringState = true
@@ -1494,8 +1557,13 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         updateGrokBuildModelPolling(startPolling: startCursorPolling)
     }
 
+    /// A chosen agent stays shown while it's disconnected, but its models aren't looked up then.
+    private func isShownAndConnected(_ agent: AgentProviderKind) -> Bool {
+        selectedAgent == agent && AgentModelCatalog.isAgentAvailable(agent, availability: agentAvailabilityContext)
+    }
+
     private func updateCodexModelPolling() {
-        if selectedAgent == .codexExec {
+        if isShownAndConnected(.codexExec) {
             startCodexModelsSubscriptionIfNeeded()
         } else {
             stopCodexModelsSubscription()
@@ -1528,8 +1596,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             startCodexModelsSubscriptionIfNeeded()
         }
 
-        var test_hasCodexModelsSubscriptionTask: Bool {
-            codexModelsSubscriptionTask != nil
+        /// The agents whose models are looked up.
+        var test_agentsWithModelLookup: [AgentProviderKind] {
+            [
+                (AgentProviderKind.codexExec, codexModelsSubscriptionTask), (.openCode, openCodeModelsSubscriptionTask),
+                (.cursor, cursorModelsSubscriptionTask), (.grokBuild, grokBuildModelsSubscriptionTask)
+            ].compactMap { $1 == nil ? nil : $0 }
         }
 
         func test_cancelAndDrainCodexModelsSubscription() async {
@@ -1541,7 +1613,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     #endif
 
     private func updateOpenCodeModelPolling() {
-        if selectedAgent == .openCode {
+        if isShownAndConnected(.openCode) {
             startOpenCodeModelsSubscriptionIfNeeded()
         } else {
             stopOpenCodeModelsSubscription()
@@ -1571,15 +1643,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func updateCursorModelPolling(startPolling: Bool = true) {
-        guard selectedAgent == .cursor else {
+        guard isShownAndConnected(.cursor) else {
             stopCursorModelsSubscription()
             return
         }
-        guard startPolling,
-              AgentModelCatalog.isAgentAvailable(.cursor, availability: agentAvailabilityContext)
-        else {
-            return
-        }
+        guard startPolling else { return }
         startCursorModelsSubscriptionIfNeeded()
     }
 
@@ -1606,15 +1674,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func updateGrokBuildModelPolling(startPolling: Bool = true) {
-        guard selectedAgent == .grokBuild else {
+        guard isShownAndConnected(.grokBuild) else {
             stopGrokBuildModelsSubscription()
             return
         }
-        guard startPolling,
-              AgentModelCatalog.isAgentAvailable(.grokBuild, availability: agentAvailabilityContext)
-        else {
-            return
-        }
+        guard startPolling else { return }
         startGrokBuildModelsSubscriptionIfNeeded()
     }
 
@@ -2011,8 +2075,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     /// current settings authority rather than the cached `@Published` selection. Cross-surface
     /// notifications arrive on a later runloop turn, so the
     /// cache can still describe the menu's old model when another surface has already committed a
-    /// newer one. Re-running the normal display resolution also preserves intentional availability
-    /// fallback pinning instead of comparing directly against the persisted raw value.
+    /// newer one. Re-running the normal display resolution also covers a shown recommendation, which
+    /// isn't saved, instead of comparing directly against the persisted raw value.
     func setContextBuilderModelParameter(
         _ change: ACPModelParameterPinChange,
         expectedProviderID: ACPProviderID,
@@ -2064,7 +2128,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     /// The saved parameter pins for the **displayed** Context Builder selection. Display
     /// and probe must agree with the model the chip is mounted for (`selectedModelRaw`), which
-    /// availability fallback can make differ from the persisted choice without writing back.
+    /// differs from the persisted choice while a recommendation is shown.
     var contextBuilderModelParameters: [ACPModelParameterSelection] {
         settingsManager
             .effectiveAgentModelsProfile(workspaceID: currentWorkspaceID)
@@ -2142,38 +2206,11 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             )
         }
 
-        guard let apiSettingsViewModel = promptManager.apiSettingsViewModel else {
-            throw NSError(
-                domain: "DiscoverAgent",
-                code: 6,
-                userInfo: [NSLocalizedDescriptionKey: "Context Builder provider validation is not ready. Retry after Models settings finish loading."]
-            )
-        }
         #if DEBUG
-            if let validationOverride = runTestHooks?.validateContextBuilderProviders {
-                await validationOverride()
-            } else {
-                await apiSettingsViewModel.validateCachedContextBuilderProvidersIfNeeded()
-            }
-        #else
-            await apiSettingsViewModel.validateCachedContextBuilderProvidersIfNeeded()
+            await runTestHooks?.validateContextBuilderProviders?()
         #endif
-        guard apiSettingsViewModel.isContextBuilderProviderValidationComplete else {
-            throw NSError(
-                domain: "DiscoverAgent",
-                code: 6,
-                userInfo: [NSLocalizedDescriptionKey: "Context Builder provider validation is still in progress. Retry this request shortly."]
-            )
-        }
-
         let profile = settingsManager.effectiveAgentModelsProfile(workspaceID: identity.workspaceID)
-        guard let selection = resolvedPersistedContextBuilderSelection(workspaceID: identity.workspaceID) else {
-            throw NSError(
-                domain: "DiscoverAgent",
-                code: 6,
-                userInfo: [NSLocalizedDescriptionKey: "The target workspace Context Builder provider is not available. Verify its Models settings and provider credentials."]
-            )
-        }
+        let selection = try await selectionForRun(in: profile)
         let behaviorSettings = settingsManager.contextBuilderBehaviorSettings()
         let providerWorkspacePath = workspaceContext?.providerWorkspacePath ?? workspace.repoPaths.first
         guard let providerWorkspacePath else {
@@ -2866,8 +2903,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         let runAgent = selectedAgent
         let runModelRaw = selectedModelRaw
-        session.lastRunAgentKind = runAgent
-        session.lastRunModelRaw = runModelRaw
+        // With nothing chosen and no agent ready, the run first has to find its agent.
+        let hasAgent = resolvedPersistedContextBuilderSelection(workspaceID: workspace.id) != nil
+        session.lastRunAgentKind = hasAgent ? runAgent : nil
+        session.lastRunModelRaw = hasAgent ? runModelRaw : nil
 
         let ownership = session.beginRunAttempt(source: "contextBuilder.ui")
         let record = ContextBuilderRunRecord(
@@ -2897,7 +2936,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         configureSessionForRegisteredRun(
             record,
-            startMessage: "Starting \(runAgent.displayName) agent..."
+            startMessage: hasAgent
+                ? "Starting \(runAgent.displayName) agent..."
+                : "Checking which agents are ready..."
         )
         debugLog("Starting run with ID: \(runID)")
         launchContextBuilderRun(record)
@@ -2916,6 +2957,23 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             let runID = record.runID
             guard let providerWorkspacePath = record.providerWorkspacePath else {
                 return .failed(Self.missingProviderRootMessage)
+            }
+            // A tool call did this before it registered its run.
+            if record.origin == .ui {
+                let profile = settingsManager.effectiveAgentModelsProfile(
+                    workspaceID: session.operationToken?.workspaceID ?? currentWorkspaceID
+                )
+                do {
+                    let selection = try await selectionForRun(in: profile)
+                    guard acceptsEvents(from: record) else { return .cancelled }
+                    record.useSelection(selection, in: profile)
+                    session.lastRunAgentKind = selection.agent
+                    session.lastRunModelRaw = selection.modelRaw
+                    updateRuntimeBindings(from: session)
+                } catch {
+                    guard acceptsEvents(from: record), !(error is CancellationError) else { return .cancelled }
+                    return .failed((error as? ContextBuilderSelectionProblem)?.message ?? error.localizedDescription)
+                }
             }
 
             debugLog("Starting MCP server for window")

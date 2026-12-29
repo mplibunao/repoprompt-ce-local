@@ -213,9 +213,9 @@ struct AgentModelsPopoverView: View {
 
             contextBuilderPicker
 
-            Text("Agent and model used for the context_builder MCP tool.")
+            Text(promptViewModel.contextBuilderProblem ?? "Agent and model used for the context_builder MCP tool.")
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 10))
-                .foregroundColor(.secondary)
+                .foregroundColor(promptViewModel.contextBuilderProblem == nil ? .secondary : .orange)
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -232,7 +232,7 @@ struct AgentModelsPopoverView: View {
                     modelRaw: expectedModelRaw,
                     providerID: providerID,
                     providerDisplayName: promptViewModel.contextBuilderAgent.displayName,
-                    probeContext: .resolved(promptViewModel.activeWorkspaceRootPath),
+                    probeContext: .init(workspacePath: promptViewModel.activeWorkspaceRootPath, agent: promptViewModel.contextBuilderAgent, availability: promptViewModel.agentAvailabilityContext),
                     savedSelections: promptViewModel.contextBuilderModelParameters
                 ) { change in
                     promptViewModel.setContextBuilderModelParameter(
@@ -294,9 +294,7 @@ struct AgentModelsPopoverView: View {
                 selectedModelRaw: promptViewModel.contextBuilderAgentModelRaw
             ) { selectedAgent, selectedOption in
                 let identity = currentOperationIdentity
-                promptViewModel.contextBuilderAgent = selectedAgent
-                promptViewModel.selectContextBuilderAgentModel(rawModel: selectedOption.rawValue)
-                promptViewModel.commitContextBuilderSettings()
+                promptViewModel.selectContextBuilderModel(selectedOption.rawValue, of: selectedAgent)
                 DispatchQueue.main.async {
                     guard let identity else { return }
                     RecommendationApplyNotification.post(

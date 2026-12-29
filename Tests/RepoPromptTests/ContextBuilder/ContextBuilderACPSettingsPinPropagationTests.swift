@@ -1,9 +1,9 @@
-@testable import RepoPromptApp
+@_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
-/// Request boundary for Context Builder parameter pins: Cursor effort and speed pinned through
-/// the Settings write path both reach `ContextBuilderResolvedRunAuthority`, the only place a
-/// Context Builder run receives its model parameters.
+/// What a Context Builder run takes from Settings. Cursor effort and speed pinned through the
+/// Settings write path both reach `ContextBuilderResolvedRunAuthority`, the only place a run
+/// receives its model parameters, and a run uses the agent chosen there or fails.
 @MainActor
 final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
     private static let modelRaw = "grok-4.6"
@@ -44,8 +44,376 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
         }
         XCTAssertEqual(viewModel.contextBuilderModelParameters, [effort, speed])
 
+        let authority = try await resolveAuthority(viewModel, window, tabID)
+
+        XCTAssertEqual(authority.agentKind, .cursor)
+        XCTAssertEqual(authority.modelRaw, Self.modelRaw)
+        XCTAssertEqual(authority.modelParameterSelections, [effort, speed])
+        // The UI-run and MCP-override reads use the same eligibility predicate over the same
+        // profile, so they see the same two pins.
+        XCTAssertEqual(
+            store.effectiveAgentModelsProfile(workspaceID: window.workspaceManager.activeWorkspaceID)
+                .contextBuilderModelParameterSelections(for: .cursor, modelRaw: Self.modelRaw),
+            authority.modelParameterSelections
+        )
+    }
+
+    /// Codex is chosen, but its check at launch didn't pass, and Claude Code works. A call checks Codex
+    /// again: it fails with the reason while that check fails, and is resolved to Codex once it passes.
+    func testCallChecksTheChosenAgentAgainAndTakesNoOther() async throws {
+        let codex = CodexCheck()
+        let setup = try await makeSetup(codex)
+        XCTAssertEqual(setup.viewModel.selectedAgent, .codexExec)
+        XCTAssertEqual(setup.viewModel.selectionProblem, ContextBuilderSelectionProblem.checkFailed(.codexExec).message)
+
+        do {
+            let authority = try await resolveAuthority(setup.viewModel, setup.window, setup.tabID)
+            XCTFail("The call was resolved to \(authority.agentKind)")
+        } catch {
+            // The client gets this text after "Error: ".
+            XCTAssertEqual(
+                mcpErrorRenderingText(error),
+                "Context Builder didn't start. Codex CLI is chosen for Context Builder, but its connection check failed. Try again in a moment. If that doesn't help, reconnect Codex CLI in Settings > CLI Providers, or choose another agent in Settings > Agent Models. Tell the user."
+            )
+        }
+
+        codex.passes = true
+        let authority = try await resolveAuthority(setup.viewModel, setup.window, setup.tabID)
+        XCTAssertEqual(authority.agentKind, .codexExec)
+        XCTAssertEqual(authority.modelRaw, "gpt-5.6-sol-low")
+        XCTAssertNil(setup.viewModel.selectionProblem)
+    }
+
+    /// The Run button follows the same rule: the run fails with the reason and launches no agent, not
+    /// even the stand-in that this test has for one.
+    func testRunButtonStartsNoOtherAgent() async throws {
+        let setup = try await makeSetup(CodexCheck())
+        let message = try await failureOfRun(setup)
+        XCTAssertEqual(message, ContextBuilderSelectionProblem.checkFailed(.codexExec).message)
+        XCTAssertEqual(setup.started.agents, [])
+    }
+
+    /// With nothing chosen, a run right after launch waits for the checks and then takes the
+    /// recommendation. Until then the view model holds a placeholder, which must not run.
+    func testRunBeforeTheLaunchCheckTakesTheRecommendation() async throws {
+        let codex = CodexCheck()
+        codex.passes = true
+        codex.gate = StartupTestHeldGate()
+        let setup = try await makeSetup(codex, codexIsChosen: false, claudeWorks: false, launchCheckHasEnded: false)
+        XCTAssertEqual(setup.viewModel.selectedAgent, .claudeCode, "Precondition: the placeholder")
+
+        setup.viewModel.runContextBuilderAgent()
+        let checkStarted = await startupTestWaitBounded { codex.count > 0 }
+        XCTAssertTrue(checkStarted, "\(setup.viewModel.agentRunState)")
+        XCTAssertTrue(setup.viewModel.agentRunState.isRunning, "\(setup.viewModel.agentRunState)")
+        codex.gate?.release()
+        let agentStarted = await startupTestWaitBounded { !setup.started.agents.isEmpty }
+        XCTAssertTrue(agentStarted, "\(setup.viewModel.agentRunState)")
+        XCTAssertEqual(setup.started.agents, [.codexExec])
+        XCTAssertEqual(setup.viewModel.runAgentKind, .codexExec)
+    }
+
+    /// With nothing chosen, the only connected agent failed its check at launch, for example because the
+    /// Mac was offline. Run checks it again, so it isn't lost until the app restarts. Until an agent is
+    /// ready, the header names none, because the run could start another one.
+    func testRunWithNothingChosenChecksAFailedAgentAgain() async throws {
+        let codex = CodexCheck()
+        let setup = try await makeSetup(codex, codexIsChosen: false, claudeWorks: false)
+        let message = try await failureOfRun(setup)
+        XCTAssertEqual(message, ContextBuilderSelectionProblem.noAgentReady.message)
+        XCTAssertEqual(setup.started.agents, [])
+        XCTAssertEqual(setup.viewModel.selectionTitle, "Automatic")
+        XCTAssertEqual(setup.viewModel.runTitle, "Automatic")
+
+        // The Run button stays disabled until the failed run has released the tab.
+        let isFree = await startupTestWaitBounded(seconds: 30) { setup.viewModel.tabsHeldAgainstNewRun.isEmpty }
+        XCTAssertTrue(isFree)
+        codex.passes = true
+        setup.viewModel.runContextBuilderAgent()
+        let agentStarted = await startupTestWaitBounded(seconds: 30) { !setup.started.agents.isEmpty }
+        XCTAssertTrue(agentStarted, "\(setup.viewModel.agentRunState)")
+        XCTAssertEqual(setup.started.agents, [.codexExec])
+        XCTAssertTrue(setup.viewModel.runTitle.hasPrefix("Codex CLI · "), setup.viewModel.runTitle)
+    }
+
+    /// A chosen agent stays in the header while it's disconnected, but its models are looked up only while
+    /// it's connected.
+    func testModelsOfADisconnectedAgentAreNotLookedUp() async throws {
+        let setup = try await makeSetup(CodexCheck())
+        let viewModel = setup.viewModel
+        XCTAssertEqual(viewModel.test_agentsWithModelLookup, [.codexExec])
+        let title = viewModel.selectionTitle
+        XCTAssertTrue(title.hasPrefix("Codex CLI · "), title)
+
+        setup.apiSettings.isCodexConnected = false
+        let hasStopped = await startupTestWaitBounded(seconds: 30) { viewModel.test_agentsWithModelLookup.isEmpty }
+        XCTAssertTrue(hasStopped)
+        XCTAssertEqual(viewModel.selectionTitle, title)
+        setup.apiSettings.isCodexConnected = true
+        let hasStarted = await startupTestWaitBounded(seconds: 30) { viewModel.test_agentsWithModelLookup == [.codexExec] }
+        XCTAssertTrue(hasStarted)
+
+        for agent in [AgentProviderKind.openCode, .cursor, .grokBuild] {
+            setup.store.setGlobalAgentModelsProfile(
+                AgentModelsSettingsProfile(
+                    contextBuilderAgentRaw: agent.rawValue,
+                    contextBuilderModelsByAgent: [agent.rawValue: "chosen-model"]
+                ),
+                contextBuilderWriteIntent: .userInitiated
+            )
+            viewModel.refreshActiveSessionBindings()
+            XCTAssertEqual(viewModel.selectedAgent, agent)
+            XCTAssertEqual(viewModel.test_agentsWithModelLookup, [], agent.rawValue)
+            XCTAssertEqual(viewModel.chooserProbeContext, .unavailable, agent.rawValue)
+        }
+    }
+
+    /// The app picked Codex by itself, which it may change later. A click on that same row makes it the
+    /// user's choice, so it stays when Codex disconnects.
+    func testClickOnTheShownRecommendationKeepsIt() async throws {
+        let codex = CodexCheck()
+        codex.passes = true
+        let setup = try await makeSetup(codex, codexIsChosen: false, codexIsReady: true)
+        let workspaceID = try XCTUnwrap(setup.window.workspaceManager.activeWorkspaceID)
+        let engine = AutoRecommendationEngine(
+            settingsStore: setup.store,
+            profileSettingsManager: setup.store,
+            apiSettingsViewModel: setup.apiSettings
+        )
+        XCTAssertTrue(engine.autoApplyRecommendationsIfEligible(for: workspaceID))
+        setup.viewModel.refreshActiveSessionBindings()
+        XCTAssertEqual(setup.viewModel.selectedAgent, .codexExec, "Precondition: the app's own pick is shown")
+        XCTAssertFalse(setup.store.hasUserSetGlobalContextBuilderAgentDefaults)
+        let picked = setup.viewModel.selectedModelRaw
+
+        setup.viewModel.selectModel(picked, of: .codexExec)
+        setup.apiSettings.isCodexConnected = false
+        XCTAssertFalse(engine.autoApplyRecommendationsIfEligible(for: workspaceID), "The app changed the choice")
+
+        let profile = setup.store.globalAgentModelsProfile()
+        XCTAssertEqual(profile.contextBuilderAgentRaw, AgentProviderKind.codexExec.rawValue)
+        XCTAssertEqual(profile.contextBuilderModelsByAgent?[AgentProviderKind.codexExec.rawValue], picked)
+    }
+
+    /// A provider's model list can change while a menu is open. A click in that menu still saves the
+    /// model that was clicked, and a call is resolved to it.
+    func testClickInAnOpenMenuKeepsTheClickedModel() async throws {
+        let registry = AgentACPModelRegistry.shared
+        registry.test_reset(providerID: .grokBuild)
+        defer { registry.test_reset(providerID: .grokBuild) }
+        func refreshList(_ models: [String]) {
+            let options = models.map {
+                AgentModelOption(rawValue: $0, displayName: $0, description: nil, isPlaceholderDefault: false, isProviderDefault: false)
+            }
+            registry.updateDiscoveredModels(ACPDiscoveredSessionModels(options: options, currentModelRaw: models[0]), for: .grokBuild)
+        }
+
+        for menu in ["Context Builder", "Agent Models"] {
+            refreshList(["grok-shown", "grok-clicked"])
+            let setup = try await makeSetup(CodexCheck(), codexIsChosen: false, claudeWorks: false)
+            setup.apiSettings.isGrokBuildConnected = true
+            setup.apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: [.grokBuild])
+            setup.store.setGlobalAgentModelsProfile(
+                AgentModelsSettingsProfile(
+                    contextBuilderAgentRaw: AgentProviderKind.grokBuild.rawValue,
+                    contextBuilderModelsByAgent: [AgentProviderKind.grokBuild.rawValue: "grok-shown"]
+                ),
+                contextBuilderWriteIntent: .userInitiated
+            )
+            setup.viewModel.refreshActiveSessionBindings()
+            XCTAssertEqual(setup.viewModel.selectedModelRaw, "grok-shown", "Precondition: \(menu)")
+            let openMenu = setup.viewModel.modelOptions(for: .grokBuild)
+            let clicked = try XCTUnwrap(openMenu.first { $0.rawValue == "grok-clicked" }, menu)
+
+            refreshList(["grok-shown"])
+            if menu == "Context Builder" {
+                setup.viewModel.selectModel(clicked.rawValue, of: .grokBuild)
+            } else {
+                let prompt = PromptViewModel(
+                    fileManager: setup.window.workspaceFilesViewModel,
+                    apiSettingsViewModel: setup.apiSettings,
+                    windowID: -1,
+                    settingsManager: WindowSettingsManager(windowID: -1, store: setup.store)
+                )
+                prompt.selectContextBuilderModel(clicked.rawValue, of: .grokBuild)
+            }
+
+            let profile = setup.store.globalAgentModelsProfile()
+            XCTAssertEqual(profile.contextBuilderAgentRaw, AgentProviderKind.grokBuild.rawValue, menu)
+            XCTAssertEqual(profile.contextBuilderModelsByAgent?[AgentProviderKind.grokBuild.rawValue], "grok-clicked", menu)
+            setup.viewModel.refreshActiveSessionBindings()
+            XCTAssertEqual(setup.viewModel.selectedModelRaw, "grok-clicked", menu)
+            // Not the Run button: with Grok connected, a run in the window starts the real model polling.
+            let authority = try await resolveAuthority(setup.viewModel, setup.window, setup.tabID)
+            XCTAssertEqual(authority.agentKind, .grokBuild, menu)
+            XCTAssertEqual(authority.modelRaw, "grok-clicked", menu)
+        }
+    }
+
+    /// A check that takes too long ends the wait, and its late result counts for the next run.
+    func testSlowCheckFailsTheRunAndCountsForTheNext() async throws {
+        let codex = CodexCheck()
+        codex.passes = true
+        codex.gate = StartupTestHeldGate()
+        let apiSettings = try await makeSetup(codex).apiSettings
+        let selection = AgentModelCatalog.NormalizedAgentSelection(agent: .codexExec, modelRaw: "gpt-5.6-sol-low")
+
+        let slow = await apiSettings.contextBuilderProblemAfterCheck(with: selection, limit: .milliseconds(20))
+        XCTAssertEqual(slow, .checkTimedOut(.codexExec))
+
+        codex.gate?.release()
+        let isKept = await startupTestWaitBounded { apiSettings.contextBuilderVerifiedCLIProviders.contains(.codexExec) }
+        XCTAssertTrue(isKept)
+        let next = await apiSettings.contextBuilderProblemAfterCheck(with: selection)
+        XCTAssertNil(next)
+        XCTAssertEqual(codex.count, 1)
+    }
+
+    // MARK: - Fixtures
+
+    /// The Codex connection check, which passes when the test says so.
+    @MainActor
+    private final class CodexCheck: CodexManagedAuthRecovering {
+        var passes = false
+        var gate: StartupTestHeldGate?
+        private(set) var count = 0
+
+        func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
+            count += 1
+            await gate?.wait()
+            return passes ? .recovered(account: nil) : .requiresUserLogin(message: "")
+        }
+
+        func managedAccountSnapshot() async -> CodexManagedAccount? {
+            nil
+        }
+
+        func startManagedChatgptLogin(
+            openURL _: @MainActor @escaping @Sendable (URL) -> Void
+        ) async -> CodexManagedChatgptLoginResult {
+            .failed(message: "unused")
+        }
+
+        func startManagedChatgptDeviceCodeLogin(
+            presentDeviceCode _: @MainActor @escaping @Sendable (CodexManagedChatgptDeviceCode, Bool) -> Void
+        ) async -> CodexManagedChatgptLoginResult {
+            .failed(message: "unused")
+        }
+
+        func logoutManagedAccount() async -> CodexManagedAuthLogoutResult {
+            .signedOut
+        }
+    }
+
+    private struct EmptyProvider: HeadlessAgentProvider {
+        func streamAgentMessage(_: AgentMessage, runID _: UUID?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
+            AsyncThrowingStream { $0.finish() }
+        }
+
+        func dispose() async {}
+    }
+
+    /// Keeps the model polling from starting Codex.
+    private struct NoModelList: CodexModelListingClient {
+        func listModels(limit _: Int) async throws -> [CodexAppServerClient.RemoteModel] {
+            throw CancellationError()
+        }
+
+        func stop() async {}
+    }
+
+    @MainActor
+    private final class StartedAgents {
+        var agents: [AgentProviderKind] = []
+    }
+
+    private struct Setup {
+        let viewModel: ContextBuilderAgentViewModel
+        let window: WindowState
+        let tabID: UUID
+        let store: GlobalSettingsStore
+        let apiSettings: APISettingsViewModel
+        let started: StartedAgents
+    }
+
+    /// Codex is connected and, unless `codexIsReady`, hasn't passed its check at launch.
+    private func makeSetup(
+        _ codex: CodexCheck,
+        codexIsChosen: Bool = true,
+        codexIsReady: Bool = false,
+        claudeWorks: Bool = true,
+        launchCheckHasEnded: Bool = true
+    ) async throws -> Setup {
+        let store = try makeIsolatedStore()
+        let (window, tabID) = await makeWindow()
+        let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+        let polling = CodexModelPollingService(client: NoModelList())
+        let apiSettings = APISettingsViewModel(
+            aiQueriesService: AIQueriesService(keyManager: keyManager),
+            keyManager: keyManager,
+            loadStoredDataOnInit: false,
+            codexModelPollingService: polling,
+            codexManagedAuthRecovery: codex
+        )
+        addTeardownBlock { @MainActor in
+            apiSettings.prepareForWindowClose()
+            _ = await window.mcpServer.setWindowToolsEnabled(false)
+        }
+        apiSettings.isCodexConnected = true
+        apiSettings.isClaudeCodeConnected = claudeWorks
+        apiSettings.isOpenCodeConnected = false
+        apiSettings.isCursorConnected = false
+        apiSettings.isGrokBuildConnected = false
+        if launchCheckHasEnded {
+            apiSettings.test_completeContextBuilderProviderValidation(
+                verifiedProviders: Set((claudeWorks ? [.claudeCode] : []) + (codexIsReady ? [.codexExec] : []))
+            )
+        }
+        window.promptManager.setAPISettingsViewModel(apiSettings)
+        if codexIsChosen {
+            store.setGlobalAgentModelsProfile(
+                AgentModelsSettingsProfile(
+                    contextBuilderAgentRaw: AgentProviderKind.codexExec.rawValue,
+                    contextBuilderModelsByAgent: [AgentProviderKind.codexExec.rawValue: "gpt-5.6-sol-low"]
+                ),
+                contextBuilderWriteIntent: .userInitiated
+            )
+        }
+        let started = StartedAgents()
+        let viewModel = ContextBuilderAgentViewModel(
+            promptManager: window.promptManager,
+            workspaceManager: window.workspaceManager,
+            mcpServer: window.mcpServer,
+            oracleViewModel: window.oracleViewModel,
+            settingsManager: store,
+            providerFactory: { agent, _, _, _ in
+                started.agents.append(agent)
+                return EmptyProvider()
+            },
+            codexModelPollingService: polling
+        )
+        return Setup(
+            viewModel: viewModel, window: window, tabID: tabID, store: store, apiSettings: apiSettings, started: started
+        )
+    }
+
+    /// Presses Run and returns the reason that the run failed with.
+    private func failureOfRun(_ setup: Setup) async throws -> String {
+        setup.viewModel.runContextBuilderAgent()
+        let ended = await startupTestWaitBounded(seconds: 30) { !setup.viewModel.agentRunState.isRunning }
+        guard ended, case let .failed(message) = setup.viewModel.agentRunState else {
+            XCTFail("\(setup.viewModel.agentRunState)")
+            return ""
+        }
+        return message
+    }
+
+    private func resolveAuthority(
+        _ viewModel: ContextBuilderAgentViewModel,
+        _ window: WindowState,
+        _ tabID: UUID
+    ) async throws -> ContextBuilderResolvedRunAuthority {
         let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
-        let identity = WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tabID)
         var nested = MCPServerViewModel.TabContextSnapshot(
             tabID: tabID,
             windowID: window.mcpServer.windowID,
@@ -59,27 +427,13 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
             explicitlyBound: true
         )
         nested.frozenLookupContext = .visibleWorkspace
-
-        let authority = try await viewModel.resolveMCPRunAuthority(
-            identity: identity,
+        return try await viewModel.resolveMCPRunAuthority(
+            identity: WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: tabID),
             nestedTabContext: nested,
             workspaceContext: nil,
             responseType: nil
         )
-
-        XCTAssertEqual(authority.agentKind, .cursor)
-        XCTAssertEqual(authority.modelRaw, Self.modelRaw)
-        XCTAssertEqual(authority.modelParameterSelections, [effort, speed])
-        // The UI-run and MCP-override reads use the same eligibility predicate over the same
-        // profile, so they see the same two pins.
-        XCTAssertEqual(
-            store.effectiveAgentModelsProfile(workspaceID: workspace.id)
-                .contextBuilderModelParameterSelections(for: .cursor, modelRaw: Self.modelRaw),
-            authority.modelParameterSelections
-        )
     }
-
-    // MARK: - Fixtures
 
     private func pin(kind: ACPModelParameterKind, configID: String, valueRaw: String) -> ACPModelParameterSelection {
         ACPModelParameterSelection(

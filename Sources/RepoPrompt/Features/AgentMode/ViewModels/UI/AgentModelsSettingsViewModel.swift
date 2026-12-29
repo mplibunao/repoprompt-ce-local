@@ -191,13 +191,33 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     var selectedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection {
-        let selectedAgentRaw = profileSnapshot.contextBuilderAgentRaw
-        let selectedModelRaw = selectedAgentRaw.flatMap { profileSnapshot.contextBuilderModelsByAgent?[$0] }
-        return AgentModelCatalog.normalizeSelection(
-            agentRaw: selectedAgentRaw,
-            modelRaw: selectedModelRaw,
-            availability: availability
+        AutoRecommendationEngine.savedContextBuilderSelection(in: profileSnapshot, availability: availability)
+            ?? recommendedContextBuilderSelection
+            ?? AgentModelCatalog.normalizeSelection(agentRaw: nil, modelRaw: nil, availability: availability)
+    }
+
+    /// What a run uses while nothing is chosen. It's nil until the checks at launch have ended.
+    private var recommendedContextBuilderSelection: AgentModelCatalog.NormalizedAgentSelection? {
+        guard apiSettingsVM.isContextBuilderProviderValidationComplete else { return nil }
+        return AutoRecommendationEngine.resolveContextBuilderSelection(
+            persistedAgentRaw: nil,
+            persistedModelRaw: nil,
+            availability: apiSettingsVM.contextBuilderRestorationAvailabilityContext,
+            enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
         )
+    }
+
+    /// The chosen agent and model, or "Automatic" with what a run would use now.
+    var contextBuilderTitle: String {
+        let name = "\(selectedContextBuilderAgent.displayName) · \(selectedContextBuilderDisplayName)"
+        if AutoRecommendationEngine.savedContextBuilderSelection(in: profileSnapshot, availability: availability) != nil {
+            return name
+        }
+        return recommendedContextBuilderSelection == nil ? "Automatic" : "Automatic (\(name))"
+    }
+
+    var contextBuilderProblem: String? {
+        apiSettingsVM.shownContextBuilderProblem(in: profileSnapshot)
     }
 
     var selectedContextBuilderAgent: AgentProviderKind {
@@ -549,8 +569,8 @@ final class AgentModelsSettingsViewModel: ObservableObject {
     }
 
     /// The saved Context Builder parameter pins for the **displayed** CB selection. Display and probe
-    /// must agree with the model the chip is mounted for (availability fallback can make the
-    /// displayed choice differ from the persisted one without writing back).
+    /// must agree with the model the chip is mounted for (with nothing persisted, the displayed
+    /// choice is a default that isn't written back).
     var contextBuilderModelParameters: [ACPModelParameterSelection] {
         let displayed = selectedContextBuilderSelection
         return profileSnapshot.contextBuilderModelParameterSelections(

@@ -1,17 +1,12 @@
 import Foundation
 
 final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
-    private enum StreamRetryAction {
-        case none
-        case modelFallback(String)
-        case brokenServer(String)
-    }
-
     private static let codexMCPClientID = AgentProviderKind.codexMCPClientID
 
     private var runner: CLIProcessRunner?
     private let config: CodexExecAgentConfig
     private let runtimeStatePreparer: @Sendable (CodexRuntimeAuthority.Runtime) throws -> Void
+    private let mcpServerPreparer: @Sendable (CodexRuntimeAuthority.Runtime) async throws -> Void
     private let configService = MCPConfigExportService.shared
     private let toolTracking = AgentToolTrackingController()
     private var streamTask: Task<Void, Never>?
@@ -26,10 +21,14 @@ final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
         config: CodexExecAgentConfig,
         runtimeStatePreparer: @escaping @Sendable (CodexRuntimeAuthority.Runtime) throws -> Void = {
             try $0.prepareState()
+        },
+        mcpServerPreparer: @escaping @Sendable (CodexRuntimeAuthority.Runtime) async throws -> Void = {
+            try await CodexExecAgentProvider.prepareMCPServer(for: $0)
         }
     ) {
         self.config = config
         self.runtimeStatePreparer = runtimeStatePreparer
+        self.mcpServerPreparer = mcpServerPreparer
         if enableDebugLogging {
             print("[DEBUG] CodexExec: Initialized provider with model: \(config.modelString ?? "default")")
         }
@@ -141,29 +140,9 @@ final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
         processConfig.ensureAdditionalPaths(config.additionalPathHints)
         runner = CLIProcessRunner(config: processConfig)
 
-        // Verify MCP server is running
+        try await mcpServerPreparer(runtime)
         if enableDebugLogging {
-            print("[DEBUG] CodexExec: Verifying MCP server is running")
-        }
-        guard await ServerNetworkManager.shared.isRunning() else {
-            throw AIProviderError.invalidConfiguration(detail: "Could not start MCP server. Check MCP settings and try again.")
-        }
-        if enableDebugLogging {
-            print("[DEBUG] CodexExec: MCP server is running")
-        }
-
-        // Ensure the RepoPrompt MCP server entry exists
-        if enableDebugLogging {
-            print("[DEBUG] CodexExec: Ensuring Codex MCP server entry")
-        }
-        let ensureResult = CodexIntegrationConfiguration.ensureServerForDiscovery(runtime: runtime)
-        guard ensureResult.success else {
-            throw AIProviderError.invalidConfiguration(
-                detail: ensureResult.errorMessage ?? "Failed to install RepoPrompt MCP config for Codex."
-            )
-        }
-        if enableDebugLogging {
-            print("[DEBUG] CodexExec: MCP server ensured (wasAlreadyPresent: \(ensureResult.wasAlreadyPresent))")
+            print("[DEBUG] CodexExec: MCP server is running and Codex's entry for it exists")
         }
 
         return HeadlessAgentContext(
@@ -171,6 +150,19 @@ final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
             configURL: nil,
             environment: ProcessInfo.processInfo.environment.merging(runtime.statePaths.environment) { _, ownedValue in ownedValue }
         )
+    }
+
+    /// Checks that the MCP server runs, and adds its entry to Codex's config if it's missing.
+    private static func prepareMCPServer(for runtime: CodexRuntimeAuthority.Runtime) async throws {
+        guard await ServerNetworkManager.shared.isRunning() else {
+            throw AIProviderError.invalidConfiguration(detail: "Could not start MCP server. Check MCP settings and try again.")
+        }
+        let result = CodexIntegrationConfiguration.ensureServerForDiscovery(runtime: runtime)
+        guard result.success else {
+            throw AIProviderError.invalidConfiguration(
+                detail: result.errorMessage ?? "Failed to install RepoPrompt MCP config for Codex."
+            )
+        }
     }
 
     func cleanup(context: HeadlessAgentContext) async {
@@ -192,19 +184,16 @@ final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
             self.streamTask = Task { [weak self] in
                 guard let self else { return }
                 await withTaskCancellationHandler(operation: {
-                    // Try up to 3 times total to allow one retry for model fallback and one for broken server.
+                    // One retry, without an MCP server that Codex reports as broken. A missing model fails the
+                    // run: only Context Builder uses this provider, and no other model may replace its choice.
                     var attemptNumber = 0
-                    let maxAttempts = 3
-                    var attemptModelString = self.config.modelString
-                    var didRetryBrokenServer = false
-                    var didRetryModelFallback = false
+                    let maxAttempts = 2
+                    let selectedModelString = self.config.modelString
                     var relaunchAdmission: ACPFollowUpRespawnAdmission?
 
                     while attemptNumber < maxAttempts {
                         attemptNumber += 1
-                        let selectedModelString = attemptModelString
                         var shouldRetryBrokenServer = false
-                        var shouldRetryModelFallback = false
                         codexItemInvocationIDs = [:]
 
                         do {
@@ -447,32 +436,21 @@ final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
                                     if status != 0 || timedOut {
                                         let stdoutMessage = self.extractCLIErrorDetail(fromStdout: stdoutTail)
                                         let stderrString = String(data: stderrTail, encoding: .utf8) ?? ""
-                                        let retryAction = self.retryActionForProcessFailure(
-                                            attemptedModel: selectedModelString,
-                                            stdoutMessage: stdoutMessage,
-                                            stderrString: stderrString,
-                                            didRetryModelFallback: didRetryModelFallback,
-                                            didRetryBrokenServer: didRetryBrokenServer
-                                        )
-
-                                        switch retryAction {
-                                        case let .modelFallback(fallbackModel):
-                                            didRetryModelFallback = true
-                                            shouldRetryModelFallback = true
-                                            attemptModelString = fallbackModel
-                                            self.emitModelFallbackNotice(
-                                                from: selectedModelString,
-                                                to: fallbackModel,
-                                                continuation: continuation
-                                            )
-                                        case let .brokenServer(brokenServer):
+                                        if stdoutMessage == nil, attemptNumber < maxAttempts,
+                                           let brokenServer = CodexProviderHelpers.extractBrokenServerName(from: stderrString)
+                                        {
                                             await CodexBrokenServersCache.shared.add(brokenServer)
-                                            didRetryBrokenServer = true
                                             shouldRetryBrokenServer = true
                                             if self.enableDebugLogging {
                                                 print("[DEBUG] CodexExec: Detected broken MCP server: \(brokenServer), retrying with updated exclusions")
                                             }
-                                        case .none:
+                                        } else {
+                                            let detail = stdoutMessage ?? stderrString
+                                            if let selectedModelString, CodexProviderHelpers.reportsMissingModel(detail) {
+                                                throw AIProviderError.invalidConfiguration(
+                                                    detail: "Codex CLI reports that the model `\(selectedModelString)` isn't available. Choose another model for Context Builder in Settings > Agent Models. Codex said: \(detail)"
+                                                )
+                                            }
                                             if let stdoutMessage {
                                                 if self.enableDebugLogging {
                                                     print("[DEBUG] CodexExec: ERROR from stdout: \(stdoutMessage)")
@@ -486,7 +464,7 @@ final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
                                         }
                                     }
 
-                                    if !shouldRetryModelFallback, !shouldRetryBrokenServer, sawCompletion == false {
+                                    if !shouldRetryBrokenServer, sawCompletion == false {
                                         if self.enableDebugLogging {
                                             print("[DEBUG] CodexExec: Injecting message_stop event")
                                         }
@@ -502,18 +480,11 @@ final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
                                         )
                                     }
 
-                                    if !shouldRetryModelFallback, !shouldRetryBrokenServer, self.enableDebugLogging {
+                                    if !shouldRetryBrokenServer, self.enableDebugLogging {
                                         print("[DEBUG] CodexExec: Stream completed successfully")
                                     }
                                 }
                             }
-                            if shouldRetryModelFallback {
-                                if self.enableDebugLogging {
-                                    print("[DEBUG] CodexExec: Restarting Codex exec stream with fallback model \(attemptModelString ?? "default")")
-                                }
-                                continue
-                            }
-
                             if shouldRetryBrokenServer {
                                 if self.enableDebugLogging {
                                     print("[DEBUG] CodexExec: Restarting Codex exec stream after excluding broken server(s)")
@@ -571,66 +542,6 @@ final class CodexExecAgentProvider: RelaunchingHeadlessAgentProvider {
             return aiMessage.conversationMessages[lastUserIndex].content
         }
         return ""
-    }
-
-    private func retryActionForProcessFailure(
-        attemptedModel: String?,
-        stdoutMessage: String?,
-        stderrString: String,
-        didRetryModelFallback: Bool,
-        didRetryBrokenServer: Bool
-    ) -> StreamRetryAction {
-        // Check stdout first for model-not-found fallback; otherwise preserve stdout as the primary error.
-        if let stdoutMessage {
-            if !didRetryModelFallback,
-               let fallbackModel = CodexProviderHelpers.codexFallbackModelIfNeeded(
-                   attemptedModel: attemptedModel,
-                   errorDetail: stdoutMessage
-               )
-            {
-                return .modelFallback(fallbackModel)
-            }
-            return .none
-        }
-
-        // Fall back to stderr checks.
-        if !didRetryModelFallback,
-           let fallbackModel = CodexProviderHelpers.codexFallbackModelIfNeeded(
-               attemptedModel: attemptedModel,
-               errorDetail: stderrString
-           )
-        {
-            return .modelFallback(fallbackModel)
-        }
-
-        if !didRetryBrokenServer,
-           let brokenServer = CodexProviderHelpers.extractBrokenServerName(from: stderrString)
-        {
-            return .brokenServer(brokenServer)
-        }
-
-        return .none
-    }
-
-    private func emitModelFallbackNotice(
-        from attemptedModel: String?,
-        to fallbackModel: String,
-        continuation: AsyncThrowingStream<AIStreamResult, Error>.Continuation
-    ) {
-        let modelLabel = attemptedModel ?? "default"
-        continuation.yield(
-            AIStreamResult(
-                type: "system",
-                text: "Requested model \(modelLabel) is unavailable. Retrying with \(fallbackModel).",
-                reasoning: nil,
-                promptTokens: nil,
-                completionTokens: nil,
-                cost: nil
-            )
-        )
-        if enableDebugLogging {
-            print("[DEBUG] CodexExec: Model not found for \(modelLabel); retrying with \(fallbackModel)")
-        }
     }
 
     func parseJSONLEvent(_ data: Data) -> AIStreamResult? {

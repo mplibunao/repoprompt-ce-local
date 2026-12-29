@@ -191,18 +191,22 @@ enum CodexProviderHelpers {
         return nsString.substring(with: serverNameRange)
     }
 
+    static func reportsMissingModel(_ errorDetail: String) -> Bool {
+        let detail = errorDetail.lowercased()
+        return detail.contains("model_not_found")
+            || (detail.contains("requested model") && detail.contains("does not exist"))
+            || (detail.contains("404") && detail.contains("model"))
+    }
+
     /// Returns a fallback model when Codex reports that a GPT-5.3 Codex model is unavailable.
     /// Maps reasoning tiers from gpt-5.3-codex-* to gpt-5.2-codex-* for a single retry.
     static func codexFallbackModelIfNeeded(attemptedModel: String?, errorDetail: String) -> String? {
-        guard let attemptedModel, attemptedModel != "default", attemptedModel.hasPrefix("gpt-5.3-codex") else { return nil }
-
-        let lowerDetail = errorDetail.lowercased()
-        let indicatesMissingModel = lowerDetail.contains("model_not_found") ||
-            (lowerDetail.contains("requested model") && lowerDetail.contains("does not exist")) ||
-            (lowerDetail.contains("404") && lowerDetail.contains("model"))
-        guard indicatesMissingModel else { return nil }
+        guard let attemptedModel, attemptedModel != "default", attemptedModel.hasPrefix("gpt-5.3-codex"),
+              reportsMissingModel(errorDetail)
+        else { return nil }
 
         // Ensure this is the expected gpt-5.3-codex mismatch and not an unrelated model error.
+        let lowerDetail = errorDetail.lowercased()
         guard lowerDetail.contains("gpt-5.3-codex") || attemptedModel.contains("gpt-5.3-codex") else {
             return nil
         }

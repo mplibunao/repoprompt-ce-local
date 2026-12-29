@@ -4702,6 +4702,10 @@ extension ToolOutputFormatter {
                 out.append("- Status: \(statusStr)")
             }
         }
+        if let agentRaw = obj["agent"]?.stringValue {
+            let agent = AgentProviderKind(rawValue: agentRaw)?.displayName ?? agentRaw
+            out.append("- Discovery agent: \(agent)" + (obj["model"]?.stringValue.map { ", model `\($0)`" } ?? ""))
+        }
         if let prompt = obj["prompt"]?.stringValue, !prompt.isEmpty {
             if !out.isEmpty {
                 out.append("")
