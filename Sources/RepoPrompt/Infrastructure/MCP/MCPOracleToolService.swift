@@ -261,7 +261,9 @@ struct MCPOracleToolService {
             nil
         }
         let metadata = await captureRequestMetadata()
-        let resolvedContext = try resolveTabContextSnapshot(metadata)
+        // The send keeps the tab chosen here. Nothing waits until it's chosen, so no other call can move the
+        // connection in between.
+        var context = try resolveTabContextSnapshot(metadata).snapshot
         var tabContext: OracleViewModel.OracleSendTabContext? = nil
 
         if runPurpose != .agentModeRun,
@@ -269,9 +271,9 @@ struct MCPOracleToolService {
            !chatIDString.isEmpty
         {
             try rebindChatSessionIfNeeded(metadata, chatIDString, args["new_chat"]?.boolValue ?? false)
+            context = try resolveTabContextSnapshot(metadata.followingTheConnection).snapshot
         }
 
-        let context = try await requireCurrentTabContext(oracleSendToolName)
         if runPurpose == .agentModeRun, let targetWindow {
             let owner = await resolveAgentOracleOwner(tabID: context.tabID, targetWindow: targetWindow, tabContext: context)
             tabContext = try await oracleSendTabContext(
@@ -562,6 +564,16 @@ struct MCPOracleToolService {
         }
         if let contextID = args["context_id"] {
             listArgs["tab_id"] = contextID
+        } else if args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "tab" {
+            // The call's own tab. Without one, the list falls back to the tab that the window shows.
+            let metadata = await captureRequestMetadata()
+            do {
+                listArgs["tab_id"] = try .string(resolveTabContextSnapshot(metadata).snapshot.tabID.uuidString)
+            } catch {
+                if metadata.isForOneTab {
+                    throw error
+                }
+            }
         }
         var result = try await oracleVM.tool_chatList(args: listArgs)
         result["action"] = .string("list")

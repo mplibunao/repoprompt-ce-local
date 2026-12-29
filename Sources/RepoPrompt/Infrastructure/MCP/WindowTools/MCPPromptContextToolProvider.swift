@@ -339,8 +339,8 @@ final class MCPPromptContextToolProvider {
         }
 
         let destination = try await withPromptExportPhase(.promptExportDestinationAuthorization) {
-            let metadata = await dependencies.context.captureRequestMetadata()
-            let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
+            // The file goes to the checkout of the tab whose content it holds, even if the connection has moved.
+            let lookupContext = await dependencies.selection.lookupContext(current)
             let mutationRootMappings = await lookupContext.domainMutationPhysicalRootMappings(
                 store: dependencies.context.promptVM.workspaceFileContextStore
             )
@@ -357,6 +357,7 @@ final class MCPPromptContextToolProvider {
             let path = try await dependencies.prompt.writePromptExportFile(
                 destination.physicalPath,
                 text,
+                current.selection.selectedPaths,
                 destination.lookupContext.rootScope,
                 destination.mutationRootMappings
             )

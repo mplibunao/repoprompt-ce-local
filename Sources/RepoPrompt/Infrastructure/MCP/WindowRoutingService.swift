@@ -110,6 +110,7 @@ public struct ManageWorkspacesResponse: Codable, Sendable {
     /// For switch with open_in_new_window: true when a window already showing the workspace was
     /// reused, false when a new window was opened.
     public let reusedWindow: Bool?
+    public let notCopied: String? // For create_tab with mode fork
 
     public init(
         action: String,
@@ -118,7 +119,8 @@ public struct ManageWorkspacesResponse: Codable, Sendable {
         status: String?,
         windowID: Int? = nil,
         closedWindowID: Int? = nil,
-        reusedWindow: Bool? = nil
+        reusedWindow: Bool? = nil,
+        notCopied: String? = nil
     ) {
         self.action = action
         self.workspaces = workspaces
@@ -127,10 +129,12 @@ public struct ManageWorkspacesResponse: Codable, Sendable {
         self.windowID = windowID
         self.closedWindowID = closedWindowID
         self.reusedWindow = reusedWindow
+        self.notCopied = notCopied
     }
 
     private enum CodingKeys: String, CodingKey {
         case action, workspaces, tabs, status
+        case notCopied = "not_copied"
         case windowID = "window_id"
         case closedWindowID = "closed_window_id"
         case reusedWindow = "reused_window"
@@ -3450,13 +3454,18 @@ final class WindowRoutingService: Service {
                         newTab = created
                     case "fork":
                         let sourceRaw = args["source_tab"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+                        let recordedTab = ServerNetworkManager.currentRecordedTabs[targetWindow.windowID]
                         let sourceTab: ComposeTabState
                         if let sourceRaw, !sourceRaw.isEmpty {
                             sourceTab = try await MainActor.run {
                                 try routingService.resolveComposeTab(rawTabParam: sourceRaw, tabs: tabs)
                             }
-                        } else if let boundTabID, let boundTab = tabs.first(where: { $0.id == boundTabID }) {
+                        } else if let boundTabID, let boundTab = tabs.first(where: { $0.id == boundTabID }),
+                                  recordedTab == nil || recordedTab?.id == boundTabID
+                        {
                             sourceTab = boundTab
+                        } else if let recordedTab {
+                            throw MCPServerViewModel.boundTabChanged(recordedTab, toolName: MCPGlobalToolName.manageWorkspaces)
                         } else if let activeTabID, let activeTab = tabs.first(where: { $0.id == activeTabID }) {
                             sourceTab = activeTab
                         } else {
@@ -3538,7 +3547,10 @@ final class WindowRoutingService: Service {
                             boundTabID: shouldBind ? newTab.id : boundTabID
                         )
                     }
-                    return ManageWorkspacesResponse(action: "create_tab", workspaces: nil, tabs: [summary], status: "ok")
+                    let notCopied = "the source tab's generated diffs. If the new tab needs them, run `git` `diff` with `artifacts: true` there."
+                    return ManageWorkspacesResponse(
+                        action: "create_tab", workspaces: nil, tabs: [summary], status: "ok", notCopied: mode == "fork" ? notCopied : nil
+                    )
 
                 case "close_tab":
                     let rawTabParam = args["tab"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)

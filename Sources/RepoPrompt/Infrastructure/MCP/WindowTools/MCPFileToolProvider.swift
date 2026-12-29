@@ -20,6 +20,8 @@ final class MCPFileToolProvider: MCPAppToolProviding {
 
     private struct ReadAuthority {
         let metadata: MCPServerViewModel.RequestMetadata
+        /// The tab that the read resolved. Only this tab's selection gets the files that the read found.
+        let tab: MCPServerViewModel.TabContextSnapshot
         let frozen: MCPServerViewModel.FrozenFileToolAuthority
         let dependencies: Dependencies
 
@@ -77,6 +79,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             }
             let authority = ReadAuthority(
                 metadata: appContext.metadata,
+                tab: appContext.resolvedTabContext.snapshot,
                 frozen: frozen,
                 dependencies: appContext.fileToolDependencies
             )
@@ -86,8 +89,9 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             return authority
         }
         let metadata = await dependencies.context.captureRequestMetadata()
+        let tab = try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.readFile).snapshot
         let frozen = try await dependencies.selection.requiredFileToolLookupContext(metadata)
-        return ReadAuthority(metadata: metadata, frozen: frozen, dependencies: dependencies)
+        return ReadAuthority(metadata: metadata, tab: tab, frozen: frozen, dependencies: dependencies)
     }
 
     private func validate(_ authority: ReadAuthority) async throws {
@@ -637,8 +641,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                         reply: reply,
                         requestedPath: path,
                         absolutePhysicalPath: absolutePhysicalPath,
-                        metadata: metadata,
-                        authority: authority.frozen,
+                        authority: authority,
                         files: dependencies.files
                     )
                 }
@@ -1074,8 +1077,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                     contextLines: contextLines,
                     reply: reply,
                     resolvedPhysicalPaths: autoSelectionResolvedPhysicalPaths,
-                    metadata: metadata,
-                    authority: authority.frozen,
+                    authority: authority,
                     files: dependencies.files
                 )
             }
@@ -1088,16 +1090,16 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         reply: ToolResultDTOs.ReadFileReply,
         requestedPath: String,
         absolutePhysicalPath: String,
-        metadata: MCPServerViewModel.RequestMetadata,
-        authority: MCPServerViewModel.FrozenFileToolAuthority,
+        authority: ReadAuthority,
         files: MCPAppPhysicalCapabilityAdapters.Files
     ) async throws -> Bool {
         try await files.enqueueReadFileAutoSelection(
             reply,
             requestedPath,
             absolutePhysicalPath,
-            metadata,
-            authority
+            authority.metadata,
+            authority.tab,
+            authority.frozen
         )
     }
 
@@ -1106,8 +1108,7 @@ final class MCPFileToolProvider: MCPAppToolProviding {
         contextLines: Int,
         reply: ToolResultDTOs.SearchResultDTO,
         resolvedPhysicalPaths: [String],
-        metadata: MCPServerViewModel.RequestMetadata,
-        authority: MCPServerViewModel.FrozenFileToolAuthority,
+        authority: ReadAuthority,
         files: MCPAppPhysicalCapabilityAdapters.Files
     ) async throws -> Bool {
         try await files.enqueueFileSearchAutoSelection(
@@ -1115,8 +1116,9 @@ final class MCPFileToolProvider: MCPAppToolProviding {
             contextLines,
             reply,
             resolvedPhysicalPaths,
-            metadata,
-            authority
+            authority.metadata,
+            authority.tab,
+            authority.frozen
         )
     }
 

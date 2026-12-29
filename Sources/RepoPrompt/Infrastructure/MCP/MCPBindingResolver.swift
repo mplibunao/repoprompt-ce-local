@@ -20,6 +20,8 @@ struct MCPLogicalContextResolution {
 struct MCPLogicalContextBindingResolution {
     let logicalContext: MCPLogicalContextResolution
     let windowID: Int
+    /// For a call that names only a window: the connection's own tab there, read together with the shown one.
+    var boundTab: MCPExplicitWindowRoutingHint.BoundTab?
 }
 
 struct MCPBindingResolver {
@@ -37,7 +39,8 @@ struct MCPBindingResolver {
 
     let collectMatchesForContextID: (UUID, UUID) async -> [MCPContextBindingMatch]
     let collectMatchesForWorkingDirs: ([String]) async -> [MCPContextBindingMatch]
-    let collectActiveMatchForWindowID: (Int) async -> MCPContextBindingMatch?
+    let collectActiveMatchForWindowID: (UUID, Int) async
+        -> (shown: MCPContextBindingMatch, boundTab: MCPExplicitWindowRoutingHint.BoundTab?)?
     let existingWindowIDForConnection: (UUID) async -> Int?
     let clientIdentifier: (UUID) async -> String?
     let reusableWindowForClient: (UUID, String) async -> Int?
@@ -46,10 +49,10 @@ struct MCPBindingResolver {
     let preferredWindowID: (String, String?) async -> Int?
 
     func resolvePresentationWindowBinding(
-        connectionID _: UUID,
+        connectionID: UUID,
         requestedWindowID: Int
     ) async throws -> MCPLogicalContextBindingResolution {
-        guard let match = await collectActiveMatchForWindowID(requestedWindowID) else {
+        guard let (match, boundTab) = await collectActiveMatchForWindowID(connectionID, requestedWindowID) else {
             throw MCPError.invalidParams(
                 "Window \(requestedWindowID) does not have an active RepoPrompt workspace/tab context to bind. Use bind_context op=list to discover available context_id values."
             )
@@ -63,7 +66,8 @@ struct MCPBindingResolver {
         )
         return MCPLogicalContextBindingResolution(
             logicalContext: logicalContext,
-            windowID: match.windowID
+            windowID: match.windowID,
+            boundTab: boundTab
         )
     }
 

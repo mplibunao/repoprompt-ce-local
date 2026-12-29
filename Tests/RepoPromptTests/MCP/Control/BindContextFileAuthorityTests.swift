@@ -332,6 +332,276 @@ import XCTest
             }
         }
 
+        /// A call that names a tab binds nothing, also when it changes the tab's prompt. A later binding follows only
+        /// its own tab.
+        @MainActor
+        func testATabNamedForOneCallDoesNotChangeALaterBinding() async throws {
+            let otherTab = UUID()
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path], additionalTabIDs: [otherTab])
+            let server = fixture.window.mcpServer
+            func connection(
+                naming named: UUID, _ use: () async throws -> MCPServerViewModel.TabContextSnapshot
+            ) async throws -> UUID {
+                let connectionID = UUID()
+                let hint = MCPServerViewModel.TabContextHint(
+                    tabID: named, workspaceID: fixture.workspace.id, windowID: fixture.window.windowID
+                )
+                let used = try await ServerNetworkManager.$currentConnectionID.withValue(connectionID) {
+                    try await ServerNetworkManager.$currentTabContextHint.withValue(hint, operation: use)
+                }
+                XCTAssertEqual(used.tabID, named)
+                XCTAssertNil(server.connectionBindingSnapshot(forConnection: connectionID).tabID)
+                return connectionID
+            }
+            func connection(naming named: UUID, thenBoundTo tabID: UUID) async throws -> UUID {
+                let connectionID = try await connection(naming: named) {
+                    try await server.requireCurrentTabContext(toolName: MCPWindowToolName.oracleSend)
+                }
+                try server.bindTabForConnection(
+                    connectionID: connectionID, clientName: nil, tabID: tabID,
+                    workspaceID: fixture.workspace.id, windowID: fixture.window.windowID
+                )
+                return connectionID
+            }
+            let boundToOther = try await connection(naming: fixture.contextID, thenBoundTo: otherTab)
+            let boundToShown = try await connection(naming: otherTab, thenBoundTo: fixture.contextID)
+
+            fixture.window.promptManager.promptText = "Edited"
+            fixture.window.workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true, touchModified: false)
+            let followed = await MCPWindowTestSupport.waitUntil {
+                server.tabContextByConnectionID[boundToShown]?.promptText == "Edited"
+            }
+            XCTAssertTrue(followed)
+            XCTAssertEqual(server.tabContextByConnectionID[boundToOther]?.promptText, "")
+
+            let editor = try await connection(naming: otherTab) {
+                try await server.updateCurrentTabContext(toolName: MCPWindowToolName.prompt) { $0.promptText = "Named" }
+            }
+            server.removeTabContext(forConnectionID: editor, clientName: nil, windowID: nil)
+            XCTAssertNil(server.connectionBindingSnapshot(forConnection: editor).windowID)
+        }
+
+        /// A change of the earlier tab can still be on its way when the connection is bound to another tab. The new
+        /// binding doesn't take it.
+        @MainActor
+        func testAChangeOnItsWayFromAnEarlierTabDoesNotReachANewBinding() async throws {
+            let otherTab = UUID()
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path], additionalTabIDs: [otherTab])
+            let server = fixture.window.mcpServer
+            let manager = fixture.window.workspaceManager
+            try bind(fixture.contextID, in: fixture)
+            var delivered = false
+            let delivery = manager.composeTabSnapshotPublisher(for: fixture.contextID)
+                .receive(on: RunLoop.main)
+                .sink { _ in delivered = true }
+            defer { delivery.cancel() }
+            fixture.window.promptManager.promptText = "Edited"
+            manager.publishActiveComposeTabSnapshot(commitToMemory: true, touchModified: false)
+            // Delivers the change to the connection's mirror. The task that the mirror starts can't run before this test waits.
+            func deliver() {
+                RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.1))
+            }
+            for _ in 0 ..< 20 where !delivered {
+                deliver()
+            }
+            XCTAssertTrue(delivered)
+            XCTAssertEqual(server.tabContextByConnectionID[fixture.connectionID]?.promptText, "")
+
+            try bind(otherTab, in: fixture)
+            await Task { @MainActor in }.value
+
+            XCTAssertEqual(server.tabContextByConnectionID[fixture.connectionID]?.tabID, otherTab)
+            XCTAssertEqual(server.tabContextByConnectionID[fixture.connectionID]?.promptText, "")
+        }
+
+        /// A call for one tab reads no other checkout when that tab can't be used. A call that names only a window, over
+        /// a connection without a binding, reads the window's.
+        @MainActor
+        func testATabThatCannotBeUsedIsNotReplacedByTheWindowsCheckout() async throws {
+            let otherTab = UUID()
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path], additionalTabIDs: [otherTab])
+            let server = fixture.window.mcpServer
+            let failClosed = AgentWorkspaceLookupContextResolver.failClosedLookupContext.rootScope
+            func naming(_ tabID: UUID, isFromWindowRoute: Bool = false) -> MCPServerViewModel.RequestMetadata {
+                MCPServerViewModel.RequestMetadata(
+                    connectionID: fixture.connectionID, clientName: nil, windowID: fixture.window.windowID,
+                    tabContextHint: .init(
+                        tabID: tabID, workspaceID: fixture.workspace.id, windowID: fixture.window.windowID,
+                        isFromWindowRoute: isFromWindowRoute
+                    )
+                )
+            }
+            let gone = UUID()
+            let cases: [(label: String, bound: UUID?, metadata: MCPServerViewModel.RequestMetadata, scope: WorkspaceLookupRootScope)] = [
+                ("names a closed tab", nil, naming(gone), failClosed),
+                ("names another tab than its connection's", otherTab, naming(fixture.contextID), failClosed),
+                ("lost its connection's tab", nil, windowMetadata(for: fixture, boundTo: otherTab), failClosed),
+                ("names only a window", nil, naming(gone, isFromWindowRoute: true), .visibleWorkspace)
+            ]
+            for (label, bound, metadata, scope) in cases {
+                if let bound {
+                    try bind(bound, in: fixture)
+                }
+                let lookup = await server.resolveFileToolLookupContext(from: metadata)
+                XCTAssertEqual(lookup.rootScope, scope, label)
+                if scope == failClosed {
+                    for tool in [MCPWindowToolName.manageWorktree, MCPWindowToolName.git] {
+                        do {
+                            let op = tool == MCPWindowToolName.git ? "status" : "list"
+                            try await call(tool, ["op": .string(op)], as: metadata, in: fixture)
+                            XCTFail("\(tool) \(label): the call wasn't refused")
+                        } catch {
+                            XCTAssertFalse("\(error)".contains("repository found"), "\(tool) \(label): \(error)")
+                        }
+                    }
+                }
+                server.removeTabContext(
+                    forConnectionID: fixture.connectionID, clientName: nil, windowID: fixture.window.windowID
+                )
+            }
+        }
+
+        /// An export goes to the checkout of the tab whose content it holds, also when its connection moves to another
+        /// tab before the file is written.
+        @MainActor
+        func testAnExportGoesToTheCheckoutOfItsOwnTab() async throws {
+            let root = try makeTemporaryRoot()
+            let binding = try worktreeBinding(logicalRoot: root, worktreeRoot: makeTemporaryRoot())
+            let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: [binding])
+            let shownTab = try XCTUnwrap(fixture.workspace.activeComposeTabID)
+            XCTAssertNotEqual(shownTab, fixture.contextID)
+
+            try await changing(at: .promptExportDestinationAuthorization) {
+                try? self.bind(shownTab, in: fixture)
+            } during: {
+                try await call(
+                    MCPWindowToolName.prompt,
+                    ["op": .string("export"), "path": .string(root.appendingPathComponent("export.md").path)],
+                    in: fixture
+                )
+            }
+
+            XCTAssertEqual(fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID]?.tabID, shownTab)
+            XCTAssertTrue(FileManager.default.fileExists(atPath: binding.worktreeRootPath + "/export.md"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("export.md").path))
+        }
+
+        /// An `oracle_send` that names a window and a chat continues that chat in the chat's own tab, and moves its
+        /// connection there.
+        @MainActor
+        func testAnOracleFollowUpThatNamesAWindowUsesItsChatsTab() async throws {
+            let chatTab = UUID()
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path], additionalTabIDs: [chatTab])
+            let server = fixture.window.mcpServer
+            let chat = ChatSession(workspaceID: fixture.workspace.id, composeTabID: chatTab)
+            fixture.window.oracleViewModel.sessions = [chat]
+            try bind(fixture.contextID, in: fixture)
+            var usedTab: UUID?
+            server.setOracleChatSendOverrideForTesting { _, _, context, _ in
+                usedTab = context?.tabID
+                return ["chat_id": .string(chat.id.uuidString), "response": .string("ok")]
+            }
+            server.setRequestMetadataOverrideForTesting(windowMetadata(for: fixture, boundTo: fixture.contextID))
+            defer {
+                server.setOracleChatSendOverrideForTesting(nil)
+                server.setRequestMetadataOverrideForTesting(nil)
+            }
+
+            _ = try await server.executeOracleSendForTesting(args: [
+                "message": .string("Go on."), "chat_id": .string(chat.id.uuidString)
+            ])
+
+            XCTAssertEqual(usedTab, chatTab)
+            XCTAssertEqual(server.tabContextByConnectionID[fixture.connectionID]?.tabID, chatTab)
+        }
+
+        /// Tools that read their connection's binding themselves need the tab it was bound to, too, when the call names
+        /// only a window. Without that binding they refuse the call, and the shown tab doesn't stand in for it.
+        @MainActor
+        func testAgentToolsNeedTheTabThatTheirConnectionWasBoundTo() async throws {
+            let boundTab = UUID()
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path], additionalTabIDs: [boundTab])
+            let window = fixture.window
+            let server = window.mcpServer
+            let previousWindows = WindowStatesManager.shared.allWindows
+            WindowStatesManager.shared.allWindows = [window]
+            defer { WindowStatesManager.shared.allWindows = previousWindows }
+            let metadata = windowMetadata(for: fixture, boundTo: boundTab)
+            func sourceTab() async throws -> UUID {
+                try await server.resolveAgentRunOracleReviewLaunchSnapshot(metadata: metadata, targetWindow: window).tabID
+            }
+            let calls: [(tool: String, call: () async throws -> Void)] = [
+                ("agent_run", { _ = try await sourceTab() }),
+                ("ask_user", { _ = try await server.requireCurrentTabContext(toolName: MCPWindowToolName.askUser) }),
+                ("set_status", {
+                    _ = try await server.resolveAgentSessionLifecycleMutationTargetForTesting(connectionID: fixture.connectionID)
+                })
+            ]
+            func assertRefused(_ label: String) async {
+                for (tool, call) in calls {
+                    do {
+                        try await ServerNetworkManager.$currentConnectionID.withValue(fixture.connectionID) {
+                            try await ServerNetworkManager.$currentExplicitWindowRoutingHint
+                                .withValue(metadata.explicitWindowRoutingHint, operation: call)
+                        }
+                        XCTFail("\(tool), \(label): the call wasn't refused")
+                    } catch {
+                        XCTAssertTrue("\(error)".contains("Retryable bound_tab_changed"), "\(tool), \(label): \(error)")
+                    }
+                }
+            }
+            let networkManager = ServerNetworkManager.shared
+            addTeardownBlock { await networkManager.setRunPurpose(.unknown, for: fixture.connectionID) }
+
+            try bind(boundTab, in: fixture)
+            let bound = try await sourceTab()
+            XCTAssertEqual(bound, boundTab)
+            try bind(fixture.contextID, in: fixture)
+            await assertRefused("bound to another tab")
+            server.removeTabContext(forConnectionID: fixture.connectionID, clientName: nil, windowID: window.windowID)
+            await assertRefused("no binding")
+            await networkManager.setRunPurpose(.agentModeRun, for: fixture.connectionID)
+            await assertRefused("no binding, in an agent's run")
+
+            // An agent's run can't call bind_context, so it gets the advice for its other routing failures.
+            XCTAssertThrowsError(try server.requireBoundTab(
+                of: windowMetadata(for: fixture, boundTo: boundTab, byRun: true).explicitWindowRoutingHint
+            )) { error in
+                XCTAssertTrue("\(error)".contains(boundTab.uuidString), "\(error)")
+                XCTAssertTrue("\(error)".contains("Retry the tool call once."), "\(error)")
+                XCTAssertFalse("\(error)".contains("bind_context"), "\(error)")
+            }
+        }
+
+        /// A read's file is selected in the tab it was read for. If the connection is bound to another tab right before the
+        /// selection is written, neither tab gets the file.
+        @MainActor
+        func testAReadsLateSelectionIsNotWrittenAfterItsConnectionMoved() async throws {
+            let readTab = UUID()
+            let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path], additionalTabIDs: [readTab])
+            let server = fixture.window.mcpServer
+            let manager = fixture.window.workspaceManager
+            let file = StoredSelection(selectedPaths: [fixture.workspace.repoPaths[0] + "/Read.swift"])
+            for moves in [true, false] {
+                try bind(readTab, in: fixture)
+                let bound = try XCTUnwrap(server.tabContextByConnectionID[fixture.connectionID])
+                let key = try XCTUnwrap(server.readFileAutoSelectionContextKey(forReadOf: bound, connectionID: fixture.connectionID))
+                let result = await server.acceptReadFileAutoSelection(
+                    selection: file, lookupContext: .visibleWorkspace, contextKey: key, expectedBaseSelection: StoredSelection(),
+                    automaticCodemapDisposition: .preserve,
+                    publicationRevoked: {
+                        if moves {
+                            try? self.bind(fixture.contextID, in: fixture)
+                        }
+                        return false
+                    }
+                )
+                XCTAssertEqual(result == nil, moves)
+                XCTAssertEqual(manager.composeTab(with: readTab)?.selection.selectedPaths, moves ? [] : file.selectedPaths)
+                XCTAssertEqual(manager.composeTab(with: fixture.contextID)?.selection.selectedPaths, [])
+            }
+        }
+
         @MainActor
         func testRunCarryingHintOnUnboundConnectionIsSuperseded() async throws {
             let fixture = try await makeFixture(rootPaths: [makeTemporaryRoot().path])
@@ -1220,9 +1490,14 @@ import XCTest
 
         /// Calls a window tool over the fixture's connection.
         @MainActor
-        private func call(_ toolName: String, _ arguments: [String: Value], in fixture: Fixture) async throws {
+        private func call(
+            _ toolName: String,
+            _ arguments: [String: Value],
+            as metadata: MCPServerViewModel.RequestMetadata? = nil,
+            in fixture: Fixture
+        ) async throws {
             let server = fixture.window.mcpServer
-            server.setRequestMetadataOverrideForTesting(metadata(for: fixture))
+            server.setRequestMetadataOverrideForTesting(metadata ?? self.metadata(for: fixture))
             defer { server.setRequestMetadataOverrideForTesting(nil) }
             let tools = await server.windowMCPTools
             let tool = try XCTUnwrap(tools.first { $0.name == toolName })
@@ -1490,6 +1765,31 @@ import XCTest
                 connectionID: fixture.connectionID,
                 clientName: "BindContextFileAuthorityTests",
                 windowID: fixture.window.windowID
+            )
+        }
+
+        /// A call that names only the fixture's window, made while its connection was bound to `tabID`.
+        @MainActor
+        private func windowMetadata(
+            for fixture: Fixture, boundTo tabID: UUID, byRun: Bool = false
+        ) -> MCPServerViewModel.RequestMetadata {
+            let window = fixture.window
+            return MCPServerViewModel.RequestMetadata(
+                connectionID: fixture.connectionID, clientName: nil, windowID: window.windowID,
+                explicitWindowRoutingHint: .init(
+                    connectionID: fixture.connectionID, toolName: MCPWindowToolName.agentRun, windowID: window.windowID,
+                    windowStateIdentity: ObjectIdentifier(window),
+                    serverViewModelIdentity: ObjectIdentifier(window.mcpServer),
+                    provenance: .hiddenWindowArgument, boundTab: .init(id: tabID, belongsToRun: byRun)
+                )
+            )
+        }
+
+        @MainActor
+        private func bind(_ tabID: UUID, in fixture: Fixture) throws {
+            try fixture.window.mcpServer.bindTabForConnection(
+                connectionID: fixture.connectionID, clientName: nil, tabID: tabID,
+                workspaceID: fixture.workspace.id, windowID: fixture.window.windowID
             )
         }
 

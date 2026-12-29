@@ -5099,6 +5099,7 @@ class PromptViewModel: ObservableObject {
             snapshot.isPinned = false
             snapshot.activeAgentSessionID = nil
             snapshot.activeChatSessionID = nil
+            snapshot.selection = snapshot.selection.leavingOut(filesIn: manager.gitDataDirectory(for: manager.workspaces[workspaceIndex]))
             return snapshot
         case .blank:
             var blank = ComposeTabState(name: baseName, activeAgentSessionID: blankAgentSessionID)

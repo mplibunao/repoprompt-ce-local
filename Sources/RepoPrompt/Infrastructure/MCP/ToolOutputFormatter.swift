@@ -4530,6 +4530,9 @@ extension ToolOutputFormatter {
                 if responseAction == "create_tab" {
                     out.append("- **Bound to connection**: \((args["bind"]?.boolValue ?? true) ? "yes" : "no")")
                     out.append("- **Focused in UI**: \((args["focus"]?.boolValue ?? false) ? "yes" : "no")")
+                    if let notCopied = obj["not_copied"]?.stringValue {
+                        out.append("- **Not copied**: \(notCopied)")
+                    }
                 }
                 return [.text(out.joined(separator: "\n"))]
 

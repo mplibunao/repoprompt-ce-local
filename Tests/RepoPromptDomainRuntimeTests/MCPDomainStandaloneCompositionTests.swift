@@ -48,7 +48,7 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
         let snapshot = await runtime.toolRegistry.snapshot()
         XCTAssertEqual(snapshot.fingerprintsByToolName.count, 27)
         XCTAssertEqual(Set(snapshot.fingerprintsByToolName.keys), Set(canonicalNames))
-        XCTAssertEqual(snapshot.catalogFingerprint, "9a4c46f44cd14fa74c5d216a8160139b2cf61ec8efb2aed4c17d6c33a745bfc1")
+        XCTAssertEqual(snapshot.catalogFingerprint, "9d9591f8aa4e0449a8a2b866a8f036f666ddce823b59286b963892e49a561086")
 
         let protectedCandidate = await runtime.toolRegistry.resolve(
             toolName: MCPWindowToolName.manageSelection,

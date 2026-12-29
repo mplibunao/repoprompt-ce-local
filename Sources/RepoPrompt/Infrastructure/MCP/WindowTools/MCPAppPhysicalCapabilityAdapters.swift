@@ -174,7 +174,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ lookupContext: WorkspaceLookupContext,
         _ maximumSeedCount: Int
     ) async throws -> [WorkspaceFileRecord]
-    typealias BoundTabID = @MainActor @Sendable (_ connectionID: UUID?) -> UUID?
     typealias MapFileManagerErrorToMCP = @MainActor @Sendable (_ error: FileManagerError, _ action: String, _ path: String?) async -> MCPError
     typealias EnsureGitDataRootLoaded = @MainActor @Sendable (
         _ workspace: WorkspaceModel,
@@ -202,6 +201,7 @@ enum MCPAppPhysicalCapabilityAdapters {
     ) async -> FrozenPromptGitReviewContext
     typealias ParseManageSelectionInputs = @Sendable (_ rawPaths: [String], _ slicesValue: Value?) -> MCPServerViewModel.ManageSelectionInputs
     typealias ResolveFileToolLookupContext = @MainActor @Sendable (_ metadata: MCPServerViewModel.RequestMetadata) async -> WorkspaceLookupContext
+    typealias LookupContextForTab = @MainActor @Sendable (_ tab: MCPServerViewModel.TabContextSnapshot) async -> WorkspaceLookupContext
     typealias RequiredFileToolLookupContext = @MainActor @Sendable (_ metadata: MCPServerViewModel.RequestMetadata) async throws -> MCPServerViewModel.FrozenFileToolAuthority
     typealias ResolveMutationFileToolContext = @MainActor @Sendable (
         _ metadata: MCPServerViewModel.RequestMetadata,
@@ -274,6 +274,12 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ mode: String,
         _ lookupRootScope: WorkspaceLookupRootScope
     ) async -> MCPServerViewModel.AddStoredSelectionResult
+    typealias SelectCreatedFile = @MainActor @Sendable (
+        _ path: String?,
+        _ tab: MCPServerViewModel.TabContextSnapshot,
+        _ connectionID: UUID?,
+        _ lookupContext: WorkspaceLookupContext
+    ) async -> String?
     typealias RemoveStoredSelectionPaths = @MainActor @Sendable (
         _ existing: StoredSelection,
         _ paths: [String],
@@ -331,6 +337,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ requestedPath: String,
         _ absolutePhysicalPath: String,
         _ metadata: MCPServerViewModel.RequestMetadata,
+        _ tab: MCPServerViewModel.TabContextSnapshot,
         _ authority: MCPServerViewModel.FrozenFileToolAuthority
     ) async throws -> Bool
     typealias DrainReadFileAutoSelection = @MainActor @Sendable (_ metadata: MCPServerViewModel.RequestMetadata, _ requirement: MCPReadFileAutoSelectionCoordinator.DrainRequirement) async throws -> MCPReadFileAutoSelectionCoordinator.DrainResult
@@ -340,6 +347,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         _ reply: ToolResultDTOs.SearchResultDTO,
         _ resolvedPhysicalPaths: [String],
         _ metadata: MCPServerViewModel.RequestMetadata,
+        _ tab: MCPServerViewModel.TabContextSnapshot,
         _ authority: MCPServerViewModel.FrozenFileToolAuthority
     ) async throws -> Bool
     typealias WorkspaceContextMessage = @MainActor @Sendable (_ operation: String?, _ path: String?) async -> String
@@ -361,6 +369,7 @@ enum MCPAppPhysicalCapabilityAdapters {
     typealias WritePromptExportFile = @MainActor @Sendable (
         _ path: String,
         _ content: String,
+        _ selectedPaths: [String],
         _ lookupRootScope: WorkspaceLookupRootScope,
         _ mutationRootMappings: [DomainMutationPhysicalRootMapping]
     ) async throws -> String
@@ -405,7 +414,6 @@ enum MCPAppPhysicalCapabilityAdapters {
         let selectedRecordsForCurrentTabContext: SelectedRecordsForCurrentTabContext
         let physicalSelectionForCurrentTabContext: PhysicalSelectionForCurrentTabContext
         let resolveSelectedFilesForCodeStructure: ResolveSelectedFilesForCodeStructure
-        let boundTabID: BoundTabID
         let mapFileManagerErrorToMCP: MapFileManagerErrorToMCP
         let ensureGitDataRootLoaded: EnsureGitDataRootLoaded
         let logDebug: DebugLog
@@ -418,6 +426,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         let workspaceSearch: WorkspaceSearch
         let parseManageSelectionInputs: ParseManageSelectionInputs
         let resolveFileToolLookupContext: ResolveFileToolLookupContext
+        let lookupContext: LookupContextForTab
         let requiredFileToolLookupContext: RequiredFileToolLookupContext
         let resolveMutationFileToolContext: ResolveMutationFileToolContext
         let stabilizedVirtualSelection: StabilizedVirtualSelection
@@ -431,6 +440,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         let mutatePreResolvedFullFilePaths: MutatePreResolvedFullFilePaths
         let commitManageSelectionArtifactMutation: CommitManageSelectionArtifactMutation
         let addStoredSelectionPaths: AddStoredSelectionPaths
+        let selectCreatedFile: SelectCreatedFile
         let removeStoredSelectionPaths: RemoveStoredSelectionPaths
         let promoteStoredSelectionPaths: PromoteStoredSelectionPaths
         let demoteStoredSelectionPaths: DemoteStoredSelectionPaths
