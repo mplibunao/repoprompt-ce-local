@@ -907,6 +907,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     /// Per-tab suspension of snapshot commits during UI apply to prevent transient overwrites
     @Published private var suspendedSnapshotCommitTabIDs: Set<UUID> = []
     private var activationSnapshotSuspendedTabIDs: Set<UUID> = []
+    /// Workspaces whose creation is still running. The runtime's list may not have them yet.
+    private var workspaceIDsBeingCreated: Set<UUID> = []
 
     // Guard to suppress cross-tab snapshot emissions during MCP tab-context apply
     @Published private var applyingTabContextID: UUID? = nil
@@ -3546,7 +3548,9 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Only save to disk and index if not ephemeral
         if !ephemeral {
+            workspaceIDsBeingCreated.insert(newWorkspace.id)
             Task {
+                defer { workspaceIDsBeingCreated.remove(newWorkspace.id) }
                 do {
                     _ = try ensureWorkspaceDirectoryExists(for: newWorkspace)
                     // Persist this new workspace file and flush before proceeding
@@ -6034,10 +6038,13 @@ class WorkspaceManagerViewModel: ObservableObject {
             return copy.workspace
         }
         let persistedWorkspaceIDs = Set(persistedProjection.map(\.id))
+        let workspacesBeingCreated = workspaces.filter {
+            workspaceIDsBeingCreated.contains($0.id) && !$0.isEphemeral && !persistedWorkspaceIDs.contains($0.id)
+        }
         let localProjection = Self.preservingLocalEphemeralWorkspaces(
             in: persistedProjection,
             currentWorkspaces: workspaces
-        )
+        ) + workspacesBeingCreated
         if domainWorkspaceAuthorityClient != nil {
             // A projected canonical transition (external reload, cross-window commit, deletion)
             // can replace workspace content without touching this manager's dirty-tracking

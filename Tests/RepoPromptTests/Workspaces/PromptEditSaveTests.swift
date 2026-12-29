@@ -537,6 +537,42 @@ import XCTest
             }
         }
 
+        /// The runtime's list doesn't have a new workspace until its first save is done.
+        func testANewWorkspaceStaysWhenAnotherChangeArrivesDuringItsCreation() async throws {
+            try await runQuitRow("a change during a creation") { row in
+                let older = await row.stage.runtime.workspaceStore.snapshot()
+                let created = row.manager.createWorkspace(name: "Created", repoPaths: [])
+                try show(older, in: row)
+                XCTAssertNotNil(row.manager.workspace(withID: created.id))
+                try await waitUntil("its file") {
+                    (try? savedWorkspace(at: row.manager.workspaceFileURL(for: created)))?.id == created.id
+                }
+            }
+        }
+
+        /// An open command can turn a workspace into a temporary one, also while it's being created.
+        func testANewWorkspaceThatBecomesTemporaryIsListedOnce() async throws {
+            try await runQuitRow("a new temporary workspace") { row in
+                let older = await row.stage.runtime.workspaceStore.snapshot()
+                let created = row.manager.createWorkspace(name: "Created", repoPaths: [])
+                let index = try XCTUnwrap(row.manager.workspaces.firstIndex { $0.id == created.id })
+                row.manager.workspaces[index].isEphemeral = true
+                try show(older, in: row)
+                XCTAssertEqual(row.manager.workspaces.filter { $0.id == created.id }.count, 1)
+            }
+        }
+
+        func testAWorkspaceThatCouldNotBeCreatedLeavesTheListWithTheNextChange() async throws {
+            try await runQuitRow("a failed creation") { row in
+                let created = row.manager.createWorkspace(name: "Created", repoPaths: [])
+                // The creation starts after this turn. A file where its folder belongs makes it fail.
+                try "in the way".write(to: row.manager.workspaceDirectory(for: created), atomically: true, encoding: .utf8)
+                try await waitUntil("the error") { row.manager.domainWorkspaceAuthorityIssue?.workspaceID == created.id }
+                _ = try await addUnshownWorkspace(on: row.stage)
+                XCTAssertNil(row.manager.workspace(withID: created.id))
+            }
+        }
+
         /// The file keeps its place when a workspace gets another name. The window learns that place from the
         /// projection of the workspace it has created.
         func testAWorkspaceCreatedHereCanBeRenamed() async throws {
@@ -990,24 +1026,7 @@ import XCTest
                 let older = await row.stage.runtime.workspaceStore.snapshot()
                 store("newest", in: row.second, of: row)
                 try await row.manager.debugPublishWorkingDocumentToDomainAuthority(XCTUnwrap(row.manager.activeWorkspace))
-                func byID<Value>(_ value: (DomainWorkspaceSnapshot) -> Value) -> [UUID: Value] {
-                    Dictionary(uniqueKeysWithValues: older.workspaces.map { ($0.document.workspaceID, value($0)) })
-                }
-                try row.manager.applyDomainWorkspaceProjection(
-                    older.workspaces.map {
-                        try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
-                            documentBytes: $0.document.documentBytes,
-                            fileURL: $0.document.fileURL
-                        )
-                    },
-                    fileURLsByWorkspaceID: byID(\.document.fileURL),
-                    revisionsByWorkspaceID: byID(\.revisions),
-                    digestsByWorkspaceID: byID(\.document.contentDigest),
-                    healthByWorkspaceID: byID(\.health),
-                    catalogRevision: older.catalogRevision,
-                    preferredActiveWorkspaceID: row.workspace.id,
-                    publicationSequence: older.publicationSequence
-                )
+                try show(older, in: row)
                 XCTAssertEqual(row.storedTab(row.second)?.promptText, "newest")
             }
         }
@@ -1561,6 +1580,28 @@ import XCTest
             try await switchWindow(stage.window, to: workspace.id)
             XCTAssertEqual(stage.window.promptManager.promptText, "First", "\(label): the editor at the start")
             return Row(label: label, stage: stage, workspace: workspace, fileURL: fileURL)
+        }
+
+        /// Hands the window a list from the runtime, as an event or a list reload does.
+        private func show(_ snapshot: DomainWorkspaceCatalogSnapshot, in row: Row) throws {
+            func byID<Value>(_ value: (DomainWorkspaceSnapshot) -> Value) -> [UUID: Value] {
+                Dictionary(uniqueKeysWithValues: snapshot.workspaces.map { ($0.document.workspaceID, value($0)) })
+            }
+            try row.manager.applyDomainWorkspaceProjection(
+                snapshot.workspaces.map {
+                    try WorkspaceManagerViewModel.decodeDomainWorkspaceProjection(
+                        documentBytes: $0.document.documentBytes,
+                        fileURL: $0.document.fileURL
+                    )
+                },
+                fileURLsByWorkspaceID: byID(\.document.fileURL),
+                revisionsByWorkspaceID: byID(\.revisions),
+                digestsByWorkspaceID: byID(\.document.contentDigest),
+                healthByWorkspaceID: byID(\.health),
+                catalogRevision: snapshot.catalogRevision,
+                preferredActiveWorkspaceID: row.workspace.id,
+                publicationSequence: snapshot.publicationSequence
+            )
         }
 
         private func addUnshownWorkspace(on stage: Stage, firstTab: ComposeTabState? = nil) async throws -> WorkspaceModel {
