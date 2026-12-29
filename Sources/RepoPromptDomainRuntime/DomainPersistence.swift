@@ -287,6 +287,7 @@ package struct DomainPersistenceCoordinator {
     }
 
     private let configuration: DomainRuntimeConfiguration
+    private let runtimeRoot: URL
     private let identity: DomainRuntimeIdentity
     private var cancellation: DomainBlockingCancellation?
     #if DEBUG
@@ -299,6 +300,10 @@ package struct DomainPersistenceCoordinator {
         identity: DomainRuntimeIdentity
     ) {
         self.configuration = configuration
+        runtimeRoot = DomainRuntimeConfiguration.runtimeRootDirectory(
+            storageDirectory: configuration.storageDirectory,
+            profileIdentifier: configuration.profileIdentifier
+        )
         self.identity = identity
     }
 
@@ -322,7 +327,7 @@ package struct DomainPersistenceCoordinator {
         return worker
     }
 
-    /// Opening a lock creates its file, so a lock is taken only at a location inside the profile.
+    /// Writers create missing lock files, so check the location before opening one.
     private func withLock<T>(at url: URL, _ body: () throws -> T) throws -> T {
         try requireProfileOwnedFile(url)
         return try DomainPersistenceLock.withLock(
@@ -334,13 +339,6 @@ package struct DomainPersistenceCoordinator {
 
     private var workspaceRoot: URL {
         configuration.workspaceStorageDirectory
-    }
-
-    private var runtimeRoot: URL {
-        DomainRuntimeConfiguration.runtimeRootDirectory(
-            storageDirectory: configuration.storageDirectory,
-            profileIdentifier: configuration.profileIdentifier
-        )
     }
 
     private func stateDirectory(_ directory: DomainRuntimeStateDirectory) -> URL {
@@ -884,7 +882,7 @@ package struct DomainPersistenceCoordinator {
                     )
                 }
                 return try DomainPersistenceWorkspaceRefresh(
-                    workspace: isDeleted ? nil : loadWorkspace(workspaceID: workspaceID, fileURL: fileURL)?.workspace,
+                    workspace: isDeleted ? nil : loadWorkspace(workspaceID: workspaceID, fileURL: fileURL, alreadyLocked: true)?.workspace,
                     workspaceIsDeleted: isDeleted,
                     health: .writable,
                     catalogRevision: catalogRevision
@@ -1136,14 +1134,18 @@ package struct DomainPersistenceCoordinator {
     /// violation rather than load the workspace degraded or report it missing.
     private func loadWorkspace(
         workspaceID: UUID,
-        fileURL: URL
+        fileURL: URL,
+        alreadyLocked: Bool = false
     ) throws -> (workspace: DomainPersistenceBootstrap.Workspace, degradedReason: String?)? {
         try requireWorkspaceStorageBoundary([fileURL])
         // The next save replaces the revision record whether or not its contents are read here,
         // so it is checked even when a valid journal makes those contents unnecessary.
         try requireProfileOwnedFile(revisionURL(workspaceID))
-        let observedMetadata = fileMetadata(at: fileURL)
-        let savedBytes = try? Data(contentsOf: fileURL)
+        let (observedMetadata, savedBytes, journalBytes) = readWorkspaceFiles(
+            workspaceID: workspaceID,
+            fileURL: fileURL,
+            alreadyLocked: alreadyLocked
+        )
         let savedBytesDigest = savedBytes.map(DomainContentDigest.sha256)
         let savedDocument = savedBytes.flatMap {
             decodeWorkspaceDocument($0, fileURL: fileURL, expectedWorkspaceID: workspaceID)
@@ -1180,10 +1182,10 @@ package struct DomainPersistenceCoordinator {
             ), reason)
         }
 
-        #if DEBUG
-            testBeforeReadingTheJournal?()
-        #endif
-        switch loadJournal(workspaceID: workspaceID) {
+        guard let journalBytes else {
+            return degradedSavedWorkspace(reason: "workspace_changed_during_load")
+        }
+        switch decodeJournal(journalBytes) {
         case let .success(journal?):
             try requireWorkspaceStorageBoundary([journal.fileURL])
             guard journal.workspaceID == workspaceID,
@@ -1194,7 +1196,7 @@ package struct DomainPersistenceCoordinator {
             guard journal.version <= DomainWorkingJournal.schemaVersion else {
                 return degradedSavedWorkspace(reason: "future_working_journal")
             }
-            if let recovered = resolvedPendingSave(journal, expectedWorkspaceID: workspaceID) {
+            if let recovered = resolvedPendingSave(journal, expectedWorkspaceID: workspaceID, savedBytes: savedBytes) {
                 return (.init(
                     document: recovered.document,
                     savedDigest: recovered.journal.savedDigest,
@@ -1257,6 +1259,40 @@ package struct DomainPersistenceCoordinator {
         case let .failure(error):
             if Self.isWorkspaceStorageBoundaryViolation(error) { throw error }
             return degradedSavedWorkspace(reason: "working_journal_decode_failed")
+        }
+    }
+
+    private func readWorkspaceFiles(
+        workspaceID: UUID,
+        fileURL: URL,
+        alreadyLocked: Bool
+    ) -> (DomainFileMetadata, Data?, Result<Data?, Error>?) {
+        // Startup must neither create a lock file nor wait for a writer. Release before decoding either document.
+        let lock = lockURL(workspaceID)
+        let descriptor = !alreadyLocked && admitsStorageLocation(lock, within: configuration.storageDirectory)
+            ? open(lock.path, O_RDONLY | O_CLOEXEC | O_SHLOCK | O_NONBLOCK) : -1
+        defer {
+            if descriptor >= 0 { close(descriptor) }
+        }
+
+        var retries = 3
+        while true {
+            let metadata = fileMetadata(at: fileURL)
+            let saved = try? Data(contentsOf: fileURL)
+            #if DEBUG
+                testBeforeReadingTheJournal?()
+            #endif
+            let journal = readJournal(workspaceID: workspaceID)
+            // A save replaces the file atomically. Without a lock, check its identity across the journal read.
+            if alreadyLocked || descriptor >= 0 { return (metadata, saved, journal) }
+            if metadata == fileMetadata(at: fileURL), metadata.exists || saved == nil {
+                return (metadata, saved, journal)
+            }
+            guard retries > 0 else {
+                if case .failure = journal { return (metadata, saved, journal) }
+                return (metadata, saved, nil)
+            }
+            retries -= 1
         }
     }
 
@@ -1953,11 +1989,12 @@ package struct DomainPersistenceCoordinator {
 
     private func resolvedPendingSave(
         _ journal: DomainWorkingJournal,
-        expectedWorkspaceID: UUID
+        expectedWorkspaceID: UUID,
+        savedBytes: @autoclosure () -> Data?
     ) -> (journal: DomainWorkingJournal, document: DomainWorkspaceDocument)? {
         guard journal.workspaceID == expectedWorkspaceID,
               let pendingSave = journal.pendingSave,
-              let savedBytes = try? Data(contentsOf: journal.fileURL),
+              let savedBytes = savedBytes(),
               DomainContentDigest.sha256(savedBytes) == pendingSave.documentDigest,
               let document = decodeWorkspaceDocument(
                   savedBytes,
@@ -1990,20 +2027,23 @@ package struct DomainPersistenceCoordinator {
         ), document)
     }
 
-    private func loadJournal(workspaceID: UUID) -> Result<DomainWorkingJournal?, Error> {
-        let url = journalURL(workspaceID)
-        do {
+    private func readJournal(workspaceID: UUID) -> Result<Data?, Error> {
+        Result {
+            let url = journalURL(workspaceID)
             try requireProfileOwnedFile(url)
-        } catch {
-            return .failure(error)
+            guard fileManager.fileExists(atPath: url.path) else { return nil }
+            return try Data(contentsOf: url)
         }
-        guard fileManager.fileExists(atPath: url.path) else { return .success(nil) }
-        do {
-            let journal = try decoder.decode(DomainWorkingJournal.self, from: Data(contentsOf: url))
-            return .success(journal)
-        } catch {
-            return .failure(error)
+    }
+
+    private func decodeJournal(_ bytes: Result<Data?, Error>) -> Result<DomainWorkingJournal?, Error> {
+        Result {
+            try bytes.get().map { try decoder.decode(DomainWorkingJournal.self, from: $0) }
         }
+    }
+
+    private func loadJournal(workspaceID: UUID) -> Result<DomainWorkingJournal?, Error> {
+        decodeJournal(readJournal(workspaceID: workspaceID))
     }
 
     private func loadSavedRevision(workspaceID: UUID, digest: String) throws -> DomainRevisionState {
@@ -2038,7 +2078,8 @@ package struct DomainPersistenceCoordinator {
             }
             return resolvedPendingSave(
                 journal,
-                expectedWorkspaceID: document.workspaceID
+                expectedWorkspaceID: document.workspaceID,
+                savedBytes: try? Data(contentsOf: journal.fileURL)
             )?.journal ?? journal
         case .success(nil):
             let savedBytes = (try? Data(contentsOf: document.fileURL)) ?? document.documentBytes
