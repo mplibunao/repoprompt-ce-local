@@ -349,12 +349,24 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         XCTAssertEqual(textView.contentVersion, version + 1, "An attribute-only change replaces text storage once")
     }
 
-    func testFrozenParagraphKeepsTheBreakBeforeTheNextParagraph() {
-        let first = "First paragraph.\n\n"
-        let next = "Next paragraph."
-        let prefix = Self.compile(first, frozen: true).string
+    func testFrozenBlockKeepsTheSameSpacingAsTheWholeReply() {
+        let table = "| A | B |\n| --- | --- |\n| x | y |"
+        let next = "Next paragraph.\n\nLast paragraph."
+        let tail = Self.compile(next).string
+        for (name, block) in [
+            ("paragraph", "First paragraph."),
+            ("heading", "# Heading"),
+            ("unordered list", "- First\n- Second"),
+            ("ordered list", "1. First\n2. Second"),
+            ("fenced code", "~~~\nx\n~~~"),
+            ("table", table),
+            ("plain text table", table + String(repeating: "\n| x | y |", count: 301))
+        ] {
+            let prefix = block + "\n\n"
+            let joined = Self.compile(prefix, frozen: true).string + tail
 
-        XCTAssertEqual(prefix + Self.compile(next).string, Self.compile(first + next).string)
+            XCTAssertTrue(joined == Self.compile(prefix + next).string, "Spacing after \(name)")
+        }
     }
 
     #if DEBUG
@@ -411,15 +423,12 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             // Segmented rendering. The prefix and tail children each defer while hidden.
             let longBase = Self.paragraphs(300)
             let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: longBase))
-            func expectedOutputs(_ text: String) throws -> [String] {
-                let parts = try XCTUnwrap(
-                    MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: boundary.utf16Offset)
-                )
-                return [Self.compile(parts.prefix, frozen: true).string, Self.compile(parts.tail).string].sorted()
+            func expectedOutputs(_ text: String) -> [String] {
+                [Self.compile(boundary.prefix, frozen: true).string, Self.compile(boundary.tail(in: text)).string].sorted()
             }
             let segmented = MarkdownVisibilityHost(text: longBase)
             defer { segmented.close() }
-            let mountedOutputs = try expectedOutputs(longBase)
+            let mountedOutputs = expectedOutputs(longBase)
             try await waitUntil(segmented, "segmented first compile") { segmented.nativeStrings == mountedOutputs }
 
             segmented.model.isPresentationVisible = false
@@ -436,7 +445,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             XCTAssertEqual(segmented.nativeStrings, mountedOutputs)
 
             segmented.model.isPresentationVisible = true
-            let revealedOutputs = try expectedOutputs(segmentedLatest)
+            let revealedOutputs = expectedOutputs(segmentedLatest)
             try await waitUntil(segmented, "segmented reveal") { segmented.nativeStrings == revealedOutputs }
         }
 
@@ -497,7 +506,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             let base = Self.paragraphs(110)
             let long = Self.paragraphs(300)
             let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
-            let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
+            let parts = (prefix: boundary.prefix, tail: boundary.tail(in: long))
             let host = MarkdownVisibilityHost(text: base)
             defer { host.close() }
             let baseOutput = Self.compile(base).string
@@ -530,7 +539,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             let base = Self.paragraphs(110)
             let long = Self.paragraphs(300)
             let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
-            let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
+            let parts = (prefix: boundary.prefix, tail: boundary.tail(in: long))
             let partOutputs = [Self.compile(parts.prefix, frozen: true).string, Self.compile(parts.tail).string].sorted()
 
             // The reply ends while the window is hidden, after the parts cleared the single renderer.
@@ -804,9 +813,17 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
                 return XCTFail("The split must move past the fence")
             }
 
+            XCTAssertTrue(afterFence + renderedTail == Self.compile(withFence + tail).string, "Spacing after the inserted fence")
+
+            let searches = MarkdownTextView.boundarySearchCount
             host.model.text += growth
             let grown = [afterFence, Self.compile(tail + growth).string].sorted()
             try await waitUntil(host, "visible growth after replacement") { host.nativeStrings == grown }
+            XCTAssertEqual(MarkdownTextView.boundarySearchCount, searches, "Appending to a valid split must not search again")
+
+            host.model.text += "\n\n[id]: https://example.com"
+            let whole = Self.compile(host.model.text).string
+            try await waitUntil(host, "late link definition") { host.nativeStrings == [whole] }
         }
 
         func testFreezeBoundaryStopsAtTheLastCompleteLineInTheFirst32KiB() throws {
@@ -900,7 +917,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
     private static func compile(_ markdown: String, useMonospaced: Bool = false, frozen: Bool = false) -> NSAttributedString {
         var compiler = EnhancedMarkdownCompiler()
         compiler.useMonospaced = useMonospaced
-        compiler.preservesTrailingParagraphBreak = frozen
+        compiler.hasStreamingTail = frozen
         return compiler.attributedString(from: Document(parsing: markdown))
     }
 }

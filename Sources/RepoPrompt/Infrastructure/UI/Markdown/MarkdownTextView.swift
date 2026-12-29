@@ -25,7 +25,7 @@ struct MarkdownRenderSignature: Equatable {
     let useMonospaced: Bool
     let bareURLLinkificationPolicy: BareURLLinkificationPolicy
     let suppressBareLinksTouchingEndBoundary: Bool
-    let preservesTrailingParagraphBreak: Bool
+    let hasStreamingTail: Bool
 
     init(
         text: String,
@@ -34,7 +34,7 @@ struct MarkdownRenderSignature: Equatable {
         useMonospaced: Bool,
         bareURLLinkificationPolicy: BareURLLinkificationPolicy,
         suppressBareLinksTouchingEndBoundary: Bool = false,
-        preservesTrailingParagraphBreak: Bool = false
+        hasStreamingTail: Bool = false
     ) {
         self.text = text
         self.fontSize = fontSize
@@ -42,7 +42,7 @@ struct MarkdownRenderSignature: Equatable {
         self.useMonospaced = useMonospaced
         self.bareURLLinkificationPolicy = bareURLLinkificationPolicy
         self.suppressBareLinksTouchingEndBoundary = suppressBareLinksTouchingEndBoundary
-        self.preservesTrailingParagraphBreak = preservesTrailingParagraphBreak
+        self.hasStreamingTail = hasStreamingTail
     }
 
     func hasSameRenderingConfiguration(as other: Self) -> Bool {
@@ -51,7 +51,7 @@ struct MarkdownRenderSignature: Equatable {
             useMonospaced == other.useMonospaced &&
             bareURLLinkificationPolicy == other.bareURLLinkificationPolicy &&
             suppressBareLinksTouchingEndBoundary == other.suppressBareLinksTouchingEndBoundary &&
-            preservesTrailingParagraphBreak == other.preservesTrailingParagraphBreak
+            hasStreamingTail == other.hasStreamingTail
     }
 
     /// Compares bytes, because a combining mark at the start of an append changes the last character
@@ -202,7 +202,23 @@ enum MarkdownStreamingSegmentationPolicy {
 }
 
 struct MarkdownStreamingFreezeBoundary: Equatable {
-    let utf16Offset: Int
+    let prefix: String
+    /// The parser checked the start of the tail too. A replacement can put a fence there.
+    let validatedSource: String
+
+    var utf16Offset: Int {
+        prefix.utf16.count
+    }
+
+    func canReuse(in text: String) -> Bool {
+        text.utf8.count - prefix.utf8.count >= MarkdownStreamingFreezeBoundaryResolver.minimumTailUTF8Bytes
+            && text.utf8.starts(with: validatedSource.utf8)
+    }
+
+    func tail(in text: String) -> String {
+        let start = text.utf8.index(text.startIndex, offsetBy: prefix.utf8.count)
+        return String(text[start...])
+    }
 }
 
 enum MarkdownStreamingFreezeBoundaryResolver {
@@ -227,14 +243,17 @@ enum MarkdownStreamingFreezeBoundaryResolver {
         return hasAtLeastLines(extremeLineThreshold, in: text)
     }
 
+    // A definition anywhere in the reply can resolve a reference on the other side of the split.
+    static func hasIndependentBlocks(_ text: String) -> Bool {
+        text.range(of: "]:", options: .literal) == nil
+    }
+
     static func resolveBoundary(in text: String) -> MarkdownStreamingFreezeBoundary? {
-        guard shouldConsiderSegmentation(for: text) else { return nil }
+        guard shouldConsiderSegmentation(for: text), hasIndependentBlocks(text) else { return nil }
         let utf8 = text.utf8
         let total = utf8.count
 
-        // A link definition anywhere in the reply can resolve a reference on the other side of the split.
         guard total >= minimumPrefixUTF8Bytes + minimumTailUTF8Bytes,
-              text.range(of: "]:", options: .literal) == nil,
               let probe = boundaryProbe(in: utf8, total: total)
         else {
             return nil
@@ -274,17 +293,7 @@ enum MarkdownStreamingFreezeBoundaryResolver {
 
         guard let utf8Offset = lastValidUTF8Offset else { return nil }
         let boundaryIndex = utf8.index(utf8.startIndex, offsetBy: utf8Offset)
-        let utf16Offset = text.utf16.distance(from: text.utf16.startIndex, to: boundaryIndex)
-        return MarkdownStreamingFreezeBoundary(utf16Offset: utf16Offset)
-    }
-
-    static func split(text: String, atUTF16Offset utf16Offset: Int) -> (prefix: String, tail: String)? {
-        guard utf16Offset > 0, utf16Offset < text.utf16.count else { return nil }
-        let boundaryIndex = String.Index(utf16Offset: utf16Offset, in: text)
-        return (
-            prefix: String(text[..<boundaryIndex]),
-            tail: String(text[boundaryIndex...])
-        )
+        return MarkdownStreamingFreezeBoundary(prefix: String(text[..<boundaryIndex]), validatedSource: probe.source)
     }
 
     /// Scans at most 32 KiB of complete lines so the CommonMark pass stays bounded even when no cut exists.
@@ -473,6 +482,28 @@ private struct MarkdownRenderObservation: Equatable {
     let isPresentationVisible: Bool
 }
 
+/// Publishing a compile can run the body again for the same input, even when no split was possible.
+private final class MarkdownStreamingBoundarySearch {
+    private var didSearch = false
+    private var result: MarkdownStreamingFreezeBoundary?
+
+    @MainActor
+    func resolve(in text: String, reusing previous: MarkdownStreamingFreezeBoundary?) -> MarkdownStreamingFreezeBoundary? {
+        if !didSearch {
+            didSearch = true
+            if let previous, previous.canReuse(in: text) {
+                result = MarkdownStreamingFreezeBoundaryResolver.hasIndependentBlocks(text) ? previous : nil
+            } else {
+                #if DEBUG
+                    MarkdownTextView.boundarySearchCount += 1
+                #endif
+                result = MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text)
+            }
+        }
+        return result
+    }
+}
+
 private struct SegmentedStreamingMarkdownTextView: View, Equatable {
     let text: String
     let allowInteraction: Bool
@@ -480,67 +511,24 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
     let useMonospaced: Bool
     let bareURLLinkificationPolicy: BareURLLinkificationPolicy
     let suppressBareLinksTouchingEndBoundary: Bool
-    let initialBoundary: MarkdownStreamingFreezeBoundary
-
-    /// A replacement can leave the prefix intact but put a table or fence at the start of the tail.
-    @State private var lastSplit: (text: String, boundary: MarkdownStreamingFreezeBoundary)
-
-    init(
-        text: String,
-        allowInteraction: Bool,
-        forceTextColor: Color?,
-        useMonospaced: Bool,
-        bareURLLinkificationPolicy: BareURLLinkificationPolicy,
-        suppressBareLinksTouchingEndBoundary: Bool,
-        initialBoundary: MarkdownStreamingFreezeBoundary
-    ) {
-        self.text = text
-        self.allowInteraction = allowInteraction
-        self.forceTextColor = forceTextColor
-        self.useMonospaced = useMonospaced
-        self.bareURLLinkificationPolicy = bareURLLinkificationPolicy
-        self.suppressBareLinksTouchingEndBoundary = suppressBareLinksTouchingEndBoundary
-        self.initialBoundary = initialBoundary
-        _lastSplit = State(initialValue: (text, initialBoundary))
-    }
+    let boundary: MarkdownStreamingFreezeBoundary
 
     var body: some View {
-        let isAppend = text.utf8.starts(with: lastSplit.text.utf8)
-        let boundary = isAppend ? lastSplit.boundary : initialBoundary
-        if let segments = MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: boundary.utf16Offset) {
-            VStack(alignment: .leading, spacing: 0) {
-                if !segments.prefix.isEmpty {
-                    MarkdownTextView(
-                        text: segments.prefix,
-                        isMarkdown: true,
-                        allowInteraction: allowInteraction,
-                        forceTextColor: forceTextColor,
-                        useMonospaced: useMonospaced,
-                        bareURLLinkificationPolicy: bareURLLinkificationPolicy,
-                        suppressBareLinksTouchingEndBoundary: false,
-                        preservesTrailingParagraphBreak: true,
-                        renderCadence: .immediate,
-                        allowsStreamingSegmentation: false
-                    )
-                }
-                MarkdownTextView(
-                    text: segments.tail,
-                    isMarkdown: true,
-                    allowInteraction: allowInteraction,
-                    forceTextColor: forceTextColor,
-                    useMonospaced: useMonospaced,
-                    bareURLLinkificationPolicy: bareURLLinkificationPolicy,
-                    suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
-                    renderCadence: .streamingCoalesced,
-                    allowsStreamingSegmentation: false
-                )
-            }
-            .onChange(of: text) { _, current in
-                lastSplit = (current, boundary)
-            }
-        } else {
+        VStack(alignment: .leading, spacing: 0) {
             MarkdownTextView(
-                text: text,
+                text: boundary.prefix,
+                isMarkdown: true,
+                allowInteraction: allowInteraction,
+                forceTextColor: forceTextColor,
+                useMonospaced: useMonospaced,
+                bareURLLinkificationPolicy: bareURLLinkificationPolicy,
+                suppressBareLinksTouchingEndBoundary: false,
+                hasStreamingTail: true,
+                renderCadence: .immediate,
+                allowsStreamingSegmentation: false
+            )
+            MarkdownTextView(
+                text: boundary.tail(in: text),
                 isMarkdown: true,
                 allowInteraction: allowInteraction,
                 forceTextColor: forceTextColor,
@@ -551,16 +539,6 @@ private struct SegmentedStreamingMarkdownTextView: View, Equatable {
                 allowsStreamingSegmentation: false
             )
         }
-    }
-
-    static func == (lhs: SegmentedStreamingMarkdownTextView, rhs: SegmentedStreamingMarkdownTextView) -> Bool {
-        lhs.text == rhs.text &&
-            lhs.allowInteraction == rhs.allowInteraction &&
-            lhs.forceTextColor == rhs.forceTextColor &&
-            lhs.useMonospaced == rhs.useMonospaced &&
-            lhs.bareURLLinkificationPolicy == rhs.bareURLLinkificationPolicy &&
-            lhs.suppressBareLinksTouchingEndBoundary == rhs.suppressBareLinksTouchingEndBoundary &&
-            lhs.initialBoundary == rhs.initialBoundary
     }
 }
 
@@ -576,11 +554,15 @@ struct MarkdownTextView: View, Equatable {
     let bareURLLinkificationPolicy: BareURLLinkificationPolicy
     let suppressBareLinksTouchingEndBoundary: Bool
     let renderCadence: MarkdownRenderCadence
-    private let preservesTrailingParagraphBreak: Bool
+    private let hasStreamingTail: Bool
     private let allowsStreamingSegmentation: Bool
-    /// Resolve once per view value so publishing compiled text can reevaluate the body
-    /// without searching for a split again.
-    private let segmentedBoundary: MarkdownStreamingFreezeBoundary?
+    private let boundarySearch: MarkdownStreamingBoundarySearch?
+    @State private var frozenBoundary: MarkdownStreamingFreezeBoundary?
+
+    private var segmentedBoundary: MarkdownStreamingFreezeBoundary? {
+        boundarySearch?.resolve(in: text, reusing: frozenBoundary)
+    }
+
     @Environment(\.windowIsPresentationVisible) private var windowIsPresentationVisible
     @Environment(\.revealedMarkdownInstalls) private var revealedMarkdownInstalls
     @Environment(\.markdownFileLinkOpener) private var markdownFileLinkOpener
@@ -618,7 +600,7 @@ struct MarkdownTextView: View, Equatable {
         useMonospaced: Bool = false,
         bareURLLinkificationPolicy: BareURLLinkificationPolicy = .disabled,
         suppressBareLinksTouchingEndBoundary: Bool = false,
-        preservesTrailingParagraphBreak: Bool = false,
+        hasStreamingTail: Bool = false,
         renderCadence: MarkdownRenderCadence = .immediate,
         allowsStreamingSegmentation: Bool = true
     ) {
@@ -629,7 +611,7 @@ struct MarkdownTextView: View, Equatable {
         self.useMonospaced = useMonospaced
         self.bareURLLinkificationPolicy = bareURLLinkificationPolicy
         self.suppressBareLinksTouchingEndBoundary = suppressBareLinksTouchingEndBoundary
-        self.preservesTrailingParagraphBreak = preservesTrailingParagraphBreak
+        self.hasStreamingTail = hasStreamingTail
         self.renderCadence = renderCadence
         self.allowsStreamingSegmentation = allowsStreamingSegmentation
         if MarkdownStreamingSegmentationPolicy.shouldUseSegmentedRenderer(
@@ -638,12 +620,9 @@ struct MarkdownTextView: View, Equatable {
             renderCadence: renderCadence,
             text: text
         ) {
-            #if DEBUG
-                Self.boundarySearchCount += 1
-            #endif
-            segmentedBoundary = MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text)
+            boundarySearch = MarkdownStreamingBoundarySearch()
         } else {
-            segmentedBoundary = nil
+            boundarySearch = nil
         }
     }
 
@@ -655,7 +634,7 @@ struct MarkdownTextView: View, Equatable {
             lhs.useMonospaced == rhs.useMonospaced &&
             lhs.bareURLLinkificationPolicy == rhs.bareURLLinkificationPolicy &&
             lhs.suppressBareLinksTouchingEndBoundary == rhs.suppressBareLinksTouchingEndBoundary &&
-            lhs.preservesTrailingParagraphBreak == rhs.preservesTrailingParagraphBreak &&
+            lhs.hasStreamingTail == rhs.hasStreamingTail &&
             lhs.renderCadence == rhs.renderCadence &&
             lhs.allowsStreamingSegmentation == rhs.allowsStreamingSegmentation &&
             lhs.fontScale.preset.scaleFactor == rhs.fontScale.preset.scaleFactor
@@ -664,6 +643,11 @@ struct MarkdownTextView: View, Equatable {
     var body: some View {
         if isMarkdown {
             markdownBody
+                .onChange(of: segmentedBoundary, initial: true) { _, current in
+                    if frozenBoundary != current {
+                        frozenBoundary = current
+                    }
+                }
                 .onAppear {
                     updateMarkdownRenderingLifecycle()
                 }
@@ -712,7 +696,7 @@ struct MarkdownTextView: View, Equatable {
                 useMonospaced: useMonospaced,
                 bareURLLinkificationPolicy: bareURLLinkificationPolicy,
                 suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
-                initialBoundary: segmentedBoundary
+                boundary: segmentedBoundary
             )
         } else {
             markdownContent
@@ -737,7 +721,7 @@ struct MarkdownTextView: View, Equatable {
                 useMonospaced: useMonospaced,
                 bareURLLinkificationPolicy: bareURLLinkificationPolicy,
                 suppressBareLinksTouchingEndBoundary: suppressBareLinksTouchingEndBoundary,
-                preservesTrailingParagraphBreak: preservesTrailingParagraphBreak
+                hasStreamingTail: hasStreamingTail
             ),
             cadence: renderCadence
         )
@@ -873,7 +857,7 @@ struct MarkdownTextView: View, Equatable {
         compiler.useMonospaced = signature.useMonospaced
         compiler.bareURLLinkificationPolicy = signature.bareURLLinkificationPolicy
         compiler.suppressBareLinksTouchingEndBoundary = signature.suppressBareLinksTouchingEndBoundary
-        compiler.preservesTrailingParagraphBreak = signature.preservesTrailingParagraphBreak
+        compiler.hasStreamingTail = signature.hasStreamingTail
         var compiled = compiler.attributedString(from: document)
         if let forceTextColor = signature.forceTextColor {
             compiled = applyTextColor(

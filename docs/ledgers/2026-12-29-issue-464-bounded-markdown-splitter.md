@@ -6,6 +6,7 @@
 | 2. Cancel a skipped reveal | Implemented | Two builders | `fix(markdown): clear the pending reveal when the text reverts` |
 | 3. Keep links intact and recheck the split on replacement | Implemented | Second builder | `fix(markdown): keep reference links intact and recheck the frozen text` |
 | 4. Preserve paragraph breaks and check the entire reply on replacement | Implemented | Second builder | `fix(markdown): preserve paragraph breaks and refresh the split on replacement` |
+| 5. Keep block spacing and reuse a checked split | Implemented | Second builder | `fix(markdown): keep block spacing and reuse the checked split` |
 
 ## 1. Search and fences
 
@@ -22,11 +23,11 @@
 
 A definition at the end of a reply can resolve a link at the start. Like upstream PR 2049, the resolver scans the entire reply once for `]:`. It skips the split on any match, even inside a code example. The split leaves at least 8,000 UTF-8 bytes before it and 4,000 after it. The old search also required 120 lines in the tail. Now a reply with just a few long paragraphs can split.
 
-## 4. Paragraph breaks and changes to the tail
+## 4 and 5. Block spacing and changes to the tail
 
-The compiler normally drops the break after the last paragraph. In a split reply another block follows it in a second view. Like upstream PR 2049, the compiler now preserves the break after a top-level paragraph at the end of the frozen part. The test compares the joined text with the same paragraphs compiled together.
+Upstream PR 2049 splits only between paragraphs. This port also splits after headings, lists, closed fences and tables. The compiler now treats the tail as the next block when it adds space after the last top-level block. The test compares the joined text with the whole reply for each kind of block, including both table layouts.
 
-The view checks whether the new text starts with every byte of the previous reply. It reuses the split on an append and takes the fresh search result on a replacement. Checking only the frozen part missed a fence inserted at the start of the tail. The hosted test changes the first paragraph, inserts that fence and then appends text with the window visible.
+The first replacement check compared the entire previous reply and saved it again on every append. The view now compares just the bytes the parser checked, at most 32 KiB. They include the start of the tail, so a fence inserted there forces a new search. On a match the view keeps the split without parsing again or updating the stored split. The check for link definitions still covers the entire reply.
 
 ## Limits
 
