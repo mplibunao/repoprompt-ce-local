@@ -5,6 +5,7 @@
 | Redraw only changed rows and keep their state across reorders | Implemented | Sidebar port, part 1 | `perf(sidebar): skip unchanged chat rows and keep their state on reorder` |
 | Keep commands on the original chat and refresh date headers and worktree badges | Implemented | Sidebar port, review | `fix(sidebar): keep pending commands tied to their original chat` |
 | Keep selected chats and related tabs tied to their original IDs | Implemented | Sidebar port, selection review | `fix(sidebar): check selected and related chats before removal` |
+| Stop removal when a related chat is open in another tab or a new archived child appears | Implemented | Sidebar port, archive review | `fix(sidebar): recheck related chats before deleting a parent` |
 
 ## Scope
 
@@ -24,7 +25,13 @@ The sidebar consults the indexed merge badge only when the live chat has no merg
 
 ## Evidence
 
-On the build 89 base, 57 tests passed, including 13 rendering tests and five archive tests. Formatting, strict lint and the RepoPrompt build passed. All 13 rendering tests also passed with the temporary switches off. Each of the 12 switches then failed its intended assertion.
+On the build 89 base, 60 tests passed, including 16 rendering tests and five archive tests. Formatting, strict lint and the RepoPrompt build passed. All 16 rendering tests passed with the temporary switches off. Each of the five regressions failed at the expected assertion.
+
+- A new archived child appeared during preflight. Without the final check for archived children, Delete removed the parent alone.
+- The index placed chat A in a tab showing B, while another tab explicitly owned A. Without the ownership check, deleting A removed both tabs.
+- Replacing a selected archived chat stopped the whole Delete before preflight and refreshed the archive. Without the ID check, Delete started preflight. Skipping the reload left the old chat on screen. In a hosted list, clearing a stale selection preserved a partial result. Without the notice check, the list reported that nothing changed.
+
+At `4f093407d`, 57 tests passed, including 13 rendering tests and five archive tests. Formatting, strict lint and the RepoPrompt build passed. All 13 rendering tests also passed with the temporary switches off. Each of the 12 switches then failed its intended assertion.
 
 - Switching a selected chat before confirmation or during preflight stopped Delete. Delete also stopped when a blank tab got its first chat. Taking IDs at confirmation, ignoring a blank tab or skipping the second check let Delete proceed. Keeping a stale selection left it visible after a refresh.
 - Delete and Archive left an unrelated chat in a child tab alone. Without the child ID checks, each action removed the tab from the open list.
@@ -43,5 +50,7 @@ The day test covers only the open list. No test exercises the archive at midnigh
 ## Limits
 
 Bulk Delete checks the original IDs of selected archived chats. Clear builds its targets at confirmation and checks only the archive and tab IDs of those targets. It includes chats beyond the visible page, even when the archive is collapsed. Protecting Clear would require capturing that full set when the confirmation opens. Issue #734 covers Clear, deletion by tab ID and the warning for related chats. Confirming Delete on a tab can erase more than one saved chat. The tests check the workspace tabs and sidebar state only.
+
+If a sub-agent's tab contains two chats of the same parent and has no stored chat ID, the sidebar refuses to delete the parent. Deleting the sub-agent's row first lets the user delete the parent.
 
 On an unlinked tab, the list excludes a chat already open in another tab, but the command check can still pick it from the index and refuse the command. Changing only that check could let Rename write the title to the other chat because Rename looks up the chat ID again.

@@ -221,6 +221,101 @@
             }
         }
 
+        func testBulkDeleteStopsWhenASelectedArchivedChatChanges() async throws {
+            let fixture = Fixture(chatCount: 3)
+            fixture.enableRowCommands()
+            let archived = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+            fixture.workspace.stashedTabs = [archived]
+            fixture.publishTabs()
+            let sidebar = fixture.viewModel.ui.sessionSidebar
+            let displayed = fixture.projection()
+            let activeID = fixture.workspace.composeTabs[1].id
+            let selection: [AgentSidebarSelectionIdentity] = [
+                .active(tabID: activeID), .archived(stashedTabID: archived.id, tabID: archived.tab.id)
+            ]
+            for row in selection {
+                XCTAssertEqual(fixture.viewModel.handleSidebarSelectionGesture(
+                    .toggle, identity: row, projection: displayed, workspaceID: fixture.workspace.id
+                ), .selectionChanged)
+            }
+
+            let replacement = UUID()
+            fixture.workspace.stashedTabs[0].tab.activeAgentSessionID = replacement
+            fixture.publishTabs(refreshList: false)
+            let targets = try XCTUnwrap(fixture.viewModel.sidebarBulkMutationTargets(
+                selectionState: sidebar.selectionState, projection: fixture.projection(),
+                composeTabs: fixture.workspace.composeTabs, stashedTabs: fixture.workspace.stashedTabs
+            ))
+            fixture.prompt.agentSessionCascadeSnapshotResolver = { _, _, _ in .init() }
+            var reachedPreflight = false
+            let token = fixture.prompt.setComposeTabsRemovalPreflight { _, _, _ in
+                reachedPreflight = true
+                return .proceed
+            }
+            defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
+            try await perform(.delete, targets: targets, in: fixture)
+            XCTAssertFalse(reachedPreflight, "A replaced archive selection must stop the whole Delete before preflight")
+            XCTAssertTrue(fixture.manager.activeWorkspace?.composeTabs.contains { $0.id == activeID } == true)
+            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs.first?.tab.activeAgentSessionID, replacement)
+            XCTAssertEqual(fixture.prompt.sidebarWorkspaceSnapshot?.stashedTabs.first?.tab.activeAgentSessionID, replacement, "A refused Delete must refresh the archive")
+            XCTAssertEqual(sidebar.selectionState.notice?.severity, .warning)
+        }
+
+        func testArchivedParentStaysWhenAnArchivedChildAppearsDuringPreflight() async throws {
+            let fixture = Fixture(chatCount: 3)
+            fixture.enableRowCommands()
+            fixture.viewModel.test_setSidebarAutoArchiveDependencies(promptManager: fixture.prompt, workspaceManager: fixture.manager)
+            let child = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+            let parent = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+            let parentID = try XCTUnwrap(parent.tab.activeAgentSessionID)
+            let childID = try XCTUnwrap(child.tab.activeAgentSessionID)
+            fixture.workspace.stashedTabs = [parent]
+            fixture.publishTabs()
+            let targets = AgentModeViewModel.SidebarBulkMutationTargets(
+                workspaceID: fixture.workspace.id, activeDeleteTabIDs: [],
+                archivedDeleteTargets: [.init(stashedTabID: parent.id, tabID: parent.tab.id)],
+                stashTabIDs: [], pinTabIDs: [], unpinTabIDs: [],
+                sessionIDs: [.archived(stashedTabID: parent.id, tabID: parent.tab.id): parentID]
+            )
+            let token = fixture.prompt.setComposeTabsRemovalPreflight { _, reason, _ in
+                XCTAssertEqual(reason, .deleteStashed)
+                fixture.workspace.stashedTabs.append(child)
+                var entries = fixture.viewModel.ownerValidatedSessionIndex
+                entries[childID]?.parentSessionID = parentID
+                fixture.installIndex(entries)
+                fixture.publishTabs(refreshList: false)
+                return .proceed
+            }
+            defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
+            try await perform(.delete, targets: targets, in: fixture, origin: .command)
+            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs.map(\.id), [parent.id, child.id], "A new archived child must stop parent deletion")
+            XCTAssertEqual(fixture.viewModel.ui.sessionSidebar.selectionState.notice?.severity, .warning)
+        }
+
+        func testDeleteRefusesAnIndexedChatThatAnotherTabOwns() async throws {
+            let fixture = Fixture(chatCount: 3)
+            fixture.enableRowCommands()
+            fixture.viewModel.test_setSidebarAutoArchiveDependencies(promptManager: fixture.prompt, workspaceManager: fixture.manager)
+            let tabs = fixture.workspace.composeTabs
+            let chatA = try XCTUnwrap(tabs[1].activeAgentSessionID)
+            let chatB = try XCTUnwrap(tabs[2].activeAgentSessionID)
+            fixture.workspace.composeTabs[2].activeAgentSessionID = nil
+            var entries = fixture.viewModel.ownerValidatedSessionIndex
+            entries[chatA] = indexedChat(chatA, tabID: tabs[2].id, at: .distantFuture)
+            fixture.installIndex(entries)
+            fixture.publishTabs()
+            XCTAssertEqual(fixture.viewModel.boundSessionID(for: tabs[2].id), chatA)
+            XCTAssertEqual(fixture.projection().pagedSessions.first { $0.tabID == tabs[2].id }?.sessionID, chatB)
+            let targets = AgentModeViewModel.SidebarBulkMutationTargets(
+                workspaceID: fixture.workspace.id, activeDeleteTabIDs: [tabs[1].id], archivedDeleteTargets: [],
+                stashTabIDs: [], pinTabIDs: [], unpinTabIDs: [], sessionIDs: [.active(tabID: tabs[1].id): chatA]
+            )
+            try await perform(.delete, targets: targets, in: fixture, origin: .command)
+            XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.map(\.id), tabs.map(\.id), "Deleting A must spare the tab showing B")
+            XCTAssertEqual(fixture.prompt.sidebarWorkspaceSnapshot?.composeTabs.last?.id, tabs[2].id)
+            XCTAssertEqual(fixture.viewModel.ui.sessionSidebar.selectionState.notice?.severity, .warning)
+        }
+
         func testReplacementClearsTheSelectionWhenTheListRefreshes() async throws {
             let fixture = Fixture(chatCount: 2)
             let sidebar = fixture.viewModel.ui.sessionSidebar
@@ -239,6 +334,18 @@
             try await waitUntil(in: host, label: "stale selection dismissed") { sidebar.selectionState.notice != nil }
             XCTAssertTrue(sidebar.selectionState.selectedIdentities.isEmpty, "A replacement must clear the selection")
             XCTAssertEqual(sidebar.selectionState.notice?.severity, .warning)
+
+            try await waitUntil(in: host, label: "replacement row") { secondRow?.isSelected == false }
+            XCTAssertEqual(secondRow?.onSelectionGesture(.toggle), .selectionChanged)
+            let token = try XCTUnwrap(sidebar.beginBulkAction(
+                kind: .delete, origin: .selection, presentationTargets: [.active(tabID: tabID)],
+                commandProgressPlacement: nil, workspaceID: fixture.workspace.id
+            ))
+            let partial = AgentSidebarBulkActionNotice(severity: .warning, title: "Bulk action partially completed", message: "One chat changed.")
+            fixture.replaceSecondChat(with: UUID())
+            sidebar.finishBulkAction(token: token, workspaceID: fixture.workspace.id, notice: partial)
+            try await waitUntil(in: host, label: "selection cleared after partial deletion") { sidebar.selectionState.selectedIdentities.isEmpty }
+            XCTAssertEqual(sidebar.selectionState.notice, partial, "A refresh must preserve the partial result")
         }
 
         func testParentRemovalRefusesAnOlderChildsTabShowingAnUnrelatedChat() async throws {
@@ -250,12 +357,7 @@
             let current = try XCTUnwrap(tabs[1].activeAgentSessionID)
             let older = UUID()
             var entries = fixture.viewModel.ownerValidatedSessionIndex
-            entries[older] = AgentSessionIndexEntry(
-                id: older, tabID: tabs[1].id, name: "Old child", lastUserMessageAt: .distantPast, savedAt: .distantPast,
-                lastRunStateRaw: nil, itemCount: 1, agentKindRaw: nil, agentModelRaw: nil, agentReasoningEffortRaw: nil,
-                autoEditEnabled: false, parentSessionID: parent, hasUnknownConversationContent: false, isMCPOriginated: false,
-                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
-            )
+            entries[older] = indexedChat(older, tabID: tabs[1].id, at: .distantPast, parent: parent)
             fixture.workspace.composeTabs[1].activeAgentSessionID = nil
             fixture.installIndex(entries)
             fixture.publishTabs()
@@ -632,6 +734,15 @@
                 }
             }
             return nil
+        }
+
+        private func indexedChat(_ id: UUID, tabID: UUID, at date: Date, parent: UUID? = nil) -> AgentSessionIndexEntry {
+            AgentSessionIndexEntry(
+                id: id, tabID: tabID, name: "Indexed chat", lastUserMessageAt: date, savedAt: date,
+                lastRunStateRaw: nil, itemCount: 1, agentKindRaw: nil, agentModelRaw: nil, agentReasoningEffortRaw: nil,
+                autoEditEnabled: false, parentSessionID: parent, hasUnknownConversationContent: false, isMCPOriginated: false,
+                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+            )
         }
 
         private func perform(

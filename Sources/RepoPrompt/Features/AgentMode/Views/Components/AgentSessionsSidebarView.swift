@@ -718,7 +718,9 @@ struct AgentModeSessionsListView: View, Equatable {
             guard changed else { return }
             showingBulkDeleteConfirmation = false
             sidebarUI.clearSelection()
-            sidebarUI.showStaleChatNotice()
+            if sidebarUI.selectionState.notice == nil {
+                sidebarUI.showStaleChatNotice()
+            }
         }
         .task(id: selectionRenderIdentity) {
             sidebarUI.reconcileSelection(

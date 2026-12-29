@@ -4002,7 +4002,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             for tabID in node.composeTabIDs where !tabIDs.contains(tabID) {
                 plan.composeSessionIDs[tabID, default: []].insert(sessionID)
             }
-            if reason == .close {
+            if reason != .stash {
                 for id in node.stashedTabIDs where !stashedTabIDs.contains(id) {
                     plan.stashedSessionIDs[id] = sessionID
                 }

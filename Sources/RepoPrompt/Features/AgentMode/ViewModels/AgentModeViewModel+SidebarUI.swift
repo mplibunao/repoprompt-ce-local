@@ -196,10 +196,18 @@ extension AgentModeViewModel {
             }
         }
         let contextIsCurrent: @MainActor () -> Bool = { [weak self] in
-            guard let self, workspaceManager?.activeWorkspaceID == workspaceID,
+            guard let self, let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID,
                   ui.sessionSidebar.isCurrentBulkAction(token: token, workspaceID: workspaceID)
             else { return false }
-            return pendingRows.allSatisfy { self.sidebarRowIsCurrent($0.row, workspaceID: workspaceID, sessionID: $0.sessionID) }
+            return pendingRows.allSatisfy { row, sessionID in
+                guard self.sidebarRowIsCurrent(row, workspaceID: workspaceID, sessionID: sessionID) else { return false }
+                guard !presentationTargets.contains(row), let sessionID else { return true }
+                // The index can still list a chat under a related tab after it moved to another tab.
+                let ownsChat: (ComposeTabState) -> Bool = { tab in
+                    tab.id != row.tabID && self.authoritativeSessionID(for: tab) == sessionID
+                }
+                return !workspace.composeTabs.contains(where: ownsChat) && !workspace.stashedTabs.contains { ownsChat($0.tab) }
+            }
         }
         let onProjectionRemovalCommitted: PromptViewModel.ComposeTabsProjectionRemovalCallback = { [weak self] tabIDs in
             // Removed rows must not block cleanup of their archived children.
@@ -269,6 +277,11 @@ extension AgentModeViewModel {
                         : "The workspace or requested chats changed before the action could be applied."
                 )
             }
+        }
+        if notice != nil, origin == .selection, action == .delete || action == .stash,
+           let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID
+        {
+            promptManager.loadComposeTabsFromWorkspace(workspace)
         }
         ui.sessionSidebar.finishBulkAction(
             token: token,
