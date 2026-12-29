@@ -1,4 +1,5 @@
 import Combine
+import Foundation
 
 @MainActor
 final class AgentContextDrawerPresentationStore: ObservableObject {
@@ -19,6 +20,13 @@ final class AgentContextDrawerDetailStore: ObservableObject {
     @Published var filesSubtab: AgentContextDrawerUIStore.FilesSubtab = .files
     @Published var fileFilterText = ""
     @Published var selectionSort: AgentContextDrawerUIStore.SelectionSort = .tokensDescending
+    #if DEBUG
+        /// The tab whose files the open panel has drawn. Nil while it hides them for a switch.
+        var drawnTabForTesting: WorkspaceSelectionIdentity?
+        /// What the Add button does that was drawn with it. The action keeps the panel alive, so only a test asks for it.
+        var drawnAddActionForTesting: (() -> Void)?
+        var keepsAddActionForTesting = false
+    #endif
 }
 
 @MainActor

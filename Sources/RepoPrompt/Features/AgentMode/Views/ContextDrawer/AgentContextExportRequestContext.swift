@@ -70,7 +70,8 @@ struct AgentContextExportViewContext {
         makeModelRequest(flushPendingUI: false).identity
     }
 
-    func makeModelRequest(flushPendingUI: Bool = true) -> AgentSelectedFilesModelRequest {
+    /// `flushPendingUI` first stores what the file view shows.
+    func makeModelRequest(flushPendingUI: Bool) -> AgentSelectedFilesModelRequest {
         let source = makeExportSource(flushPendingUI: flushPendingUI)
         let cfg = promptManager.resolvePromptContext()
         let filePathDisplay = promptManager.filePathDisplayOption
@@ -104,6 +105,7 @@ struct AgentContextExportViewContext {
             selectionCoordinator?.selectionSnapshot(for: $0, flushPendingUIIfActive: flushPendingUI)
         }
         return AgentContextExportSourceBuildRequest(
+            workspaceID: selectionCoordinator?.activeSelectionIdentity()?.workspaceID,
             requestedTabID: requestedTabID,
             activeComposeTabID: activeComposeTabID,
             activePromptText: promptManager.promptText,
@@ -117,19 +119,17 @@ struct AgentContextExportViewContext {
     }
 
     func tabMatchesSelectionChange(_ change: WorkspaceSelectionCoordinator.Change) -> Bool {
-        let tabID = currentTabID
-            ?? selectionCoordinator?.activeTabID()
-            ?? promptManager.activeComposeTabID
-        return change.tabID == tabID
+        let activeIdentity = selectionCoordinator?.activeSelectionIdentity()
+        let tabID = currentTabID ?? activeIdentity?.tabID ?? promptManager.activeComposeTabID
+        return change.tabID == tabID && change.identity?.workspaceID == activeIdentity?.workspaceID
     }
 
     func activeSelectionMutationTarget(
         for source: AgentContextExportSource
     ) -> AgentContextSelectionMutationTarget? {
         guard let selectionCoordinator,
-              let sourceTabID = source.tabID,
               let identity = selectionCoordinator.activeSelectionIdentity(),
-              identity.tabID == sourceTabID
+              identity == source.selectionIdentity
         else { return nil }
         return AgentContextSelectionMutationTarget(
             identity: identity,

@@ -4997,6 +4997,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard isHydrationGenerationCurrent(hydrationGeneration, workspaceID: activeWS.id) else {
             return .cancelled("Workspace switch to \"\(newWorkspace.name)\" was superseded while replaying hydrated selection.")
         }
+        // An open context panel looks for the files as soon as the workspace changes, before its folders are there.
+        if let identity = selectionCoordinator?.activeSelectionIdentity() {
+            selectionCoordinator?.announceStoredSelection(for: identity)
+        }
 
         #if DEBUG
             let postHydrationRefreshStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()

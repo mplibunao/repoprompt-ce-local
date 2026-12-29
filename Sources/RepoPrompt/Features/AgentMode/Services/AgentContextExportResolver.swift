@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 
 struct AgentContextExportSource: Equatable {
+    let workspaceID: UUID?
     let tabID: UUID?
     let promptText: String
     let selection: StoredSelection
@@ -10,12 +11,18 @@ struct AgentContextExportSource: Equatable {
     let activeAgentSessionID: UUID?
     let worktreeBindings: [AgentSessionWorktreeBinding]
 
+    var selectionIdentity: WorkspaceSelectionIdentity? {
+        guard let workspaceID, let tabID else { return nil }
+        return WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+    }
+
     var hasWorktreeBindings: Bool {
         activeAgentSessionID != nil && !worktreeBindings.isEmpty
     }
 
     var exportContextIdentity: AgentContextExportIdentity {
         AgentContextExportIdentity(
+            workspaceID: workspaceID,
             tabID: tabID,
             selection: selection,
             activeAgentSessionID: activeAgentSessionID,
@@ -29,6 +36,8 @@ struct AgentContextExportSource: Equatable {
 }
 
 struct AgentContextExportIdentity: Equatable, Hashable {
+    /// A copy of a workspace has the same tab IDs.
+    let workspaceID: UUID?
     let tabID: UUID?
     let selection: StoredSelection
     let activeAgentSessionID: UUID?
@@ -72,6 +81,7 @@ struct AgentContextSelectionSummary: Equatable {
 }
 
 struct AgentContextExportSourceBuildRequest {
+    let workspaceID: UUID?
     let requestedTabID: UUID?
     let activeComposeTabID: UUID?
     let activePromptText: String
@@ -118,6 +128,7 @@ enum AgentContextExportSourceBuilder {
         } ?? []
 
         return AgentContextExportSource(
+            workspaceID: request.workspaceID,
             tabID: resolvedTabID,
             promptText: promptText,
             selection: selection,

@@ -206,7 +206,7 @@ final class AgentContextFileBrowseModel: ObservableObject {
     private let noticeDurationNanoseconds: UInt64
 
     private var session: Session?
-    private var mutationRouteProof: AgentContextFileBrowseRouteProof?
+    @Published private(set) var mutationRouteProof: AgentContextFileBrowseRouteProof?
     private var sessionGeneration: UInt64 = 0
     private var sessionCatalogGeneration: UInt64?
     private var searchGeneration: UInt64 = 0
@@ -374,6 +374,7 @@ final class AgentContextFileBrowseModel: ObservableObject {
     }
 
     func updateMutationRouteProof(_ proof: AgentContextFileBrowseRouteProof?) {
+        guard mutationRouteProof != proof else { return }
         mutationRouteProof = proof
     }
 
@@ -381,7 +382,7 @@ final class AgentContextFileBrowseModel: ObservableObject {
         _ change: WorkspaceSelectionCoordinator.Change,
         exportRows: [AgentContextExportRow]
     ) {
-        guard let session, change.tabID == session.identity.tabID else { return }
+        guard let session, change.identity == session.identity else { return }
         authoritativeSelection = change.selection
         authoritativeSelectionUpdateVersion &+= 1
         self.exportRows = exportRows

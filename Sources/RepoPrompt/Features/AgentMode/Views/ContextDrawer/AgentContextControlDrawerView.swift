@@ -2,6 +2,7 @@ import Combine
 import SwiftUI
 
 private struct AgentContextDrawerSwitchKey: Equatable {
+    let workspaceID: UUID?
     let tabID: UUID?
     let activeAgentSessionID: UUID?
     let contextLookupIdentity: AgentWorkspaceLookupContextIdentity
@@ -63,6 +64,7 @@ struct AgentContextControlDrawerView: View {
 
     private var currentSwitchKey: AgentContextDrawerSwitchKey {
         AgentContextDrawerSwitchKey(
+            workspaceID: selectionCoordinator.activeSelectionIdentity()?.workspaceID,
             tabID: currentTabID ?? promptManager.activeComposeTabID,
             activeAgentSessionID: activeAgentSessionID,
             contextLookupIdentity: contextLookupIdentity
@@ -149,7 +151,7 @@ struct AgentContextControlDrawerView: View {
             if isPresented {
                 selectionChangeRevision &+= 1
             }
-            updateBlankingTargetsIfNeeded()
+            updateBlankingTargetsIfNeeded(reloadsFiles: true)
         }
         // Tagging a file writes the tab without sending a selection event.
         .onReceive(runtimeVM.$snapshot.map(\.selectionSummary).removeDuplicates().dropFirst()) { _ in
@@ -312,18 +314,19 @@ struct AgentContextControlDrawerView: View {
         clearCompletedTokenBlankingIfNeeded()
     }
 
-    private func updateBlankingTargetsIfNeeded() {
+    private func updateBlankingTargetsIfNeeded(reloadsFiles: Bool = false) {
         if isSwitchBlankingSelectedFiles {
-            updateSwitchBlankingTargetIfNeeded()
+            updateSwitchBlankingTargetIfNeeded(reloadsFiles: reloadsFiles)
         } else {
             updateTokenBlankingSelectionIfNeeded()
         }
     }
 
-    private func updateSwitchBlankingTargetIfNeeded() {
+    /// `reloadsFiles` also reloads the same selection. A load that still runs can have looked before the files were there.
+    private func updateSwitchBlankingTargetIfNeeded(reloadsFiles: Bool) {
         guard isPresented, isSwitchBlankingSelectedFiles, !hasPendingSwitchKeyChange else { return }
         let request = exportContext.makeModelRequest(flushPendingUI: false)
-        let shouldRefreshTarget = selectedFilesBlankingIdentity != request.identity
+        let shouldRefreshTarget = reloadsFiles || selectedFilesBlankingIdentity != request.identity
         selectedFilesBlankingIdentity = request.identity
         captureTokenBlankingSelection()
         if shouldRefreshTarget {
@@ -405,6 +408,7 @@ struct AgentContextControlDrawerView: View {
                 modelCoordinator: modelCoordinator,
                 exportContext: exportContext,
                 isSwitchBlankingRows: isSwitchBlankingSelectedFiles,
+                isSwitchingComposeTab: promptManager.isSwitchingComposeTab,
                 browseModel: fileBrowseModel
             )
         case .builder:
