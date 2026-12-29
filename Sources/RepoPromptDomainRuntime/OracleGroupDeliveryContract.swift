@@ -36,7 +36,7 @@ package enum OracleGroupDeliveryContract {
         let answeredCount = lanes.count { $0.status == .completed }
         var lines = [
             "**\(count) Oracles asked, \(answeredCount) answered**",
-            "Each lane is one Oracle's separate answer to the same request. Lane order is not a ranking. A follow-up through any lane's chat ID goes to every lane. In Agent Mode, follow-ups and `oracle_chat_log` reads work only from the run that created these chats.",
+            "Each lane is one Oracle's separate answer to the same request. Lane order is not a ranking. A follow-up through any lane's chat ID goes to every lane. In Agent Mode, follow-ups and `oracle_chat_log` reads work only from the agent session that created these chats, in this tab.",
             includeReadEveryLane ? "- Read every lane through the last line (`\(endMarkerText(laneCount: count))`). If that line is missing, your client cut the reply. `oracle_chat_log`, where you have it, returns up to 8,000 characters of each answer; report any gap that remains. Do not start a follow-up just to retrieve prior text." : nil,
             defaultReconciliationGuidance,
             "",

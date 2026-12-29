@@ -2121,10 +2121,11 @@ class OracleViewModel: ObservableObject {
                   let fileURL = session.fileURL else { return nil }
             let generation = workspaceChatSessionLoadGeneration
             do {
-                let resolved = try await chatData.loadChatSession(id: session.id, for: workspace, source: fileURL)
+                let file = try await chatData.loadChatSession(id: session.id, for: workspace, source: fileURL)
+                // Another window's agent may have continued the chat in a newer run than this row knows.
+                let resolved = try session.fileRecord.merge(session, into: file, onlyDetails: true)
                 guard resolved.oracleGroup == session.oracleGroup, resolved.composeTabID == session.composeTabID,
-                      resolved.agentModeSessionID == session.agentModeSessionID,
-                      resolved.agentModeRunID == session.agentModeRunID else { return nil }
+                      resolved.agentModeSessionID == session.agentModeSessionID else { return nil }
 
                 // Keep the stub visible until the transcript is ready. Another load may finish first.
                 let parsed = await Self.parseStoredMessages(resolved.messages)
@@ -2135,13 +2136,12 @@ class OracleViewModel: ObservableObject {
                 if current != session {
                     guard !sessionNeedsMessageLoad(current), current.workspaceID == workspace.id, current.oracleGroup == session.oracleGroup,
                           current.fileURL == fileURL, current.composeTabID == session.composeTabID,
-                          current.agentModeSessionID == session.agentModeSessionID,
-                          current.agentModeRunID == session.agentModeRunID else { return nil }
+                          current.agentModeSessionID == session.agentModeSessionID else { return nil }
                     return current
                 }
                 // A workspace restore can list a stub for a chat that already has live messages. It keeps its row and record.
                 if installMessages(parsed, for: resolved, replacing: []) {
-                    sessions[index] = resolved
+                    replaceRow(at: index, with: resolved)
                 }
                 if currentSessionID == session.id {
                     setDisplayedSession(session.id)
@@ -2226,11 +2226,7 @@ class OracleViewModel: ObservableObject {
         #endif
         // Another window can advance a saved group while this workspace is closed.
         for chat in sessions {
-            guard let group = chat.validOracleGroup, group.members.first?.chatID == chat.id,
-                  let turn = latestOracleTurnIDs[group.groupID], answeringOracleLanes[group.groupID] == nil,
-                  !Self.runningOracleGroupIDs.contains(group.groupID),
-                  allLanesSaved(turn, for: chat, group: group) else { continue }
-            latestOracleTurnIDs[group.groupID] = nil
+            retireSavedOracleTurn(of: chat)
         }
 
         // If there's no new workspace, clear sessions or do fallback
@@ -2985,7 +2981,7 @@ class OracleViewModel: ObservableObject {
             {
                 return
             }
-            sessions[index] = chat
+            replaceRow(at: index, with: chat)
         } else {
             sessions.append(chat)
         }
@@ -2995,6 +2991,14 @@ class OracleViewModel: ObservableObject {
         if currentSessionID == chat.id {
             setDisplayedSession(chat.id)
         }
+    }
+
+    /// `newer` is the row's chat as its file has it. The file can hold a later turn of its group, from another window.
+    private func replaceRow(at index: Int, with newer: ChatSession) {
+        if let later = newer.oracleLaneOutcome?.turnID, later != sessions[index].oracleLaneOutcome?.turnID {
+            retireSavedOracleTurn(of: sessions[index])
+        }
+        sessions[index] = newer
     }
 
     @discardableResult
@@ -3007,8 +3011,11 @@ class OracleViewModel: ObservableObject {
                 var updated = sessions[index]
                 updated.messages = Self.storedMessages(from: live)
                 updated.messageCount = nil
-                // The row now matches the live answer even if the file still has the old one.
-                unsavedRows[session.id] = UUID()
+                // The row now matches the live answer even if the file still has the old one. Messages that this window
+                // hasn't changed since it last read or saved them are no unsaved changes.
+                if !updated.fileRecord.holds(updated.messages) {
+                    unsavedRows[session.id] = UUID()
+                }
                 sessions[index] = updated
             }
             return false

@@ -215,7 +215,7 @@ extension ChatSession {
     func sharesOracleGroup(with anchor: ChatSession) -> Bool {
         guard let group = validOracleGroup, group == anchor.oracleGroup else { return false }
         return workspaceID == anchor.workspaceID && composeTabID == anchor.composeTabID
-            && agentModeSessionID == anchor.agentModeSessionID && agentModeRunID == anchor.agentModeRunID
+            && agentModeSessionID == anchor.agentModeSessionID
     }
 
     /// Returns a lightweight copy suitable for session lists (drops heavy payloads).

@@ -642,7 +642,8 @@ actor ChatDataService {
     func findSessionResult(
         for workspace: WorkspaceModel,
         id rawID: String,
-        composeTabID: UUID? = nil
+        composeTabID: UUID? = nil,
+        stub: Bool = false
     ) async throws -> ChatSessionLookupResult {
         let trimmedID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedID.isEmpty else { return .notFound }
@@ -673,7 +674,7 @@ actor ChatDataService {
         }
 
         guard let matchingFileURL else { return .notFound }
-        let session = try Self.read(matchingFileURL, in: location)
+        let session = try Self.read(matchingFileURL, in: location, stub: stub)
         guard session.shortID == trimmedID, composeTabID == nil || session.composeTabID == composeTabID else { return .notFound }
         return .unique(session)
     }
