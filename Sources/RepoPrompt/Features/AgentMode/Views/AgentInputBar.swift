@@ -1566,7 +1566,7 @@ struct AgentComposerView: View, Equatable {
         guard !trimmed.isEmpty || hasPendingAttachments else { return }
         guard let submitTarget = renderedSubmitTarget else {
             logViewSubmitRejection(reason: "view_nil_target", target: props.submitTarget)
-            showSteeringUnsupportedNotice(Self.staleSubmitTargetMessage)
+            showSteeringUnsupportedNotice(props.chatLoadingMessage ?? Self.staleSubmitTargetMessage)
             return
         }
         guard let attempt = submissionLatch.begin(

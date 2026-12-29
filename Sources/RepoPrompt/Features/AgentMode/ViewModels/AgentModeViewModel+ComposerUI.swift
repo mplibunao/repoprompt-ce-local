@@ -25,6 +25,7 @@ extension AgentModeViewModel {
             currentTabID: tabID,
             agentSessionID: session?.activeAgentSessionID,
             submitTarget: submitTarget,
+            chatLoadingMessage: session?.isSavedChatLoading == true ? TabSession.savedChatLoadingMessage : nil,
             attachments: AgentAttachmentStripSnapshot(
                 scopeTabID: tabID,
                 imageAttachments: pendingImageAttachments,
@@ -142,7 +143,9 @@ extension AgentModeViewModel {
         if workspaceSwitchInFlight, (expectedInitialStartLocation ?? .local) == .local {
             return nil
         }
-        guard !resolvedSession.isComposerSubmissionInFlight,
+        // The load still puts the saved unsent message into the composer.
+        guard !resolvedSession.isSavedChatLoading,
+              !resolvedSession.isComposerSubmissionInFlight,
               !resolvedSession.isPreparingInitialWorktree,
               !resolvedSession.isChangingExecutionLocation
         else { return nil }

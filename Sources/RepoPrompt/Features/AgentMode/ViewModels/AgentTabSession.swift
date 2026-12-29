@@ -953,6 +953,12 @@ final class AgentTabSession: ObservableObject {
     /// Until the editor shows this chat's draft, what it stores doesn't belong here.
     var editorShowsReplacedChat = false
 
+    /// What the tab's editor stored last, and what it had stored when the tab's previous session was
+    /// dropped with all of it in the chat's file. The editor can store the latter again until it shows
+    /// this session's draft.
+    var editorText: String?
+    var editorTextInFile: String?
+
     /// Selected workflow template for next message
     var selectedWorkflow: AgentWorkflowDefinition?
     var userWorkflowSelectionMutationGeneration: UInt64 = 0
@@ -1636,6 +1642,16 @@ final class AgentTabSession: ObservableObject {
     /// the chat's file, so nothing may save it over the file or start a turn in it.
     var isSavedChatLoaded: Bool {
         persistentSessionBindingIdentity == nil || hasLoadedPersistedState
+    }
+
+    /// Whether the saved chat still has to load. A Retry counts, but a failed load without one doesn't.
+    var isSavedChatLoading: Bool {
+        !isSavedChatLoaded && (persistedLoadTask != nil || !hasCurrentRestorationFailure)
+    }
+
+    /// Whether there are edits that can only be saved once the chat has loaded.
+    var hasEditsWaitingForLoad: Bool {
+        needsSave && isSavedChatLoading
     }
 
     /// Why an operation that needs the saved chat can't run, or nil when it's loaded. The callers

@@ -263,6 +263,8 @@ struct AgentComposerProps: Equatable {
     /// The saved chat in the tab, or nil before it has one.
     let agentSessionID: UUID?
     let submitTarget: AgentComposerSubmitTarget?
+    /// Why the message can't be sent yet, while the chat loads.
+    let chatLoadingMessage: String?
     let attachments: AgentAttachmentStripSnapshot
     let runState: AgentSessionRunState
     let cancelTarget: AgentRunCancelTarget?
@@ -298,6 +300,7 @@ struct AgentComposerProps: Equatable {
         currentTabID: nil,
         agentSessionID: nil,
         submitTarget: nil,
+        chatLoadingMessage: nil,
         attachments: AgentAttachmentStripSnapshot(
             imageAttachments: [],
             taggedFileAttachments: []

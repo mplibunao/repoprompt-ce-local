@@ -100,18 +100,10 @@ extension AgentModeViewModel {
         // A chat that is only read again already holds the message, with any edits made since.
         guard let saved, saved != previous else { return }
         let wasDirty = session.isDirty
-        // The editor stores its text again when it leaves a tab whose session was dropped, so the text
-        // can already be here, or only its last lines, below a message that came back at the drop.
-        var missingText = saved.text
-        if session.draftText.hasPrefix(saved.text) {
-            missingText = ""
-        } else if !session.draftText.isEmpty, ("\n" + saved.text).hasSuffix("\n" + session.draftText) {
-            missingText = String(saved.text.dropLast(session.draftText.count + 1))
-        }
         restoreRejectedManualSubmissionComposerState(
             tabID: session.tabID,
             session: session,
-            draftText: missingText,
+            draftText: saved.text,
             images: saved.images.filter { image in
                 guard case let .localFile(path) = image.source else { return true }
                 return FileManager.default.fileExists(atPath: path)
@@ -128,7 +120,10 @@ extension AgentModeViewModel {
     /// Stores what the tab's editor holds, below any returned text it hasn't shown yet.
     func storeEditorDraftText(for tabID: UUID, _ text: String) {
         let session = session(for: tabID, createIfNeeded: false)
-        guard session?.editorShowsReplacedChat != true else { return }
+        guard session?.editorShowsReplacedChat != true,
+              text != (session == nil ? editorTextOfDroppedTabs[tabID] : session?.editorTextInFile)
+        else { return }
+        session?.editorText = text
         let notShown = session?.returnedDraftTextNotShown ?? ""
         storeDraftText(for: tabID, AgentComposerDraftRestorationReducer.compose(restoredText: notShown, above: text))
     }
@@ -143,6 +138,8 @@ extension AgentModeViewModel {
         let session = session(for: tabID, createIfNeeded: false)
         session?.returnedDraftTextNotShown = ""
         session?.editorShowsReplacedChat = false
+        session?.editorTextInFile = nil
+        session?.editorText = session?.draftText
         return retrieveDraftText(for: tabID)
     }
 

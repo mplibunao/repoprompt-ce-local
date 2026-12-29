@@ -720,8 +720,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private var saveInFlightSessionIDs: Set<UUID> = []
     private var saveRequestedWhileInFlightSessionIDs: Set<UUID> = []
     private var saveCompletionWaitersBySessionID: [UUID: [CheckedContinuation<Void, Never>]] = [:]
-    /// The running writes of chats whose sessions were dropped, by session ID.
-    private var droppedChatWrites: [UUID: (id: UUID, task: Task<Void, Never>)] = [:]
+    private let savedChats = AgentSavedChats.shared
     private var bypassesAgentSessionPersistenceSuppressionForTesting = false
     private var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
         try await AgentSessionDataService.shared.saveAgentSession(
@@ -805,6 +804,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var tabDraftText: [UUID: String] = [:]
+    /// What the editors held for sessions that were dropped with all of it in their files, by tab ID.
+    var editorTextOfDroppedTabs: [UUID: String] = [:]
     private var cancellables = Set<AnyCancellable>()
     private let listeners = ListenerRegistry()
     private var isAgentModeActive = false
@@ -4388,7 +4389,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
         }
-        await waitForDroppedChats()
+        await savedChats.waitForAllWrites()
         codexCoordinator.stop()
         claudeCoordinator.stop()
         await applyEditsApprovalStore.cleanupWindowScopes(
@@ -4447,7 +4448,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func prepareSessionForWindowClose(_ session: TabSession) async {
         flushStreamedText(session)
         removePendingUIRefresh(for: session.tabID)
-        cancelPersistedLoad(for: session)
+        if !session.hasEditsWaitingForLoad {
+            cancelPersistedLoad(for: session)
+        }
         // cancelEphemeralRuntimeState() cancels and nils agentTask before the
         // graceful cancelAgentRun() path below. This ordering is safe because
         // cancelAgentRun → runService.cancelRun only uses agentTask for a
@@ -4469,10 +4472,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await session.disposeProviderIfPresent()
         await codexCoordinator.shutdownCodexSession(session)
         await claudeCoordinator.shutdownClaudeSession(session)
-        // What was typed or changed while the chat was loading can only be saved with the loaded chat.
-        if session.needsSave, !session.isSavedChatLoaded, !session.hasCurrentRestorationFailure {
-            await loadSessionFromDisk(for: session)
-        }
+        await loadBeforeDrop(session)
         writeBeforeDrop(session)
         let sessionID = boundSessionID(for: session.tabID)
         await cleanupMCPRunRoutingIfPresent(
@@ -4675,6 +4675,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let draft = tabDraftText.removeValue(forKey: tabID) {
             newSession.draftText = draft
         }
+        newSession.editorTextInFile = editorTextOfDroppedTabs.removeValue(forKey: tabID)
         configureMCPStateObservation(for: newSession)
         return newSession
     }
@@ -5959,7 +5960,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 await test_beforePersistedHydrationPrepare?(sessionID)
                 prepareStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             #endif
-            await waitForDroppedChat(sessionID)
+            await savedChats.waitForWrites(sessionID: sessionID)
             let preparedPayload = try await dataService.preparePersistedHydration(request)
             guard let payload = preparedPayload else {
                 #if DEBUG
@@ -6400,7 +6401,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let routePrepareStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
         #endif
         do {
-            await waitForDroppedChat(sessionID)
+            await savedChats.waitForWrites(sessionID: sessionID)
             guard let preparedPayload = try await dataService.preparePersistedHydration(hydrationRequest) else {
                 #if DEBUG
                     WorkspaceRestorePerfLog.event(
@@ -8039,6 +8040,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return parsedUUID
         }
         // Fall back to persisted
+        await savedChats.waitForWrites(sessionID: parsedUUID)
         let resolved = try await AgentSessionDataService.shared.resolveAgentSessionID(
             reference: trimmed,
             for: workspace
@@ -9212,7 +9214,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // below refuses the resume.
             var tabName = sessionName
             if tabName == nil, let workspace = workspaceManager?.activeWorkspace {
-                await waitForDroppedChat(sessionID)
+                await savedChats.waitForWrites(sessionID: sessionID)
                 tabName = try? await dataService.metadataRecordForSessionID(sessionID, for: workspace)?.name
             }
             let effectiveParentSessionID = indexedParentSessionID ?? parentSessionID
@@ -14881,7 +14883,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
         flushStreamedText(session)
         removePendingUIRefresh(for: session.tabID)
-        cancelPersistedLoad(for: session)
+        if !session.hasEditsWaitingForLoad {
+            cancelPersistedLoad(for: session)
+        }
         // cancelEphemeralRuntimeState() cancels and nils agentTask before the
         // graceful cancelAgentRun() call in handleWorkspaceSwitch. See
         // prepareSessionForWindowClose for why this ordering is safe.
@@ -15068,6 +15072,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         for session in sessions.values where session.runState.isActive {
             await cancelAgentRun(tabID: session.tabID)
         }
+        for session in sessions.values {
+            await loadBeforeDrop(session)
+        }
+        // Another switch can have come during the waits. It drops these sessions itself, and the ones
+        // that are here now can already belong to its workspace.
+        guard sessionIndexStore.isWorkspaceActivationCurrent(owner, workspace: workspace) else { return }
         // Ownership-transfer slice: from finalize through scheduleBackgroundCleanup
         // this must stay one uninterrupted main-actor region with no await, so a
         // successor can never install or observe state on a discarded session
@@ -15778,7 +15788,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async -> [PromptViewModel.ComposeTabPostRemovalIssue] {
         if reason != .stash {
             // Deleting by tab doesn't find a chat whose first file is still being written.
-            await waitForDroppedChats()
+            await savedChats.waitForAllWrites()
         }
         let removalWorkspace = workspaceManager?.workspaces.first(where: { $0.id == workspaceID })
         var issues: [PromptViewModel.ComposeTabPostRemovalIssue] = []
@@ -16440,7 +16450,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         do {
-            let fileURL = try await agentSessionSaver(agentSession, workspace, canonicalItemCount)
+            let fileURL = try await savedChats.write(sessionID: sessionID) { [agentSessionSaver] in
+                try await agentSessionSaver(agentSession, workspace, canonicalItemCount)
+            }.value
             // A concurrent edit still needs the first save's destination.
             saveOwner(saveToken)?.persistedSourceFileURL = fileURL
             saveOwner(saveToken)?.savedUnsentMessage = agentSession.unsentMessage
@@ -16510,12 +16522,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #endif
     }
 
+    private func loadBeforeDrop(_ session: TabSession) async {
+        guard session.hasEditsWaitingForLoad else { return }
+        await loadSessionFromDisk(for: session)
+    }
+
     /// Copies a chat whose session is about to be dropped or to get another chat, and writes the copy
     /// in the background, if it has unsaved changes. Its delayed save would no longer find the chat.
     /// The write comes after one that is still running for the chat, and a load of the chat waits for it.
     /// Messages that still wait go back to the message box first, so that the copy has them there.
     private func writeBeforeDrop(_ session: TabSession) {
         runService.returnWaitingMessages(session: session, beforeDrop: true)
+        defer {
+            // Without a copy in the file, the text that the editor stores again is the only one.
+            editorTextOfDroppedTabs[session.tabID] = session.unsentMessage == session.savedUnsentMessage ? session.editorText : nil
+        }
         // `needsSave` compares the composer with the file from before a running save, and that save
         // may be writing other text.
         let saveIsRunning = session.activeAgentSessionID.map { saveInFlightSessionIDs.contains($0) } ?? false
@@ -16529,33 +16550,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return
         }
         let (chat, itemCount) = makeChatToSave(session, sessionID: sessionID, in: workspace)
-        let previous = droppedChatWrites[sessionID]?.task
-        let id = UUID()
-        let task = Task {
-            await previous?.value
-            while saveInFlightSessionIDs.contains(sessionID) {
-                await waitForInFlightSave(sessionID: sessionID)
-            }
+        session.savedUnsentMessage = chat.unsentMessage
+        session.isDirty = false
+        _ = savedChats.write(sessionID: sessionID) { [agentSessionSaver] in
             do {
                 _ = try await agentSessionSaver(chat, workspace, itemCount)
             } catch {
                 print("[AgentModeVM] Failed to save session: \(error)")
             }
-            if droppedChatWrites[sessionID]?.id == id {
-                droppedChatWrites[sessionID] = nil
-            }
-        }
-        droppedChatWrites[sessionID] = (id, task)
-    }
-
-    /// Reading or renaming the chat's file before its last write has ended would bring back old content.
-    private func waitForDroppedChat(_ sessionID: UUID) async {
-        await droppedChatWrites[sessionID]?.task.value
-    }
-
-    private func waitForDroppedChats() async {
-        for write in droppedChatWrites.values {
-            await write.task.value
         }
     }
 
@@ -16575,9 +16577,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async -> Result<Void, AgentSessionPersistenceFailure> {
         guard let capturedSession = sessions[tabID] else { return .success(()) }
         let capturedBinding = capturedSession.persistentSessionBindingIdentity
-        if waitsForLoadOfEditedChat, capturedSession.needsSave, !capturedSession.isSavedChatLoaded,
-           capturedSession.persistedLoadTask != nil || !capturedSession.hasCurrentRestorationFailure
-        {
+        if waitsForLoadOfEditedChat, capturedSession.hasEditsWaitingForLoad {
             await loadSessionFromDisk(for: capturedSession)
         }
 
@@ -22179,9 +22179,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // A live session without this link holds another chat or none. The sidebar index may
             // only guess at this chat, so rename its file, which reads the chat first, instead
             // of linking the tab to it.
-            Task { [dataService] in
-                await waitForDroppedChat(sessionID)
-                try? await dataService.renameAgentSession(
+            _ = savedChats.write(sessionID: sessionID) { [dataService] in
+                try await dataService.renameAgentSession(
                     id: sessionID,
                     to: validatedName,
                     for: workspace

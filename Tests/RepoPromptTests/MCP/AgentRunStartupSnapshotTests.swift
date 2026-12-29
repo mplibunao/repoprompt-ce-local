@@ -1845,10 +1845,10 @@ import XCTest
                 XCTAssertEqual(saved.unsentMessage?.taggedFiles, [file], label)
                 XCTAssertTrue(FileManager.default.fileExists(atPath: upload.fileURL.path), label)
                 XCTAssertEqual(session.draftText, unsentText, "\(label): returned once")
-                // A late return would go to the tab's draft, which a switch clears.
+                // A late return would go to the tab's draft, which is empty once the file has the text.
                 XCTAssertEqual(
                     viewModel.retrieveDraftText(for: fixture.tabID),
-                    drop == .workspaceSwitch ? "" : unsentText,
+                    drop == .windowClose ? unsentText : "",
                     "\(label): returned after the drop"
                 )
                 XCTAssertEqual(fixture.controller.startUserTurnTexts, sent, label)

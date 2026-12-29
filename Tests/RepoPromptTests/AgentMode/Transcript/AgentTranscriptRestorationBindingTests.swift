@@ -1754,36 +1754,38 @@
             }
         }
 
-        /// Text typed while the chat still loads goes below the message its file holds, and
-        /// archiving at that moment waits for the load, so both reach the file.
+        /// Text typed while the chat still loads goes below the message its file holds, also when it starts
+        /// like that message. Archiving at that moment waits for the load, so both reach the file.
         func testDraftTypedDuringALoadJoinsTheSavedOne() async throws {
-            try await withSavedTabFixture(selectsTab: true) { fixture in
-                let viewModel = fixture.viewModel
-                let tabID = fixture.tabID
-                _ = try await loadSavedChat(fixture)
-                viewModel.storeEditorDraftText(for: tabID, "Saved draft")
-                _ = await fixture.prompt.stashTab(tabID)
+            for typed in ["Typed meanwhile", "Saved drafts are new text"] {
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    let tabID = fixture.tabID
+                    _ = try await loadSavedChat(fixture)
+                    viewModel.storeEditorDraftText(for: tabID, "Saved draft")
+                    _ = await fixture.prompt.stashTab(tabID)
 
-                fixture.gate.close()
-                _ = await fixture.prompt.restoreStashedComposeTab(containingTabID: tabID)
-                try await waitUntil("the second load reaches preparation") { fixture.gate.entryCount == 2 }
-                viewModel.storeEditorDraftText(for: tabID, "Typed meanwhile")
-                var archiveHasFinished = false
-                let archive = Task {
-                    defer { archiveHasFinished = true }
-                    return await fixture.prompt.stashTab(tabID)
-                }
-                // Gives archiving time to finish, which it must not do while the load is held.
-                for _ in 0 ..< 200 {
-                    await Task.yield()
-                }
-                XCTAssertFalse(archiveHasFinished, "Archiving didn't wait for the load.")
-                fixture.gate.open()
-                let report = await archive.value
-                XCTAssertEqual(report.removedComposeTabIDs, [tabID])
+                    fixture.gate.close()
+                    _ = await fixture.prompt.restoreStashedComposeTab(containingTabID: tabID)
+                    try await waitUntil("the second load reaches preparation") { fixture.gate.entryCount == 2 }
+                    viewModel.storeEditorDraftText(for: tabID, typed)
+                    var archiveHasFinished = false
+                    let archive = Task {
+                        defer { archiveHasFinished = true }
+                        return await fixture.prompt.stashTab(tabID)
+                    }
+                    // Gives archiving time to finish, which it must not do while the load is held.
+                    for _ in 0 ..< 200 {
+                        await Task.yield()
+                    }
+                    XCTAssertFalse(archiveHasFinished, "Archiving didn't wait for the load.")
+                    fixture.gate.open()
+                    let report = await archive.value
+                    XCTAssertEqual(report.removedComposeTabIDs, [tabID])
 
-                let reopened = try await reopenArchivedTab(fixture)
-                XCTAssertEqual(reopened.draftText, "Saved draft\nTyped meanwhile")
+                    let reopened = try await reopenArchivedTab(fixture)
+                    XCTAssertEqual(reopened.draftText, "Saved draft\n" + typed)
+                }
             }
         }
 
@@ -1893,21 +1895,112 @@
         }
 
         /// A workspace switch drops the session with its unsent message. The editor stores its text
-        /// again when it leaves the tab, after the switch, which must not double the text.
+        /// again when it leaves the tab, after the switch, which must not double the text. Without that,
+        /// text typed while the chat was still loading comes back too.
         func testSwitchingWorkspacesAndBackKeepsTheUnsentMessage() async throws {
+            for (label, isSaved, isLoading) in [("just typed", false, false), ("saved before", true, false), ("still loading", false, true)] {
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    let tabID = fixture.tabID
+                    if isLoading {
+                        _ = try await activateSelectedTabAndHoldPreparation(fixture)
+                    } else {
+                        _ = try await loadSavedChat(fixture)
+                    }
+                    viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
+                    if isSaved {
+                        await viewModel.flushSave(for: tabID)
+                        XCTAssertEqual(try savedChat(fixture).unsentMessage?.text, "Not sent yet", "Precondition: the text is saved.")
+                    }
+                    _ = try await switchToAnotherWorkspace(fixture, openingTheGate: true)
+                    if !isLoading {
+                        viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
+                    }
+                    try await switchWorkspace(of: fixture, to: fixture.workspace.id)
+
+                    let reopened = await viewModel.ensureSessionReady(tabID: tabID)
+                    XCTAssertEqual(reopened.draftText, "Not sent yet", label)
+                    XCTAssertEqual(reopened.items.map(\.id), [fixture.savedRowID], "Nothing was sent: \(label).")
+                }
+            }
+        }
+
+        /// A chat's load failed, and Retry is running. A file tagged meanwhile reaches the chat's file, also
+        /// when the switch or the close comes before Retry has finished.
+        func testDroppingAChatDuringARetryKeepsWhatWasAddedMeanwhile() async throws {
+            for closes in [false, true] {
+                try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    let held = try await activateSelectedTabAndFailLoad(fixture)
+                    try fixture.savedFileBytes.write(to: fixture.savedFileURL)
+                    fixture.gate.close()
+                    viewModel.retryTranscriptRestoration(tabID: fixture.tabID)
+                    try await waitUntil("Retry's load reaches preparation") { fixture.gate.entryCount == 2 }
+                    XCTAssertTrue(held.session.hasCurrentRestorationFailure, "Precondition: Retry hasn't loaded the chat yet.")
+                    viewModel.addPendingTaggedFile(tabID: fixture.tabID, relativePath: "Sources/Tagged.swift")
+
+                    if closes {
+                        let close = Task { try await closeWindow(fixture) }
+                        // Gives the close time to finish, which it must not do while Retry is held.
+                        try await Task.sleep(nanoseconds: 100_000_000)
+                        fixture.gate.open()
+                        try await close.value
+                    } else {
+                        _ = try await switchToAnotherWorkspace(fixture, openingTheGate: true)
+                    }
+
+                    await AgentSavedChats.shared.waitForAllWrites()
+                    let saved = try savedChat(fixture)
+                    XCTAssertEqual(saved.unsentMessage?.taggedFiles.map(\.relativePath), ["Sources/Tagged.swift"], "closes: \(closes)")
+                    XCTAssertEqual(try userMessages(in: saved), [fixture.savedRowID], "closes: \(closes)")
+                }
+            }
+        }
+
+        /// A switch still waits for a chat's load when the next switch has finished. It must not drop the
+        /// sessions of the workspace that is open now.
+        func testAnOlderWorkspaceSwitchLeavesTheOpenWorkspaceAlone() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let manager = fixture.window.workspaceManager
+                let held = try await activateSelectedTabAndHoldPreparation(fixture)
+                viewModel.storeEditorDraftText(for: fixture.tabID, "Not sent yet")
+                let second = manager.createWorkspace(name: "Second", repoPaths: fixture.workspace.repoPaths, ephemeral: true)
+                await manager.switchWorkspace(to: second, saveState: false, reason: "agentTranscriptRestorationBindingTests")
+                try await Task.sleep(nanoseconds: 50_000_000)
+                XCTAssertTrue(viewModel.hasPendingWorkspaceSwitchDiscard, "Precondition: the first switch waits for the load.")
+
+                // Without its chat, the tab doesn't hold up the next switch.
+                _ = viewModel.test_installPersistentSessionBinding(sessionID: nil, on: held.session)
+                _ = try await switchToAnotherWorkspace(fixture)
+                let open = viewModel.session(for: UUID())
+                fixture.gate.open()
+                await held.producer.value
+                try await Task.sleep(nanoseconds: 50_000_000)
+
+                XCTAssertTrue(viewModel.sessions[open.tabID] === open)
+            }
+        }
+
+        /// Send waits until the chat has loaded. The text stays in the message box.
+        func testSendWaitsUntilTheChatHasLoaded() async throws {
             try await withSavedTabFixture(selectsTab: true) { fixture in
                 let viewModel = fixture.viewModel
                 let tabID = fixture.tabID
+                // The first load also waits for the fixture's workspace switch, which blocks Send by itself.
                 _ = try await loadSavedChat(fixture)
-                viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
+                _ = await fixture.prompt.stashTab(tabID)
+                fixture.gate.close()
+                _ = await fixture.prompt.restoreStashedComposeTab(containingTabID: tabID)
+                try await waitUntil("the second load reaches preparation") { fixture.gate.entryCount == 2 }
+                viewModel.storeEditorDraftText(for: tabID, "Typed")
+                XCTAssertNil(viewModel.makeComposerSubmitTarget(tabID: tabID, session: viewModel.sessions[tabID]))
+                XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), "Typed")
 
-                _ = try await switchToAnotherWorkspace(fixture)
-                viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
-                try await switchWorkspace(of: fixture, to: fixture.workspace.id)
-
-                let reopened = await viewModel.ensureSessionReady(tabID: tabID)
-                XCTAssertEqual(reopened.draftText, "Not sent yet")
-                XCTAssertEqual(reopened.items.map(\.id), [fixture.savedRowID], "Nothing was sent.")
+                fixture.gate.open()
+                try await waitUntil("Send works again") { viewModel.ui.composer.props.submitTarget?.tabID == tabID }
+                XCTAssertEqual(viewModel.sessions[tabID]?.isSavedChatLoaded, true)
+                XCTAssertEqual(viewModel.retrieveDraftText(for: tabID), "Typed")
             }
         }
 
@@ -2137,6 +2230,116 @@
             }
         }
 
+        // MARK: - Two windows
+
+        /// Another window reads a chat only once every write of it has ended, also one that was added while
+        /// it waited. Otherwise its next save would put the old content back.
+        func testAWindowReadsAChatAfterAnotherWindowsWrites() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let session = try await loadSavedChat(fixture).session
+                let writes = PreparationGate()
+                defer { writes.open() }
+                holdSaves(of: fixture.viewModel, at: writes)
+                fixture.viewModel.renameSession(tabID: fixture.tabID, to: "Renamed")
+                let save = Task { await fixture.viewModel.flushSave(for: fixture.tabID) }
+                try await waitUntil("window 1 writes the chat") { writes.entryCount == 1 }
+
+                await withSecondWindow(fixture) { second in
+                    let load = Task { await second.agentModeViewModel.ensureSessionReady(tabID: fixture.tabID) }
+                    try await Task.sleep(nanoseconds: 100_000_000)
+                    let messageID = send("Sent during the first write", in: session)
+                    _ = try await switchToAnotherWorkspace(fixture)
+                    writes.open()
+                    writes.close()
+                    await save.value
+                    try await waitUntil("the last write begins") { writes.entryCount == 2 }
+                    // Gives the load time to finish, which it must not do while the last write is held.
+                    try await Task.sleep(nanoseconds: 200_000_000)
+                    writes.open()
+                    let loaded = await load.value
+                    XCTAssertEqual(userMessages(in: loaded.items), [fixture.savedRowID, messageID])
+                }
+            }
+        }
+
+        /// An agent asks for the transcript of a chat that its window hasn't opened. The newest copy still
+        /// waits behind another write, and the transcript has to have it.
+        func testTranscriptOfAChatThatIsNotOpenWaitsForItsWrites() async throws {
+            for op in ["get_log", "extract_handoff"] {
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let session = try await loadSavedChat(fixture).session
+                    let writes = PreparationGate()
+                    defer { writes.open() }
+                    holdSaves(of: fixture.viewModel, at: writes)
+                    fixture.viewModel.renameSession(tabID: fixture.tabID, to: "Renamed")
+                    let save = Task { await fixture.viewModel.flushSave(for: fixture.tabID) }
+                    try await waitUntil("window 1 writes the chat") { writes.entryCount == 1 }
+                    _ = send("Sent during the write", in: session)
+                    _ = try await switchToAnotherWorkspace(fixture)
+
+                    await withSecondWindow(fixture) { second in
+                        let service = makeAgentManageService(second)
+                        let answer = Task {
+                            try await service.execute(args: ["op": .string(op), "session_id": .string(fixture.sessionID.uuidString)])
+                        }
+                        // Gives the read time to finish, which it must not do while the writes are held.
+                        try await Task.sleep(nanoseconds: 200_000_000)
+                        XCTAssertNil(second.agentModeViewModel.sessions[fixture.tabID], "Precondition: window 2 hasn't opened the chat.")
+                        writes.open()
+                        await save.value
+                        let transcript = try await String(describing: answer.value)
+                        XCTAssertTrue(transcript.contains("Sent during the write"), op)
+                    }
+                }
+            }
+        }
+
+        /// An agent resumes one chat and cleans up another while the first write of each still waits.
+        func testAgentManageLooksAChatUpAfterItsWrites() async throws {
+            try await withSavedTabFixture { fixture in
+                let writes = PreparationGate()
+                defer { writes.open() }
+                let resumed = UUID()
+                let cleaned = UUID()
+                for id in [resumed, cleaned] {
+                    let chat = AgentSession(
+                        id: id,
+                        workspaceID: fixture.workspace.id,
+                        composeTabID: UUID(),
+                        name: "Started by MCP",
+                        isMCPOriginated: true
+                    )
+                    _ = AgentSavedChats.shared.write(sessionID: id) {
+                        await writes.enterAndWait()
+                        return try await AgentSessionDataService.shared.saveAgentSession(chat, for: fixture.workspace)
+                    }
+                }
+                let service = makeAgentManageService(fixture.window)
+                @MainActor func cleanUp(_ id: UUID) async throws -> String {
+                    try await String(describing: service.execute(
+                        args: ["op": .string("cleanup_sessions"), "session_ids": .array([.string(id.uuidString)])]
+                    ))
+                }
+                // The first call prepares more than the later ones, so it isn't the one that is timed.
+                _ = try await cleanUp(UUID())
+
+                let lookup = Task {
+                    try await fixture.viewModel.mcpResolveSessionID(reference: resumed.uuidString, workspace: fixture.workspace)
+                }
+                let cleanup = Task { try await cleanUp(cleaned) }
+                // Gives both time to finish, which they must not do while the writes are held.
+                try await Task.sleep(nanoseconds: 200_000_000)
+                writes.open()
+
+                let found = try await lookup.value
+                XCTAssertEqual(found, resumed)
+                let reply = try await cleanup.value
+                await AgentSavedChats.shared.waitForAllWrites()
+                let remaining = try await AgentSessionDataService.shared.loadAgentSession(id: cleaned, for: fixture.workspace)
+                XCTAssertNil(remaining, reply)
+            }
+        }
+
         // MARK: - Scenario steps
 
         private func loadSavedChat(_ fixture: SavedTabFixture) async throws -> HeldActivation {
@@ -2182,7 +2385,8 @@
         /// chat of its own.
         private func switchToAnotherWorkspace(
             _ fixture: SavedTabFixture,
-            withSameTabID: Bool = false
+            withSameTabID: Bool = false,
+            openingTheGate: Bool = false
         ) async throws -> WorkspaceModel {
             let manager = fixture.window.workspaceManager
             let target = manager.createWorkspace(name: "Switch target", repoPaths: fixture.workspace.repoPaths, ephemeral: true)
@@ -2194,17 +2398,26 @@
                 manager.workspaces[index].composeTabs = [ComposeTabState(id: fixture.tabID, name: "Other tab", activeAgentSessionID: chat.id)]
                 manager.workspaces[index].activeComposeTabID = fixture.tabID
             }
-            try await switchWorkspace(of: fixture, to: target.id)
+            try await switchWorkspace(of: fixture, to: target.id, openingTheGate: openingTheGate)
             return target
         }
 
         /// Switches the fixture's window and waits until Agent Mode has dropped the sessions of the
-        /// workspace that was left.
-        private func switchWorkspace(of fixture: SavedTabFixture, to workspaceID: UUID) async throws {
+        /// workspace that was left. With `openingTheGate`, a held load is released once Agent Mode has
+        /// had time to drop them without it.
+        private func switchWorkspace(
+            of fixture: SavedTabFixture,
+            to workspaceID: UUID,
+            openingTheGate: Bool = false
+        ) async throws {
             let manager = fixture.window.workspaceManager
             let workspace = try XCTUnwrap(manager.workspaces.first { $0.id == workspaceID })
             await manager.switchWorkspace(to: workspace, saveState: false, reason: "agentTranscriptRestorationBindingTests")
             XCTAssertEqual(manager.activeWorkspaceID, workspaceID, "Precondition: the window switched.")
+            if openingTheGate {
+                try await Task.sleep(nanoseconds: 100_000_000)
+                fixture.gate.open()
+            }
             try await waitUntil("Agent Mode handles the switch") {
                 !fixture.viewModel.hasPendingWorkspaceSwitchDiscard
             }
