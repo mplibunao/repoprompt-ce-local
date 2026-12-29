@@ -116,7 +116,8 @@ struct AgentSidebarRowModel: Equatable {
 #if DEBUG
     @MainActor
     enum AgentSidebarRowRenderProbe {
-        static var onActiveRowBody: ((AgentSidebarRowModel) -> Void)?
+        static var onActiveRows: (([AgentSidebarRenderedActiveRow]) -> Void)?
+        static var onActiveRowBody: ((AgentSidebarRowModel, AgentSessionRow) -> Void)?
     }
 #endif
 
@@ -136,11 +137,15 @@ final class AgentSidebarRowActions {
         renderedSelectionOrder = order
     }
 
+    func isCurrent(_ model: AgentSidebarRowModel) -> Bool {
+        agentModeVM?.sidebarRowIsCurrent(model.identity, workspaceID: model.workspaceID, sessionID: model.sessionID) == true
+    }
+
     func handleSelectionGesture(
         _ gesture: AgentSidebarSelectionGesture,
         for model: AgentSidebarRowModel
     ) -> AgentSidebarSelectionGestureDisposition {
-        guard let agentModeVM else { return .ignored }
+        guard let agentModeVM, isCurrent(model) else { return .ignored }
         return agentModeVM.handleSidebarSelectionGesture(
             gesture,
             identity: model.identity,
@@ -150,17 +155,15 @@ final class AgentSidebarRowActions {
     }
 
     func select(_ model: AgentSidebarRowModel) {
-        guard let agentModeVM, let promptManager else { return }
-        let tabID = model.tabID
-        let workspaceID = model.workspaceID
+        guard let promptManager else { return }
         Task {
-            guard agentModeVM.workspaceManager?.activeWorkspaceID == workspaceID else { return }
-            await promptManager.switchComposeTab(tabID)
+            guard isCurrent(model) else { return }
+            await promptManager.switchComposeTab(model.tabID)
         }
     }
 
     func toggleThreadDisclosure(for model: AgentSidebarRowModel) {
-        guard model.hasThreadChildren, let threadKey = model.threadKey else { return }
+        guard model.hasThreadChildren, let threadKey = model.threadKey, isCurrent(model) else { return }
         agentModeVM?.setSidebarThreadCollapsed(!model.isThreadCollapsed, for: threadKey)
     }
 
@@ -188,15 +191,13 @@ final class AgentSidebarRowActions {
 
     func rename(_ model: AgentSidebarRowModel, to newName: String) {
         guard let workspaceID = model.workspaceID, let agentModeVM,
-              agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-        else { return }
+              agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID),
+              isCurrent(model) else { return }
         agentModeVM.renameSession(tabID: model.tabID, to: newName)
     }
 
     func dismissAttention(for model: AgentSidebarRowModel) {
-        guard let agentModeVM,
-              agentModeVM.workspaceManager?.activeWorkspaceID == model.workspaceID
-        else { return }
+        guard let agentModeVM, isCurrent(model) else { return }
         agentModeVM.dismissSidebarRunAttention(tabID: model.tabID)
     }
 
@@ -206,7 +207,7 @@ final class AgentSidebarRowActions {
               let stashedTabID = model.stashedTabID
         else { return }
         Task {
-            guard agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID) else { return }
+            guard agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID), isCurrent(model) else { return }
             await promptManager.unstashTab(stashedTabID)
         }
     }
@@ -231,7 +232,8 @@ final class AgentSidebarRowActions {
                 archivedDeleteTargets: [target],
                 stashTabIDs: [],
                 pinTabIDs: [],
-                unpinTabIDs: []
+                unpinTabIDs: [],
+                commandSessionID: model.sessionID
             )
         )
     }
@@ -248,7 +250,8 @@ final class AgentSidebarRowActions {
             archivedDeleteTargets: [],
             stashTabIDs: action == .stash ? [tabID] : [],
             pinTabIDs: action == .pin ? [tabID] : [],
-            unpinTabIDs: action == .unpin ? [tabID] : []
+            unpinTabIDs: action == .unpin ? [tabID] : [],
+            commandSessionID: model.sessionID
         ))
     }
 
@@ -279,14 +282,13 @@ struct AgentSidebarActiveRow: View, Equatable {
         lhs.model == rhs.model && lhs.actions === rhs.actions
     }
 
-    var body: AgentSessionRow {
+    var body: some View {
         #if DEBUG
             let _ = AgentModePerfDiagnostics.increment("ui.body.agentSidebarRow")
-            let _ = AgentSidebarRowRenderProbe.onActiveRowBody?(model)
         #endif
         let model = model
         let actions = actions
-        AgentSessionRow(
+        let row = AgentSessionRow(
             title: model.title,
             isActive: model.isActive,
             isPinned: model.isPinned,
@@ -318,8 +320,13 @@ struct AgentSidebarActiveRow: View, Equatable {
             onDismissAttention: model.sessionID != nil
                 ? { actions.dismissAttention(for: model) }
                 : nil,
-            sessionIDCopyAction: .systemClipboard(sessionID: model.sessionID)
+            sessionIDCopyAction: .systemClipboard(sessionID: model.sessionID) { actions.isCurrent(model) }
         )
+        #if DEBUG
+            AgentSidebarRowRenderProbe.onActiveRowBody?(model, row)
+        #endif
+        // A new chat in this tab must dismiss the old chat's editor and confirmation.
+        return row.id(model.sessionID)
     }
 }
 
@@ -350,7 +357,8 @@ struct AgentSidebarArchivedRow: View, Equatable {
             },
             onRestore: { actions.restoreArchived(model) },
             onDelete: { actions.deleteArchived(model) },
-            sessionIDCopyAction: .systemClipboard(sessionID: model.sessionID)
+            sessionIDCopyAction: .systemClipboard(sessionID: model.sessionID) { actions.isCurrent(model) }
         )
+        .id(model.sessionID)
     }
 }

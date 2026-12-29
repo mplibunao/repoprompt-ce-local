@@ -144,6 +144,22 @@ extension AgentModeViewModel {
             && !selectionState.showsSelectionPresentation
     }
 
+    func sidebarRowIsCurrent(_ identity: AgentSidebarSelectionIdentity, workspaceID: UUID?, sessionID: UUID?) -> Bool {
+        guard let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID else { return false }
+        switch identity {
+        case let .active(tabID):
+            guard let tab = workspace.composeTabs.first(where: { $0.id == tabID }) else { return false }
+            if let storedID = tab.activeAgentSessionID, storedID != sessionID {
+                return false
+            }
+            return boundSessionID(for: tabID) == sessionID
+        case let .archived(stashedTabID, tabID):
+            guard let stashed = workspace.stashedTabs.first(where: { $0.id == stashedTabID && $0.tab.id == tabID }) else { return false }
+            let currentID = stashed.tab.activeAgentSessionID ?? preferredSidebarEntry(for: tabID, tabName: stashed.tab.name)?.id
+            return currentID == sessionID
+        }
+    }
+
     func performSidebarBulkAction(
         _ action: AgentSidebarBulkActionKind,
         origin: AgentSidebarBulkActionOrigin,
@@ -165,12 +181,19 @@ extension AgentModeViewModel {
         ) else { return }
 
         let workspaceID = targets.workspaceID
+        var pendingRow = commandProgressPlacement == .row ? presentationTargets.first : nil
         let contextIsCurrent: @MainActor () -> Bool = { [weak self] in
-            guard let self else { return false }
-            return workspaceManager?.activeWorkspaceID == workspaceID
-                && ui.sessionSidebar.isCurrentBulkAction(token: token, workspaceID: targets.workspaceID)
+            guard let self, workspaceManager?.activeWorkspaceID == workspaceID,
+                  ui.sessionSidebar.isCurrentBulkAction(token: token, workspaceID: workspaceID)
+            else { return false }
+            guard let pendingRow else { return true }
+            return sidebarRowIsCurrent(pendingRow, workspaceID: workspaceID, sessionID: targets.commandSessionID)
         }
         let onProjectionRemovalCommitted: PromptViewModel.ComposeTabsProjectionRemovalCallback = { [weak self] tabIDs in
+            // Once this row is gone, its archived children can still need cleanup.
+            if let row = pendingRow, tabIDs.contains(row.tabID) {
+                pendingRow = nil
+            }
             self?.ui.sessionSidebar.retireCommandRowProgress(
                 token: token,
                 forRemovedTabIDs: tabIDs,
@@ -527,7 +550,9 @@ extension AgentModeViewModel {
                     transcriptTurnsIsEmpty: session.transcript.turns.isEmpty,
                     runState: session.runState,
                     lastActivityAt: session.lastActivityAt,
-                    lastUserMessageAt: session.lastUserMessageAt
+                    lastUserMessageAt: session.lastUserMessageAt,
+                    worktreeBindingSummaries: session.worktreeBindings.worktreeBindingSummaries,
+                    worktreeMergeAttention: AgentWorktreeMergeBlockerSelector.sidebarAttention(in: session.worktreeMergeOperations)
                 )
             }
         return AgentSessionSidebarContentFingerprint(
@@ -739,6 +764,12 @@ extension AgentModeViewModel {
                 if previousSession.runState != currentSession.runState {
                     categories.insert("session.runState")
                     changes.changedRunStateCount += 1
+                    changed = true
+                }
+                if previousSession.worktreeBindingSummaries != currentSession.worktreeBindingSummaries
+                    || previousSession.worktreeMergeAttention != currentSession.worktreeMergeAttention
+                {
+                    categories.insert("session.worktree")
                     changed = true
                 }
                 if previousSession.lastActivityAt != currentSession.lastActivityAt {

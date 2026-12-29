@@ -247,6 +247,7 @@ extension AgentModeViewModel {
         let stashTabIDs: Set<UUID>
         let pinTabIDs: Set<UUID>
         let unpinTabIDs: Set<UUID>
+        var commandSessionID: UUID?
 
         func presentationTargets(
             for action: AgentSidebarBulkActionKind
@@ -303,6 +304,8 @@ extension AgentModeViewModel {
         let runState: AgentSessionRunState
         let lastActivityAt: Date
         let lastUserMessageAt: Date?
+        let worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
+        let worktreeMergeAttention: AgentWorktreeMergeAttention?
     }
 
     /// Fingerprint of every VM-level input that affects the rendered session sidebar.

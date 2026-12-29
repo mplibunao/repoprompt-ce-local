@@ -30,10 +30,11 @@ struct AgentSidebarSessionIDCopyAction {
         clipboardWriter(sessionID.uuidString)
     }
 
-    static func systemClipboard(sessionID: UUID?) -> Self {
+    static func systemClipboard(sessionID: UUID?, isCurrent: @escaping @MainActor () -> Bool) -> Self {
         AgentSidebarSessionIDCopyAction(
             sessionID: sessionID,
             clipboardWriter: { value in
+                guard isCurrent() else { return }
                 let pasteboard = NSPasteboard.general
                 pasteboard.clearContents()
                 pasteboard.setString(value, forType: .string)

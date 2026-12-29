@@ -358,6 +358,7 @@ struct AgentModeSessionsListView: View, Equatable {
     let activeWorkspaceID: UUID?
     @State private var workspaceSnapshot: PromptViewModel.SidebarWorkspaceSnapshot?
     @State private var rowActions = AgentSidebarRowActions()
+    @State private var sectionDay: Date
     @State private var archivedSessionsExpanded = false
     @State private var showingClearArchivedConfirmation = false
     @State private var showingBulkDeleteConfirmation = false
@@ -370,8 +371,10 @@ struct AgentModeSessionsListView: View, Equatable {
         sidebarUI: AgentSessionSidebarUIStore,
         promptManager: PromptViewModel,
         currentTabID: UUID?,
-        activeWorkspaceID: UUID?
+        activeWorkspaceID: UUID?,
+        initialDay: Date = Date()
     ) {
+        _sectionDay = State(initialValue: initialDay)
         self.agentModeVM = agentModeVM
         self.sidebarUI = sidebarUI
         self.promptManager = promptManager
@@ -466,8 +469,11 @@ struct AgentModeSessionsListView: View, Equatable {
             renderedOrder: snapshot.renderedSelectionOrder
         )
         let defaultCollapseSeedKeys = snapshot.defaultCollapseSeedKeys
-        let activeSections = AgentSidebarDateSectionBuilder.activeSections(for: snapshot.pagedSessions)
+        let activeSections = AgentSidebarDateSectionBuilder.activeSections(for: snapshot.pagedSessions, now: sectionDay)
         let renderedActiveRows = AgentSidebarDateSectionBuilder.renderedActiveRows(for: activeSections)
+        #if DEBUG
+            let _ = AgentSidebarRowRenderProbe.onActiveRows?(renderedActiveRows)
+        #endif
         let selectionState = sidebarUI.selectionState
         let showsSelectionPresentation = selectionState.showsSelectionPresentation
         let isInteractionEnabled = !selectionState.isMutationInFlight
@@ -658,6 +664,7 @@ struct AgentModeSessionsListView: View, Equatable {
                             if archivedSessionsExpanded {
                                 ArchivedSessionsList(
                                     tabs: snapshot.pagedArchivedSessionTabsForRows,
+                                    sectionDay: sectionDay,
                                     hasMore: snapshot.hasMoreArchivedSessions,
                                     remainingCount: snapshot.remainingArchivedSessionCount,
                                     dateInfoByStashedTabID: snapshot.archivedDateInfoByStashedTabID,
@@ -688,6 +695,9 @@ struct AgentModeSessionsListView: View, Equatable {
             }
         }
         .id(snapshot.workspaceID)
+        .onReceive(NotificationCenter.default.publisher(for: .NSCalendarDayChanged).receive(on: DispatchQueue.main)) { _ in
+            sectionDay = Date()
+        }
         .onReceive(promptManager.$sidebarWorkspaceSnapshot.removeDuplicates()) { next in
             guard next != workspaceSnapshot else { return }
             workspaceSnapshot = next
@@ -1237,6 +1247,7 @@ enum AgentSidebarDateSectionBuilder {
 
 struct ArchivedSessionsList: View {
     let tabs: [StashedTab]
+    let sectionDay: Date
     let hasMore: Bool
     let remainingCount: Int
     let dateInfoByStashedTabID: [UUID: AgentModeViewModel.SidebarSessionDateInfo]
@@ -1254,6 +1265,7 @@ struct ArchivedSessionsList: View {
     var body: some View {
         let sections = AgentSidebarDateSectionBuilder.archivedSections(
             for: tabs,
+            now: sectionDay,
             dateInfo: { dateInfoByStashedTabID[$0.id] ?? agentModeVM.archivedSessionDateInfo(for: $0) }
         )
         let renderedRows = AgentSidebarDateSectionBuilder.renderedArchivedRows(for: sections)
