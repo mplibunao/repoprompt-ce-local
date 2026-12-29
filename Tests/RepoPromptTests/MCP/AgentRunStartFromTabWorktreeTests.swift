@@ -5,8 +5,8 @@ import RepoPromptDomainRuntime
 import XCTest
 
 #if DEBUG
-    /// `agent_run` starts sent from a tab that works in a worktree. They run through the window's
-    /// own tool service; only the hand-off to a provider is replaced.
+    /// `agent_run` starts sent from a tab that works in a worktree, or by the agent in such a tab. They run through
+    /// the window's own tool service; only the hand-off to a provider is replaced.
     @MainActor
     final class AgentRunStartFromTabWorktreeTests: XCTestCase {
         private struct Fixture {
@@ -142,6 +142,86 @@ import XCTest
             try await assertAsksForARetry(refusal(of: "old copy", in: fixture, connectionID: connectionID))
         }
 
+        /// An agent's child has the agent's session as its parent and works in the agent's worktree, also in a second
+        /// window that shows the agent's workspace. A refused start leaves the window as it was.
+        func testAnAgentsChildHasItsParentAndWorktreeInBothWindows() async throws {
+            let agent = try await makeFixture(owner: .agentSession)
+            let run = await seedRun(in: agent)
+            let agentID = try XCTUnwrap(agent.window.agentModeViewModel.sessions[agent.tabID]?.activeAgentSessionID)
+
+            @MainActor
+            func assertStartsAChild(_ message: String, in window: WindowState) async throws {
+                let fixture = Fixture(
+                    window: window, tabID: agent.tabID, root: agent.root, worktree: agent.worktree, binding: agent.binding
+                )
+                let manager = fixture.window.workspaceManager
+                let sessions = fixture.window.agentModeViewModel
+                @MainActor
+                func tabsAndSessions() -> [[UUID?]] {
+                    manager.workspaces.flatMap(\.composeTabs).map { [$0.id, $0.activeAgentSessionID, sessions.sessions[$0.id]?.tabID] }
+                }
+                let before = tabsAndSessions()
+                do {
+                    try await start(message, in: fixture, ["model_id": .string("unknown")], connectionID: run.connectionID, purpose: .agentModeRun)
+                    XCTFail("\(message): expected a refusal")
+                } catch {
+                    XCTAssertTrue(String(describing: error).contains("Unknown model_id"), "\(message): \(error)")
+                }
+                XCTAssertEqual(tabsAndSessions(), before, message)
+
+                let reply = try await start(message, in: fixture, connectionID: run.connectionID, purpose: .agentModeRun)
+                let child = reply.objectValue?["session"]?.objectValue
+                XCTAssertEqual(child?["parent_session_id"], .string(agentID.uuidString), "\(message): \(reply)")
+                XCTAssertEqual(folders[message], agent.worktree, message)
+            }
+
+            try await assertStartsAChild("own window", in: agent.window)
+
+            // This window loaded the agent's workspace before the agent's tab had a session. It gets no workspace of its
+            // own, because the agent's window would then reload its list without the unsaved one.
+            let other = try await makeWindow()
+            var workspace = try XCTUnwrap(agent.window.workspaceManager.activeWorkspace)
+            for index in workspace.composeTabs.indices {
+                workspace.composeTabs[index].activeAgentSessionID = nil
+            }
+            other.workspaceManager.workspaces.append(workspace)
+            try other.mcpServer.bindTabForConnection(
+                connectionID: run.connectionID,
+                clientName: nil,
+                tabID: agent.tabID,
+                workspaceID: workspace.id,
+                windowID: other.windowID,
+                runID: run.runID,
+                explicitlyBound: false
+            )
+            try await MCPWindowTestSupport.activateWorkspaceForAgentStart(workspace, in: other, reason: "agent-start")
+            try await assertStartsAChild("second window", in: other)
+        }
+
+        /// Makes a connection that belongs to a run of the agent in the fixture's tab.
+        private func seedRun(in fixture: Fixture) async -> (connectionID: UUID, runID: UUID) {
+            let manager = ServerNetworkManager.shared
+            let connectionID = UUID()
+            let runID = UUID()
+            await manager.debugSeedRunPolicyState(
+                runID: runID,
+                windowID: fixture.window.windowID,
+                workspaceID: fixture.window.workspaceManager.activeWorkspaceID,
+                tabID: fixture.tabID,
+                restrictedTools: [],
+                additionalTools: nil,
+                purpose: .agentModeRun
+            )
+            await manager.debugSeedConnectionRunRouting(
+                connectionID: connectionID, runID: runID, purpose: .agentModeRun, windowID: fixture.window.windowID
+            )
+            addTeardownBlock {
+                await manager.cleanupRunRoutingState(for: runID)
+                await manager.debugRemoveConnection(connectionID)
+            }
+            return (connectionID, runID)
+        }
+
         private func close(_ fixture: Fixture) {
             for index in fixture.window.workspaceManager.workspaces.indices {
                 fixture.window.workspaceManager.workspaces[index].composeTabs.removeAll { $0.id == fixture.tabID }
@@ -189,13 +269,15 @@ import XCTest
             _ message: String,
             in fixture: Fixture,
             _ arguments: [String: Value] = [:],
-            connectionID: UUID? = nil
+            connectionID: UUID? = nil,
+            purpose: MCPRunPurpose? = nil
         ) async throws -> Value {
             let server = fixture.window.mcpServer
             server.setRequestMetadataOverrideForTesting(.init(
                 connectionID: connectionID,
                 clientName: "tab-worktree-start",
                 windowID: fixture.window.windowID,
+                runPurpose: purpose,
                 tabContextHint: connectionID != nil ? nil : .init(
                     tabID: fixture.tabID,
                     workspaceID: fixture.window.workspaceManager.activeWorkspaceID,
@@ -263,17 +345,7 @@ import XCTest
                 worktreeName: "merged",
                 source: "test"
             )
-            let window = MCPWindowTestSupport.makeWindowWithoutAutoStart()
-            WindowStatesManager.shared.registerWindowState(window)
-            addTeardownBlock { @MainActor in
-                window.beginClose()
-                await window.workspaceFilesViewModel.unloadAllRootFolders()
-                await window.tearDown()
-                WindowStatesManager.shared.unregisterWindowState(window)
-            }
-            try await MCPWindowTestSupport.waitForInitialization(of: window)
-            window.agentModeViewModel.setAgentModeActive(true)
-            window.apiSettingsViewModel.isCursorConnected = true
+            let window = try await makeWindow()
             let manager = window.workspaceManager
             let workspace = try manager.createWorkspace(
                 name: "Tab worktree \(UUID().uuidString.prefix(8))",
@@ -301,6 +373,21 @@ import XCTest
                 )
             }
             return Fixture(window: window, tabID: tabID, root: root, worktree: worktree, binding: binding)
+        }
+
+        private func makeWindow() async throws -> WindowState {
+            let window = MCPWindowTestSupport.makeWindowWithoutAutoStart()
+            WindowStatesManager.shared.registerWindowState(window)
+            addTeardownBlock { @MainActor in
+                window.beginClose()
+                await window.workspaceFilesViewModel.unloadAllRootFolders()
+                await window.tearDown()
+                WindowStatesManager.shared.unregisterWindowState(window)
+            }
+            try await MCPWindowTestSupport.waitForInitialization(of: window)
+            window.agentModeViewModel.setAgentModeActive(true)
+            window.apiSettingsViewModel.isCursorConnected = true
+            return window
         }
 
         private func makeRepository(_ name: String) throws -> URL {

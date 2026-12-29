@@ -4171,6 +4171,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return nodes
     }
 
+    /// Whether this window has a session that is `rootSessionID` or below it, through any number of parents.
+    func isSession(_ sessionID: UUID, inTreeOf rootSessionID: UUID) -> Bool {
+        let nodes = sessionTreeNodes()
+        return nodes[sessionID] != nil
+            && descendantSessionTreeIDs(startingWith: [rootSessionID], nodes: nodes).contains(sessionID)
+    }
+
     private func descendantSessionTreeIDs(
         startingWith rootSessionIDs: Set<UUID>,
         nodes: [UUID: SessionTreeNode]
@@ -8118,31 +8125,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
     }
 
-    func mcpSpawnParentSessionID(sourceTabID: UUID?) -> UUID? {
-        guard let sourceTabID else {
-            return nil
-        }
-
-        let sourceSession: TabSession? = if let liveSession = sessions[sourceTabID] {
-            liveSession
-        } else if workspaceManager?.composeTab(with: sourceTabID) != nil {
-            session(for: sourceTabID, createIfNeeded: true)
-        } else {
-            nil
-        }
-
-        guard let sourceSession else {
-            return nil
-        }
-        return ensureSessionBoundToTab(sourceSession)
-    }
-
     func mcpReconcileRoutedSpawnWorktreeBindings(
-        sourceTabID: UUID,
+        sourceSession: TabSession?,
         expectedParentSessionID: UUID,
         target: MCPSessionTarget
     ) throws -> [AgentSessionWorktreeBinding] {
-        guard let sourceSession = sessions[sourceTabID] else {
+        guard let sourceSession else {
             throw MCPError.invalidParams(
                 "agent_run.start could not find the routed source Agent session for worktree inheritance."
             )

@@ -59,8 +59,8 @@ struct AgentManageMCPToolService {
     let toolName: String
     let captureRequestMetadata: () async -> RequestMetadata
     let requireTargetWindow: () throws -> WindowState
-    let resolveSpawnSourceTabID: (_ metadata: RequestMetadata) async -> UUID?
-    let resolveSpawnParentSessionID: (_ metadata: RequestMetadata, _ targetWindow: WindowState) async -> UUID?
+    let requireSpawnAllowed: (_ metadata: RequestMetadata) async throws -> Void
+    let resolveSpawnParentSessionID: (_ metadata: RequestMetadata, _ targetWindow: WindowState) async throws -> UUID?
     let bindCurrentRequestToTab: (_ tabID: UUID, _ metadata: RequestMetadata) async throws -> Void
     let restrictDiscoveryToRoleLabels: @MainActor (_ workspaceID: UUID?) -> Bool
     let cleanupDependencies: CleanupDependencies
@@ -90,8 +90,8 @@ struct AgentManageMCPToolService {
         toolName: String,
         captureRequestMetadata: @escaping () async -> RequestMetadata,
         requireTargetWindow: @escaping () throws -> WindowState,
-        resolveSpawnSourceTabID: @escaping (_ metadata: RequestMetadata) async -> UUID?,
-        resolveSpawnParentSessionID: @escaping (_ metadata: RequestMetadata, _ targetWindow: WindowState) async -> UUID?,
+        requireSpawnAllowed: @escaping (_ metadata: RequestMetadata) async throws -> Void,
+        resolveSpawnParentSessionID: @escaping (_ metadata: RequestMetadata, _ targetWindow: WindowState) async throws -> UUID?,
         bindCurrentRequestToTab: @escaping (_ tabID: UUID, _ metadata: RequestMetadata) async throws -> Void,
         restrictDiscoveryToRoleLabels: @escaping @MainActor (_ workspaceID: UUID?) -> Bool = { workspaceID in
             GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels
@@ -105,7 +105,7 @@ struct AgentManageMCPToolService {
         self.toolName = toolName
         self.captureRequestMetadata = captureRequestMetadata
         self.requireTargetWindow = requireTargetWindow
-        self.resolveSpawnSourceTabID = resolveSpawnSourceTabID
+        self.requireSpawnAllowed = requireSpawnAllowed
         self.resolveSpawnParentSessionID = resolveSpawnParentSessionID
         self.bindCurrentRequestToTab = bindCurrentRequestToTab
         self.restrictDiscoveryToRoleLabels = restrictDiscoveryToRoleLabels
@@ -311,7 +311,7 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("No active workspace available for agent_manage.list_sessions.")
         }
         let agentModeVM = agentModeViewModel(of: targetWindow)
-        let scopedParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
+        let scopedParentSessionID = try await resolveSpawnParentSessionID(metadata, targetWindow)
         let agentFilter = normalizedString(args["agent"])?.lowercased()
         let stateFilter = normalizedString(args["state"])
         let limit = max(1, args["limit"]?.intValue ?? 100)
@@ -600,9 +600,8 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("No active workspace available for agent_manage.create_session.")
         }
         let agentModeVM = targetWindow.agentModeViewModel
-        let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
-        let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
+        try await requireSpawnAllowed(metadata)
+        let spawnParentSessionID = try await resolveSpawnParentSessionID(metadata, targetWindow)
         // create_session always creates a new session — default to the effective engineer role when model_id is omitted.
         // Validate selection before creating a target to avoid phantom sessions on bad model_id.
         let selection = try AgentMCPSelectionResolver.resolve(
@@ -737,9 +736,8 @@ struct AgentManageMCPToolService {
         }
         let sessionReference = try requireNonEmptyString(args["session_id"], name: "session_id")
         let agentModeVM = targetWindow.agentModeViewModel
-        let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
-        let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
+        try await requireSpawnAllowed(metadata)
+        let spawnParentSessionID = try await resolveSpawnParentSessionID(metadata, targetWindow)
         guard let sessionID = try await agentModeVM.mcpResolveSessionID(reference: sessionReference, workspace: workspace) else {
             throw MCPError.invalidParams("Session '\(sessionReference)' was not found in the active workspace.")
         }
@@ -754,7 +752,6 @@ struct AgentManageMCPToolService {
             sessionID: sessionID,
             createIfNeeded: true,
             sessionName: nil,
-            parentSessionID: spawnParentSessionID,
             inheritWorktreeBindings: false,
             expectedWorkspaceID: workspace.id
         )
@@ -896,6 +893,8 @@ struct AgentManageMCPToolService {
             await agentModeVM.mcpDiscardSessionTarget(target)
             throw MCPError.internalError("Failed to hydrate resumed session.")
         }
+        // Only now, so that a refused resume leaves the session without this parent.
+        agentModeVM.applySpawnParentSessionID(spawnParentSessionID, to: session, inheritWorktreeBindings: false)
         agentModeVM.mcpAcceptSessionTarget(target)
         let sessionName = targetWindow.workspaceManager.composeTab(with: target.tabID)?.name ?? "Agent Session"
         return .object(sessionSummaryObject(

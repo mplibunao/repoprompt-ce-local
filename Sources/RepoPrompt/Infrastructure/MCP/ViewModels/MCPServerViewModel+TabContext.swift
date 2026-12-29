@@ -3474,17 +3474,44 @@ extension MCPServerViewModel {
         throw MCPError.invalidParams("agent_run.start was invoked from an Agent Mode run, but RepoPrompt could not resolve its run-scoped tab context. Refusing to create an unparented top-level run; reconnect the agent MCP client or retry after the run is routed.")
     }
 
+    /// An agent whose run makes a call.
+    struct CallingAgent {
+        let tabID: UUID
+        let windowID: Int
+        let sessionID: UUID
+    }
+
+    /// The agent whose run makes a call, read from the window of that run, whatever tab or window the call names.
+    /// Nothing is bound or created. Nil for another client, and for an agent whose window no longer has its session.
     @MainActor
-    func resolveSpawnParentSessionID(
-        metadata: RequestMetadata,
-        targetWindow: WindowState
-    ) async -> UUID? {
-        guard let sourceTabID = await resolveSpawnParentSourceTabIDForAgentSessionCreation(
-            metadata: metadata
-        ) else {
-            return nil
+    static func callingAgent(connectionID: UUID) async -> CallingAgent? {
+        guard let run = await ServerNetworkManager.shared.runLocation(for: connectionID),
+              run.purpose == .agentModeRun, let tabID = run.tabID,
+              let window = WindowStatesManager.shared.window(withID: run.windowID),
+              let sessionID = window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID
+        else { return nil }
+        return CallingAgent(tabID: tabID, windowID: run.windowID, sessionID: sessionID)
+    }
+
+    /// The calling agent, or nil for another client. An agent whose session can't be found gets an error, so that it
+    /// doesn't pass for another client.
+    @MainActor
+    static func requireCallingAgent(metadata: RequestMetadata, toolName: String) async throws -> CallingAgent? {
+        guard let connectionID = metadata.connectionID else { return nil }
+        if let agent = await callingAgent(connectionID: connectionID) {
+            return agent
         }
-        return targetWindow.agentModeViewModel.mcpSpawnParentSessionID(sourceTabID: sourceTabID)
+        let run = await ServerNetworkManager.shared.runLocation(for: connectionID)
+        guard metadata.runPurpose == .agentModeRun || run?.purpose == .agentModeRun else { return nil }
+        throw MCPError.invalidParams(agentModeRoutingRecoveryMessage(toolName: toolName))
+    }
+
+    /// Refuses a sub-agent that would start or resume another session, whatever window the call names.
+    @MainActor
+    static func requireSpawnAllowed(for agent: CallingAgent?) throws {
+        guard let agent else { return }
+        try WindowStatesManager.shared.window(withID: agent.windowID)?.agentModeViewModel
+            .mcpValidateAgentRunSpawnAllowed(sourceTabID: agent.tabID)
     }
 
     nonisolated static func tabContextRoutingErrorMessage(

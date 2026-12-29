@@ -312,10 +312,215 @@ import XCTest
             }
         }
 
+        /// An agent changes the worktree of its own session, of sessions that it started, and of those below them. The
+        /// dispatcher refuses any other change, and leaves the window that the call names as it was. For a child in
+        /// another project, the run also needs a grant for that project's folder.
+        func testAnAgentChangesTheWorktreeOnlyOfItsOwnAndStartedSessions() async throws {
+            try await withAgentBesideAnotherWindow(startsSessions: true) { fixture, agent, _ in
+                let own = fixture.contextA
+                let other = fixture.contextB
+                let git = try ReviewGitRepositoryFixture(name: "linked-worktrees", parentDirectory: fixture.rootURL)
+                for (name, context) in [("own", own), ("other", other)] {
+                    try git.initializeRepository(at: context.rootURL)
+                    try git.runGit(["add", "-A"], at: context.rootURL)
+                    try git.commit("Initial commit", at: context.rootURL)
+                    try git.runGit(["worktree", "add", "-b", "linked", git.sandbox.appendingPathComponent(name).path], at: context.rootURL)
+                }
+                let agents = own.window.agentModeViewModel
+                let ownID = UUID()
+                let session = await agents.ensureSessionReady(tabID: own.tabID)
+                XCTAssertNotNil(agents.test_installPersistentSessionBinding(
+                    sessionID: ownID, on: session, compareAndSetInWorkspaceID: own.workspaceID
+                ))
+                let sibling = await own.window.promptManager.createBackgroundComposeTab(strategy: .blank, name: "Sibling")
+                let siblingTabID = try XCTUnwrap(sibling).id
+
+                @MainActor
+                func addUnrelatedSession(in context: PersistentMCPTestContext) async throws -> UUID {
+                    let agents = context.window.agentModeViewModel
+                    let target = try await agents.mcpResolveOrCreateSessionTarget(
+                        tabID: nil, sessionID: nil, createIfNeeded: true, sessionName: "Unrelated",
+                        expectedWorkspaceID: context.workspaceID
+                    )
+                    agents.mcpAcceptSessionTarget(target)
+                    return try XCTUnwrap(target.sessionID)
+                }
+                let unrelatedID = try await addUnrelatedSession(in: own)
+                let unrelatedElsewhereID = try await addUnrelatedSession(in: other)
+
+                @MainActor
+                func call(_ tool: String, _ arguments: [String: Any], naming named: [String: Any] = [:]) async throws -> PersistentMCPTestRPCResponse {
+                    try await agent.callTool(name: tool, arguments: arguments.merging(named) { $1 }.merging(["_rawJSON": true]) { $1 })
+                }
+                @MainActor
+                func change(_ operation: [String: Any], of sessionID: UUID, naming named: [String: Any] = [:]) async throws -> String {
+                    try await call(
+                        MCPWindowToolName.manageWorktree,
+                        operation.merging(["session_id": sessionID.uuidString]) { $1 },
+                        naming: named
+                    ).rawJSON
+                }
+
+                let elsewhere: [String: Any] = ["_windowID": other.window.windowID]
+                let unbind: [String: Any] = ["op": "unbind", "all": true]
+                let changes: [[String: Any]] = [
+                    unbind, ["op": "bind", "worktree": "@branch:linked"], ["op": "select", "worktree": "@branch:linked"]
+                ]
+                let notItsSession = "only of its own session, sessions that it started, and those below them"
+                for operation in changes {
+                    let ownWindow = try await change(operation, of: unrelatedID)
+                    XCTAssertTrue(ownWindow.contains(notItsSession), ownWindow)
+                    for named in [elsewhere, ["context_id": other.tabID.uuidString]] {
+                        let unrelated = try await change(operation, of: unrelatedElsewhereID, naming: named)
+                        XCTAssertTrue(unrelated.contains(notItsSession), unrelated)
+                        let itself = try await change(operation, of: ownID, naming: named)
+                        XCTAssertTrue(itself.contains("A call that names another tab is refused"), itself)
+                    }
+                }
+                let created = try await change(["op": "create", "branch": "feature/other", "bind": true], of: unrelatedID)
+                XCTAssertTrue(created.contains(notItsSession), created)
+                let merge = try await change(["op": "status"], of: unrelatedID)
+                XCTAssertTrue(merge.contains("must match the routed Agent Mode session"), merge)
+                XCTAssertNil(other.window.mcpServer.tabContextByConnectionID[agent.connectionID])
+                XCTAssertNil(other.window.workspaceManager.composeTab(with: own.tabID)?.activeAgentSessionID)
+                XCTAssertFalse(other.window.agentModeViewModel.isSession(ownID, inTreeOf: ownID))
+                let ownChange = try await change(unbind, of: ownID)
+                XCTAssertFalse(ownChange.contains("\"isError\":true"), ownChange)
+
+                let model = AgentModelSelectionID(agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: "grok-4.6").rawValue
+                let destinations: [(named: [String: Any], context: PersistentMCPTestContext)] = [
+                    ([:], own), (["context_id": siblingTabID.uuidString], own),
+                    (elsewhere, other), (["context_id": other.tabID.uuidString], other)
+                ]
+                for (named, context) in destinations {
+                    let window: [String: Any] = ["_windowID": context.window.windowID]
+                    let reply = try await call(
+                        MCPWindowToolName.agentManage, ["op": "create_session", "model_id": model], naming: named
+                    )
+                    let text = try MCPWindowTestSupport.toolResultText(reply)
+                    let child = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any], text)
+                    XCTAssertEqual(child["parent_session_id"] as? String, ownID.uuidString, text)
+                    let childID = try XCTUnwrap((child["session_id"] as? String).flatMap(UUID.init(uuidString:)), text)
+
+                    let list = try await call(MCPWindowToolName.agentManage, ["op": "list_sessions"], naming: named).rawJSON
+                    XCTAssertTrue(list.contains(childID.uuidString), list)
+                    for unrelated in [unrelatedID, unrelatedElsewhereID] {
+                        XCTAssertFalse(list.contains(unrelated.uuidString), list)
+                    }
+
+                    let children = context.window.agentModeViewModel
+                    let bound = try await change(["op": "bind", "worktree": "@branch:linked"], of: childID, naming: window)
+                    let branches = children.worktreeBindings(forAgentSessionID: childID).map(\.branch)
+                    if context === own {
+                        XCTAssertEqual(branches, ["linked"], bound)
+                    } else {
+                        XCTAssertTrue(bound.contains("no active grant covers this operation"), bound)
+                        XCTAssertEqual(branches, [])
+                    }
+                    let childTabID = children.sessions.values.first { $0.activeAgentSessionID == childID }?.tabID
+                    XCTAssertNotNil(childTabID)
+                    var steered: [(tabID: UUID, text: String)] = []
+                    children.test_submitUserTurnResultOverride = { text, tabID, _ in
+                        steered.append((tabID, text))
+                        return .submitted
+                    }
+                    let steer = try await call(
+                        MCPWindowToolName.agentRun, ["op": "steer", "session_id": childID.uuidString, "message": "Task"], naming: window
+                    )
+                    children.test_submitUserTurnResultOverride = nil
+                    XCTAssertEqual(steered.map(\.tabID), [childTabID], steer.rawJSON)
+                    XCTAssertEqual(steered.map(\.text), ["Task"], steer.rawJSON)
+                    XCTAssertFalse(steer.rawJSON.contains("\"isError\":true"), steer.rawJSON)
+                    XCTAssertTrue(steer.rawJSON.contains(childID.uuidString), steer.rawJSON)
+                }
+
+                // `agent_run` starts nothing in a window that shows another project, whether or not that window has the
+                // agent's workspace stored too.
+                let manager = other.window.workspaceManager
+                let projects = [own, other]
+                @MainActor
+                func state() throws -> [String] {
+                    try manager.workspaces.flatMap(\.composeTabs).map {
+                        "\($0.id) \(String(describing: $0.activeAgentSessionID)) \(other.window.agentModeViewModel.sessions[$0.id] != nil)"
+                    } + projects.map { try git.runGit(["worktree", "list"], at: $0.rootURL) }
+                }
+                for hasAgentsWorkspace in [true, false] {
+                    if !hasAgentsWorkspace {
+                        manager.workspaces.removeAll { $0.id == own.workspaceID }
+                        other.window.mcpServer.tabContextByConnectionID[agent.connectionID] = nil
+                    }
+                    let before = try state()
+                    for worktree in [[:], ["worktree_create": true, "worktree_branch": "feature/child"]] as [[String: Any]] {
+                        let start: [String: Any] = ["op": "start", "message": "Task", "model_id": model, "detach": true]
+                        let refused = try await call(MCPWindowToolName.agentRun, start.merging(worktree) { $1 }, naming: elsewhere).rawJSON
+                        XCTAssertTrue(refused.contains("only in a window that shows its own workspace"), refused)
+                    }
+                    XCTAssertEqual(try state(), before)
+                }
+
+                // A resume that is refused doesn't make the session the agent's.
+                let resume: [String: Any] = ["op": "resume_session", "session_id": unrelatedID.uuidString, "model_id": model]
+                let refused = try await call(MCPWindowToolName.agentManage, resume, naming: [
+                    "model_parameters": [["config_id": "unknown", "value": "unknown"]]
+                ]).rawJSON
+                XCTAssertTrue(refused.contains("\"isError\":true"), refused)
+                let afterRefusal = try await change(unbind, of: unrelatedID)
+                XCTAssertTrue(afterRefusal.contains(notItsSession), afterRefusal)
+                let resumed = try await call(MCPWindowToolName.agentManage, resume).rawJSON
+                XCTAssertTrue(resumed.contains(ownID.uuidString), resumed)
+                let afterResume = try await change(unbind, of: unrelatedID)
+                XCTAssertFalse(afterResume.contains("\"isError\":true"), afterResume)
+            }
+        }
+
+        /// A sub-agent can't start or resume a session, in its own window or in another one. Neither can an agent whose
+        /// own session can't be found.
+        func testASubAgentStartsNoSessionInAnyWindow() async throws {
+            try await withAgentBesideAnotherWindow(startsSessions: true) { fixture, agent, _ in
+                let own = fixture.contextA
+                let other = fixture.contextB
+                let agents = own.window.agentModeViewModel
+                let ownID = UUID()
+                let model = AgentModelSelectionID(agentRaw: AgentProviderKind.cursor.rawValue, modelRaw: "grok-4.6").rawValue
+                let starts: [(tool: String, arguments: [String: Any])] = [
+                    (MCPWindowToolName.agentManage, ["op": "create_session", "model_id": model]),
+                    (MCPWindowToolName.agentManage, ["op": "resume_session", "session_id": ownID.uuidString]),
+                    (MCPWindowToolName.agentRun, ["op": "start", "message": "Task", "model_id": model, "detach": true])
+                ]
+                @MainActor
+                func assertNoStart(_ refusal: String) async throws {
+                    for context in [own, other] {
+                        let tabs = context.window.promptManager.currentComposeTabs.map(\.id)
+                        for (tool, arguments) in starts {
+                            let reply = try await agent.callTool(
+                                name: tool, arguments: arguments.merging(["_windowID": context.window.windowID]) { $1 }
+                            ).rawJSON
+                            XCTAssertTrue(reply.contains(refusal), reply)
+                        }
+                        XCTAssertEqual(context.window.promptManager.currentComposeTabs.map(\.id), tabs)
+                    }
+                }
+                XCTAssertNil(agents.sessions[own.tabID]?.activeAgentSessionID)
+                try await assertNoStart("to the active Agent Mode run")
+
+                let session = await agents.ensureSessionReady(tabID: own.tabID)
+                XCTAssertNotNil(agents.test_installPersistentSessionBinding(
+                    sessionID: ownID, on: session, compareAndSetInWorkspaceID: own.workspaceID
+                ))
+                agents.applySpawnParentSessionID(UUID(), to: session, inheritWorktreeBindings: false)
+                _ = try await agents.mcpActivateControlContext(
+                    forTabID: own.tabID, sessionID: ownID, originatingConnectionID: nil
+                )
+                try await assertNoStart("Sub-agents cannot start additional agent runs")
+            }
+        }
+
         /// Runs `body` with two windows that show different projects, and an agent whose run has the tab of `contextA`.
-        /// As in the app, the other window has the agent's workspace stored too.
+        /// As in the app, the other window has the agent's workspace stored too. With `startsSessions`, both windows can
+        /// start sessions.
         private func withAgentBesideAnotherWindow(
             additionalTools: Set<String> = [],
+            startsSessions: Bool = false,
             _ body: @MainActor (_ fixture: PersistentMCPTestFixture, _ agent: PersistentMCPTestEndpoint, _ runID: UUID) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
@@ -342,9 +547,20 @@ import XCTest
                     fixture.contextB.window.workspaceManager.workspaces.append(ownWorkspace)
                     for context in contexts {
                         try await fixture.registerDomainWorkspace(context)
+                        if startsSessions {
+                            context.window.agentModeViewModel.setAgentModeActive(true)
+                            context.window.apiSettingsViewModel.isCursorConnected = true
+                        }
                         try await MCPWindowTestSupport.activateWorkspace(context, reason: "WindowRoutedFileToolIntegrationTests")
                         let toolsEnabled = await context.window.mcpServer.setWindowToolsEnabled(true)
                         XCTAssertTrue(toolsEnabled)
+                    }
+                    if startsSessions {
+                        for context in contexts {
+                            try await MCPWindowTestSupport.waitForAgentStartReadiness(
+                                of: context.window, workspaceID: context.workspaceID
+                            )
+                        }
                     }
                     let runID = UUID()
                     let agent = try await MCPReadAutoSelectionRecoveryIntegrationTests.makeBoundEndpoint(

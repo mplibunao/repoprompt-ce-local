@@ -647,7 +647,9 @@ actor ServerNetworkManager {
         MCPWindowToolName.shareThoughts, MCPWindowToolName.waitForNextInstruction
     ]
 
-    private nonisolated static func worksInCallersTab(toolName: String, arguments: [String: Value]) -> Bool {
+    private nonisolated static func worksInCallersTab(
+        toolName: String, arguments: [String: Value], callersSessionID: UUID?
+    ) -> Bool {
         let operation = AgentMCPToolHelpers.normalizedString(arguments["op"])?.lowercased()
         if toolName == MCPWindowToolName.agentManage {
             // A handoff with file contents reads a tab's selected files, as `workspace_context` does.
@@ -655,10 +657,11 @@ actor ServerNetworkManager {
                 && AgentMCPToolHelpers.parseBool(arguments["include_file_contents"]) == true
         }
         guard callersTabTools.contains(toolName) else { return false }
-        // With a `session_id`, these operations of `manage_worktree` work on the session that it names, which can be
-        // in another window. The others work on the caller's session or repository.
+        // With the `session_id` of another session, these operations of `manage_worktree` work on that session, which
+        // can be in another window. The others work on the caller's session or repository.
         guard toolName == MCPWindowToolName.manageWorktree,
-              AgentMCPToolHelpers.normalizedString(arguments["session_id"]) != nil
+              let sessionID = AgentMCPToolHelpers.normalizedString(arguments["session_id"]),
+              callersSessionID == nil || UUID(uuidString: sessionID) != callersSessionID
         else { return true }
         return !["bind", "select", "unbind"].contains(operation)
     }
@@ -3869,9 +3872,9 @@ actor ServerNetworkManager {
         return nil
     }
 
-    /// The tab and window of the run that a connection belongs to.
-    private func runLocation(for connectionID: UUID) async -> (tabID: UUID?, windowID: Int)? {
-        await runIDForConnection(connectionID).flatMap { runPolicyStateByRunID[$0] }.map { ($0.tabID, $0.windowID) }
+    /// The purpose, tab and window of the run that a connection belongs to.
+    func runLocation(for connectionID: UUID) async -> (purpose: MCPRunPurpose, tabID: UUID?, windowID: Int)? {
+        await runIDForConnection(connectionID).flatMap { runPolicyStateByRunID[$0] }.map { ($0.purpose, $0.tabID, $0.windowID) }
     }
 
     func runPolicyPurpose(for runID: UUID) -> MCPRunPurpose? {
@@ -12119,7 +12122,12 @@ actor ServerNetworkManager {
 
             // Checked before anything resolves or binds the named tab or window, so a refused call changes nothing.
             let isAgentRun = await runPurpose(for: connectionID).isAgentRun
-            let worksInRunTab = isAgentRun && Self.worksInCallersTab(toolName: toolName, arguments: cleanedArguments)
+            let worktreeAgent = isAgentRun && toolName == MCPWindowToolName.manageWorktree
+                ? await MCPServerViewModel.callingAgent(connectionID: connectionID)
+                : nil
+            let worksInRunTab = isAgentRun && Self.worksInCallersTab(
+                toolName: toolName, arguments: cleanedArguments, callersSessionID: worktreeAgent?.sessionID
+            )
             if worksInRunTab {
                 let run = await runLocation(for: connectionID)
                 let named = MCPToolArgsNormalizer.namedPlaces(
@@ -12212,6 +12220,14 @@ actor ServerNetworkManager {
                         return Self.toolErrorResult(rawJSON: capturedRawJSON, message: error.localizedDescription)
                     }
                 }
+            }
+            // Checked before the run is bound in the window that the call names, so a refused call changes nothing there.
+            if isAgentRun, toolName == MCPWindowToolName.manageWorktree,
+               let refusal = await MCPWorktreeToolProvider.refusal(
+                   for: worktreeAgent, arguments: cleanedArguments, windowID: extractedWindowID ?? preResolvedWindowID
+               )
+            {
+                return Self.toolErrorResult(rawJSON: capturedRawJSON, message: refusal)
             }
             if let admissionTimeout = admissionTimeoutResultIfExpired(stage: .preProvider) {
                 return admissionTimeout

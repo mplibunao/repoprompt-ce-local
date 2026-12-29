@@ -270,8 +270,8 @@ struct AgentRunMCPToolService {
     }
 
     var validateSpawnRouting: (_ metadata: RequestMetadata, _ sourceTabID: UUID?) async throws -> Void = { _, _ in }
-    let resolveSpawnParentSessionID: (_ metadata: RequestMetadata, _ targetWindow: WindowState) async -> UUID?
-    var resolveSpawnParentSessionIDFromSourceTabID: ((_ sourceTabID: UUID, _ targetWindow: WindowState) async -> UUID?)?
+    /// The agent whose run makes the call, or nil for another client.
+    let callingAgent: (_ metadata: RequestMetadata) async throws -> MCPServerViewModel.CallingAgent?
     let withHeartbeat: (_ connectionID: UUID?, _ tool: String, _ stage: String, _ message: String, _ operation: @escaping HeartbeatOperation) async throws -> Value
     var beginAgentRunWait: (_ metadata: RequestMetadata, _ sessionIDs: Set<UUID>, _ timeoutSeconds: TimeInterval?) async -> AgentRunWaitScopeRegistration? = { _, _, _ in nil }
     var endAgentRunWait: (_ token: UUID, _ completion: AgentRunWaitScopeCompletion) async -> Void = { _, _ in }
@@ -340,6 +340,9 @@ struct AgentRunMCPToolService {
             throw MCPError.invalidParams("Unsupported agent_run op '\(op)'. Use start, poll, wait, cancel, steer, or respond.")
         }
     }
+
+    static let otherWorkspaceRefusal = "An agent can start a session with agent_run only in a window that shows its own "
+        + "workspace. For another project, create the session with agent_manage create_session and steer it."
 
     static let workspaceSwitchPendingStartRejectionMessage = "Retryable workspace_switch_in_flight: This window is still restoring or switching its workspace, so no run was started. Retry agent_run op=start after the switch finishes."
 
@@ -441,12 +444,22 @@ struct AgentRunMCPToolService {
         guard workspace.isSystemWorkspace == false else {
             throw MCPError.invalidParams("Cannot start an agent run from the default system workspace. Open or select a project workspace and try again.")
         }
+        let caller = try await callingAgent(metadata)
+        try MCPServerViewModel.requireSpawnAllowed(for: caller)
+        let callersWindow = caller.flatMap { WindowStatesManager.shared.window(withID: $0.windowID) }
+        guard caller == nil || callersWindow?.workspaceManager.activeWorkspaceID == workspace.id else {
+            throw MCPError.invalidParams(Self.otherWorkspaceRefusal)
+        }
         try await Self.requireWritableWorkspaceAuthority(
             targetWindow.workspaceManager.domainAuthorityAdmissionIssue(for: workspace.id)
         )
 
         let agentModeVM = targetWindow.agentModeViewModel
-        let parentSourceTabID = await resolveSpawnParentSourceTabID(metadata)
+        // An agent's child has the agent's own session as its parent, also in a second window with the same workspace.
+        // Only the agent's own window can also take the child's review source from the agent's tab.
+        let spawnParentSessionID = caller?.sessionID
+        let startsInAnotherWindow = caller.map { $0.windowID != targetWindow.windowID } ?? false
+        let parentSourceTabID = await startsInAnotherWindow ? nil : resolveSpawnParentSourceTabID(metadata)
         #if DEBUG
             AgentModePerfDiagnostics.event("mcp.routing.agentRunStartResolvedSource", tabID: parentSourceTabID, fields: [
                 "connectionID": metadata.connectionID?.uuidString ?? "nil",
@@ -458,14 +471,8 @@ struct AgentRunMCPToolService {
                 "workflowName": workflow?.displayName ?? "nil"
             ])
         #endif
-        try await validateSpawnRouting(metadata, parentSourceTabID)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: parentSourceTabID)
-        let spawnParentSessionID: UUID? = if let parentSourceTabID,
-                                             let resolveSpawnParentSessionIDFromSourceTabID
-        {
-            await resolveSpawnParentSessionIDFromSourceTabID(parentSourceTabID, targetWindow)
-        } else {
-            await resolveSpawnParentSessionID(metadata, targetWindow)
+        if !startsInAnotherWindow {
+            try await validateSpawnRouting(metadata, parentSourceTabID)
         }
         let resolvedTabID = try resolveRequestedTabID(args)
         #if DEBUG
@@ -487,10 +494,10 @@ struct AgentRunMCPToolService {
 
         // Freeze the source before model validation or target creation. Later selection/worktree
         // mutations must not alter the child run's delegated review packaging.
-        let oracleLaunchSource = try await resolveOracleReviewLaunchSource(metadata, targetWindow)
+        let oracleLaunchSource = try await startsInAnotherWindow ? nil : resolveOracleReviewLaunchSource(metadata, targetWindow)
         if let parentSourceTabID {
-            guard oracleLaunchSource.snapshot.tabID == parentSourceTabID,
-                  oracleLaunchSource.source.sourceAgentSessionID == spawnParentSessionID
+            guard oracleLaunchSource?.snapshot.tabID == parentSourceTabID,
+                  oracleLaunchSource?.source.sourceAgentSessionID == spawnParentSessionID
             else {
                 throw MCPError.invalidParams(
                     "agent_run.start conversation-parent routing does not match its immutable Oracle packaging source. Refusing to create the child run."
@@ -546,18 +553,15 @@ struct AgentRunMCPToolService {
         let explicitTabWorktreeSource = try effectiveParentWorktreeInheritance
             && parentSourceTabID == nil
             && spawnParentSessionID == nil
-            ? Self.explicitTabWorktreeSource(oracleLaunchSource, rootPaths: workspace.repoPaths)
+            ? oracleLaunchSource.flatMap { try Self.explicitTabWorktreeSource($0, rootPaths: workspace.repoPaths) }
             : nil
-        let usesRoutedParentSource = parentSourceTabID != nil
         let target = try await agentModeVM.mcpResolveOrCreateSessionTarget(
             tabID: resolvedTabID,
             sessionID: nil,
             createIfNeeded: true,
             sessionName: sessionName,
             parentSessionID: spawnParentSessionID,
-            inheritWorktreeBindings: usesRoutedParentSource
-                ? false
-                : effectiveParentWorktreeInheritance,
+            inheritWorktreeBindings: false,
             expectedWorkspaceID: workspace.id
         )
         guard let targetSessionID = target.sessionID else {
@@ -609,13 +613,10 @@ struct AgentRunMCPToolService {
                 target,
                 expectedWorkspaceID: workspace.id
             )
-            if effectiveParentWorktreeInheritance,
-               let parentSourceTabID,
-               let spawnParentSessionID
-            {
+            if effectiveParentWorktreeInheritance, let caller {
                 expectedRoutedWorktreeBindings = try agentModeVM.mcpReconcileRoutedSpawnWorktreeBindings(
-                    sourceTabID: parentSourceTabID,
-                    expectedParentSessionID: spawnParentSessionID,
+                    sourceSession: callersWindow?.agentModeViewModel.sessions[caller.tabID],
+                    expectedParentSessionID: caller.sessionID,
                     target: target
                 )
             } else if let explicitTabWorktreeSource {
@@ -811,7 +812,7 @@ struct AgentRunMCPToolService {
                 selection.taskLabelKind,
                 workflow,
                 spawnParentSessionID,
-                oracleLaunchSource.source
+                oracleLaunchSource?.source
             )
             agentModeVM.mcpAcceptSessionTarget(target)
             agentModeVM.recordAgentSessionProviderLifecycle(

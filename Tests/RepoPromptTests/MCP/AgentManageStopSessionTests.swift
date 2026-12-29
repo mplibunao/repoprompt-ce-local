@@ -278,7 +278,7 @@ import XCTest
                         )
                     },
                     requireTargetWindow: { window },
-                    resolveSpawnSourceTabID: { _ in nil },
+                    requireSpawnAllowed: { _ in },
                     resolveSpawnParentSessionID: { _, _ in nil },
                     bindCurrentRequestToTab: { _, _ in },
                     restrictDiscoveryToRoleLabels: { _ in false }

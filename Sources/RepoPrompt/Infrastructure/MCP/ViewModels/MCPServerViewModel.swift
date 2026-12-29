@@ -985,11 +985,8 @@ final class MCPServerViewModel: ObservableObject {
             validateSpawnRouting: { [self] metadata, sourceTabID in
                 try await validateAgentRunStartRouting(metadata: metadata, resolvedSourceTabID: sourceTabID)
             },
-            resolveSpawnParentSessionID: { [self] metadata, targetWindow in
-                await resolveSpawnParentSessionID(metadata: metadata, targetWindow: targetWindow)
-            },
-            resolveSpawnParentSessionIDFromSourceTabID: { sourceTabID, targetWindow in
-                targetWindow.agentModeViewModel.mcpSpawnParentSessionID(sourceTabID: sourceTabID)
+            callingAgent: { metadata in
+                try await Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentRun)
             },
             withHeartbeat: { [self] connectionID, tool, stage, message, operation in
                 try await withHeartbeat(
@@ -1285,9 +1282,6 @@ final class MCPServerViewModel: ObservableObject {
             resolveSpawnSourceTabID: { [self] metadata in
                 await resolveSpawnSourceTabIDForAgentSessionCreation(metadata: metadata)
             },
-            resolveSpawnParentSessionID: { [self] metadata, targetWindow in
-                await resolveSpawnParentSessionID(metadata: metadata, targetWindow: targetWindow)
-            },
             withHeartbeat: { [self] connectionID, tool, stage, message, operation in
                 try await withHeartbeat(
                     connectionID: connectionID,
@@ -1327,11 +1321,13 @@ final class MCPServerViewModel: ObservableObject {
             toolName: MCPWindowToolName.agentManage,
             captureRequestMetadata: { [self] in await captureRequestMetadata() },
             requireTargetWindow: { [self] in try requireTargetWindow() },
-            resolveSpawnSourceTabID: { [self] metadata in
-                await resolveSpawnSourceTabIDForAgentSessionCreation(metadata: metadata)
+            requireSpawnAllowed: { metadata in
+                try await Self.requireSpawnAllowed(
+                    for: Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentManage)
+                )
             },
-            resolveSpawnParentSessionID: { [self] metadata, targetWindow in
-                await resolveSpawnParentSessionID(metadata: metadata, targetWindow: targetWindow)
+            resolveSpawnParentSessionID: { metadata, _ in
+                try await Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentManage)?.sessionID
             },
             bindCurrentRequestToTab: { [self] tabID, metadata in
                 try bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: metadata)

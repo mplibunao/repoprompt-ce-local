@@ -265,10 +265,7 @@ extension MCPWorktreeToolProvider {
             guard let uuid = UUID(uuidString: raw) else {
                 throw MCPError.invalidParams("session_id must be a UUID. Received: \(raw)")
             }
-            if isRoutedAgentMode,
-               let routedSessionID = resolved.snapshot.activeAgentSessionID,
-               routedSessionID != uuid
-            {
+            if isRoutedAgentMode, resolved.snapshot.activeAgentSessionID != uuid {
                 throw MCPError.invalidParams("session_id must match the routed Agent Mode session.")
             }
             return SessionResolution(sessionID: uuid, isRoutedAgentMode: isRoutedAgentMode)

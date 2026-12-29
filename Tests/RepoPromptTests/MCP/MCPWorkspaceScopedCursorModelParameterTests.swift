@@ -1328,7 +1328,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
                 )
             },
             requireTargetWindow: { window },
-            resolveSpawnSourceTabID: { _ in nil },
+            requireSpawnAllowed: { _ in },
             resolveSpawnParentSessionID: { _, _ in nil },
             bindCurrentRequestToTab: { _, _ in },
             restrictDiscoveryToRoleLabels: { _ in false },
@@ -1361,7 +1361,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             requireTargetWindow: { window },
             resolveRequestedTabID: { _ in targetTabID },
             resolveSpawnParentSourceTabID: { _ in nil },
-            resolveSpawnParentSessionID: { _, _ in nil },
+            callingAgent: { _ in nil },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
             startRun: { target, message, metadata, agentModeVM, agentRaw, modelRaw, reasoningEffortRaw, _, _, _, _ in
                 observeResolvedSelection?(agentRaw, modelRaw)
@@ -1472,7 +1472,6 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             },
             requireTargetWindow: { window },
             resolveSpawnSourceTabID: { _ in sourceTabID },
-            resolveSpawnParentSessionID: { _, _ in nil },
             withHeartbeat: { _, _, _, _, operation in try await operation() },
             startRun: { target, _, _, agentModeVM, agentRaw, modelRaw, _, taskLabelKind, _, _, _ in
                 observeTaskLabel(taskLabelKind)
