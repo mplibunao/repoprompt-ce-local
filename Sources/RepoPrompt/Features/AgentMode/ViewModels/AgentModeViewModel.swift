@@ -18050,9 +18050,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         let stagedCodexComputerUseActivationID = session.pendingCodexComputerUseActivation?.id
 
-        // Prepend interview instruction to the user message if enabled (first message only)
+        // Prepend interview instruction to the user message if enabled (first message only). The
+        // switch belongs to the message the user sends, so a message an agent sends leaves it on.
         var effectiveUserText = nativePreparedTurn?.providerText ?? trimmedText
-        if interviewFirst, session.items.isEmpty || !session.items.contains(where: { $0.kind == .assistant }) {
+        if interviewFirst, !origin.isMCPDispatch, session.items.isEmpty || !session.items.contains(where: { $0.kind == .assistant }) {
             effectiveUserText = """
             <interview_first>
             Before starting this task, interview me to make sure you fully understand what I need. Follow these rules exactly:
