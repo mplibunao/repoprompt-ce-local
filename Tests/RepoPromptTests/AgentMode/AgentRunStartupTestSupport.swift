@@ -456,9 +456,33 @@ import XCTest
             }
         }
 
+        @discardableResult
+        func openSavedChat(in directory: URL, providerSessionID: String? = nil) async throws -> WorkspaceModel {
+            let workspace = WorkspaceModel(name: "Saved chats", repoPaths: [], customStoragePath: directory)
+            let chat = AgentSession(
+                workspaceID: workspace.id,
+                composeTabID: tabID,
+                agentKind: session.selectedAgent.rawValue,
+                agentModel: session.selectedModelRaw,
+                providerSessionID: providerSessionID
+            )
+            try await startupTestSettle(on: self) { [viewModel, tabID] in
+                do {
+                    _ = try await viewModel.test_dataService.saveAgentSession(chat, for: workspace)
+                } catch {
+                    return XCTFail("Saving the chat failed: \(error)")
+                }
+                let result = await viewModel.activateRoutedAgentSession(tabID: tabID, sessionID: chat.id, workspace: workspace)
+                XCTAssertEqual(result, .ready)
+            }
+            XCTAssertEqual(session.activeAgentSessionID, chat.id)
+            return workspace
+        }
+
         /// Completes the active native turn as the app-server reports it: started, then completed.
-        func completeActiveTurn(turnID: String) async throws {
+        func completeActiveTurn(turnID: String, on source: StartupTestCodexController? = nil) async throws {
             let coordinator = viewModel.test_codexCoordinator
+            let controller = source ?? controller
             await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: turnID), session: session, sourceController: controller)
             await coordinator.test_handleCodexNativeEvent(
                 .turnCompleted(turnID: turnID, status: .completed),

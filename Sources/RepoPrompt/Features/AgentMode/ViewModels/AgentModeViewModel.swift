@@ -5209,18 +5209,25 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
 
-        // The Claude process belongs to the conversation of the binding being replaced, and its
-        // listener's callbacks must not act on the new binding.
-        if previousSessionID != nil, session.claudeController != nil {
+        // The saved chat supplies its own conversation ID.
+        if previousSessionID != nil {
             let retiredRunID = session.runID
-            claudeCoordinator.prepareForConversationResetSync(session)
-            if let retiredRunID {
+            if session.claudeController != nil || claudeCoordinator.hasPendingResumeTransfer(for: session) {
+                claudeCoordinator.prepareForConversationResetSync(session)
+            }
+            if let controller = session.codexController {
+                _ = codexCoordinator.beginCodexRetirement(session, expectedController: controller, markForReconnect: false)
+            }
+            if let controller = session.acpController {
+                _ = runService.beginACPRetirement(for: session, expectedController: controller)
+            }
+            if let retiredRunID, session.runID != retiredRunID {
                 Task {
                     await self.cleanupMCPRunRoutingIfPresent(
                         boundSessionID: previousSessionID,
                         liveSession: nil,
                         explicitRunID: retiredRunID,
-                        reason: "claudeNative.rebind"
+                        reason: "agentSession.rebind"
                     )
                 }
             }

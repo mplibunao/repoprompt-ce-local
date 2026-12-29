@@ -1175,6 +1175,18 @@ final class ACPIntegratedAgentModeRunnerExecutionTests: XCTestCase {
     /// These runs go through the view model's submission into the runner's fresh-start branch, on
     /// real ACP controllers whose agent is `StartupTestACPPeer`.
     extension ACPIntegratedAgentModeRunnerExecutionTests {
+        func testSavedChatLoadsItsOwnACPConversation() async throws {
+            let fixture = try makeACPRetirementFixture()
+            try await fixture.runTurn("first")
+            let savedID = "saved-acp-session"
+            try fixture.peer.storeConversation(savedID)
+            try await fixture.openSavedChat(in: fixture.peer.storeURL, providerSessionID: savedID)
+            try await fixture.runTurn("next")
+
+            XCTAssertEqual(fixture.peer.loadedSessionIDs, [savedID])
+            XCTAssertEqual(fixture.peer.records.last { $0.event == "session/prompt" }?.sessionID, savedID)
+        }
+
         /// A released session's next turn waits for the old process to exit, then loads the stored
         /// conversation in a new process.
         func testRetiredSessionLoadsConversationAfterShutdown() async throws {

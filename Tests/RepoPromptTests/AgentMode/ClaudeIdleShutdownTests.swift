@@ -321,6 +321,23 @@ import XCTest
             }
         }
 
+        func testSavedChatResumesItsOwnClaudeConversation() async throws {
+            let fixture = makeFixture()
+            try await fixture.runTurn("first")
+            let shutdown = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(shutdown)
+            fixture.claude.shutdownHold = shutdown
+            fixture.idle.clock.advance(by: Self.interval)
+            try await expectIdleOutcomes([.retired], on: fixture)
+
+            let savedID = "saved-claude-session"
+            try await fixture.openSavedChat(in: storageRoot, providerSessionID: savedID)
+            shutdown.release()
+            try await fixture.runTurn("next")
+
+            XCTAssertEqual(fixture.claude.sessionStartTargets, [nil, savedID])
+        }
+
         func testRetirementSurvivesTimerReplacementAndStop() async throws {
             let fixture = makeFixture()
             let viewModel = fixture.viewModel

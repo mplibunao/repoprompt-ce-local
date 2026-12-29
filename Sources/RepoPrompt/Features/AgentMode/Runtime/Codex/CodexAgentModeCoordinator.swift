@@ -6162,7 +6162,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     /// nil when `expectedController` is no longer the session's controller.
     func beginCodexRetirement(
         _ session: AgentTabSession,
-        expectedController: any CodexSessionControlling
+        expectedController: any CodexSessionControlling,
+        markForReconnect: Bool = true
     ) -> Task<Void, Never>? {
         guard let controller = session.codexController,
               Self.sameCodexControllerInstance(controller, expectedController)
@@ -6171,7 +6172,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         let tabID = session.tabID
         let runID = session.runID
-        markCodexReconnectNeeded(for: session, source: "idle-provider-retirement")
+        if markForReconnect {
+            markCodexReconnectNeeded(for: session, source: "idle-provider-retirement")
+        }
         cancelCodexThreadNameSync(for: tabID)
         cancelCodexTabScopedControllerTasks(for: tabID)
         clearCodexControllerRuntimeState(for: session)
