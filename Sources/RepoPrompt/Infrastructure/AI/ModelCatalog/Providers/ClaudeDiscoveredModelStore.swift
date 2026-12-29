@@ -12,6 +12,7 @@ struct ClaudeDiscoveredModels: Equatable, Sendable {
     }
 
     private(set) var entries: [Entry] = []
+    private(set) var aliasTargets: [String: String] = [:]
     private(set) var aliasVersions: [String: String] = [:]
 
     init() {}
@@ -21,12 +22,14 @@ struct ClaudeDiscoveredModels: Equatable, Sendable {
         self.init(list)
     }
 
-    init(_ list: ClaudeCompatiblePluginNativeModelList) {
+    init(_ list: ClaudeCompatiblePluginNativeModelList, namesOnly: Bool = false) {
         for (alias, id) in list.aliases {
             if let parsed = Self.familyAndVersion(id),
                parsed.family == ClaudeCompatiblePluginNativeModelList.strippingLongContext(alias)
             {
                 aliasVersions[alias] = parsed.version
+                guard !namesOnly else { continue }
+                aliasTargets[alias] = Self.strippingDate(id)
             }
         }
         entries = list.models.compactMap { model in
@@ -129,8 +132,8 @@ final class ClaudeDiscoveredModelStore: @unchecked Sendable {
         lock.withLock { loadedLocked() }
     }
 
-    /// Sends on the main actor after `models` holds the new value, and only when the models or
-    /// alias versions changed. Subscribers act on it without a queue hop, which would run outside a
+    /// The first report confirms the cached names. Later reports publish only changes.
+    /// Subscribers act on the main actor without a queue hop, which would run outside a
     /// store bound as `current` for the sender's task.
     var changes: AnyPublisher<Void, Never> {
         changeSubject.eraseToAnyPublisher()
@@ -155,6 +158,7 @@ final class ClaudeDiscoveredModelStore: @unchecked Sendable {
             return
         }
         guard let list = ClaudeCompatiblePluginNativeModelList(modelsJSON: modelsJSON) else { return }
+        let firstReport = lastReport == nil
         lastReport = reportedAt
         let next = ClaudeDiscoveredModels(list)
         let previous = lock.withLock {
@@ -166,7 +170,7 @@ final class ClaudeDiscoveredModelStore: @unchecked Sendable {
         // newer report, so neither runs under the lock and each checks this report is still the latest.
         // The save compares with what is stored, not the cached value, because a nested accept of the
         // same list sees the cache already updated and would skip a save the outer call still owes.
-        if previous != next, lastReport == reportedAt {
+        if firstReport || previous != next, lastReport == reportedAt {
             changeSubject.send()
         }
         if lastReport == reportedAt, defaults.string(forKey: Self.storageKey) != list.storageJSON {
@@ -178,8 +182,10 @@ final class ClaudeDiscoveredModelStore: @unchecked Sendable {
         if let loaded {
             return loaded
         }
-        let models = defaults.string(forKey: Self.storageKey).flatMap(ClaudeDiscoveredModels.init(modelsJSON:))
-            ?? ClaudeDiscoveredModels()
+        // The CLI may have changed since the previous launch. A stale list must not block the first run.
+        let models = defaults.string(forKey: Self.storageKey)
+            .flatMap(ClaudeCompatiblePluginNativeModelList.init(modelsJSON:))
+            .map { ClaudeDiscoveredModels($0, namesOnly: true) } ?? ClaudeDiscoveredModels()
         loaded = models
         return models
     }

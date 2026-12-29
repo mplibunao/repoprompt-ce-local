@@ -123,6 +123,26 @@ enum ClaudeCompatibleModelCatalogAdapter {
         optionMetadata(forRequestedModelRaw: rawModel, agentKind: agentKind)?.description
     }
 
+    /// A catalog window can size the indicator, but only a verified capacity can reject a usage report.
+    static func catalogContextWindowTokens(
+        forRequestedModelRaw rawModel: String?,
+        agentKind: AgentProviderKind
+    ) -> Int? {
+        if let configured = contextWindowTokens(forRequestedModelRaw: rawModel, agentKind: agentKind) {
+            return configured
+        }
+        guard let model = AgentModel.resolvedModel(forRaw: rawModel, agentKind: agentKind) else { return nil }
+        switch model {
+        case .claudeSonnet, .claudeOpus, .claudeHaiku:
+            // Compatible backends use these names as slots and keep their own display fallback.
+            guard agentKind == .claudeCode else { return 200_000 }
+            let target = ClaudeDiscoveredModelStore.current.models.aliasTargets[model.rawValue]
+            return target.flatMap(AgentModel.init(rawValue:))?.contextWindowTokens
+        default:
+            return model.contextWindowTokens
+        }
+    }
+
     static func contextWindowTokens(
         forRequestedModelRaw rawModel: String?,
         agentKind: AgentProviderKind

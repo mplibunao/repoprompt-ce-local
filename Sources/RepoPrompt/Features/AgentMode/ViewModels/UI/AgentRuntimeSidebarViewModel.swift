@@ -28,14 +28,14 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
         var usedTokens: Int?
         var awaitingPostCompactionUsage = false
         var estimatedTranscriptTokens: Int?
-        var contextWindowTokens: Int?
+        let contextWindowTokens: Int?
         var usageSource: UsageSource = .unavailable
         var selectionFileCount: Int?
         var selectionSummary: AgentContextSelectionSummary?
         var selectionTokens: Int?
         var observedReadFileCount: Int = 0
-        var selectedAgent: AgentProviderKind?
-        var selectedModelRaw: String?
+        let selectedAgent: AgentProviderKind?
+        let selectedModelRaw: String?
 
         /// The whole transcript is not an occupancy estimate once compaction invalidated it.
         var displayUsedTokens: Int? {
@@ -49,42 +49,45 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
             return usedTokens != nil ? usageSource.label : "Estimated"
         }
 
-        /// Context window with a known model or provider fallback when the provider hasn't reported
-        /// one yet; nil when the window is unknown, so the UI never presents a guess as fact.
-        /// With a known agent, encoded selections (`base:effort`) resolve through
-        /// `resolvedModel(forRaw:agentKind:)`; without one, only an exact raw match
-        /// can be trusted because the specifier grammar is agent-specific.
-        var effectiveContextWindowTokens: Int? {
+        /// Capture the fallback so a new alias resolution changes snapshot equality and redraws the ring.
+        fileprivate(set) var effectiveContextWindowTokens: Int?
+
+        init(contextWindowTokens: Int? = nil, selectedAgent: AgentProviderKind? = nil, selectedModelRaw: String? = nil) {
+            self.contextWindowTokens = contextWindowTokens
+            self.selectedAgent = selectedAgent
+            self.selectedModelRaw = selectedModelRaw
+
             if let contextWindowTokens {
-                return contextWindowTokens
-            }
-            let model: AgentModel? = if let selectedAgent {
-                AgentModel.resolvedModel(forRaw: selectedModelRaw, agentKind: selectedAgent)
+                effectiveContextWindowTokens = contextWindowTokens
+            } else if let selectedAgent, selectedAgent.usesClaudeTooling {
+                effectiveContextWindowTokens = ClaudeCompatibleModelCatalogAdapter.catalogContextWindowTokens(
+                    forRequestedModelRaw: selectedModelRaw,
+                    agentKind: selectedAgent
+                )
+            } else if let selectedAgent {
+                effectiveContextWindowTokens = AgentModel.resolvedModel(forRaw: selectedModelRaw, agentKind: selectedAgent)?.contextWindowTokens
+                    ?? (selectedAgent == .grokBuild ? 500_000 : nil)
             } else {
-                selectedModelRaw.flatMap(AgentModel.init(rawValue:))
-            }
-            if let selectedAgent,
-               let compatibleContextWindow = ClaudeCompatibleModelCatalogAdapter.contextWindowTokens(
-                   forRequestedModelRaw: selectedModelRaw,
-                   agentKind: selectedAgent
-               )
-            {
-                return compatibleContextWindow
-            }
-            if let modelContextWindow = model?.contextWindowTokens {
-                return modelContextWindow
-            }
-            switch selectedAgent {
-            case .grokBuild: return 500_000 // grok 4.5/4.6 advertise totalContextTokens 500000
-            case .claudeCode, .claudeCodeGLM, .kimiCode, .customClaudeCompatible,
-                 .openCode, .cursor, .codexExec, .none:
-                return nil
+                // Only an exact match is safe without the provider's selection grammar.
+                effectiveContextWindowTokens = selectedModelRaw.flatMap(AgentModel.init(rawValue:))?.contextWindowTokens
             }
         }
     }
 
     @Published private(set) var snapshot: ContextSnapshot = .init()
     @Published private(set) var latestContextBuilderResult: ToolResultDTOs.ContextBuilderDTO?
+
+    /// Replaying the last selection tool result here could overwrite a newer live selection.
+    func refreshClaudeContextWindow() -> Bool {
+        guard snapshot.selectedAgent == .claudeCode, snapshot.contextWindowTokens == nil else { return false }
+        let window = ClaudeCompatibleModelCatalogAdapter.catalogContextWindowTokens(
+            forRequestedModelRaw: snapshot.selectedModelRaw,
+            agentKind: .claudeCode
+        )
+        guard window != snapshot.effectiveContextWindowTokens else { return false }
+        snapshot.effectiveContextWindowTokens = window
+        return true
+    }
 
     private struct SelectionToolMetrics: Equatable {
         let fileCount: Int
@@ -185,7 +188,11 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
             lastUpdatedAt = Date()
         }
 
-        var next = ContextSnapshot()
+        var next = ContextSnapshot(
+            contextWindowTokens: codexUsage?.modelContextWindow,
+            selectedAgent: selectedAgent ?? transcriptSnapshot.selectedAgent,
+            selectedModelRaw: selectedModelRaw
+        )
         next.updatedAt = lastUpdatedAt
         next.observedReadFileCount = observedReadFiles.count
         next.estimatedTranscriptTokens = transcriptSnapshot.estimatedTranscriptTokens
@@ -197,13 +204,11 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
             let total = codexUsage.totalTotalTokens ?? 0
             let used = last > 0 ? last : total
             next.usedTokens = used > 0 ? used : nil
-            next.contextWindowTokens = codexUsage.modelContextWindow
             next.awaitingPostCompactionUsage = codexUsage.awaitingPostCompactionUsage == true
             next.usageSource = next.awaitingPostCompactionUsage ? .awaitingPostCompaction
                 : (next.usedTokens != nil ? .codexLive : .unavailable)
         } else if let toolTotalTokens {
             next.usedTokens = toolTotalTokens
-            next.contextWindowTokens = nil
             next.usageSource = .toolDerived
         } else {
             next.usageSource = .unavailable
@@ -222,9 +227,6 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
         if let selectionFiles {
             next.selectionFileCount = selectionFiles
         }
-
-        next.selectedAgent = selectedAgent ?? transcriptSnapshot.selectedAgent
-        next.selectedModelRaw = selectedModelRaw
 
         if snapshot != next {
             snapshot = next
@@ -247,7 +249,11 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
             lastUpdatedAt = Date()
         }
 
-        var next = ContextSnapshot()
+        var next = ContextSnapshot(
+            contextWindowTokens: codexUsage?.modelContextWindow,
+            selectedAgent: selectedAgent,
+            selectedModelRaw: selectedModelRaw
+        )
         next.updatedAt = lastUpdatedAt
         next.observedReadFileCount = observedReadFiles.count
         let transcriptChars = items.reduce(0) { $0 + $1.text.count }
@@ -260,13 +266,11 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
             let total = codexUsage.totalTotalTokens ?? 0
             let used = last > 0 ? last : total
             next.usedTokens = used > 0 ? used : nil
-            next.contextWindowTokens = codexUsage.modelContextWindow
             next.awaitingPostCompactionUsage = codexUsage.awaitingPostCompactionUsage == true
             next.usageSource = next.awaitingPostCompactionUsage ? .awaitingPostCompaction
                 : (next.usedTokens != nil ? .codexLive : .unavailable)
         } else if let toolTotalTokens {
             next.usedTokens = toolTotalTokens
-            next.contextWindowTokens = nil
             next.usageSource = .toolDerived
         } else {
             next.usageSource = .unavailable
@@ -285,9 +289,6 @@ final class AgentRuntimeSidebarViewModel: ObservableObject {
         if let selectionFiles {
             next.selectionFileCount = selectionFiles
         }
-
-        next.selectedAgent = selectedAgent
-        next.selectedModelRaw = selectedModelRaw
 
         if snapshot != next {
             snapshot = next

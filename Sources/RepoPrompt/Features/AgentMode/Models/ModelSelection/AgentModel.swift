@@ -842,8 +842,7 @@ enum AgentModel: String, CaseIterable, Codable {
         switch self {
         case .claudeFable, .claudeFable52, .claudeFable51, .claudeFable5, .claudeMythos51, .claudeSonnet56, .claudeSonnet55, .claudeSonnet5, .claudeOpus56, .claudeOpus55, .claudeOpus5, .claudeOpus48, .claudeOpus1m, .glm52_1m:
             1_000_000
-        case .claudeSonnet, .claudeOpus, .claudeHaiku,
-             .claudeSonnet46, .claudeSonnet45,
+        case .claudeSonnet46, .claudeSonnet45,
              .claudeOpus47, .claudeOpus46, .claudeOpus45,
              .claudeHaiku45:
             200_000

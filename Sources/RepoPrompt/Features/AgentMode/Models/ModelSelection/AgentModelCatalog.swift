@@ -2160,15 +2160,15 @@ enum AgentModelCatalog {
         }
 
         for group in menu.groups {
+            let contextWindow = ClaudeCompatibleModelCatalogAdapter.catalogContextWindowTokens(
+                forRequestedModelRaw: group.baseModelRaw,
+                agentKind: agent
+            )
             let targets = group.options.map { option -> DiscoveryStartTarget in
                 let selectionID = AgentModelSelectionID(agentRaw: agent.rawValue, modelRaw: option.rawValue)
                 let specifier = ClaudeModelSpecifier(raw: option.rawValue)
                 let effortDisplayName = specifier.effortLevel?.displayName
                 let targetNameSuffix = effortDisplayName.map { "\(group.displayName) \($0)" } ?? option.displayName
-                let contextWindow = ClaudeCompatibleModelCatalogAdapter.contextWindowTokens(
-                    forRequestedModelRaw: option.rawValue,
-                    agentKind: agent
-                ) ?? AgentModel.resolvedModel(forRaw: option.rawValue, agentKind: agent)?.contextWindowTokens
                 return DiscoveryStartTarget(
                     selectionID: selectionID,
                     modelRaw: option.rawValue,
@@ -2182,7 +2182,6 @@ enum AgentModelCatalog {
             }
 
             let representative = group.options.first
-            let representativeModel = AgentModel.resolvedModel(forRaw: group.baseModelRaw, agentKind: agent)
             let childTags = Set(group.options.flatMap { option -> [AgentModelDiscoveryTag] in
                 AgentModel.resolvedModel(forRaw: option.rawValue, agentKind: agent)?.discoveryTags
                     ?? AgentModelDiscoveryTag.infer(from: option.rawValue)
@@ -2195,10 +2194,7 @@ enum AgentModelCatalog {
                 description: representative?.description,
                 available: true,
                 tags: tags,
-                contextWindowTokens: ClaudeCompatibleModelCatalogAdapter.contextWindowTokens(
-                    forRequestedModelRaw: group.baseModelRaw,
-                    agentKind: agent
-                ) ?? representativeModel?.contextWindowTokens,
+                contextWindowTokens: contextWindow,
                 supportedReasoningEfforts: [],
                 defaultReasoningEffort: nil,
                 startTargets: targets

@@ -6,7 +6,7 @@ import XCTest
 /// Every store here reads and writes its own `UserDefaults` suite, never the user's saved list.
 @MainActor
 final class ClaudeDiscoveredModelTests: XCTestCase {
-    /// Shaped like the list Claude Code 2.1.358 reported: five alias rows and no concrete row.
+    /// The five aliases from Claude Code 2.1.358, with a made-up Haiku version outside the catalog.
     private static let aliasOnlyJSON = """
     [
       {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Opus 5.6",
@@ -17,7 +17,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
        "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
       {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6",
        "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
-      {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5",
+      {"value": "haiku", "resolvedModel": "claude-haiku-9-9", "displayName": "Haiku", "description": "Haiku 9.9",
        "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]}
     ]
     """
@@ -66,7 +66,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         let store = try ClaudeDiscoveredModelStore(defaults: makeDefaults())
         if let json {
             store.accept(modelsJSON: json, reportedAt: .now)
-            XCTAssertFalse(store.models.entries.isEmpty, "The fixture must add models")
+            XCTAssertNotEqual(store.models, ClaudeDiscoveredModels(), "The fixture must report a model or an alias")
         }
         return store
     }
@@ -89,9 +89,9 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
     func testAliasOnlyReportAddsOnlyUnshippedModels() throws {
         let models = try XCTUnwrap(ClaudeDiscoveredModels(modelsJSON: Self.aliasOnlyJSON))
         XCTAssertEqual(models.entries, [
-            .init(id: "claude-haiku-5-5", displayName: "Haiku 5.5", description: "Haiku 5.5", efforts: [.low, .medium, .high, .xhigh, .max])
+            .init(id: "claude-haiku-9-9", displayName: "Haiku 9.9", description: "Haiku 9.9", efforts: [.low, .medium, .high, .xhigh, .max])
         ])
-        XCTAssertEqual(models.aliasVersions, ["opus": "5.6", "fable": "5.2", "sonnet": "5.6", "haiku": "5.5"])
+        XCTAssertEqual(models.aliasVersions, ["opus": "5.6", "fable": "5.2", "sonnet": "5.6", "haiku": "9.9"])
         XCTAssertEqual(models.displayName(forBaseModelRaw: "opus"), "Opus Latest (5.6)")
         XCTAssertNil(models.displayName(forBaseModelRaw: "opus[1m]"), "No opus[1m] row was reported")
 
@@ -674,6 +674,70 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             session.selectedAgent = .claudeCode
             coordinator.observeRuntimeInit(status, session: session)
             XCTAssertEqual(ClaudeDiscoveredModelStore.current.models.entries.map(\.id), ["claude-opus-9-1", "claude-fable-9-2"])
+        }
+    }
+
+    private static let olderAliasesJSON = """
+    [
+      {"value": "opus", "resolvedModel": "claude-opus-4-6"},
+      {"value": "sonnet", "resolvedModel": "claude-sonnet-4-6", "supportedEffortLevels": ["low", "medium", "high"]},
+      {"value": "haiku", "resolvedModel": "claude-haiku-4-5", "supportsEffort": false}
+    ]
+    """
+
+    func testAliasContextWindowsFollowReportedTargetAndStayUnknownOtherwise() throws {
+        func indicatorWindow(_ modelRaw: String, usage: AgentContextUsage? = nil) -> Int? {
+            let store = AgentRuntimeMetricsUIStore()
+            store.update(
+                transcriptSnapshot: AgentTranscriptAnalyticsSnapshot(),
+                codexUsage: usage,
+                liveSelectedFileCount: nil,
+                selectedAgent: .claudeCode,
+                selectedModelRaw: modelRaw
+            )
+            return store.runtimeVM.snapshot.effectiveContextWindowTokens
+        }
+
+        func discoveryWindow(_ alias: String) throws -> Int? {
+            let claude = try XCTUnwrap(AgentModelCatalog.discoveryAgents(availability: availability).first { $0.agent == .claudeCode })
+            let model = try XCTUnwrap(claude.models.first { $0.id == alias })
+            XCTAssertEqual(try XCTUnwrap(model.startTargets.first).contextWindowTokens, model.contextWindowTokens, alias)
+            return model.contextWindowTokens
+        }
+
+        try withStore(nil) {
+            for alias in ["opus", "sonnet", "haiku"] {
+                XCTAssertNil(indicatorWindow(alias), "Before initialize: \(alias)")
+                XCTAssertNil(indicatorWindow("\(alias):high"), "Before initialize encoded: \(alias)")
+                XCTAssertNil(try discoveryWindow(alias), "Discovery before initialize: \(alias)")
+            }
+            XCTAssertEqual(indicatorWindow("opus[1m]"), 1_000_000)
+            XCTAssertEqual(indicatorWindow("claude-sonnet-4-6"), 200_000)
+        }
+
+        try withStore(Self.aliasOnlyJSON) {
+            XCTAssertEqual(indicatorWindow("opus"), 1_000_000)
+            XCTAssertEqual(indicatorWindow("sonnet:high"), 1_000_000)
+            XCTAssertNil(indicatorWindow("haiku"), "Haiku 9.9 is unshipped and reports no window in initialize")
+            XCTAssertEqual(try discoveryWindow("opus"), 1_000_000)
+            XCTAssertEqual(try discoveryWindow("sonnet"), 1_000_000)
+            XCTAssertNil(try discoveryWindow("haiku"))
+            let liveUsage = AgentContextUsage(modelContextWindow: 250_000, lastTotalTokens: 150_000, totalTotalTokens: 150_000)
+            XCTAssertEqual(indicatorWindow("sonnet", usage: liveUsage), 250_000)
+            XCTAssertEqual(indicatorWindow("haiku", usage: liveUsage), 250_000)
+            let cappedSession = AgentModeViewModel.TabSession(tabID: UUID())
+            cappedSession.selectedAgent = .claudeCode
+            cappedSession.selectedModelRaw = "sonnet"
+            cappedSession.claudeAutoCompactWindowTokens = 400_000
+            XCTAssertEqual(ClaudeContextUsageEstimator.resolvedContextWindow(reported: nil, session: cappedSession), 400_000)
+        }
+
+        try withStore(Self.olderAliasesJSON) {
+            for alias in ["opus", "sonnet", "haiku"] {
+                XCTAssertEqual(indicatorWindow(alias), 200_000, "Older CLI: \(alias)")
+                XCTAssertEqual(try discoveryWindow(alias), 200_000, "Older CLI discovery: \(alias)")
+            }
+            XCTAssertEqual(indicatorWindow("opus[1m]"), 1_000_000)
         }
     }
 }

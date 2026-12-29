@@ -3650,6 +3650,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     updatePermissionBindingState(from: session, syncUI: false)
                 }
                 syncComposerUIState()
+                ui.runtimeMetrics.refreshClaudeContextWindow()
             }
             .store(in: &cancellables)
     }
