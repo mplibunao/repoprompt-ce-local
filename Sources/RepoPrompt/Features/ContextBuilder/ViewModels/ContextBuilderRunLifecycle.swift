@@ -380,7 +380,6 @@ final class ContextBuilderRunRecord {
     var previewPublicationTask: Task<Void, Never>?
     var lastPublishedPreview: String?
     var finalContextConnectionIDForDiagnostics: UUID?
-    var restoreConfiguration: (() -> Void)?
 
     private(set) var committedTabSnapshot: MCPServerViewModel.ContextBuilderCommittedTabSnapshot?
     private var continuation: CheckedContinuation<ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion, Error>?
@@ -416,7 +415,6 @@ final class ContextBuilderRunRecord {
         mcpConfiguration: ContextBuilderMCPRunConfiguration? = nil,
         providerWorkspacePath: String? = nil,
         continuation: CheckedContinuation<ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion, Error>? = nil,
-        restoreConfiguration: (() -> Void)? = nil,
         progressReporter: ContextBuilderMCPProgressReporter? = nil,
         activityReporter: ContextBuilderMCPActivityReporter? = nil
     ) {
@@ -434,7 +432,6 @@ final class ContextBuilderRunRecord {
             ?? workspaceContext?.providerWorkspacePath
             ?? providerWorkspacePath
         self.continuation = continuation
-        self.restoreConfiguration = restoreConfiguration
         self.progressReporter = progressReporter
         self.activityReporter = activityReporter
     }
@@ -607,11 +604,6 @@ final class ContextBuilderRunRecord {
     func takeContinuation() -> CheckedContinuation<ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion, Error>? {
         defer { continuation = nil }
         return continuation
-    }
-
-    func takeConfigurationRestoration() -> (() -> Void)? {
-        defer { restoreConfiguration = nil }
-        return restoreConfiguration
     }
 
     func beginTeardown(at date: Date = Date()) -> TeardownPayload? {

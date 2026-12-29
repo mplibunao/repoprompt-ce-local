@@ -27,6 +27,7 @@ final class WorkspaceDocumentMergeTests: XCTestCase {
 
     func testChangesOnBothSidesAreKept() throws {
         let session = UUID()
+        let promptID = UUID()
         let rows: [(label: String, here: Change, there: Change, result: Change)] = [
             ("different fields", { $0.name = "Here" }, { $0.isHiddenInMenus = true }, {
                 $0.name = "Here"
@@ -90,6 +91,14 @@ final class WorkspaceDocumentMergeTests: XCTestCase {
             }, {
                 $0.composeTabs.append($0.stashedTabs.removeLast().tab)
                 $0.composeTabs[2].name = "There"
+            }),
+            ("another follow-up type and prompt here and new instructions there", {
+                $0.composeTabs[0].contextBuilder.followUpTypeRaw = "review"
+                $0.composeTabs[0].contextBuilder.selectedContextBuilderPromptIDs = [promptID]
+            }, { $0.composeTabs[0].contextBuilder.instructions = "there" }, {
+                $0.composeTabs[0].contextBuilder = ContextBuilderTabConfig(
+                    instructions: "there", followUpTypeRaw: "review", selectedContextBuilderPromptIDs: [promptID]
+                )
             }),
             ("a tab closed there with new instructions here", { $0.composeTabs[1].contextBuilder.instructions = "here" }, {
                 $0.composeTabs.removeLast()

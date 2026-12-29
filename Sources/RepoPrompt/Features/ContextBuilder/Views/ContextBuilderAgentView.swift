@@ -945,8 +945,9 @@ struct ContextBuilderAgentView: View {
 
             // Text editor
             ContextBuilderInstructionsEditor(
-                text: $viewModel.contextBuilderInstructions,
-                windowID: windowID,
+                text: viewModel.contextBuilderInstructions,
+                tab: viewModel.shownTab,
+                promptViewModel: oracleViewModel.promptViewModel,
                 enhancementMode: viewModel.enhancementMode,
                 allowNonContiguousLayout: viewModel.agentRunState.isRunning
             )
@@ -1035,20 +1036,19 @@ struct ContextBuilderAgentView: View {
 // MARK: - Reusable Components
 
 private struct ContextBuilderInstructionsEditor: View {
-    @Binding var text: String
-    let windowID: Int
+    /// What is stored, and in which tab.
+    let text: String
+    let tab: WorkspaceSelectionIdentity?
+    let promptViewModel: PromptViewModel
     let enhancementMode: PromptEnhancementMode
     /// When true, enables non-contiguous layout to avoid expensive full-layout on click
     let allowNonContiguousLayout: Bool
 
-    // Local state for TextKitView bidirectional sync (mirrors InstructionsView pattern)
+    /// The text in the editor and the tab it belongs to. They change together, a moment after the tab in front.
     @State private var localText: String = ""
+    @State private var localTab: WorkspaceSelectionIdentity?
     @State private var isEditing: Bool = false
-    /// Suppresses echo when writing back to the binding
-    @State private var isWritingBack: Bool = false
     @State private var externalUpdateTick: Int = 0
-    @State private var writeBackDebounceItem: DispatchWorkItem? = nil
-    @State private var writeBackWorkGate = WorkItemGate()
 
     private var placeholderText: String {
         switch enhancementMode {
@@ -1071,25 +1071,19 @@ private struct ContextBuilderInstructionsEditor: View {
 
     var body: some View {
         TextKitView(
-            text: $localText,
+            text: Binding(get: { localText }, set: type),
             isEditable: true,
             isSpellCheckEnabled: false,
             fontSize: 13,
             useMonospacedFont: false,
             wrapLines: true,
             externalUpdateTick: externalUpdateTick,
+            documentID: localTab,
             allowNonContiguousLayout: allowNonContiguousLayout,
             onEditingChanged: { editing in
                 isEditing = editing
                 if !editing {
-                    // Flush any pending debounced writes immediately when editing ends
-                    writeBackDebounceItem?.cancel()
-                    writeBackWorkGate.cancel()
-                    if text != localText {
-                        isWritingBack = true
-                        text = localText
-                        isWritingBack = false
-                    }
+                    promptViewModel.storeTypedInstructions()
                 }
             }
         )
@@ -1114,114 +1108,28 @@ private struct ContextBuilderInstructionsEditor: View {
             .padding(.top, 10),
             alignment: .topLeading
         )
-        // Sync hooks - mirrors InstructionsView pattern
-        .onAppear {
-            localText = text
-            // Bump tick to ensure TextKitView syncs on appear
-            externalUpdateTick &+= 1
-        }
-        .onChange(of: text) { _, newValue in
-            // Accept external source-of-truth updates unless they originated from our writeback
-            if isWritingBack {
-                isWritingBack = false
-                return
-            }
-            if newValue != localText {
-                localText = newValue
-                externalUpdateTick &+= 1
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .activeComposeTabChanged)) { notification in
-            // Force sync when tab changes - guards against race conditions where
-            // onChange(of: text) fires before the binding is fully updated
-            guard let notificationWindowID = notification.userInfo?["windowID"] as? Int,
-                  notificationWindowID == windowID
-            else {
-                return
-            }
-            // Schedule sync on next run loop to ensure binding has updated
-            DispatchQueue.main.async {
-                if text != localText {
-                    localText = text
-                    externalUpdateTick &+= 1
-                }
-            }
-        }
-        .onChange(of: localText) { _, value in
-            writeBackDebounceItem?.cancel()
-            writeBackWorkGate.cancel()
-            // If not actively editing, write through immediately
-            guard isEditing else {
-                if text != value {
-                    isWritingBack = true
-                    text = value
-                    isWritingBack = false
-                }
-                return
-            }
-            // While editing, debounce writes to reduce churn
-            writeBackDebounceItem = writeBackWorkGate.schedule(after: 0.5) { [value] in
-                if text != value {
-                    isWritingBack = true
-                    text = value
-                    isWritingBack = false
-                }
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: .willSwitchComposeTab)) { notification in
-            // Only respond to notifications for this window
-            guard let notificationWindowID = notification.userInfo?["windowID"] as? Int,
-                  notificationWindowID == windowID
-            else {
-                return
-            }
+        .onAppear { showStoredText() }
+        .onChange(of: text) { showStoredText() }
+        .onChange(of: tab) { showStoredText() }
+        .onDisappear { promptViewModel.storeTypedInstructions() }
+    }
 
-            // Only flush if there's actually a pending user edit (debounce was active).
-            // If writeBackDebounceItem is nil, localText should already be synced from the binding,
-            // OR it's stale because SwiftUI's onChange hasn't fired yet after a workspace switch.
-            // Flushing stale localText would overwrite the correct value loaded from the new workspace.
-            guard let pendingWrite = writeBackDebounceItem else { return }
-            pendingWrite.cancel()
-            writeBackDebounceItem = nil
-            writeBackWorkGate.cancel()
-            if text != localText {
-                isWritingBack = true
-                text = localText
-                isWritingBack = false
-            }
+    private func type(_ newText: String) {
+        localText = newText
+        guard let localTab else { return }
+        promptViewModel.typeInstructions(newText, in: localTab)
+        if !isEditing {
+            promptViewModel.storeTypedInstructions()
         }
-        .onReceive(NotificationCenter.default.publisher(for: .workspaceWillSave)) { notification in
-            // Only respond to notifications for this window
-            guard let notificationWindowID = notification.userInfo?["windowID"] as? Int,
-                  notificationWindowID == windowID
-            else {
-                return
-            }
+    }
 
-            // Only flush if there's actually a pending user edit (debounce was active).
-            // If writeBackDebounceItem is nil, localText should already be synced from the binding,
-            // OR it's stale because SwiftUI's onChange hasn't fired yet after a workspace switch.
-            // Flushing stale localText would overwrite the correct value loaded from the new workspace.
-            guard let pendingWrite = writeBackDebounceItem else { return }
-            pendingWrite.cancel()
-            writeBackDebounceItem = nil
-            writeBackWorkGate.cancel()
-            if text != localText {
-                isWritingBack = true
-                text = localText
-                isWritingBack = false
-            }
-        }
-        .onDisappear {
-            // Flush any pending writes when view disappears
-            writeBackDebounceItem?.cancel()
-            writeBackWorkGate.cancel()
-            if text != localText {
-                isWritingBack = true
-                text = localText
-                isWritingBack = false
-            }
-        }
+    private func showStoredText() {
+        // Typed text that still waits for this tab is newer.
+        guard tab != localTab || !promptViewModel.hasTypedInstructions else { return }
+        localTab = tab
+        guard localText != text else { return }
+        localText = text
+        externalUpdateTick &+= 1
     }
 }
 

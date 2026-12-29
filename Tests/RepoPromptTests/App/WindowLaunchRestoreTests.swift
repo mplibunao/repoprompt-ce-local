@@ -308,9 +308,21 @@ import XCTest
             let fileURL = try await createSavedWorkspace(target, in: runtime, storage: storage)
             _ = try await createSavedWorkspace(other, in: runtime, storage: storage)
             try await switchWindow(window, to: target.id)
+            // The tab gets a new chat while the switch away writes the file.
+            let tab = WorkspaceSelectionIdentity(workspaceID: target.id, tabID: target.composeTabs[0].id)
+            try await waitUntil("the tab's first chat", timeout: .seconds(3)) {
+                window.workspaceManager.composeTab(for: tab)?.activeChatSessionID != nil
+            }
+            let store = runtime.workspaceStore
+            await store.testSetBeforeSavedPersistence { _ in
+                await store.testSetBeforeSavedPersistence(nil)
+                await window.oracleViewModel.startNewChatSession(reuseBlankSession: false)
+            }
             try await switchWindow(window, to: other.id)
             let journal = try await runtimeWorkspace(target.id, in: runtime)
             XCTAssertNil(journal.snapshot.revisions.dirtyRevision, "the journal after leaving normally")
+            let chat = try XCTUnwrap(window.workspaceManager.composeTab(for: tab)?.activeChatSessionID)
+            XCTAssertEqual(try savedWorkspace(at: fileURL).composeTabs.first?.activeChatSessionID, chat, "the chat in the file")
 
             // The version counter also moves without an edit. It can't show that the window's copy
             // is newer.

@@ -49,6 +49,12 @@ struct ContextBuilderGeneratedAnswerRoute: Equatable {
     let chatID: String
 }
 
+private extension ContextBuilderTabConfig {
+    var followUpType: ContextBuilderFollowUpType {
+        followUpTypeRaw.flatMap(ContextBuilderFollowUpType.init(rawValue:)) ?? .plan
+    }
+}
+
 /// Selected follow-up type for discovery auto-generate
 enum ContextBuilderFollowUpType: String, CaseIterable, Codable {
     case plan
@@ -239,10 +245,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         /// Used to suppress automatic follow-up generation even if the run exits as completed.
         var didUserCancelActiveContextBuilderRun: Bool = false
         @Published var runHistory: [AgentRun]
-        /// Agent/model selection is global and shared across workspaces and tabs.
-        @Published var contextBuilderInstructions: String
-        /// Selected context builder prompt IDs for this tab
-        @Published var selectedContextBuilderPromptIDs: Set<UUID> = []
         /// Immutable origin of the generated answer (wiped on new discovery run)
         @Published var generatedAnswerRoute: ContextBuilderGeneratedAnswerRoute?
 
@@ -321,6 +323,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         var runStartSelection: StoredSelection?
         /// Selected Context Builder prompt IDs captured when run started
         var runStartContextBuilderPromptIDs: Set<UUID>?
+        /// The instructions of the call that started the run, or else the tab's
+        var runStartInstructions: String?
         /// Origin-resolved behavior captured with the prompt and selection
         var runStartBehavior: ContextBuilderRunBehavior?
         /// Agent/model used for the most recent run (kept for log display + cleanup)
@@ -374,9 +378,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         /// A finished chat can already be answering a later question when its siblings stop.
         var followUpQueries: [UUID: UUID] = [:]
-
-        /// Per-tab selected follow-up type for automatic analysis
-        var selectedFollowUpType: ContextBuilderFollowUpType = .plan
 
         @discardableResult
         func beginRunAttempt(source: String) -> AgentRunOwnership {
@@ -440,7 +441,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             isCancelling = false
             didUserCancelActiveContextBuilderRun = false
             runHistory = []
-            contextBuilderInstructions = ""
             generatedAnswerRoute = nil
             isBackgroundPlanGenerating = false
             backgroundPlanError = nil
@@ -456,7 +456,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             pendingAskUserRunID = nil
             askUserTimeoutTask = nil
             pendingAskUserTimeoutGeneration = 0
-            selectedFollowUpType = .plan
         }
     }
 
@@ -824,9 +823,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             }
             updateDynamicModelPolling()
             persistAgentModelToEffectiveProfile()
-            if let session = activeSession {
-                persistSessionConfig(session)
-            }
         }
     }
 
@@ -847,9 +843,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 isRestoringState = false
             }
             persistAgentModelToEffectiveProfile()
-            if let session = activeSession {
-                persistSessionConfig(session)
-            }
         }
     }
 
@@ -870,27 +863,23 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 isRestoringState = false
             } else {
                 persistAgentModelToEffectiveProfile()
-                if let session = activeSession {
-                    persistSessionConfig(session)
-                }
             }
         }
     }
 
     @Published var contextBuilderInstructions: String = "" {
         didSet {
-            guard contextBuilderInstructions != oldValue, !isRestoringState, let session = activeSession else { return }
-            session.contextBuilderInstructions = contextBuilderInstructions
-            persistSessionConfig(session)
+            guard contextBuilderInstructions != oldValue, !isRestoringState, let shownTab else { return }
+            promptManager.typeInstructions(contextBuilderInstructions, in: shownTab)
+            promptManager.storeTypedInstructions()
         }
     }
 
     /// Selected context builder prompt IDs for the current tab
     @Published var selectedContextBuilderPromptIDs: Set<UUID> = [] {
         didSet {
-            guard selectedContextBuilderPromptIDs != oldValue, !isRestoringState, let session = activeSession else { return }
-            session.selectedContextBuilderPromptIDs = selectedContextBuilderPromptIDs
-            persistSessionConfig(session)
+            guard selectedContextBuilderPromptIDs != oldValue else { return }
+            store(Array(selectedContextBuilderPromptIDs), in: \.selectedContextBuilderPromptIDs)
         }
     }
 
@@ -917,11 +906,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     /// Selected follow-up type for automatic analysis (plan/review/question)
     @Published var selectedFollowUpType: ContextBuilderFollowUpType = .plan {
         didSet {
-            guard selectedFollowUpType != oldValue, !isRestoringState else { return }
-            if let session = activeSession {
-                session.selectedFollowUpType = selectedFollowUpType
-                persistSessionConfig(session)
-            }
+            guard selectedFollowUpType != oldValue else { return }
+            store(selectedFollowUpType.rawValue, in: \.followUpTypeRaw)
         }
     }
 
@@ -966,8 +952,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         promptManager.activeComposeTabID
     }
 
-    /// Track last processed tab to detect changes
-    private var lastProcessedTabID: UUID?
+    /// The tab that the shown settings belong to. During a tab change it's a moment ahead of `currentTabID`.
+    private(set) var shownTab: WorkspaceSelectionIdentity?
     /// Immutable generated-answer origin synced from the active tab session
     @Published private(set) var generatedAnswerRoute: ContextBuilderGeneratedAnswerRoute?
 
@@ -1234,14 +1220,16 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         workspaceManager.$workspaces
             .sink { [weak self] workspaces in
-                self?.cancelMCPRunsWhoseTargetWasRemoved(workspaces)
+                guard let self else { return }
+                cancelMCPRunsWhoseTargetWasRemoved(workspaces)
+                // The manager's own list is still the old one here.
+                if let tab = workspaces.first(where: { $0.id == self.shownTab?.workspaceID })?
+                    .composeTabs.first(where: { $0.id == self.shownTab?.tabID })
+                {
+                    show(tab.contextBuilder)
+                }
             }
             .store(in: &cancellables)
-
-        workspaceManager.addBeforeSaveListener { [weak self] _ in
-            guard let self else { return }
-            persistCurrentSession()
-        }
 
         // Reload agent/model when recommendations are applied
         NotificationCenter.default.publisher(for: .recommendationsDidApply)
@@ -1674,9 +1662,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         selectedModel = AgentModel.resolvedModel(forRaw: preferredModelRaw, agentKind: agent) ?? .defaultModel
         isRestoringState = false
         persistAgentModelToEffectiveProfile()
-        if let session = activeSession {
-            persistSessionConfig(session)
-        }
     }
 
     private nonisolated static func shouldAdoptDiscoveredPreferredModel(
@@ -1700,14 +1685,16 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     /// Called when the active tab changes (observed from promptManager)
     private func onTabChanged(_ id: UUID?) {
-        guard lastProcessedTabID != id else { return }
-        lastProcessedTabID = id
+        guard shownTab?.tabID != id else { return }
+        shownTab = nil
         guard let id else {
             clearBindings()
             applyEffectiveAgentModel()
             return
         }
         let session = session(for: id)
+        shownTab = currentWorkspaceID.map { WorkspaceSelectionIdentity(workspaceID: $0, tabID: id) }
+        show(shownTab.flatMap { workspaceManager?.composeTab(for: $0) }?.contextBuilder ?? ContextBuilderTabConfig())
         loadConfigForSession(session)
         applySessionToBindings(session)
     }
@@ -1721,7 +1708,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             return
         }
         // Reset guard to allow re-emit when view appears after being hidden.
-        lastProcessedTabID = nil
+        shownTab = nil
         onTabChanged(tabID)
     }
 
@@ -1743,31 +1730,13 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     private func loadConfigForSession(_ session: TabSession) {
         guard let manager = workspaceManager,
-              let tabState = manager.composeTab(with: session.tabID) else { return }
+              manager.composeTab(with: session.tabID) != nil else { return }
 
         isRestoringState = true
-
-        // Load tab-specific instructions
-        session.contextBuilderInstructions = tabState.contextBuilder.instructions
-
-        // Load tab-specific context builder prompt IDs
-        session.selectedContextBuilderPromptIDs = Set(tabState.contextBuilder.selectedContextBuilderPromptIDs)
-
         // Agent/model selection comes from the effective Agent Models profile (global or workspace override).
         let normalizedAgentSelection = resolvedPersistedContextBuilderSelection(
             workspaceID: manager.activeWorkspace?.id ?? currentWorkspaceID
         )
-
-        // Selected follow-up type: tab setting, defaults to .plan
-        let tabFollowUpType: ContextBuilderFollowUpType = if let rawType = tabState.contextBuilder.followUpTypeRaw,
-                                                             let parsedType = ContextBuilderFollowUpType(rawValue: rawType)
-        {
-            parsedType
-        } else {
-            .plan
-        }
-        session.selectedFollowUpType = tabFollowUpType
-        selectedFollowUpType = tabFollowUpType
 
         // Apply agent/model from the effective Agent Models profile when a configured provider is currently available.
         if let normalizedAgentSelection {
@@ -1780,8 +1749,23 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         updateDynamicModelPolling(startCursorPolling: false)
     }
 
-    private func applySessionToBindings(_ session: TabSession) {
+    /// Shows the settings of the tab in front. Another window can change them too.
+    private func show(_ settings: ContextBuilderTabConfig) {
+        let promptIDs = Set(settings.selectedContextBuilderPromptIDs)
         isRestoringState = true
+        if contextBuilderInstructions != settings.instructions {
+            contextBuilderInstructions = settings.instructions
+        }
+        if selectedContextBuilderPromptIDs != promptIDs {
+            selectedContextBuilderPromptIDs = promptIDs
+        }
+        if selectedFollowUpType != settings.followUpType {
+            selectedFollowUpType = settings.followUpType
+        }
+        isRestoringState = false
+    }
+
+    private func applySessionToBindings(_ session: TabSession, startCursorPolling: Bool = false) {
         agentLog = session.agentLog
         toolCallCount = session.toolCallCount
         agentRunState = session.agentRunState
@@ -1798,13 +1782,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         mcpPlanModel = session.mcpPlanModel
         // Per-tab clarifying questions state
         pendingAskUser = session.pendingAskUser
-        // Per-tab selected follow-up type
-        selectedFollowUpType = session.selectedFollowUpType
-        // Agent/model and behavior settings resolve outside tab state.
-        contextBuilderInstructions = session.contextBuilderInstructions
-        selectedContextBuilderPromptIDs = session.selectedContextBuilderPromptIDs
-        isRestoringState = false
-        updateDynamicModelPolling(startCursorPolling: false)
+        updateDynamicModelPolling(startCursorPolling: startCursorPolling)
     }
 
     private func clearBindings() {
@@ -1853,27 +1831,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     private func updateRuntimeBindings(from session: TabSession) {
         guard isMirroredByWindow(session) else { return }
-        isRestoringState = true
-        agentLog = session.agentLog
-        toolCallCount = session.toolCallCount
-        agentRunState = session.agentRunState
-        isAgentBusy = session.isAgentBusy
-        isCancelling = session.isCancelling
-        runHistory = session.runHistory
-        runAgentKind = session.lastRunAgentKind
-        runModelRaw = session.lastRunModelRaw
-        generatedAnswerRoute = session.generatedAnswerRoute
-        applyBackgroundPlanBindings(from: session)
-        // Per-tab MCP control flag
-        isMCPControlledRun = session.isMCPControlledRun
-        mcpResponseType = session.mcpResponseType
-        mcpPlanModel = session.mcpPlanModel
-        // Per-tab clarifying questions state
-        pendingAskUser = session.pendingAskUser
-        // Per-tab selected follow-up type
-        selectedFollowUpType = session.selectedFollowUpType
-        isRestoringState = false
-        updateDynamicModelPolling()
+        applySessionToBindings(session, startCursorPolling: true)
     }
 
     /// Lightweight binding update for streaming hot path - only updates agentLog and toolCallCount.
@@ -1920,7 +1878,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         }
         sessions = sessionsAfterSwitch
         tabsHeldAgainstNewRun.formIntersection(sessions.keys)
-        lastProcessedTabID = nil
+        shownTab = nil
         clearBindings()
         let retainedMCPRunTabs = Set(activeRecords.filter(\.origin.isMCP).map(\.tabID))
         tabsWithActiveContextBuilderRun.formIntersection(retainedMCPRunTabs)
@@ -1928,7 +1886,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         guard workspace != nil else { return }
         applyEffectiveAgentModel()
         // Manually trigger tab reload since $activeComposeTabID uses .removeDuplicates()
-        // and won't emit if the tab ID hasn't changed. Since we just set lastProcessedTabID = nil,
+        // and won't emit if the tab ID hasn't changed. Since we just set shownTab = nil,
         // onTabChanged will reload the current tab's state.
         onTabChanged(promptManager.activeComposeTabID)
     }
@@ -2265,31 +2223,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     // MARK: - Persistence
 
-    private func persistSessionConfig(_ session: TabSession, markWorkspaceDirty: Bool = true) {
-        guard !isRestoringState,
-              let manager = workspaceManager,
-              var tab = manager.composeTab(with: session.tabID) else { return }
-
-        // Every save runs this. Settings that load as the same values aren't written again.
-        let stored = tab.contextBuilder
-        let storedFollowUp = stored.followUpTypeRaw.flatMap(ContextBuilderFollowUpType.init(rawValue:)) ?? .plan
-        guard stored.instructions != session.contextBuilderInstructions
-            || storedFollowUp != session.selectedFollowUpType
-            || Set(stored.selectedContextBuilderPromptIDs) != session.selectedContextBuilderPromptIDs
-        else { return }
-
-        // Persist only tab-specific Context Builder state
-        tab.contextBuilder = ContextBuilderTabConfig(
-            instructions: session.contextBuilderInstructions,
-            followUpTypeRaw: session.selectedFollowUpType.rawValue,
-            selectedContextBuilderPromptIDs: Array(session.selectedContextBuilderPromptIDs)
-        )
-        manager.updateComposeTab(tab, markDirty: markWorkspaceDirty)
-    }
-
-    private func persistCurrentSession() {
-        guard let session = activeSession else { return }
-        persistSessionConfig(session, markWorkspaceDirty: false)
+    /// Stores one setting in the tab in front. The others can have changed in another window.
+    private func store<Value>(_ value: Value, in setting: WritableKeyPath<ContextBuilderTabConfig, Value>) {
+        guard !isRestoringState, let shownTab,
+              let manager = workspaceManager, var tab = manager.composeTab(for: shownTab) else { return }
+        tab.contextBuilder[keyPath: setting] = value
+        manager.updateComposeTabStoredOnly(tab, inWorkspaceID: shownTab.workspaceID)
     }
 
     // MARK: - Run lifecycle
@@ -2344,18 +2283,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             )
         }
 
-        let savedSessionInstructions = session.contextBuilderInstructions
-        if let override = instructionsOverride {
-            session.contextBuilderInstructions = override
-        }
-
-        let restoreConfiguration: () -> Void = { [weak self, weak session] in
-            guard let self, !hasPreparedForWindowClose,
-                  let session, sessions[tabID] === session else { return }
-            session.contextBuilderInstructions = savedSessionInstructions
-            updateRuntimeBindings(from: session)
-        }
-
         let runAgent = authority.agentKind
         let runModelRaw = authority.modelRaw
         let runID = UUID()
@@ -2366,7 +2293,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                       !session.agentRunState.isRunning,
                       !session.isAgentBusy
                 else {
-                    restoreConfiguration()
                     continuation.resume(throwing: Self.tabBusyError)
                     return
                 }
@@ -2384,21 +2310,20 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     workspaceContext: workspaceContext,
                     mcpConfiguration: configuration,
                     continuation: continuation,
-                    restoreConfiguration: restoreConfiguration,
                     progressReporter: progressReporter,
                     activityReporter: activityReporter
                 )
 
                 guard runRegistry.register(record) else {
                     session.endRunAttempt(ifCurrent: ownership, source: "contextBuilder.mcp.registrationRejected")
-                    restoreConfiguration()
                     continuation.resume(throwing: Self.tabBusyError)
                     return
                 }
                 captureRunStartState(
                     for: session,
                     workspaceContext: workspaceContext,
-                    mcpConfiguration: configuration
+                    mcpConfiguration: configuration,
+                    instructions: instructionsOverride
                 )
                 session.resetLog()
                 session.lastRunAgentKind = runAgent
@@ -2672,7 +2597,6 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         cancelPendingQuestion(for: session, expectedRunID: record.runID)
         let automaticFollowUp = session.runStartBehavior?.automaticFollowUp
         clearRunStartState(for: session)
-        record.takeConfigurationRestoration()?()
         session.endRunAttempt(ifCurrent: record.ownership, source: source)
         runRegistry.releaseActiveSlot(for: record)
         tabsWithActiveContextBuilderRun.remove(record.tabID)
@@ -2713,9 +2637,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
     /// Retires records that have lost active ownership before their terminal path runs.
     ///
-    /// Superseded/stale records must not publish previews, mutate current tab state, or
-    /// restore run-start configuration over a newer run. They still own provider/process
-    /// resources, continuations, and possibly a registry record, so retirement must always
+    /// Superseded/stale records must not publish previews or mutate current tab state. They still own
+    /// provider/process resources, continuations, and possibly a registry record, so retirement must always
     /// schedule teardown and resolve any waiter exactly once. A record that already committed
     /// its final context hands its own waiter that exact receipt: the tab was written, whatever
     /// became of the run afterwards.
@@ -4375,7 +4298,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             enhancementMode: runBehavior.enhancementMode,
             allowClarifyingQuestions: runBehavior.allowClarifyingQuestions,
             responseType: responseType,
-            instructions: session.contextBuilderInstructions,
+            instructions: session.runStartInstructions ?? "",
             questionTimeoutSeconds: runBehavior.questionTimeoutSeconds
         )
         debugLog("System prompt includes ask_user: \(systemPrompt.contains("ask_user"))")
@@ -4393,8 +4316,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         adjustedBudget: Int,
         lookupContext: WorkspaceLookupContext?
     ) async -> String {
-        // Context builder prompt IDs captured at run start from viewmodel (always set by captureRunStartState)
+        // Context builder prompt IDs captured at run start (always set by captureRunStartState)
         let contextBuilderPromptIDs = session.runStartContextBuilderPromptIDs ?? []
+        let instructions = session.runStartInstructions ?? ""
 
         // PRIORITY 1: Use run-start captured state (prevents tab bleed)
         if let promptText = session.runStartPromptText,
@@ -4405,7 +4329,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             return makeUserMessage(
                 fileTree: fileTree,
                 userPrompt: promptText,
-                discoverInstructions: session.contextBuilderInstructions,
+                discoverInstructions: instructions,
                 adjustedBudget: adjustedBudget,
                 contextBuilderPromptIDs: contextBuilderPromptIDs
             )
@@ -4418,7 +4342,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             return makeUserMessage(
                 fileTree: fileTree,
                 userPrompt: snapshot.promptText,
-                discoverInstructions: session.contextBuilderInstructions,
+                discoverInstructions: instructions,
                 adjustedBudget: adjustedBudget,
                 contextBuilderPromptIDs: contextBuilderPromptIDs
             )
@@ -4431,7 +4355,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             return makeUserMessage(
                 fileTree: "",
                 userPrompt: "[Error: Tab context was not available. Please try running Context Builder again.]",
-                discoverInstructions: session.contextBuilderInstructions,
+                discoverInstructions: instructions,
                 adjustedBudget: adjustedBudget,
                 contextBuilderPromptIDs: contextBuilderPromptIDs
             )
@@ -4444,7 +4368,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         return makeUserMessage(
             fileTree: fileTree,
             userPrompt: promptManager.promptText,
-            discoverInstructions: session.contextBuilderInstructions,
+            discoverInstructions: instructions,
             adjustedBudget: adjustedBudget,
             contextBuilderPromptIDs: contextBuilderPromptIDs
         )
@@ -4562,14 +4486,22 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     private func captureRunStartState(
         for session: TabSession,
         workspaceContext: ContextBuilderWorkspaceContext? = nil,
-        mcpConfiguration: ContextBuilderMCPRunConfiguration? = nil
+        mcpConfiguration: ContextBuilderMCPRunConfiguration? = nil,
+        instructions: String? = nil
     ) {
+        if instructions == nil {
+            promptManager.storeTypedInstructions()
+        }
+        // A run without a configuration comes from the view, so it's in the shown tab.
+        let settings = (mcpConfiguration?.identity ?? shownTab).flatMap { workspaceManager?.composeTab(for: $0) }?.contextBuilder
+            ?? ContextBuilderTabConfig()
+        session.runStartInstructions = instructions ?? settings.instructions
         if let mcpConfiguration {
             session.runStartBehavior = mcpConfiguration.runBehavior
         } else {
             session.runStartBehavior = ContextBuilderRunBehavior.ui(
                 settings: settingsManager.contextBuilderBehaviorSettings(),
-                selectedFollowUp: session.selectedFollowUpType
+                selectedFollowUp: settings.followUpType
             )
         }
 
@@ -4592,8 +4524,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             return
         }
 
-        // Ordinary UI runs retain the current view-model prompt selection behavior.
-        session.runStartContextBuilderPromptIDs = selectedContextBuilderPromptIDs
+        session.runStartContextBuilderPromptIDs = Set(settings.selectedContextBuilderPromptIDs)
 
         // First try: workspace snapshot (most reliable source)
         if session.tabID == currentTabID {
@@ -4626,6 +4557,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         session.runStartPromptText = nil
         session.runStartSelection = nil
         session.runStartContextBuilderPromptIDs = nil
+        session.runStartInstructions = nil
         session.runStartBehavior = nil
     }
 

@@ -13,6 +13,8 @@ struct TextKitView: NSViewRepresentable {
     var useMonospacedFont: Bool = false // Use monospaced font
     var wrapLines: Bool = true // New: toggle line-wrapping / horizontal scroll
     var externalUpdateTick: Int = 0
+    /// What the text belongs to. Another value ends the undo history, even if the text is the same.
+    var documentID: AnyHashable?
     /// When true, allows non-contiguous layout (incremental layout). Default is false
     /// to fix Intel Mac scroll issues, but can be enabled to avoid expensive full-layout on click.
     var allowNonContiguousLayout: Bool = false
@@ -47,6 +49,7 @@ struct TextKitView: NSViewRepresentable {
         var parent: TextKitView
         private let textViewUndoManager = UndoManager()
         var internalText: String
+        var documentID: AnyHashable?
         var lastAppliedTick: Int = 0
         // NEW: mark inactive after dismantle
         var isActive: Bool = true
@@ -63,6 +66,7 @@ struct TextKitView: NSViewRepresentable {
         init(_ parent: TextKitView) {
             self.parent = parent
             internalText = parent.text
+            documentID = parent.documentID
             wasEmpty = parent.text.isEmpty
             textViewUndoManager.levelsOfUndo = 100
             textViewUndoManager.groupsByEvent = true
@@ -288,6 +292,11 @@ struct TextKitView: NSViewRepresentable {
             if let scrollerStyle, scrollView.scrollerStyle != scrollerStyle {
                 scrollView.scrollerStyle = scrollerStyle
             }
+        }
+
+        if context.coordinator.documentID != documentID {
+            context.coordinator.documentID = documentID
+            context.coordinator.performExternalReplacement(in: textView) {}
         }
 
         // Compute whether we should force a programmatic update even if focused

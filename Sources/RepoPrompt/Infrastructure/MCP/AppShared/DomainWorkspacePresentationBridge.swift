@@ -106,13 +106,13 @@ struct DomainWorkspaceAuthorityClient {
     func replaceWorking(
         _ workspace: WorkspaceModel,
         fileURL: URL,
-        expectedWorkspaceRevision: UInt64?,
+        expectedWorkspaceRevision: UInt64,
         operationID: UUID = UUID(),
         conflictRecoveryPolicy: DomainWorkspaceConflictRecoveryPolicy? = nil,
         willSend: WillSend = { _, _ in }
     ) async throws -> DomainCommandOutcome {
         let document = try document(for: workspace, fileURL: fileURL)
-        await willSend((expectedWorkspaceRevision ?? 0) &+ 1, document.contentDigest)
+        await willSend(expectedWorkspaceRevision &+ 1, document.contentDigest)
         return await executeStable(.init(
             operationID: operationID,
             expectedWorkspaceRevision: expectedWorkspaceRevision,
@@ -122,18 +122,20 @@ struct DomainWorkspaceAuthorityClient {
         ))
     }
 
+    /// `didCommit` gets the answer about the working document, before the file is written.
     func save(
         _ workspace: WorkspaceModel,
         fileURL: URL,
-        expectedWorkspaceRevision: UInt64?,
+        expectedWorkspaceRevision: UInt64,
         expectedContentDigest: String?,
         operationIDs: DomainWorkspaceSaveOperationIDs = .init(),
-        willSend: WillSend = { _, _ in }
+        willSend: WillSend = { _, _ in },
+        didCommit: @MainActor @Sendable (DomainCommandOutcome) -> Void = { _ in }
     ) async throws -> DomainCommandOutcome {
         let document = try document(for: workspace, fileURL: fileURL)
         var saveRevision = expectedWorkspaceRevision
         if document.contentDigest != expectedContentDigest {
-            await willSend((expectedWorkspaceRevision ?? 0) &+ 1, document.contentDigest)
+            await willSend(expectedWorkspaceRevision &+ 1, document.contentDigest)
             let working = await executeStable(.init(
                 operationID: operationIDs.working,
                 expectedWorkspaceRevision: expectedWorkspaceRevision,
@@ -141,8 +143,10 @@ struct DomainWorkspaceAuthorityClient {
                 command: .replaceWorkingDocument(document)
             ))
             guard working.isSuccessfulDomainMutation else { return working }
+            await didCommit(working)
             saveRevision = working.after?.workingRevision
                 ?? working.workspace?.revisions.workingRevision
+                ?? saveRevision
         }
         return await executeStable(.init(
             operationID: operationIDs.saved,
@@ -152,7 +156,7 @@ struct DomainWorkspaceAuthorityClient {
         ))
     }
 
-    /// Saves one exact captured document without replaying or rebasing it after any durable or
+    /// Saves one exact captured document without rebasing it after any durable or
     /// external conflict. Used by operations whose preflight authority must remain their authority.
     func saveFailClosed(
         _ workspace: WorkspaceModel,

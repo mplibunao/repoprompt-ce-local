@@ -1451,16 +1451,24 @@ import XCTest
         private func saveInAnotherWindow(_ start: FailingStart, _ change: (inout WorkspaceModel) -> Void) async {
             do {
                 let fixture = start.fixture
-                var workspace = try await runtimeWorkspace(fixture.workspaceID, in: fixture.runtime).model
-                change(&workspace)
-                // This window's own save can come first, so the save doesn't ask for a revision.
-                let saved = try await otherWriter(on: fixture.runtime).save(
-                    workspace,
-                    fileURL: fixture.workspaceFileURL,
-                    expectedWorkspaceRevision: nil,
-                    expectedContentDigest: nil
-                )
-                XCTAssertEqual(saved.disposition, .applied)
+                // This window's own save can come first. The other writer then starts over with the newer version.
+                for _ in 0 ..< 5 {
+                    let current = try await runtimeWorkspace(fixture.workspaceID, in: fixture.runtime)
+                    var workspace = current.model
+                    change(&workspace)
+                    let saved = try await otherWriter(on: fixture.runtime).save(
+                        workspace,
+                        fileURL: fixture.workspaceFileURL,
+                        expectedWorkspaceRevision: current.snapshot.revisions.workingRevision,
+                        expectedContentDigest: nil
+                    )
+                    if saved.errorCode == .stateConflict {
+                        continue
+                    }
+                    XCTAssertEqual(saved.disposition, .applied)
+                    return
+                }
+                XCTFail("The other window's save was refused five times")
             } catch {
                 XCTFail("The other window's save failed: \(error)")
             }

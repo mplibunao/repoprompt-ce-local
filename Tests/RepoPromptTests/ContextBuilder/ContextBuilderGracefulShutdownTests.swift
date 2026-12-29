@@ -764,6 +764,48 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
         }
     }
 
+    /// A call's instructions belong to its run. The tab can be selected and changed while the run goes on.
+    func testARunLeavesItsTabsInstructionsAlone() async throws {
+        let (window, tabIDs) = await makeGatedWindow()
+        let viewModel = window.contextBuilderAgentViewModel
+        viewModel.contextBuilderInstructions = "the tab's"
+        let selection = viewModel.$agentRunState.first(where: \.isRunning)
+            .sink { _ in Task { viewModel.refreshActiveSessionBindings() } }
+        defer { selection.cancel() }
+        let run = try await startRun(window, tabID: tabIDs[0], instructions: "the call's")
+        let message = try await lastMessage()
+        XCTAssertTrue(message.contains("the call's") && !message.contains("the tab's"), message)
+
+        XCTAssertEqual(viewModel.contextBuilderInstructions, "the tab's")
+        viewModel.contextBuilderInstructions = "typed during the run"
+        await streamGate.open()
+        _ = try await run.value
+        viewModel.selectedFollowUpType = .review
+        XCTAssertEqual(viewModel.contextBuilderInstructions, "typed during the run")
+        let stored = window.workspaceManager.composeTab(with: tabIDs[0])?.contextBuilder
+        XCTAssertEqual(stored?.instructions, "typed during the run")
+    }
+
+    /// The editor stores text half a second after the last key press, and ⌘↩ can come before that. An agent can also
+    /// start a run without instructions on a tab that this window hasn't shown yet.
+    func testARunWithoutInstructionsOfItsOwnUsesTheNewestOfItsTab() async throws {
+        let (window, tabIDs) = await makeGatedWindow()
+        let viewModel = window.contextBuilderAgentViewModel
+        viewModel.contextBuilderInstructions = "stored before"
+        let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
+        window.promptManager.typeInstructions("just typed", in: .init(workspaceID: workspaceID, tabID: tabIDs[0]))
+        viewModel.runContextBuilderAgent()
+        var message = try await lastMessage()
+        XCTAssertTrue(message.contains("just typed"), message)
+
+        var second = try XCTUnwrap(window.workspaceManager.composeTab(with: tabIDs[1]))
+        second.contextBuilder.instructions = "of the second tab"
+        window.workspaceManager.updateComposeTab(second)
+        _ = try await startRun(window, tabID: tabIDs[1])
+        message = try await lastMessage()
+        XCTAssertTrue(message.contains("of the second tab"), message)
+    }
+
     func testFailureBeforeProviderCreationReleasesAdmission() async throws {
         var providerCount = 0
         let provider = GatedHeadlessAgentProvider()
@@ -828,6 +870,7 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
     private func runMCP(
         _ window: WindowState,
         tabID: UUID,
+        instructions: String? = nil,
         modelParameterSelections: [ACPModelParameterSelection] = []
     ) async throws -> ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion {
         let viewModel = window.contextBuilderAgentViewModel
@@ -836,7 +879,9 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
         return try await AsyncScope.withCleanup({}, cleanup: {
             await viewModel.clearMCPControlledRun(forTabID: tabID, controlToken: token)
         }) {
-            try await viewModel.runContextBuilderForMCP(authority: authority, mcpControlToken: token)
+            try await viewModel.runContextBuilderForMCP(
+                authority: authority, instructionsOverride: instructions, mcpControlToken: token
+            )
         }
     }
 
@@ -906,10 +951,11 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
     /// provider, so `providers` stays in start order. A run that never starts fails the test here.
     private func startRun(
         _ window: WindowState,
-        tabID: UUID
+        tabID: UUID,
+        instructions: String? = nil
     ) async throws -> Task<ContextBuilderAgentViewModel.MCPContextBuilderRunCompletion, Error> {
         let providerCount = providers.count
-        let run = Task { try await self.runMCP(window, tabID: tabID) }
+        let run = Task { try await self.runMCP(window, tabID: tabID, instructions: instructions) }
         let started = await waitUntil {
             self.providers.count > providerCount
                 && window.contextBuilderAgentViewModel.activeRunIDForTesting(tabID: tabID) != nil
@@ -920,6 +966,14 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
             started ? run : nil,
             "The run on tab \(tabID) did not start after \(providerCount) earlier run(s) had started"
         )
+    }
+
+    /// What the provider that was made last got from its run.
+    private func lastMessage() async throws -> String {
+        let isStreaming = await waitUntil { await self.providers.last?.message() != nil }
+        XCTAssertTrue(isStreaming, "The run never sent its message")
+        let message = await providers.last?.message()
+        return try XCTUnwrap(message).userMessage
     }
 
     private func makeWindow(
@@ -980,7 +1034,8 @@ private final class GatedHeadlessAgentProvider: HeadlessAgentProvider, @unchecke
         _ message: AgentMessage,
         runID: UUID?
     ) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
-        AsyncThrowingStream { continuation in
+        await state.note(message)
+        return AsyncThrowingStream { continuation in
             if let event {
                 continuation.yield(AIStreamResult(type: "content", text: event))
             }
@@ -1012,11 +1067,20 @@ private final class GatedHeadlessAgentProvider: HeadlessAgentProvider, @unchecke
     func disposeCallCount() async -> Int {
         await state.disposeCallCount
     }
+
+    func message() async -> AgentMessage? {
+        await state.message
+    }
 }
 
 private actor GatedHeadlessAgentProviderState {
     private(set) var disposeCallCount = 0
+    private(set) var message: AgentMessage?
     private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func note(_ message: AgentMessage) {
+        self.message = message
+    }
 
     func noteDisposeStarted() {
         disposeCallCount += 1

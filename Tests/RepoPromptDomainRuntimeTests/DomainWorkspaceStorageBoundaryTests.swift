@@ -753,9 +753,9 @@ final class DomainWorkspaceStorageBoundaryTests: XCTestCase {
             let (created, fileURL) = try await fixture.createInRootWorkspace(in: runtime, name: "inside")
             let workspaceID = try XCTUnwrap(created.workspace?.document.workspaceID)
             let before = try fixture.fileTree()
-            let gate = PersistenceGate()
+            let gate = Gate()
             await runtime.workspaceStore.testSetBeforeWorkingPersistence { _ in
-                await gate.arriveAndWaitForRelease()
+                await gate.enter()
             }
             let envelope = try DomainWorkspaceCommandEnvelope(
                 operationID: UUID(),
@@ -767,9 +767,9 @@ final class DomainWorkspaceStorageBoundaryTests: XCTestCase {
             )
 
             let mutation = Task { await runtime.workspaceStore.execute(envelope) }
-            await gate.waitForArrival()
+            try await gate.waitUntilEntered()
             mutation.cancel()
-            await gate.release()
+            await gate.open()
             let outcome = await mutation.value
             let after = try fixture.fileTree()
             await runtime.workspaceStore.testSetBeforeWorkingPersistence(nil)
@@ -945,33 +945,6 @@ final class DomainWorkspaceStorageBoundaryTests: XCTestCase {
                 line: line
             )
         }
-    }
-}
-
-/// Holds a mutation at an authority persistence gate until the test releases it.
-private actor PersistenceGate {
-    private var arrived = false
-    private var released = false
-    private var arrivalWaiters: [CheckedContinuation<Void, Never>] = []
-    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
-
-    func arriveAndWaitForRelease() async {
-        arrived = true
-        arrivalWaiters.forEach { $0.resume() }
-        arrivalWaiters.removeAll()
-        guard !released else { return }
-        await withCheckedContinuation { releaseWaiters.append($0) }
-    }
-
-    func waitForArrival() async {
-        guard !arrived else { return }
-        await withCheckedContinuation { arrivalWaiters.append($0) }
-    }
-
-    func release() {
-        released = true
-        releaseWaiters.forEach { $0.resume() }
-        releaseWaiters.removeAll()
     }
 }
 
