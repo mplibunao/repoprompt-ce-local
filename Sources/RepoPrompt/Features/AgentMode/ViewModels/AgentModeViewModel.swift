@@ -1857,20 +1857,23 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     var canSendWithCurrentProvider: Bool {
-        isSelectedAgentAvailable
-            && !(selectedAgent == .codexExec && CodexManagedSessionFence.shared.isFenced)
+        unavailableSelectedAgentMessage == nil
     }
 
+    /// Why the chat on screen can't send to its provider, or nil if it can.
     var unavailableSelectedAgentMessage: String? {
-        guard !isSelectedAgentAvailable else { return nil }
-        return unavailableAgentMessage(for: selectedAgent)
+        guard isSelectedAgentAvailable else { return unavailableAgentMessage(for: activeSession) }
+        return selectedAgent == .codexExec && CodexManagedSessionFence.shared.isFenced ? CodexManagedSessionFence.blockedMessage : nil
     }
 
-    private func unavailableAgentMessage(for agent: AgentProviderKind) -> String {
-        if hasAvailableAgentProviders {
-            return "\(agent.displayName) is not connected. Fork or start a new chat to switch providers, or connect it in Settings."
+    private func unavailableAgentMessage(for session: TabSession?) -> String {
+        guard hasAvailableAgentProviders else {
+            return "Connect a CLI provider in Settings before starting Agent Mode."
         }
-        return "Connect a CLI provider in Settings before starting Agent Mode."
+        // Until a saved chat has loaded, it isn't known whether its provider is locked.
+        let isLocked = session.map { $0.isProviderSelectionLocked || !$0.isSavedChatLoaded } ?? false
+        let wayToSwitch = isLocked ? "Fork or start a new chat to switch providers" : "Pick another provider in the model menu"
+        return "\((session?.selectedAgent ?? selectedAgent).displayName) is not connected. \(wayToSwitch), or connect it in Settings."
     }
 
     private func isModelRawValid(
@@ -1911,11 +1914,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func handleAgentProviderAvailabilityChanged() {
         refreshAvailableAgents()
-        if let activeSession,
-           activeSession.runState.isActive
-           || activeSession.isProviderSelectionLocked
-           || activeSession.hasPendingStartup
-        {
+        if let activeSession, !activeSession.isUntouchedNewChat {
             return
         }
         let normalized = normalizedSelection(agentRaw: selectedAgent.rawValue, modelRaw: selectedModelRaw)
@@ -2573,6 +2572,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         setupObservers()
         observeClaudeDiscoveredModels()
+        observeCodexSignOut()
         updateDynamicModelPolling(startCursorPolling: false)
         syncAllActiveUIState()
         scheduleInitialSkillCatalogRefresh()
@@ -2796,6 +2796,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 updateDynamicModelPolling(startCursorPolling: false)
             }
             observeClaudeDiscoveredModels()
+            observeCodexSignOut()
             syncAllActiveUIState()
             scheduleInitialSkillCatalogRefresh()
             sessionIndexStore.delegate = self
@@ -3649,6 +3650,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                     updatePermissionBindingState(from: session, syncUI: false)
                 }
                 syncComposerUIState()
+            }
+            .store(in: &cancellables)
+    }
+
+    /// Codex still counts as connected while it signs out, and after a sign-out that failed, so the
+    /// composer gets no availability change for either. The publisher fires before `isFenced` changes,
+    /// so the main-queue hop lets it settle.
+    private func observeCodexSignOut() {
+        CodexManagedSessionFence.shared.$isFenced
+            .dropFirst()
+            .removeDuplicates()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.syncComposerUIState()
             }
             .store(in: &cancellables)
     }
@@ -6163,23 +6178,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if session.transcriptAnalyticsSnapshot.selectedAgent != session.selectedAgent {
             session.transcriptAnalyticsSnapshot.selectedAgent = session.selectedAgent
         }
-        if session.selectedAgent == .codexExec {
-            codexCoordinator.restoreCodexSelection(from: agentSession, session: session)
-        } else {
-            session.selectedModelRaw = payload.normalizedSelection.modelRaw
-        }
-        if !AgentModelCatalog.isValid(
-            rawModel: session.selectedModelRaw,
-            for: session.selectedAgent,
-            availability: agentAvailabilityContext,
-            codexDynamicModels: codexDynamicModels
-        ) {
-            session.selectedModelRaw = AgentModelCatalog.defaultModelRaw(
-                for: session.selectedAgent,
-                availability: agentAvailabilityContext,
-                codexDynamicModels: codexDynamicModels
-            )
-        }
+        // The saved model stays while its provider isn't connected. The send refuses until it is.
+        session.selectedModelRaw = payload.normalizedSelection.modelRaw
+        codexCoordinator.restoreCodexSelection(from: agentSession, session: session)
         session.userAutoEditEnabled = autoEditEnabled
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
 
@@ -17122,7 +17123,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         #endif
         guard isAgentAvailableForRun(session.selectedAgent) else {
-            return .blocked(message: unavailableAgentMessage(for: session.selectedAgent))
+            return .blocked(message: unavailableAgentMessage(for: session))
         }
         let workflow = session.selectedWorkflow
         if let nativeSlashCommand = resolvedNativeSlashCommand(in: trimmedText, session: session),
@@ -17399,7 +17400,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .blocked(message: refusal)
         }
         guard isAgentAvailableForRun(session.selectedAgent) else {
-            return .blocked(message: unavailableAgentMessage(for: session.selectedAgent))
+            return .blocked(message: unavailableAgentMessage(for: session))
         }
         if session.selectedAgent == .codexExec, CodexManagedSessionFence.shared.isFenced {
             return .blocked(message: CodexManagedSessionFence.blockedMessage)
@@ -19810,7 +19811,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             handleObservedMCPStateChange(for: session)
         }
         guard isAgentAvailableForRun(session.selectedAgent) else {
-            let message = unavailableAgentMessage(for: session.selectedAgent)
+            let message = unavailableAgentMessage(for: session)
             await settleStartRejectedBeforeProvider(
                 session: session,
                 startupTicket: startupTicket,

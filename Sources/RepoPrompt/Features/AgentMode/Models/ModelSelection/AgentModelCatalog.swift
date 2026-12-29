@@ -293,7 +293,13 @@ enum AgentModelCatalog {
             codexDynamicModels: codexDynamicModels
         )
         let resolvedModelRaw = canonicalModelRaw(candidateModelRaw ?? fallbackModelRaw, for: agent)
-        let finalModelRaw = isValid(
+        // The list of an ACP provider can still be missing, or older than the choice, so a saved
+        // choice stays without it, and the run refuses a model the provider doesn't have. "Default"
+        // isn't a choice of a model.
+        let keepsUnlistedModel = preserveUnavailableAgent
+            && agent.acpProviderID != nil
+            && resolvedModelRaw.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame
+        let finalModelRaw = keepsUnlistedModel || isValid(
             rawModel: resolvedModelRaw,
             for: agent,
             availability: effectiveAvailability,
