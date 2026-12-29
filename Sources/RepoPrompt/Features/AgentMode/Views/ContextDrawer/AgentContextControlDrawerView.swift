@@ -34,7 +34,8 @@ struct AgentContextControlDrawerView: View {
     let contextLookupIdentity: AgentWorkspaceLookupContextIdentity
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
-    @StateObject private var modelCoordinator = AgentSelectedFilesModelCoordinator()
+    /// A test can pass its own, to read the list.
+    @StateObject var modelCoordinator = AgentSelectedFilesModelCoordinator()
     @State private var hoveredTab: AgentContextDrawerUIStore.Tab?
     @State private var observedSwitchKey: AgentContextDrawerSwitchKey?
     @State private var selectedFilesBlankingIdentity: AgentSelectedFilesModelIdentity?
@@ -343,7 +344,10 @@ struct AgentContextControlDrawerView: View {
     }
 
     private func captureTokenBlankingSelection() {
-        tokenBlankingSelection = promptManager.tokenCountingViewModel.currentExpectedSelectionForPublishedSnapshot()
+        // This also runs when a tab got other files. The file view can still have the older ones, so this only reads.
+        tokenBlankingSelection = promptManager.tokenCountingViewModel.expectedSelectionForPublishedSnapshot(
+            of: selectionCoordinator.activeSelectionSnapshot(flushPendingUI: false).selection
+        )
     }
 
     private func clearCompletedSelectedFilesBlankingIfNeeded(

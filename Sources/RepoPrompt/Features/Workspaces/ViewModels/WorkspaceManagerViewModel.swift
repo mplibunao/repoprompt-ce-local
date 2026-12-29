@@ -3295,10 +3295,11 @@ class WorkspaceManagerViewModel: ObservableObject {
             pendingRepoPathSyncWorkspaceIDs.insert(workspaceID)
         } else {
             await syncLoadedRootsWithWorkspace(workspace)
-            // The tab's files in a new folder couldn't be found before.
+            // The tab's files in a new folder couldn't be found before, nor by an open context panel.
             if activeWorkspaceID == workspaceID, let tab = activeComposeTabContext().1 {
                 let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
                 _ = await applyStoredSelectionMirrorForReadFileAutoSelection(for: identity)
+                selectionCoordinator?.announceStoredSelection(for: identity)
             }
         }
     }
@@ -5994,7 +5995,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         let previousFolders = activeWorkspace?.repoPaths
         let previousTab = activeComposeTabContext().1
         workspaces = lifecycleProjection?.workspaces ?? list
-        showFilesAfterMerge(previousTab: previousTab)
+        let changedTab = showFilesAfterMerge(previousTab: previousTab)
         if let activeWorkspace, activeWorkspace.repoPaths != previousFolders {
             startFolderSync(for: activeWorkspace.id)
         }
@@ -6004,6 +6005,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         {
             showPrompt(of: tab, in: editorTab.workspaceID)
         }
+        // Whoever stores the file view and the editor now can no longer bring the old files or text back.
+        if let changedTab {
+            selectionCoordinator?.announceStoredSelection(for: changedTab)
+        }
         for workspaceID in unsaved.union(lifecycleProjection?.protectedWorkspaceIDs ?? []) {
             bumpStateVersion(for: workspaceID)
         }
@@ -6011,8 +6016,10 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     /// Another window can close the tab in front or change its files. The file view doesn't follow by itself, and
     /// the next snapshot would store what it shows. This window's own changes have won the merge already.
-    private func showFilesAfterMerge(previousTab: ComposeTabState?) {
-        guard let workspaceID = activeWorkspaceID, let previousTab, let tab = activeComposeTabContext().1 else { return }
+    /// Returns the tab in front if its files changed, even if only in their order, which the context panel compares too.
+    private func showFilesAfterMerge(previousTab: ComposeTabState?) -> WorkspaceSelectionIdentity? {
+        guard let workspaceID = activeWorkspaceID, let previousTab, let tab = activeComposeTabContext().1 else { return nil }
+        let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
         let selectionChanged = !tab.selection.isEquivalent(to: previousTab.selection)
         // A load that is running can have read the old files already.
         let isLoading = isSwitchingWorkspace || promptViewModel.isSwitchingComposeTab
@@ -6021,10 +6028,10 @@ class WorkspaceManagerViewModel: ObservableObject {
             tabInFileView = nil
             Task { await loadTabInFront() }
         } else if selectionChanged, tabToLoad != tab.id {
-            let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.id)
             selectionCoordinator?.protectCanonicalMCPSelectionFromDeferredUISnapshots(tab.selection, for: identity)
             Task { _ = await applyStoredSelectionMirrorForReadFileAutoSelection(for: identity) }
         }
+        return tab.id == previousTab.id && tab.selection != previousTab.selection ? identity : nil
     }
 
     /// The file may still have the older saved phase while authority already owns a newer working

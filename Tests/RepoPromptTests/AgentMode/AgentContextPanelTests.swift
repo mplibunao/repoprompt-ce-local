@@ -159,7 +159,150 @@ import XCTest
             XCTAssertEqual(selection()?.slices, part.slices)
         }
 
+        /// The panel hears of the other window's files before the file view has them. It must not store the old files or text
+        /// again then, and two windows must not go on answering each other's saves.
+        func testTheOpenPanelFollowsTheOtherWindowAndBothComeToRest() async throws {
+            for (panelTab, isAddListOpen) in [(AgentContextDrawerUIStore.Tab.files, false), (.files, true), (.prompt, false)] {
+                let stage = try await makeStage()
+                let (first, tab) = (stage.window, stage.workspace.composeTabs[0])
+                let second = await makeDomainRuntimeWindow(on: stage.runtime)
+                try await switchWindow(second, to: stage.workspace.id)
+                for window in [first, second] {
+                    // The app links a chat to a tab when it's first shown, and saves that.
+                    try await waitUntil("the shown tab's chat and file") {
+                        window.workspaceManager.composeTab(with: tab.id)?.activeChatSessionID != nil
+                            && window.workspaceFilesViewModel.selectedFiles.map(\.fullPath) == [stage.files[0]]
+                    }
+                    try await waitForACleanVersion(window.workspaceManager)
+                }
+                let (browseModel, list) = (makeBrowseModel(for: second), AgentSelectedFilesModelCoordinator())
+                let (context, detailStore) = openPanel(of: second, browseModel: browseModel, list: list)
+                // After a tab switch, the panel also looks up the tab's files for its token count each time.
+                for id in [stage.workspace.composeTabs[1].id, tab.id] {
+                    await second.promptManager.switchComposeTab(id)
+                    try await waitUntil("the panel's controls after a switch") { browseModel.mutationRouteProof?.identity.tabID == id }
+                }
+                for window in [first, second] {
+                    try await waitForACleanVersion(window.workspaceManager)
+                }
+                if isAddListOpen {
+                    try await openAddList(of: browseModel, in: context)
+                    try await waitUntil("the Add list") { self.canAddFiles(in: browseModel) }
+                }
+
+                detailStore.activeTab = panelTab
+
+                let text = "typed in the first window"
+                await first.workspaceFilesViewModel.selectFiles(withPaths: stage.files)
+                first.promptManager.promptText = text
+                try await waitUntil("the first window's tab") {
+                    let stored = first.workspaceManager.composeTab(with: tab.id)
+                    return stored?.selection.selectedPaths.count == 2 && stored?.promptText == text
+                }
+                try await waitForACleanVersion(first.workspaceManager)
+                try await waitUntil("both files in the panel, \(panelTab), Add list open: \(isAddListOpen)") {
+                    let status = browseModel.roots.first.flatMap { browseModel.containerStatus(for: .root($0.id)) }
+                    return list.rowSplit.rows.count == 2 && !list.isLoading && (!isAddListOpen || status?.selectedFileCount == 2)
+                }
+                try await waitUntilAtRest([first, second], workspaceID: stage.workspace.id, runtime: stage.runtime)
+                for window in [first, second] {
+                    let stored = window.workspaceManager.composeTab(with: tab.id)
+                    XCTAssertEqual(stored?.promptText, text)
+                    XCTAssertEqual(window.promptManager.promptText, text)
+                    XCTAssertEqual(Set(stored?.selection.selectedPaths ?? []), Set(stage.files))
+                }
+            }
+        }
+
+        /// Two changes can come so close together that the panel gets the list for the first one after the second one.
+        func testTheOpenAddListKeepsTheNewestFilesWhenAnOlderListArrives() async throws {
+            let stage = try await makeStage()
+            let (window, files, tab) = (stage.window, stage.files, stage.workspace.composeTabs[0])
+            let identity = WorkspaceSelectionIdentity(workspaceID: stage.workspace.id, tabID: tab.id)
+            let part = StoredSelection(selectedPaths: [files[0]], slices: [files[0]: [LineRange(start: 1, end: 1)]])
+            var (isOlderListHeld, isNewerListHeld) = (false, false)
+            let list = makeList { $0.selectedPaths.isEmpty ? !isOlderListHeld : !isNewerListHeld }
+            let browseModel = makeBrowseModel(for: window)
+            let (context, detailStore) = openPanel(of: window, browseModel: browseModel, list: list)
+            let store = { (selection: StoredSelection) in
+                _ = await window.selectionCoordinator.persistSelection(selection, for: identity, source: .mcpTabContext)
+            }
+            await store(part)
+            try await waitUntil("the controls") { browseModel.mutationRouteProof != nil && detailStore.drawnTabForTesting == identity }
+            try await openAddList(of: browseModel, in: context)
+            try await waitUntil("the Add list") { self.canAddFiles(in: browseModel) }
+
+            // The panel sometimes draws the older list before the second change can come. Only the other order counts.
+            var isOlderListLate = false
+            for _ in 1 ... 20 where !isOlderListLate {
+                isNewerListHeld = false
+                try await waitUntil("the list for the part") { detailStore.drawnTabForTesting == identity && !list.isLoading }
+                (isOlderListHeld, isNewerListHeld) = (true, true)
+                await store(StoredSelection())
+                isOlderListHeld = false
+                let deadline = ContinuousClock.now + .seconds(10)
+                while list.model?.source.selection != StoredSelection(), ContinuousClock.now < deadline {
+                    await Task.yield()
+                }
+                isOlderListLate = detailStore.drawnTabForTesting != nil
+                await store(part)
+                try await waitUntil("the older, empty list in the panel") { detailStore.drawnTabForTesting == nil }
+            }
+            XCTAssertTrue(isOlderListLate, "the older list was always drawn before the second change")
+
+            try await addTheFolder(in: browseModel, of: window, to: identity, after: part)
+            isNewerListHeld = false
+        }
+
+        /// Another window's save can arrive after a click on Add and before its list opens.
+        func testTheAddListHasWhatWasSavedJustAfterTheClick() async throws {
+            let stage = try await makeStage()
+            let (window, files, tab) = (stage.window, stage.files, stage.workspace.composeTabs[0])
+            let identity = WorkspaceSelectionIdentity(workspaceID: stage.workspace.id, tabID: tab.id)
+            let part = StoredSelection(selectedPaths: [files[0]], slices: [files[0]: [LineRange(start: 1, end: 1)]])
+            var isListHeld = false
+            let list = makeList { _ in !isListHeld }
+            let browseModel = makeBrowseModel(for: window)
+            let (_, detailStore) = openPanel(of: window, browseModel: browseModel, list: list)
+            let store = { (selection: StoredSelection) in
+                _ = await window.selectionCoordinator.persistSelection(selection, for: identity, source: .mcpTabContext)
+            }
+            await store(StoredSelection(selectedPaths: [files[1]]))
+            try await waitUntil("the other file and the controls") {
+                list.model?.source.selection.selectedPaths == [files[1]] && !list.isLoading && browseModel.mutationRouteProof != nil
+            }
+
+            isListHeld = true
+            try XCTUnwrap(detailStore.drawnAddActionForTesting)()
+            // Add opens its list in a task of its own. That can't start before this has stored the part.
+            await store(part)
+            try await waitUntil("the folder") { browseModel.phase == .ready }
+            expandRoots(in: browseModel)
+            try await waitUntil("the Add list") { self.canAddFiles(in: browseModel) }
+            try await addTheFolder(in: browseModel, of: window, to: identity, after: part)
+            isListHeld = false
+        }
+
         // MARK: - Helpers
+
+        /// Lets the windows save in turn until a whole round changes nothing. A window can save once more shortly after a
+        /// change, so the first round isn't quiet yet.
+        private func waitUntilAtRest(_ windows: [WindowState], workspaceID: UUID, runtime: MCPDomainRuntime) async throws {
+            var last: UInt64?
+            for _ in 0 ..< 5 {
+                for window in windows {
+                    // A window stores typed text and changed files up to 0.4 seconds later. Nothing tells that it has none.
+                    try await Task.sleep(for: .milliseconds(500))
+                    try await waitForACleanVersion(window.workspaceManager)
+                }
+                let revision = try await runtimeWorkspace(workspaceID, in: runtime).snapshot.revisions.workingRevision
+                if revision == last {
+                    return
+                }
+                last = revision
+            }
+            throw MCPWindowTestSupport.FixtureError.readinessFailed("the windows still answer each other's saves")
+        }
 
         @MainActor
         private struct Stage {
@@ -227,6 +370,31 @@ import XCTest
             XCTAssertEqual(answer, true, "during the switch: \(description)")
         }
 
+        /// Loads the panel's list like the app does, but keeps each result back until `isReady` returns true for its files.
+        private func makeList(_ isReady: @escaping @MainActor (StoredSelection) -> Bool) -> AgentSelectedFilesModelCoordinator {
+            AgentSelectedFilesModelCoordinator { request in
+                _ = await self.isTrueSoon { isReady(request.source.selection) }
+                return try await AgentContextExportResolver.resolveModel(
+                    source: request.source, store: request.store, filePathDisplay: request.filePathDisplay, codeMapUsage: request.codeMapUsage
+                )
+            }
+        }
+
+        /// Ticks the folder in the open Add list. That must add the other file and leave the selected part alone.
+        private func addTheFolder(
+            in browseModel: AgentContextFileBrowseModel, of window: WindowState, to identity: WorkspaceSelectionIdentity,
+            after part: StoredSelection
+        ) async throws {
+            let stored = { window.workspaceManager.composeTab(for: identity)?.selection }
+            XCTAssertEqual(stored()?.slices, part.slices)
+            XCTAssertTrue(try browseModel.toggleContainer(.root(XCTUnwrap(browseModel.roots.first).id)))
+            try await waitUntil("a change in the tab") {
+                stored()?.selectedPaths != part.selectedPaths || stored()?.slices != part.slices
+            }
+            XCTAssertEqual(stored()?.selectedPaths.count, 2)
+            XCTAssertEqual(stored()?.slices, part.slices)
+        }
+
         /// Opens the list like the Add button. Only the panel tells it whether it may change files.
         private func openAddList(of browseModel: AgentContextFileBrowseModel, in context: AgentContextExportViewContext) async throws {
             let source = context.makeExportSource()
@@ -238,7 +406,11 @@ import XCTest
                 exportRows: [],
                 codeMapsGloballyDisabled: false
             )
-            // The list counts a folder's files once the folder is open.
+            expandRoots(in: browseModel)
+        }
+
+        /// The list counts a folder's files once the folder is open.
+        private func expandRoots(in browseModel: AgentContextFileBrowseModel) {
             for root in browseModel.roots {
                 browseModel.toggleExpansion(.root(root.id))
             }
@@ -265,7 +437,8 @@ import XCTest
         }
 
         private func openPanel(
-            of window: WindowState, browseModel: AgentContextFileBrowseModel
+            of window: WindowState, browseModel: AgentContextFileBrowseModel,
+            list: AgentSelectedFilesModelCoordinator? = nil
         ) -> (AgentContextExportViewContext, AgentContextDrawerDetailStore) {
             let store = AgentContextDrawerUIStore()
             store.open(tab: .files)
@@ -284,7 +457,8 @@ import XCTest
                 currentTabID: nil,
                 activeAgentSessionID: nil,
                 contextLookupIdentity: AgentWorkspaceLookupContextSource(activeAgentSessionID: nil, worktreeBindings: []).identity,
-                worktreeBindingsProvider: { _, _ in [] }
+                worktreeBindingsProvider: { _, _ in [] },
+                modelCoordinator: list ?? AgentSelectedFilesModelCoordinator()
             ))
             let host = NSWindow(
                 contentRect: NSRect(x: 0, y: 0, width: 700, height: 700), styleMask: [.borderless], backing: .buffered, defer: false

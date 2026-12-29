@@ -260,7 +260,8 @@ struct AgentContextDrawerFilesTab: View {
                 terminateBrowseSession()
                 return
             }
-            browseModel.updateAuthoritativeSelection(newModel.source.selection, exportRows: newModel.rows)
+            // The tab's files can have changed again since this list was requested.
+            updateAddList(exportRows: newModel.rows)
         }
         .onChange(of: browseModel.isActive) { _, isActive in
             previewCoordinator.reconcileVisibleRows(isActive ? [] : previewVisibleRows)
@@ -551,12 +552,16 @@ struct AgentContextDrawerFilesTab: View {
     /// An open Add list needs the changes that were ignored during a switch before its checkboxes work again.
     private func updateMutationRouteProof(_ proof: AgentContextFileBrowseRouteProof?) {
         if let proof, browseModel.sessionMatches(identity: proof.identity, lookupContext: proof.lookupContext) {
-            browseModel.updateAuthoritativeSelection(
-                exportContext.makeExportSource(flushPendingUI: false).selection,
-                exportRows: modelCoordinator.rowSplit.rows
-            )
+            updateAddList(exportRows: modelCoordinator.rowSplit.rows)
         }
         browseModel.updateMutationRouteProof(proof)
+    }
+
+    private func updateAddList(exportRows: [AgentContextExportRow]) {
+        browseModel.updateAuthoritativeSelection(
+            exportContext.makeExportSource(flushPendingUI: false).selection,
+            exportRows: exportRows
+        )
     }
 
     private func terminateBrowseSession() {
@@ -578,8 +583,13 @@ struct AgentContextDrawerFilesTab: View {
         let codeMapsGloballyDisabled = exportContext.promptManager.codeMapsGloballyDisabled
         browseEntryTask?.cancel()
         browseEntryTask = Task {
+            // The tab's files can have changed since the click, when no Add list was open yet to take the event.
+            let current = exportContext.makeExportSource(flushPendingUI: false)
+            guard current.selectionIdentity == target.identity else { return }
             await browseModel.begin(
-                target: target,
+                target: AgentContextSelectionMutationTarget(
+                    identity: target.identity, expectedSelection: current.selection
+                ),
                 lookupContext: lookupContext,
                 exportRows: exportRows,
                 codeMapsGloballyDisabled: codeMapsGloballyDisabled
@@ -606,14 +616,14 @@ struct AgentContextDrawerFilesTab: View {
         guard !isSwitchBlankingRows, !exportContext.promptManager.isSwitchingComposeTab else { return }
         modelCoordinator.invalidate()
         if isVisible {
-            refreshIfNeeded(flushPendingUI: true)
+            refreshIfNeeded(flushPendingUI: false)
         }
     }
 
     private func handleSelectionChange(_ change: WorkspaceSelectionCoordinator.Change, isVisible: Bool) {
         guard exportContext.tabMatchesSelectionChange(change) else { return }
         if isVisible {
-            refreshIfNeeded(force: true, preserveDisplayedModel: true, flushPendingUI: true)
+            refreshIfNeeded(force: true, preserveDisplayedModel: true, flushPendingUI: false)
         } else {
             modelCoordinator.invalidate()
         }

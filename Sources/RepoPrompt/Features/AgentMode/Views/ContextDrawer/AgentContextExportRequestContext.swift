@@ -70,7 +70,8 @@ struct AgentContextExportViewContext {
         makeModelRequest(flushPendingUI: false).identity
     }
 
-    /// `flushPendingUI` first stores what the file view shows.
+    /// `flushPendingUI` first stores what the file view shows. Pass false after the stored files changed: the file view
+    /// can still have the older ones, which must not be stored again.
     func makeModelRequest(flushPendingUI: Bool) -> AgentSelectedFilesModelRequest {
         let source = makeExportSource(flushPendingUI: flushPendingUI)
         let cfg = promptManager.resolvePromptContext()

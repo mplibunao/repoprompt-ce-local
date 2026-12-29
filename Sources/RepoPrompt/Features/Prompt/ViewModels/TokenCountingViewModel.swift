@@ -500,12 +500,9 @@ class TokenCountingViewModel: ObservableObject {
         getCopyContext?() ?? .default
     }
 
-    func currentExpectedSelectionForPublishedSnapshot() -> StoredSelection {
-        expectedSelectionForPublishedSnapshot(resolveCopyContextSnapshot())
-    }
-
-    private func expectedSelectionForPublishedSnapshot(_ copySnapshot: CopyContextSnapshot) -> StoredSelection {
-        currentStoredSelection(includeFiles: copySnapshot.includeFiles)
+    /// The selection that a finished count has for a tab with these stored files.
+    func expectedSelectionForPublishedSnapshot(of stored: StoredSelection) -> StoredSelection {
+        resolveCopyContextSnapshot().includeFiles ? stored : StoredSelection()
     }
 
     private func currentStoredSelection(includeFiles: Bool) -> StoredSelection {
@@ -579,7 +576,7 @@ class TokenCountingViewModel: ObservableObject {
         #if DEBUG
             let selectionSnapshotStartMS = PromptTokenRecountDiagnostics.start()
         #endif
-        let selectionAtStart = expectedSelectionForPublishedSnapshot(copySnapshot)
+        let selectionAtStart = currentStoredSelection(includeFiles: includeFiles)
         #if DEBUG
             var selectionFields = debugSelectionFields(selectionAtStart)
             selectionFields["includeFiles"] = "\(includeFiles)"

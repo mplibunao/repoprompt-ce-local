@@ -361,8 +361,8 @@ final class WorkspaceSelectionCoordinator {
         )
     }
 
-    /// Tells an open context panel that a tab's stored files can be found now. The source makes the file view ignore it,
-    /// because that is loaded separately.
+    /// Tells an open context panel that another window changed a tab's stored files, or that they can be found now. The
+    /// source makes the file view ignore it, because that is updated separately.
     func announceStoredSelection(for identity: WorkspaceSelectionIdentity) {
         guard let selection = workspaceManager?.composeTab(for: identity)?.selection else { return }
         changeSubject.send(Change(identity: identity, selection: selection, source: .mcpPeerContext))

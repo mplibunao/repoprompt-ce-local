@@ -79,7 +79,7 @@ struct AgentContextDrawerPromptTab: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .onAppear {
-            refreshIfNeeded()
+            refreshIfNeeded(flushPendingUI: true)
         }
         .onDisappear {
             if !isSwitchBlankingSelectedFiles {
@@ -98,7 +98,7 @@ struct AgentContextDrawerPromptTab: View {
             guard !isSwitchBlankingSelectedFiles, !exportContext.promptManager.isSwitchingComposeTab else { return }
             copyStatus = .idle
             storedPromptActionMessage = nil
-            refreshIfNeeded()
+            refreshIfNeeded(flushPendingUI: true)
         }
         .sheet(item: $storedPromptEditorMode) { mode in
             AgentContextStoredPromptEditorSheet(
@@ -127,10 +127,10 @@ struct AgentContextDrawerPromptTab: View {
         }
     }
 
-    private func refreshIfNeeded(force: Bool = false, preserveDisplayedModel: Bool = false) {
+    private func refreshIfNeeded(force: Bool = false, preserveDisplayedModel: Bool = false, flushPendingUI: Bool) {
         guard !isSwitchBlankingSelectedFiles, !exportContext.promptManager.isSwitchingComposeTab else { return }
         modelCoordinator.refreshIfNeeded(
-            exportContext.makeModelRequest(flushPendingUI: true),
+            exportContext.makeModelRequest(flushPendingUI: flushPendingUI),
             force: force,
             preserveDisplayedModel: preserveDisplayedModel
         )
@@ -140,14 +140,14 @@ struct AgentContextDrawerPromptTab: View {
         guard !isSwitchBlankingSelectedFiles, !exportContext.promptManager.isSwitchingComposeTab else { return }
         modelCoordinator.invalidate()
         if isVisible {
-            refreshIfNeeded()
+            refreshIfNeeded(flushPendingUI: false)
         }
     }
 
     private func handleSelectionChange(_ change: WorkspaceSelectionCoordinator.Change, isVisible: Bool) {
         guard exportContext.tabMatchesSelectionChange(change) else { return }
         if isVisible {
-            refreshIfNeeded(force: true, preserveDisplayedModel: true)
+            refreshIfNeeded(force: true, preserveDisplayedModel: true, flushPendingUI: false)
         } else {
             modelCoordinator.invalidate()
         }
