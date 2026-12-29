@@ -2644,7 +2644,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testCodexStallWatchdogProbeThreshold: TimeInterval? = nil,
             testCodexStallWatchdogRecoveryThreshold: TimeInterval? = nil,
             testCodexStallWatchdogInactivityThreshold: TimeInterval? = nil,
-            testCodexTransportClosedRecoveryGraceInterval: TimeInterval? = nil,
             testIdleProviderShutdownMinutes: (() -> Int)? = nil,
             testIdleClock: AgentProviderIdleClock? = nil,
             testClaudeActiveMCPToolQuery: ClaudeAgentModeCoordinator.MCPActiveToolQuery? = nil,
@@ -2746,7 +2745,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 stallWatchdogPollIntervalNanos: testCodexStallWatchdogPollIntervalNanos ?? 5_000_000_000,
                 stallWatchdogProbeThreshold: testWatchdogProbeThreshold,
                 stallWatchdogRecoveryThreshold: testWatchdogRecoveryThreshold,
-                transportClosedRecoveryGraceInterval: testCodexTransportClosedRecoveryGraceInterval ?? 1.5,
                 initialLastUsedReasoningEffort: CodexAgentToolPreferences.lastUsedReasoningEffort(),
                 initialLastUsedReasoningEffortsByModelSlug: CodexAgentToolPreferences.lastUsedReasoningEffortsByModelSlug()
             )

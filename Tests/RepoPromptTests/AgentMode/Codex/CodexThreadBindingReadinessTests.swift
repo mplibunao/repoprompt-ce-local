@@ -525,7 +525,7 @@ import XCTest
                 exited.liveEvents = AsyncStream.makeStream()
                 exited.startupHook = { [weak exited, weak session] _ in
                     // The listener handles the closed transport and the ended stream while the start
-                    // still holds the tab's startup claim, so it starts no recovery of its own.
+                    // still holds the tab's startup claim, so it doesn't end the run itself.
                     exited?.loseTransport()
                     await session?.codexEventTask?.value
                     throw exit

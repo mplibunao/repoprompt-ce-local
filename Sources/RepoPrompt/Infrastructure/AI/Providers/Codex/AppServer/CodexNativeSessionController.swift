@@ -3674,7 +3674,7 @@ final class CodexNativeSessionController {
         }
         pendingTurnFailuresByScope.removeAll(keepingCapacity: false)
         pendingTurnFailureScopeOrder.removeAll(keepingCapacity: false)
-        // The error message must contain "transport closed" for coordinator reconnect logic.
+        // The coordinator recognizes a closed transport by the words "transport closed".
         await emit(.error("Codex transport closed unexpectedly."))
         finishEventsStreamIfNeeded()
     }

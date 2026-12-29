@@ -36,6 +36,16 @@ import XCTest
         throw ConditionTimeout()
     }
 
+    /// Makes the run look stalled until the watchdog acts on it. The watchdog confirms a first late
+    /// probe with a second one before it does.
+    @MainActor
+    func startupTestLetWatchdogRecover(_ session: AgentModeViewModel.TabSession) async throws {
+        session.codexWatchdogState.lastProgressAt = .distantPast
+        try await startupTestEventually { session.codexWatchdogState.lastAmbiguousProbeFingerprint != nil }
+        session.codexWatchdogState.suppressUntil = nil
+        session.codexWatchdogState.lastProgressAt = .distantPast
+    }
+
     /// Runs `operation` in its own task and returns a flag set when it finishes, so the caller can
     /// bound its wait for work that may never finish. The operation stays registered with
     /// `tracking` until it finishes, so that owner's teardown can cancel one a timed-out wait left

@@ -150,8 +150,8 @@ import XCTest
 
         /// A resumed thread whose route never confirms replaces nothing: what a save would write
         /// still names the saved thread, and the run fails once without a first turn. A caller
-        /// outside startup that already installed a policy for its run, as the event-stream restart
-        /// does, still stages its start behind one routing wait of its own.
+        /// outside startup that already installed a policy for its run still stages its start behind
+        /// one routing wait of its own.
         func testUnroutedResumePublishesNothing() async throws {
             try await withRoutingFixture(routesOnPolicyInstall: false) { fixture in
                 installSavedThread(on: fixture.session)
@@ -559,6 +559,49 @@ import XCTest
             }
         }
 
+        /// A run that took the chat over while an earlier run's sign-in was being refreshed isn't
+        /// touched by that refresh: it goes on, its message isn't sent a second time, and it doesn't
+        /// fail with the earlier run's reason.
+        func testLateSignInRefreshLeavesTheRunThatReplacedItsOwnAlone() async throws {
+            for result in [CodexManagedAuthRefreshResult.recovered(account: nil), .requiresUserLogin(message: "Sign in again.")] {
+                let refreshGate = StartupTestHeldGate()
+                let controllers = StartupTestCodexControllerRecorder()
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: true,
+                    controllers: controllers,
+                    authRecovery: CountingAuthRecovery(gate: refreshGate, result: result)
+                ) { fixture in
+                    fixture.cleanup.heldGates.append(refreshGate)
+                    let first = try fixture.submit("first")
+                    try await startupTestJoin(first.task)
+                    let recovery = Task {
+                        await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                            .serverRequestIssue(.init(
+                                requestID: .int(2),
+                                method: "account/chatgptAuthTokens/refresh",
+                                kind: .authTokensRefreshFailed,
+                                message: "token refresh failed"
+                            )),
+                            session: fixture.session,
+                            sourceController: fixture.controller
+                        )
+                    }
+                    fixture.cleanup.join(recovery)
+                    try await startupTestEventually { refreshGate.isWaiting }
+
+                    try await startupTestSettle(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                    let second = try fixture.submit("second")
+                    try await startupTestJoin(second.task)
+                    refreshGate.release()
+                    guard await startupTestJoinBounded(recovery, "\(result): the late recovery didn't finish") else { return }
+
+                    XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts), [["first"], ["second"]], "\(result)")
+                    XCTAssertEqual(fixture.session.runState, .running, "\(result)")
+                    XCTAssertEqual(fixture.errorTexts, [], "\(result)")
+                }
+            }
+        }
+
         /// After a successful refresh, a reconnect that times out reports the timeout instead of
         /// asking the user to sign in, and the turn that waited for the refresh isn't sent again.
         func testManagedAuthRecoveryReportsATimedOutReconnect() async throws {
@@ -608,7 +651,7 @@ import XCTest
             }
         }
 
-        /// When Codex's process ends during a compaction and the reconnect's resume times out, the run
+        /// When the watchdog reconnects a silent compaction and that resume times out, the run
         /// keeps its ID through the failed start, so the recovery ends it with the timeout. The chat
         /// then takes the next message, which resumes the saved thread under a run of its own.
         func testTimedOutReconnectDuringACompactionEndsTheRun() async throws {
@@ -618,10 +661,13 @@ import XCTest
                 [.requestTimeout(method: "thread/resume")],
                 [.succeed(threadID: savedThreadID, rolloutPath: savedRolloutPath)]
             ]
-            try await withRoutingFixture(routesOnPolicyInstall: true, controllers: controllers) { fixture in
+            try await withRoutingFixture(
+                routesOnPolicyInstall: true,
+                controllers: controllers,
+                stallWatchdogThreshold: 60
+            ) { fixture in
                 let session = fixture.session
                 installSavedThread(on: session)
-                fixture.controller.liveEvents = AsyncStream.makeStream()
                 XCTAssertEqual(
                     fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
                     .submittedControlPlaneCommand
@@ -629,7 +675,7 @@ import XCTest
                 try await startupTestEventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
                 let compactionRunID = try XCTUnwrap(session.runID)
 
-                fixture.controller.loseTransport()
+                try await startupTestLetWatchdogRecover(session)
                 let runEnded = await startupTestWaitBounded {
                     controllers.controllers.count == 2 && !session.runState.isActive && !session.terminalCommitInProgress
                 }
@@ -849,12 +895,14 @@ import XCTest
 
         private final class CountingAuthRecovery: CodexManagedAuthRecovering, @unchecked Sendable {
             let gate: StartupTestHeldGate?
+            private let result: CodexManagedAuthRefreshResult
             private let lock = NSLock()
             private var refreshes = 0
 
             @MainActor
-            init(gate: StartupTestHeldGate? = nil) {
+            init(gate: StartupTestHeldGate? = nil, result: CodexManagedAuthRefreshResult = .recovered(account: nil)) {
                 self.gate = gate
+                self.result = result
             }
 
             var refreshCount: Int {
@@ -864,7 +912,7 @@ import XCTest
             func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
                 lock.withLock { refreshes += 1 }
                 await gate?.wait()
-                return .recovered(account: nil)
+                return result
             }
 
             func managedAccountSnapshot() async -> CodexManagedAccount? {
@@ -922,6 +970,7 @@ import XCTest
             shouldManageCodexTooling: Bool = true,
             controllers: StartupTestCodexControllerRecorder? = nil,
             authRecovery: (any CodexManagedAuthRecovering)? = nil,
+            stallWatchdogThreshold: TimeInterval? = nil,
             routeOwnerValidator: @escaping CodexAgentModeCoordinator.CodexRouteOwnerValidator = { _, _, _, _ in true },
             _ body: @MainActor (RoutingFixture) async throws -> Void
         ) async throws {
@@ -932,6 +981,7 @@ import XCTest
                     shouldManageCodexTooling: shouldManageCodexTooling,
                     controllers: controllers,
                     authRecovery: authRecovery,
+                    stallWatchdogThreshold: stallWatchdogThreshold,
                     routeOwnerValidator: routeOwnerValidator
                 )
                 var bodyError: Error?
@@ -961,6 +1011,7 @@ import XCTest
             shouldManageCodexTooling: Bool,
             controllers: StartupTestCodexControllerRecorder?,
             authRecovery: (any CodexManagedAuthRecovering)?,
+            stallWatchdogThreshold: TimeInterval?,
             routeOwnerValidator: @escaping CodexAgentModeCoordinator.CodexRouteOwnerValidator
         ) -> RoutingFixture {
             let readiness = StartupTestGatedReadiness(gatedCalls: [])
@@ -1011,7 +1062,10 @@ import XCTest
                 mcpServerReadinessRequirement: { try await readiness.require() },
                 testCodexManagedAuthRecovery: authRecovery,
                 testCodexLeaseRoutingTimeoutMs: routingTimeoutMs,
-                testCodexRouteOwnerValidator: routeOwnerValidator
+                testCodexRouteOwnerValidator: routeOwnerValidator,
+                testCodexStallWatchdogPollIntervalNanos: 10_000_000,
+                testCodexStallWatchdogProbeThreshold: stallWatchdogThreshold,
+                testCodexStallWatchdogRecoveryThreshold: stallWatchdogThreshold
             )
             let fixture = RoutingFixture(
                 viewModel: viewModel,

@@ -504,11 +504,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private let codexStallWatchdogPollIntervalNanos: UInt64
     private let codexStallWatchdogProbeThreshold: TimeInterval
     private let codexStallWatchdogRecoveryThreshold: TimeInterval
-    private let codexTransportClosedRecoveryGraceInterval: TimeInterval
     private static let maxMergedCommandRunningOutputCharacters: Int = 24000
     private let codexIdleShutdownTasksByTabID = PerKeyTaskStore<UUID>()
     private let codexStallWatchdogTasksByTabID = PerKeyTaskStore<UUID>()
-    private let codexTransportClosedFallbackTasksByTabID = PerKeyTaskStore<UUID>()
     private let codexRecoveryProbeTimeout: TimeInterval
     private var codexRecoveryAttemptKeys: Set<CodexRecoveryAttemptKey> = []
     private var codexActiveReattachAttemptKeys: Set<CodexRecoveryAttemptKey> = []
@@ -636,7 +634,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         stallWatchdogPollIntervalNanos: UInt64 = 5_000_000_000,
         stallWatchdogProbeThreshold: TimeInterval = 0,
         stallWatchdogRecoveryThreshold: TimeInterval = 0,
-        transportClosedRecoveryGraceInterval: TimeInterval = 1.5,
         recoveryProbeTimeout: TimeInterval = 2.0,
         preferenceDefaults: UserDefaults = .standard,
         initialLastUsedReasoningEffort: CodexReasoningEffort? = nil,
@@ -667,7 +664,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             codexStallWatchdogProbeThreshold = normalizedProbeThreshold
             codexStallWatchdogRecoveryThreshold = max(normalizedProbeThreshold, normalizedRecoveryThreshold)
         }
-        codexTransportClosedRecoveryGraceInterval = max(0.1, transportClosedRecoveryGraceInterval)
         codexRecoveryProbeTimeout = max(0.1, recoveryProbeTimeout)
         self.preferenceDefaults = preferenceDefaults
         lastUsedReasoningEffort = initialLastUsedReasoningEffort
@@ -2105,7 +2101,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     func stopRuntimeTasksForManagedLogout() {
         stopAllCodexIdleShutdownTasks()
         stopAllCodexStallWatchdogTasks()
-        stopAllCodexTransportClosedFallbackTasks()
         stopAllCodexThreadNameSyncTasks()
         codexRecoveryAttemptKeys.removeAll()
         codexActiveReattachAttemptKeys.removeAll()
@@ -4405,7 +4400,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         if oldAgent == .codexExec, newAgent != .codexExec {
             cancelCodexThreadNameSync(for: session.tabID)
             cancelCodexIdleShutdown(for: session.tabID)
-            cancelCodexTransportClosedFallback(for: session.tabID)
             stopCodexStallWatchdog(for: session.tabID)
             if let controller = session.codexController {
                 retireCodexController(
@@ -5019,7 +5013,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
         }
         if let ref = startResult.sessionRef {
-            cancelCodexTransportClosedFallback(for: session.tabID)
             session.codexConversationID = ref.conversationID
             session.codexRolloutPath = ref.rolloutPath
             session.providerCleanupHandle = ProviderConversationCleanupHandle(
@@ -5050,6 +5043,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         resetCodexResumeTimeoutState(for: session)
     }
+
+    private static let codexProcessEndedMessage =
+        "Codex's process ended before it finished. The conversation is kept. Send a message to continue."
 
     private func recoveryFailureMessage(
         for trigger: CodexRecoveryTrigger,
@@ -5836,7 +5832,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         setRunningStatus("Refreshing Codex authentication…", source: .reconnect, session: session, urgent: true)
         viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
 
-        switch await authRecovery.refreshManagedAccount() {
+        let refresh = await authRecovery.refreshManagedAccount()
+        // The run can end during each wait below, and another can take the chat.
+        guard session.activeRunOwnership == ownershipBeforeRefresh else { return true }
+        switch refresh {
         case let .requiresUserLogin(guidance):
             _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-required")
             await finalizeCodexRun(
@@ -5893,7 +5892,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         case .ready, .failed:
             break
         }
-        guard session.runState.isActive,
+        guard session.activeRunOwnership == ownershipBeforeRefresh,
+              session.runState.isActive,
               let controller = session.codexController,
               controller.hasActiveThread,
               let replayTurn = session.codexPendingAuthRetryTurn
@@ -5965,6 +5965,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
             return true
         } catch {
+            guard session.activeRunOwnership == ownershipBeforeRefresh else { return true }
             _ = markCodexReconnectNeeded(for: session, source: "managed-auth-recovery-replay-failed")
             await finalizeCodexRun(
                 session,
@@ -6066,7 +6067,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     /// sequencing, and tool-tracking waits.
     private func cancelCodexTabScopedControllerTasks(for tabID: UUID) {
         cancelCodexIdleShutdown(for: tabID)
-        cancelCodexTransportClosedFallback(for: tabID)
         stopCodexStallWatchdog(for: tabID)
     }
 
@@ -6218,7 +6218,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             cancelCodexTabScopedControllerTasks(for: session.tabID)
         } else {
             cancelCodexIdleShutdown(for: session.tabID)
-            cancelCodexTransportClosedFallback(for: session.tabID)
         }
         clearCodexControllerRuntimeState(for: session, cancelEventTask: cancelEventTask)
         abandonCodexFallbackQueue(
@@ -6238,69 +6237,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             )
         }
         return true
-    }
-
-    private func scheduleCodexTransportClosedFallback(
-        for session: AgentTabSession,
-        sourceController: any CodexSessionControlling
-    ) {
-        let tabID = session.tabID
-        let runID = session.runID
-        guard let runAttemptID = session.activeRunAttemptID else { return }
-        let graceIntervalNanos = UInt64(codexTransportClosedRecoveryGraceInterval * 1_000_000_000)
-        codexTransportClosedFallbackTasksByTabID.set(
-            tabID,
-            task: Task { [weak self, weak session] in
-                guard let self else { return }
-                try? await Task.sleep(nanoseconds: graceIntervalNanos)
-                guard !Task.isCancelled,
-                      let session,
-                      session.runID == runID,
-                      session.activeRunAttemptID == runAttemptID,
-                      session.selectedAgent == .codexExec,
-                      session.runState.isActive,
-                      !self.hasPendingCodexInteraction(for: session),
-                      let activeController = session.codexController,
-                      Self.sameCodexControllerInstance(activeController, sourceController)
-                else {
-                    return
-                }
-                logCodex("[AgentModeVM][CodexRecovery] transport-closed grace expired for tab \(tabID); attempting fallback recovery")
-                switch await attemptCodexRecovery(
-                    session: session,
-                    trigger: .unexpectedStreamEnd,
-                    sourceController: sourceController,
-                    expectedRunAttemptID: runAttemptID
-                ) {
-                case .recovered:
-                    return
-                case .skipped:
-                    return
-                case let .unrecoverable(errorMessage):
-                    guard shouldFinalizeAfterRecovery(
-                        session: session,
-                        expectedRunID: runID,
-                        expectedRunAttemptID: runAttemptID,
-                        source: "transport-closed-fallback"
-                    ) else { return }
-                    await finalizeCodexRun(
-                        session,
-                        turnStatus: .failed,
-                        reason: "transport-closed-fallback",
-                        errorMessage: errorMessage,
-                        deleteDeferredFilesWhenFailureHasNoInFlight: true
-                    )
-                }
-            }
-        )
-    }
-
-    private func cancelCodexTransportClosedFallback(for tabID: UUID) {
-        codexTransportClosedFallbackTasksByTabID.cancel(tabID)
-    }
-
-    private func stopAllCodexTransportClosedFallbackTasks() {
-        codexTransportClosedFallbackTasksByTabID.cancelAll()
     }
 
     private func failCodexStartupForWorkspaceResolution(
@@ -6752,18 +6688,20 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                         await handleCodexNativeEvent(event, session: session, sourceController: controller)
                     }
                     logCodex("[AgentModeVM] Event task: events stream ended")
-                    cancelCodexTransportClosedFallback(for: session.tabID)
 
                     // --- Stream ended without an explicit terminal event ---
                     // If the task was cancelled (intentional teardown) or run has moved on, do nothing.
                     guard !Task.isCancelled, session.runID == taskRunID else { return }
 
-                    guard session.runState.isActive else {
+                    // An idle `/goal` marks the session as running without a run to end.
+                    guard session.runState.isActive, let ownership = session.activeRunOwnership else {
                         guard invalidateCodexControllerForReconnect(
                             session: session,
                             expectedController: controller,
                             source: "unexpected-stream-end",
-                            cancelEventTask: false
+                            cancelEventTask: false,
+                            // Stop needs the run ID while the session still counts as running.
+                            preserveRunID: session.runState.isActive
                         ) else {
                             return
                         }
@@ -6772,53 +6710,28 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                         return
                     }
 
-                    if hasPendingCodexInteraction(for: session) {
-                        logCodex("[AgentModeVM][CodexRecovery] events stream ended while Codex interaction is pending for tab \(session.tabID); preserving pending UI and restarting listener")
-                        session.codexEventTask = nil
-                        session.codexEventTaskRunID = nil
-                        viewModel?.reconcileInteractiveRunState(session)
-                        viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
-                        viewModel?.publishMCPStateChange(for: session)
-                        // The pending interaction keeps the run; a failed restart is shown
-                        // without settling it, and the interaction's own recovery decides.
-                        let restart = await ensureCodexNativeSession(
-                            session: session,
-                            policyAlreadyInstalled: true,
-                            preserveExistingRunID: true
-                        )
-                        if let failure = restart.failure, !failure.isSettled {
-                            session.appendItem(AgentChatItem.error(failure.message, sequenceIndex: session.nextSequenceIndex))
-                            viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
-                        }
-                        return
-                    }
-
-                    guard let recoveryRunAttemptID = session.activeRunAttemptID else { return }
-                    switch await attemptCodexRecovery(
-                        session: session,
-                        trigger: .unexpectedStreamEnd,
-                        sourceController: controller,
-                        expectedRunAttemptID: recoveryRunAttemptID
-                    ) {
-                    case .recovered:
-                        return
-                    case .skipped:
-                        return
-                    case let .unrecoverable(errorMessage):
-                        guard shouldFinalizeAfterRecovery(
-                            session: session,
-                            expectedRunID: taskRunID,
-                            expectedRunAttemptID: recoveryRunAttemptID,
-                            source: "unexpected-stream-end"
-                        ) else { return }
-                        await finalizeCodexRun(
-                            session,
-                            turnStatus: .failed,
-                            reason: "unexpected-stream-end",
-                            errorMessage: errorMessage,
-                            deleteDeferredFilesWhenFailureHasNoInFlight: true
-                        )
-                    }
+                    // Each chat has its own Codex process, so the turn ended with it, and the next
+                    // message resumes the thread in a new one. While a caller holds the startup claim,
+                    // it uses the controller: a send reports the failure, and otherwise the watchdog
+                    // ends the run.
+                    guard !hasCodexStartupClaim(for: session),
+                          invalidateCodexControllerForReconnect(
+                              session: session,
+                              expectedController: controller,
+                              source: "unexpected-stream-end",
+                              cancelEventTask: false,
+                              preserveRunID: true
+                          )
+                    else { return }
+                    await finalizeCodexRun(
+                        session,
+                        turnStatus: .failed,
+                        reason: "unexpected-stream-end",
+                        errorMessage: Self.codexProcessEndedMessage,
+                        failureReason: .processCrash,
+                        deleteDeferredFilesWhenFailureHasNoInFlight: true,
+                        expectedOwnership: ownership
+                    )
                 }
             }
             return .prepared(controller)
@@ -8736,7 +8649,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         )
         clearCodexAuthRecoveryAttempt(for: session.runID)
         clearCodexPendingAuthRetryTurn(session)
-        cancelCodexTransportClosedFallback(for: session.tabID)
         resetTrackedCodexTurns(session)
         let droppedQueuedSteer = abandonCodexFallbackQueueAtRunEnd(session: session) || droppedQueuedSteer
         resetCodexWatchdogState(session)
@@ -8929,25 +8841,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 )
             }
         #endif
-        let shouldKeepTransportClosedFallback: Bool = {
-            let message: String
-            switch event {
-            case let .error(rawMessage):
-                message = rawMessage
-            case let .errorNotification(notification):
-                let willRetry = notification.willRetry ?? Self.isRetriableStreamErrorMessage(notification.message)
-                guard !willRetry else { return false }
-                message = notification.message
-            default:
-                return false
-            }
-            return session.runState.isActive
-                && !hasPendingCodexInteraction(for: session)
-                && message.localizedCaseInsensitiveContains("transport closed")
-        }()
-        if !shouldKeepTransportClosedFallback {
-            cancelCodexTransportClosedFallback(for: session.tabID)
-        }
         let eventTimestamp = Date()
         session.codexLastEventAt = eventTimestamp
         recordCodexWatchdogProgress(for: session, at: eventTimestamp)
@@ -9433,11 +9326,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             ) {
                 return
             }
-            await handleTerminalCodexError(
-                notification.message,
-                session: session,
-                sourceController: sourceController
-            )
+            await handleTerminalCodexError(notification.message, session: session)
         case let .error(message):
             let willRetry = Self.isRetriableStreamErrorMessage(message)
             recordCodexRetryHeuristicFallback(session: session, message: message)
@@ -9463,11 +9352,14 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             ) {
                 return
             }
-            await handleTerminalCodexError(
-                message,
-                session: session,
-                sourceController: sourceController
-            )
+            // The controller ends its event stream right after this error, which ends an active run.
+            if message.localizedCaseInsensitiveContains("transport closed") {
+                if !session.runState.isActive {
+                    retireIdleCodexControllerAfterTransportClosed(session: session, controller: sourceController)
+                }
+                return
+            }
+            await handleTerminalCodexError(message, session: session)
         case let .system(message):
             let systemItem = AgentChatItem.system(message, sequenceIndex: session.nextSequenceIndex)
             session.appendItem(systemItem)
@@ -9475,40 +9367,30 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
     }
 
+    private func retireIdleCodexControllerAfterTransportClosed(
+        session: AgentTabSession,
+        controller: (any CodexSessionControlling)?
+    ) {
+        _ = invalidateCodexControllerForReconnect(
+            session: session,
+            expectedController: controller,
+            source: "transport-closed",
+            cancelEventTask: false
+        )
+        setRunningStatus(nil, source: nil, session: session)
+        clearCodexPendingInteractions(in: session)
+        viewModel?.reconcileInteractiveRunState(session)
+        viewModel?.publishMCPStateChange(for: session)
+        viewModel?.setAgentRunActive(session.tabID, isActive: false)
+        viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
+        viewModel?.scheduleSave(for: session.tabID)
+        scheduleCodexIdleShutdownIfNeeded(for: session, reason: "transport-closed-idle")
+    }
+
     private func handleTerminalCodexError(
         _ message: String,
-        session: AgentTabSession,
-        sourceController: (any CodexSessionControlling)?
+        session: AgentTabSession
     ) async {
-        let isTransportClosed = message.localizedCaseInsensitiveContains("transport closed")
-        if isTransportClosed {
-            if !session.runState.isActive {
-                _ = invalidateCodexControllerForReconnect(
-                    session: session,
-                    expectedController: sourceController,
-                    source: "transport-closed",
-                    cancelEventTask: false
-                )
-                setRunningStatus(nil, source: nil, session: session)
-                clearCodexPendingInteractions(in: session)
-                viewModel?.reconcileInteractiveRunState(session)
-                viewModel?.publishMCPStateChange(for: session)
-                viewModel?.setAgentRunActive(session.tabID, isActive: false)
-                viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true)
-                viewModel?.scheduleSave(for: session.tabID)
-                scheduleCodexIdleShutdownIfNeeded(for: session, reason: "transport-closed-idle")
-                return
-            }
-            if !hasPendingCodexInteraction(for: session) {
-                setRunningStatus("Reconnecting…", source: .reconnect, session: session, urgent: true)
-                viewModel?.setAgentRunActive(session.tabID, isActive: true)
-                viewModel?.requestUIRefresh(tabID: session.tabID, urgent: true, scope: .runtimeMetrics)
-                if let sourceController {
-                    scheduleCodexTransportClosedFallback(for: session, sourceController: sourceController)
-                }
-            }
-            return
-        }
         await finalizeCodexRun(
             session,
             turnStatus: .failed,
