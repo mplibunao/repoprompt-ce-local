@@ -4,20 +4,13 @@ import Foundation
 enum WindowCloseDecision: Equatable {
     case allow
     case confirm(WindowCloseConfirmation)
-    case background
     case denyDuplicatePrompt
 }
 
-struct WindowCloseAuthorization: Equatable {
-    enum Source: Equatable {
-        case userConfirmed
-        case workspaceDelete
-        case system
-    }
-
-    let source: Source
-    let bypassConfirmation: Bool
-    let bypassBackgroundPreservation: Bool
+enum WindowCloseAuthorization: Equatable {
+    case userConfirmed
+    case workspaceDelete
+    case system
 }
 
 struct WindowCloseActivityItem: Equatable, Hashable {
@@ -34,22 +27,14 @@ struct WindowCloseActivityItem: Equatable, Hashable {
 
 struct WindowCloseImpactSnapshot: Equatable {
     let isTerminating: Bool
-    let isLastAppWindow: Bool
-    let isLastMCPEnabledWindow: Bool
     let activeItems: [WindowCloseActivityItem]
     let mcp: WindowMCPCloseSafetyState
-}
-
-enum WindowCloseSecondaryAction: Equatable {
-    case backgroundWindow
 }
 
 struct WindowCloseConfirmation: Equatable {
     let title: String
     let message: String
     let confirmButtonTitle: String
-    let secondaryButtonTitle: String?
-    let secondaryAction: WindowCloseSecondaryAction?
 }
 
 @MainActor
@@ -103,9 +88,6 @@ final class WindowCloseCoordinator {
                 return .denyDuplicatePrompt
             }
             return .confirm(confirmation)
-        case .background:
-            MCPBackgroundModeCoordinator.shared.background(windowState: windowState)
-            return .background
         case .allow, .denyDuplicatePrompt:
             return decision
         }
@@ -156,9 +138,6 @@ final class WindowCloseCoordinator {
         confirmButton.hasDestructiveAction = true
         // Clear Return so a reflex keypress does not terminate running sessions.
         confirmButton.keyEquivalent = ""
-        if let secondaryButtonTitle = confirmation.secondaryButtonTitle {
-            alert.addButton(withTitle: secondaryButtonTitle)
-        }
         let cancelButton = alert.addButton(withTitle: "Cancel")
         cancelButton.keyEquivalent = "\u{1b}"
         alert.window.preventsApplicationTerminationWhenModal = false
@@ -186,7 +165,6 @@ final class WindowCloseCoordinator {
 
         let attempt = PendingCloseAttempt(id: UUID(), confirmation: confirmation)
         pendingConfirmation = attempt
-        let hasSecondaryAction = confirmation.secondaryButtonTitle != nil && confirmation.secondaryAction != nil
 
         let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak windowState] response in
             guard let self, pendingConfirmation?.id == attempt.id else { return }
@@ -202,21 +180,7 @@ final class WindowCloseCoordinator {
             }
 
             if response == .alertFirstButtonReturn {
-                windowState.requestClose(
-                    authorization: WindowCloseAuthorization(
-                        source: .userConfirmed,
-                        bypassConfirmation: true,
-                        bypassBackgroundPreservation: true
-                    )
-                )
-                return
-            }
-
-            if hasSecondaryAction,
-               response == .alertSecondButtonReturn,
-               let action = confirmation.secondaryAction
-            {
-                performSecondaryAction(action, for: windowState)
+                windowState.requestClose(authorization: .userConfirmed)
             }
         }
 
@@ -253,48 +217,11 @@ final class WindowCloseCoordinator {
         return items.sorted { $0.id < $1.id }
     }
 
-    private func performSecondaryAction(_ action: WindowCloseSecondaryAction, for windowState: WindowState) {
-        switch action {
-        case .backgroundWindow:
-            MCPBackgroundModeCoordinator.shared.background(windowState: windowState)
-        }
-    }
-
     private static func activeWorkConfirmation(activeItems: [WindowCloseActivityItem]) -> WindowCloseConfirmation {
         WindowCloseConfirmation(
             title: "Close Window?",
             message: "Closing this window will terminate \(summaryText(for: activeItems)). Do you want to continue?",
-            confirmButtonTitle: "Close and End Sessions",
-            secondaryButtonTitle: nil,
-            secondaryAction: nil
-        )
-    }
-
-    private static func mcpContinuityConfirmation(connectionCount: Int) -> WindowCloseConfirmation {
-        let label = connectionCount == 1 ? "client" : "clients"
-        return WindowCloseConfirmation(
-            title: "Disconnect MCP?",
-            message: "Closing this window will disconnect \(connectionCount) MCP \(label).",
-            confirmButtonTitle: "Close and Disconnect",
-            secondaryButtonTitle: nil,
-            secondaryAction: nil
-        )
-    }
-
-    private static func lastWindowMCPContinuityConfirmation(connectionCount: Int) -> WindowCloseConfirmation {
-        let message: String
-        if connectionCount > 0 {
-            let label = connectionCount == 1 ? "client" : "clients"
-            message = "This is the last MCP-enabled window. Close to disconnect \(connectionCount) \(label) and stop MCP, or hide it to keep MCP running from the menu bar."
-        } else {
-            message = "This is the last MCP-enabled window. Close to stop MCP, or hide it to keep MCP running from the menu bar."
-        }
-        return WindowCloseConfirmation(
-            title: "Keep MCP running?",
-            message: message,
-            confirmButtonTitle: "Close and Stop MCP",
-            secondaryButtonTitle: "Hide and Keep Running",
-            secondaryAction: .backgroundWindow
+            confirmButtonTitle: "Close and End Sessions"
         )
     }
 

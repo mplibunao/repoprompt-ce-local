@@ -191,16 +191,11 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Keep the app running if we intentionally backgrounded the last window.
-        !MCPBackgroundModeCoordinator.shared.isBackgrounded
+        true
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if !flag, MCPBackgroundModeCoordinator.shared.isBackgrounded {
-            MCPBackgroundModeCoordinator.shared.restore()
-            return true
-        }
-        return false
+        false
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -213,7 +208,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
         // during the shutdown sequence (fixes EXC_BAD_ACCESS in ObservationRegistrar).
         WindowStatesManager.shared.signalTermination()
         ProcessTermination.beginAppTerminationFastPath()
-        MCPBackgroundModeCoordinator.shared.resetForTermination()
 
         // 2) Persist the final restorable window session before async shutdown begins.
         // Using .terminateLater lets us do async work without deadlocking.
@@ -236,7 +230,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
 
         // Defensive fallback: ensure termination flag is set and session is persisted.
         // These are fast, synchronous, and idempotent.
-        MCPBackgroundModeCoordinator.shared.resetForTermination()
         WindowStatesManager.shared.signalTermination()
         ProcessTermination.beginAppTerminationFastPath()
         if !AppLaunchConfiguration.current.suppressesWindowPersistence {

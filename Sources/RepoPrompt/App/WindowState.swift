@@ -864,8 +864,6 @@ class WindowState: ObservableObject {
 
     func makeCloseImpactSnapshot() -> WindowCloseImpactSnapshot {
         let manager = windowStatesManager ?? WindowStatesManager.shared
-        let allWindows = manager.allWindows
-        let mcpEnabledWindowIDs = Set(manager.mcpEnabledWindowIDs())
         var items = workspaceManager.activeSessionSnapshot().items
         let running = agentModeViewModel.tabsWithActiveAgentRun
         let starting = agentModeViewModel.sessions.values.count { session in
@@ -891,8 +889,6 @@ class WindowState: ObservableObject {
 
         return WindowCloseImpactSnapshot(
             isTerminating: manager.isTerminating,
-            isLastAppWindow: allWindows.count == 1 && allWindows.first === self,
-            isLastMCPEnabledWindow: mcpEnabledWindowIDs.count == 1 && mcpEnabledWindowIDs.contains(windowID),
             activeItems: activityItems,
             mcp: mcpServer.closeSafetyState
         )

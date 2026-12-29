@@ -362,14 +362,6 @@ final class WindowRoutingService: Service {
         }
     }
 
-    nonisolated static func workspaceDeleteCloseAuthorization() -> WindowCloseAuthorization {
-        WindowCloseAuthorization(
-            source: .workspaceDelete,
-            bypassConfirmation: true,
-            bypassBackgroundPreservation: true
-        )
-    }
-
     nonisolated static func shouldBindConnectionAfterStandardWorkspaceSwitch(explicitWindowIDProvided: Bool) -> Bool {
         explicitWindowIDProvided
     }
@@ -3089,11 +3081,10 @@ final class WindowRoutingService: Service {
                     }
 
                     if closeWindow {
-                        let authorization = Self.workspaceDeleteCloseAuthorization()
                         try await MainActor.run {
                             try routingService.windowStates.requestCloseWindow(
                                 windowID: targetWindow.windowID,
-                                authorization: authorization
+                                authorization: .workspaceDelete
                             )
                         }
                     }
