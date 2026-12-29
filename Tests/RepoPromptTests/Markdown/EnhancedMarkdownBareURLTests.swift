@@ -350,11 +350,26 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
     }
 
     func testFrozenBlockKeepsTheSameSpacingAsTheWholeReply() {
+        func render(_ source: String, frozen: Bool = false) -> CodeBlockTextView {
+            var compiler = EnhancedMarkdownCompiler()
+            compiler.fontSize = 13
+            compiler.hasStreamingTail = frozen
+            let text = compiler.attributedString(from: Document(parsing: source))
+            let view = CodeBlockTextView()
+            view.textContainerInset = .zero
+            view.textContainer?.widthTracksTextView = false
+            view.textContainer?.lineFragmentPadding = 0
+            AttributedTextView(attributedString: text, isEditable: false, allowsTextSelection: true)
+                .updateTextView(view, coordinator: MarkdownTextViewCoordinator(), presentationVisible: true)
+            return view
+        }
+
         let table = "| A | B |\n| --- | --- |\n| x | y |"
-        let next = "Next paragraph.\n\nLast paragraph."
-        let tail = Self.compile(next).string
+        let next = "Next paragraph."
+        let tail = render(next)
         for (name, block) in [
             ("paragraph", "First paragraph."),
+            ("wrapped paragraph", String(repeating: "The same words wrap at a narrower width. ", count: 2)),
             ("heading", "# Heading"),
             ("unordered list", "- First\n- Second"),
             ("ordered list", "1. First\n2. Second"),
@@ -363,9 +378,14 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             ("plain text table", table + String(repeating: "\n| x | y |", count: 301))
         ] {
             let prefix = block + "\n\n"
-            let joined = Self.compile(prefix, frozen: true).string + tail
+            let frozen = render(prefix, frozen: true)
+            let whole = render(prefix + next)
 
-            XCTAssertTrue(joined == Self.compile(prefix + next).string, "Spacing after \(name)")
+            XCTAssertTrue(frozen.string + tail.string == whole.string, "Spacing after \(name)")
+            for width: CGFloat in [640, 320] {
+                let height = frozen.measuredHeight(constrainedTo: width) + tail.measuredHeight(constrainedTo: width)
+                XCTAssertEqual(height, whole.measuredHeight(constrainedTo: width), "\(name) at \(width) pt")
+            }
         }
     }
 

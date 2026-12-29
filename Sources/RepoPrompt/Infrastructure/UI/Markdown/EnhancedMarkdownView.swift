@@ -210,11 +210,18 @@ final class CodeBlockTextView: NSTextView {
             #endif
             layoutManager?.ensureLayout(for: container)
         }
-        let used = layoutManager?.usedRect(for: textContainer!).size ?? .zero
-        let heightAllowance = containsTextTableBlocks()
+        var contentHeight = layoutManager?.usedRect(for: textContainer!).height ?? 0
+        var heightAllowance = containsTextTableBlocks()
             ? Self.textTableLayoutHeightAllowance
             : Self.plainTextLayoutHeightAllowance
-        let height = ceil(used.height) + heightAllowance
+        if let storage = textStorage, storage.length > 0,
+           storage.attribute(.streamingBlockBreak, at: storage.length - 1, effectiveRange: nil) != nil
+        {
+            // The tail occupies AppKit's empty line after the final newline and supplies the bottom margin.
+            contentHeight -= layoutManager?.extraLineFragmentRect.height ?? 0
+            heightAllowance -= Self.plainTextLayoutHeightAllowance
+        }
+        let height = ceil(contentHeight) + heightAllowance
 
         lastMeasuredSize = CGSize(width: measureWidth, height: height)
         cachedMeasurementKey = (contentVersion, measureWidth)

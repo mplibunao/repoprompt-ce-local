@@ -43,6 +43,9 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         if suppressBareLinksTouchingEndBoundary {
             removeBareLinksTouchingEndBoundary(from: result)
         }
+        if hasStreamingTail, result.length > 0 {
+            result.addAttribute(.streamingBlockBreak, value: true, range: NSRange(location: result.length - 1, length: 1))
+        }
         guard useMonospaced else {
             return result
         }
@@ -1036,6 +1039,8 @@ extension NSAttributedString.Key {
     static let quoteDepth = NSAttributedString.Key("quoteDepth")
     /// Marks a range as inline code so the text view can draw a rounded background.
     static let inlineCode = NSAttributedString.Key("inlineCode")
+    /// The next line starts in the streaming tail's text view.
+    static let streamingBlockBreak = NSAttributedString.Key("streamingBlockBreak")
 }
 
 private func makeMonospaced(_ src: NSAttributedString, baseFont mono: NSFont) -> NSAttributedString {
