@@ -154,141 +154,69 @@ package enum MCPToolArgsNormalizer {
         }
 
         // Case 5: Unwrap tool-name nesting inside "args" if present
-        if let argsValue = raw["args"] {
-            var nestedArgs: [String: Value]?
-            if let o = argsValue.objectValue {
-                nestedArgs = o
-            } else if let s = argsValue.stringValue, let parsed = Value.objectFromJSONString(s) {
-                nestedArgs = parsed
-            }
-
-            if let nested = nestedArgs {
-                let (flatNested, didUnwrap) = unwrapToolNameNesting(
-                    in: nested,
-                    candidates: wrapperKeys,
-                    primaryTool: canonicalToolName
-                )
-                if didUnwrap {
-                    warnings.append("Unwrapped tool-name wrapper inside args")
-                    // Merge top-level siblings into the flattened nested object
-                    var merged = flatNested
-                    for (k, v) in raw where k != "args" && merged[k] == nil {
-                        merged[k] = v
-                    }
-                    raw = merged
-                } else {
-                    // No unwrap happened, just update the args value with decoded version
-                    raw["args"] = .object(flatNested)
+        if let nested = argumentsUnderArgs(in: raw) {
+            let (flatNested, didUnwrap) = unwrapToolNameNesting(
+                in: nested,
+                candidates: wrapperKeys,
+                primaryTool: canonicalToolName
+            )
+            if didUnwrap {
+                warnings.append("Unwrapped tool-name wrapper inside args")
+                // Merge top-level siblings into the flattened nested object
+                var merged = flatNested
+                for (k, v) in raw where k != "args" && merged[k] == nil {
+                    merged[k] = v
                 }
+                raw = merged
+            } else {
+                // No unwrap happened, just update the args value with decoded version
+                raw["args"] = .object(flatNested)
             }
+        }
+
+        // In Codex format, the arguments are the object under "args". A tab or window named beside it counts like one
+        // inside it, and the one inside goes first.
+        if var nestedArgs = argumentsUnderArgs(in: raw) {
+            for key in ["_tabID", "context_id", "_windowID"] where nestedArgs[key] == nil {
+                nestedArgs[key] = raw[key]
+            }
+            raw = nestedArgs
         }
 
         // Wrappers cannot extend or disable a transport-level execution contract.
         raw.removeValue(forKey: MCPTimeoutPolicy.promptExportReservedEnvelopeArgumentKey)
 
         // Case 6: Strip supported hidden routing fields and extract supported ones
-        let shouldExtractWorkingDirs = canonicalToolName == "bind_context"
         var extractedTabID: UUID?
         var extractedWindowID: Int?
         var extractedContextID: UUID?
         var extractedWorkingDirs: [String] = []
         var extractedRawJSON = false
 
-        // Check if params are wrapped in an "args" key (Codex format)
-        if let nestedArgsValue = raw["args"] {
-            var nestedArgs: [String: Value]? = nestedArgsValue.objectValue
-            if nestedArgs == nil, let s = nestedArgsValue.stringValue,
-               let parsed = Value.objectFromJSONString(s)
-            {
-                nestedArgs = parsed
-            }
+        if let tabIDString = raw["_tabID"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let tabID = UUID(uuidString: tabIDString)
+        {
+            extractedTabID = tabID
+            raw.removeValue(forKey: "_tabID")
+        }
 
-            if var nestedArgs {
-                nestedArgs.removeValue(
-                    forKey: MCPTimeoutPolicy.promptExportReservedEnvelopeArgumentKey
-                )
+        if let windowIDValue = raw.removeValue(forKey: "_windowID") {
+            extractedWindowID = windowIDValue.intValue ?? windowIDValue.stringValue.flatMap { Int($0) }
+        }
 
-                // Extract _tabID if present in nested payload
-                if let tabIDValue = nestedArgs["_tabID"],
-                   let tabIDString = tabIDValue.stringValue,
-                   let tabID = UUID(uuidString: tabIDString)
-                {
-                    extractedTabID = tabID
-                    nestedArgs.removeValue(forKey: "_tabID")
-                }
+        if let rawValue = raw.removeValue(forKey: "_rawJSON"), let rawJSON = parseBool(rawValue) {
+            extractedRawJSON = rawJSON
+        }
 
-                // Extract _windowID if present in nested payload
-                if let windowIDValue = nestedArgs["_windowID"] {
-                    if let windowIDInt = windowIDValue.intValue {
-                        extractedWindowID = windowIDInt
-                    } else if let windowIDString = windowIDValue.stringValue,
-                              let windowID = Int(windowIDString)
-                    {
-                        extractedWindowID = windowID
-                    }
-                    nestedArgs.removeValue(forKey: "_windowID")
-                }
+        if let contextIDString = raw["context_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let contextID = UUID(uuidString: contextIDString)
+        {
+            extractedContextID = contextID
+            raw.removeValue(forKey: "context_id")
+        }
 
-                // Extract _rawJSON if present in nested payload
-                if let rawValue = nestedArgs["_rawJSON"] {
-                    if let b = parseBool(rawValue) { extractedRawJSON = b }
-                    nestedArgs.removeValue(forKey: "_rawJSON")
-                }
-
-                if let contextIDValue = nestedArgs["context_id"],
-                   let contextIDString = contextIDValue.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   let contextID = UUID(uuidString: contextIDString)
-                {
-                    extractedContextID = contextID
-                    nestedArgs.removeValue(forKey: "context_id")
-                }
-
-                if shouldExtractWorkingDirs, let workingDirsValue = nestedArgs["working_dirs"] {
-                    extractedWorkingDirs = parseWorkingDirs(from: workingDirsValue)
-                    nestedArgs.removeValue(forKey: "working_dirs")
-                }
-
-                raw = nestedArgs
-            }
-        } else {
-            // Check top level (direct format)
-
-            if let tabIDValue = raw["_tabID"],
-               let tabIDString = tabIDValue.stringValue,
-               let tabID = UUID(uuidString: tabIDString)
-            {
-                extractedTabID = tabID
-                raw.removeValue(forKey: "_tabID")
-            }
-
-            if let windowIDValue = raw["_windowID"] {
-                if let windowIDInt = windowIDValue.intValue {
-                    extractedWindowID = windowIDInt
-                } else if let windowIDString = windowIDValue.stringValue,
-                          let windowID = Int(windowIDString)
-                {
-                    extractedWindowID = windowID
-                }
-                raw.removeValue(forKey: "_windowID")
-            }
-
-            if let rawValue = raw["_rawJSON"] {
-                if let b = parseBool(rawValue) { extractedRawJSON = b }
-                raw.removeValue(forKey: "_rawJSON")
-            }
-
-            if let contextIDValue = raw["context_id"],
-               let contextIDString = contextIDValue.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
-               let contextID = UUID(uuidString: contextIDString)
-            {
-                extractedContextID = contextID
-                raw.removeValue(forKey: "context_id")
-            }
-
-            if shouldExtractWorkingDirs, let workingDirsValue = raw["working_dirs"] {
-                extractedWorkingDirs = parseWorkingDirs(from: workingDirsValue)
-                raw.removeValue(forKey: "working_dirs")
-            }
+        if canonicalToolName == "bind_context", let workingDirsValue = raw.removeValue(forKey: "working_dirs") {
+            extractedWorkingDirs = parseWorkingDirs(from: workingDirsValue)
         }
 
         return NormalizedArgs(
@@ -333,7 +261,48 @@ package enum MCPToolArgsNormalizer {
         return (args, false)
     }
 
+    /// Every tab and window that a call names, wherever `normalize` could look: at the top, under the tool's name, and
+    /// in "args" at any depth, as an object or as its JSON text. Null and blank name nothing. A text that isn't a tab ID
+    /// is `nil`. The answer doesn't depend on which of them `normalize` would choose.
+    package static func namedPlaces(
+        in arguments: [String: Value],
+        toolNames: [String]
+    ) -> (tabIDs: [UUID?], windowIDs: [Int]) {
+        func trimmedText(_ value: Value?) -> String? {
+            value?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        var open = [arguments]
+        // A single text can hold all arguments.
+        let values = arguments.filter { $0.key != MCPTimeoutPolicy.promptExportReservedEnvelopeArgumentKey }.values
+        if values.count == 1, let only = values.first, only.stringValue != nil, let object = decodedObject(only) {
+            open.append(object)
+        }
+        var tabIDs: [UUID?] = []
+        var windowIDs: [Int] = []
+        while let object = open.popLast() {
+            for key in ["_tabID", "context_id"] {
+                if let text = trimmedText(object[key]), !text.isEmpty { tabIDs.append(UUID(uuidString: text)) }
+            }
+            if let windowID = object["_windowID"]?.intValue ?? trimmedText(object["_windowID"]).flatMap({ Int($0) }) {
+                windowIDs.append(windowID)
+            }
+            open += Set(["args"] + toolNames).compactMap { object[$0].flatMap(decodedObject) }
+        }
+        return (tabIDs, windowIDs)
+    }
+
     // MARK: - Private Helpers
+
+    /// The object under "args", which can come as JSON text.
+    private static func argumentsUnderArgs(in arguments: [String: Value]) -> [String: Value]? {
+        arguments["args"].flatMap { $0.objectValue ?? $0.stringValue.flatMap(Value.objectFromJSONString) }
+    }
+
+    /// The object that a value holds, also as JSON text that was encoded more than once.
+    private static func decodedObject(_ value: Value) -> [String: Value]? {
+        if let object = value.objectValue { return object }
+        return value.stringValue.flatMap(Value.fromJSONString).flatMap(decodedObject)
+    }
 
     private static func wrapperCandidateToolNames(
         originalToolName: String,

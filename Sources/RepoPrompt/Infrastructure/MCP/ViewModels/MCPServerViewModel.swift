@@ -1309,7 +1309,7 @@ final class MCPServerViewModel: ObservableObject {
                     message: message,
                     metadata: metadata,
                     bindCurrentRequestToTab: { tabID, requestMetadata in
-                        try await bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: requestMetadata)
+                        try bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: requestMetadata)
                     },
                     agentModeVM: agentModeVM,
                     agentRaw: agentRaw,
@@ -1334,7 +1334,7 @@ final class MCPServerViewModel: ObservableObject {
                 await resolveSpawnParentSessionID(metadata: metadata, targetWindow: targetWindow)
             },
             bindCurrentRequestToTab: { [self] tabID, metadata in
-                try await bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: metadata)
+                try bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: metadata)
             }
         )
     }
@@ -4580,13 +4580,14 @@ final class MCPServerViewModel: ObservableObject {
     func bindCurrentRequestToTabIfPossible(
         tabID: UUID,
         metadata: RequestMetadata
-    ) async throws {
+    ) throws {
         guard let connectionID = metadata.connectionID,
               let workspaceID = workspaceManager?.activeWorkspace?.id
         else {
             return
         }
-        if await shouldPreserveAgentRunSourceBinding(connectionID: connectionID, metadata: metadata) {
+        // An agent that creates or resumes a session stays in its own tab.
+        if metadata.runPurpose?.isAgentRun == true {
             mcpServerViewModelDebugLog("bindCurrentRequestToTabIfPossible preserved agent-run source binding connectionID=\(connectionID) targetTab=\(tabID)")
             return
         }
@@ -4597,22 +4598,6 @@ final class MCPServerViewModel: ObservableObject {
             workspaceID: workspaceID,
             windowID: windowID
         )
-    }
-
-    private func shouldPreserveAgentRunSourceBinding(
-        connectionID: UUID,
-        metadata: RequestMetadata
-    ) async -> Bool {
-        guard await ServerNetworkManager.shared.runPurpose(for: connectionID) == .agentModeRun else {
-            return false
-        }
-        if (try? resolveTabContextSnapshot(
-            from: metadata,
-            toolName: "agent_run_source_binding"
-        )) != nil {
-            return true
-        }
-        return false
     }
 
     private func requireTargetWindow() throws -> WindowState {
@@ -4685,7 +4670,8 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     private func existingTabContextBindingAcrossWindows(for connectionID: UUID) -> ConnectionBindingSnapshot? {
-        let snapshots = WindowStatesManager.shared.allWindows.map {
+        // This window first: a run that names another window in one call is bound there as well.
+        let snapshots = [connectionBindingSnapshot(forConnection: connectionID)] + WindowStatesManager.shared.allWindows.map {
             $0.mcpServer.connectionBindingSnapshot(forConnection: connectionID)
         }
         if let explicit = snapshots.first(where: { $0.bindingKind == .tabContext && $0.explicitlyBound && $0.runID == nil }) {

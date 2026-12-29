@@ -1,15 +1,242 @@
 import Foundation
+import MCP
 @testable import RepoPromptApp
 import RepoPromptDomainRuntime
 import XCTest
 
 #if DEBUG
-    /// File tools called with only a hidden `_windowID`, on a connection that never ran
-    /// `bind_context`, through the production domain-routing read path.
+    /// Calls that name a tab or window, over a real connection: file tools with only a hidden `_windowID` on a
+    /// connection that never ran `bind_context`, and an agent's tools that name another tab or window.
     @MainActor
     final class WindowRoutedFileToolIntegrationTests: XCTestCase {
-        /// An agent asks in the window of its run. After a call in another window, one question is refused there and the
-        /// next one is asked in the agent's own window.
+        /// An agent's tools work in its own tab. They refuse a call that names another tab or window, and a
+        /// refused call leaves the agent's connection where it was.
+        func testAnAgentsToolsRefuseAnotherTab() async throws {
+            let additionalTools: Set = [MCPWindowToolName.setStatus, MCPWindowToolName.agentManage]
+            try await withAgentBesideAnotherWindow(additionalTools: additionalTools) { fixture, agent, _ in
+                let own = fixture.contextA
+                let other = fixture.contextB
+                let server = own.window.mcpServer
+                let manager = fixture.networkManager
+                let created = await own.window.promptManager.createBackgroundComposeTab(strategy: .blank, name: "Sibling")
+                let siblingTabID = try XCTUnwrap(created).id
+
+                @MainActor
+                func reply(_ tool: String, _ arguments: [String: Any], naming named: [String: Any]) async throws -> String {
+                    try await MCPWindowTestSupport.toolResultText(
+                        agent.callTool(name: tool, arguments: arguments.merging(named) { $1 })
+                    )
+                }
+
+                let file = other.fileURL.path
+                let newFile = other.rootURL.appendingPathComponent("New.swift")
+                let calls: [(tool: String, arguments: [String: Any])] = [
+                    (MCPWindowToolName.manageSelection, ["op": "add", "paths": [file]]),
+                    (MCPWindowToolName.workspaceContext, [:]),
+                    (MCPWindowToolName.prompt, ["op": "set", "text": "Changed"]),
+                    (MCPWindowToolName.prompt, ["op": "clear"]),
+                    (MCPWindowToolName.getFileTree, ["type": "files"]),
+                    (MCPWindowToolName.getCodeStructure, ["paths": [file]]),
+                    (MCPWindowToolName.readFile, ["path": file]),
+                    (MCPWindowToolName.search, ["pattern": "distinctMCPConnectionSentinelB"]),
+                    (MCPWindowToolName.applyEdits, ["path": file, "search": "sentinel-b", "replace": "changed"]),
+                    (MCPWindowToolName.fileActions, ["action": "create", "path": newFile.path, "content": ""]),
+                    (MCPWindowToolName.git, ["op": "status"]),
+                    (MCPWindowToolName.manageWorktree, ["op": "list"]),
+                    (MCPWindowToolName.manageWorktree, ["op": "create", "session_id": UUID().uuidString]),
+                    (MCPWindowToolName.manageWorktree, ["op": "apply", "session_id": UUID().uuidString]),
+                    (MCPWindowToolName.manageWorktree, ["op": "unbind"]),
+                    (MCPWindowToolName.agentManage, [
+                        "op": "extract_handoff", "session_id": UUID().uuidString, "include_file_contents": true
+                    ]),
+                    (MCPWindowToolName.oracleChatLog, [:]),
+                    (MCPWindowToolName.askOracle, ["message": "Question"]),
+                    (MCPWindowToolName.contextBuilder, ["instructions": "Question", "response_type": "clarify"]),
+                    (MCPWindowToolName.setStatus, ["session_name": "Changed"]),
+                    (MCPWindowToolName.askUser, ["question": "Question"]),
+                    (MCPWindowToolName.shareThoughts, ["thoughts": "Thought"]),
+                    (MCPWindowToolName.waitForNextInstruction, ["prompt": "Prompt"])
+                ]
+                let otherWindow: [String: Any] = ["_windowID": other.window.windowID]
+                let elsewhere: [(label: String, named: [String: Any])] = [
+                    ("another window", otherWindow),
+                    ("a tab in another window", ["context_id": other.tabID.uuidString]),
+                    ("another tab in its window", ["context_id": siblingTabID.uuidString]),
+                    ("another tab in its window, by `_tabID`", ["_tabID": " \(siblingTabID.uuidString)"]),
+                    ("its own tab in another window", ["context_id": own.tabID.uuidString, "_windowID": other.window.windowID]),
+                    ("an unknown tab", ["context_id": UUID().uuidString]),
+                    ("a text that isn't a tab ID", ["_tabID": "tab"]),
+                    ("its own tab and another one", ["context_id": own.tabID.uuidString, "_tabID": siblingTabID.uuidString]),
+                    ("an unknown window", ["_windowID": Int(Int32.max)])
+                ]
+                let refusal = "A call that names another tab is refused"
+                let tabIDs = [own.tabID, siblingTabID]
+                _ = try await reply(MCPWindowToolName.prompt, ["op": "set", "text": "Prompt with text"], naming: [:])
+                let ownPrompt = try await reply(MCPWindowToolName.prompt, ["op": "get"], naming: [:])
+                XCTAssertTrue(ownPrompt.contains("Prompt with text"), ownPrompt)
+                let prompts = tabIDs.map { own.window.workspaceManager.composeTab(with: $0)?.promptText }
+                let clear: [String: Any] = ["op": "clear"]
+                for (label, named) in elsewhere {
+                    for (tool, arguments) in calls {
+                        let text = try await reply(tool, arguments, naming: named)
+                        XCTAssertTrue(text.contains(refusal), "\(tool), \(label): \(text)")
+                    }
+                    // Wherever the call names it, and whatever else it holds.
+                    let call = clear.merging(named) { $1 }
+                    let json = try String(decoding: JSONSerialization.data(withJSONObject: call), as: UTF8.self)
+                    let null = clear.merging(named.mapValues { _ in NSNull() }) { $1 }
+                    let blank = clear.merging(named.mapValues { _ in " " }) { $1 }
+                    let forms: [[String: Any]] = [
+                        ["input": json],
+                        ["args": clear].merging(named) { $1 },
+                        ["args": null].merging(named) { $1 },
+                        call.merging(["args": [Any]()]) { $1 },
+                        ["args": clear.merging(["args": call]) { $1 }],
+                        ["args": clear.merging(["args": null]) { $1 }].merging(named) { $1 },
+                        ["args": clear.merging(["args": blank]) { $1 }].merging(named) { $1 },
+                        ["args": [MCPWindowToolName.prompt: clear.merging(["args": call]) { $1 }]],
+                        ["args": [MCPWindowToolName.prompt: clear.merging(["args": json]) { $1 }]]
+                    ]
+                    for form in forms {
+                        let text = try await reply(MCPWindowToolName.prompt, form, naming: [:])
+                        XCTAssertTrue(text.contains(refusal), "\(label), \(form): \(text)")
+                    }
+                }
+                let promptAfter = try await reply(
+                    MCPWindowToolName.prompt, ["args": ["op": "get", "args": clear] as [String: Any]], naming: [:]
+                )
+                XCTAssertTrue(promptAfter.contains("Prompt with text"), promptAfter)
+                XCTAssertEqual(tabIDs.map { own.window.workspaceManager.composeTab(with: $0)?.promptText }, prompts)
+                await manager.setRunPurpose(.discoverRun, for: agent.connectionID)
+                let contextBuilder = try await reply(MCPWindowToolName.readFile, ["path": file], naming: otherWindow)
+                XCTAssertTrue(contextBuilder.contains(refusal), contextBuilder)
+                await manager.setRunPurpose(.agentModeRun, for: agent.connectionID)
+
+                XCTAssertTrue(try String(contentsOf: other.fileURL, encoding: .utf8).contains(other.sentinel))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: newFile.path))
+                XCTAssertNil(other.window.mcpServer.tabContextByConnectionID[agent.connectionID])
+                XCTAssertEqual(own.window.workspaceManager.composeTab(with: siblingTabID)?.name, "Sibling")
+
+                // `history` may name any window. The agent's connection stays in its own.
+                let ownNames: [[String: Any]] = [[:], ["context_id": own.tabID.uuidString], ["_windowID": own.window.windowID]]
+                for named in ownNames {
+                    let history = try await agent.callTool(
+                        name: MCPWindowToolName.history, arguments: ["op": "list_sessions"].merging(otherWindow) { $1 }
+                    )
+                    XCTAssertFalse(history.rawJSON.contains("\"isError\":true"), history.rawJSON)
+                    let window = await manager.selectedWindow(for: agent.connectionID)
+                    XCTAssertEqual(window, own.window.windowID)
+                    let text = try await reply(MCPWindowToolName.readFile, ["path": own.fileURL.path], naming: named)
+                    XCTAssertTrue(text.contains(own.sentinel), "\(named): \(text)")
+                }
+
+                // With a `session_id`, `unbind` works in the window that has the session.
+                let unbound = try await reply(
+                    MCPWindowToolName.manageWorktree, ["op": "unbind", "all": true, "session_id": UUID().uuidString], naming: otherWindow
+                )
+                XCTAssertFalse(unbound.contains(refusal), unbound)
+
+                // `agent_manage` binds its caller to the session that it creates or resumes, but never an agent.
+                try server.bindCurrentRequestToTabIfPossible(tabID: siblingTabID, metadata: .init(
+                    connectionID: agent.connectionID, clientName: nil, windowID: own.window.windowID, runPurpose: .agentModeRun,
+                    tabContextHint: .init(tabID: siblingTabID, workspaceID: own.workspaceID, windowID: own.window.windowID)
+                ))
+                XCTAssertEqual(server.tabContextByConnectionID[agent.connectionID]?.tabID, own.tabID)
+            }
+        }
+
+        /// A tab or window that a call names is the route of the call, also beside or in `args`. The tool doesn't get it
+        /// as an argument.
+        func testANamedTabIsTheRouteOfACallAndNoArgument() throws {
+            let tabID = UUID()
+            let start = ["op": Value.string("start")]
+            for text in [tabID.uuidString, " \(tabID.uuidString)\n"] {
+                let named = ["_tabID": Value.string(text), "_windowID": .int(7)]
+                let call = start.merging(named) { $1 }
+                let json = try Value.string(String(decoding: JSONEncoder().encode(call), as: UTF8.self))
+                let tool = MCPWindowToolName.agentRun
+                let calls: [[String: Value]] = [
+                    call,
+                    ["args": .object(call)],
+                    ["args": .object(start)].merging(named) { $1 },
+                    call.merging(["args": .array([])]) { $1 },
+                    ["args": .object([tool: .object(start.merging(["args": .object(call)]) { $1 })])],
+                    ["args": .object([tool: .object(start.merging(["args": json]) { $1 })])],
+                    [tool: .object(start.merging(["args": json]) { $1 })]
+                ]
+                for arguments in calls {
+                    let normalized = MCPToolArgsNormalizer.normalize(
+                        params: arguments, originalToolName: tool, canonicalToolName: tool
+                    )
+                    XCTAssertEqual(normalized.tabID, tabID, "\(arguments)")
+                    XCTAssertEqual(normalized.windowID, 7, "\(arguments)")
+                    XCTAssertEqual(normalized.payload.filter { $0.key != "args" }, start, "\(arguments)")
+                }
+            }
+            let nested = MCPToolArgsNormalizer.normalize(
+                params: ["args": .object(["op": .string("get"), "args": .object(["op": .string("clear")])])],
+                originalToolName: MCPWindowToolName.prompt, canonicalToolName: MCPWindowToolName.prompt
+            )
+            XCTAssertEqual(nested.payload["op"], .string("get"))
+        }
+
+        /// After a refused question that names another window's tab, the agent's next question makes a chat in its own
+        /// tab and workspace, and none in the other window.
+        func testAnAgentAsksInItsOwnWorkspaceAfterARefusedQuestion() async throws {
+            let storage = FileManager.default.temporaryDirectory.appendingPathComponent("agent-question-\(UUID().uuidString)")
+            await ChatDataService.test_setWorkspaceRootOverride(storage)
+            let previousShowModelPresets = GlobalSettingsStore.shared.mcpShowModelPresets()
+            GlobalSettingsStore.shared.setMCPShowModelPresets(false, commit: false)
+            addTeardownBlock { @MainActor in
+                GlobalSettingsStore.shared.setMCPShowModelPresets(previousShowModelPresets, commit: false)
+                await ChatDataService.test_setWorkspaceRootOverride(nil)
+                try? FileManager.default.removeItem(at: storage)
+            }
+            try await withAgentBesideAnotherWindow(additionalTools: [MCPWindowToolName.askOracle]) { fixture, agent, runID in
+                let own = fixture.contextA
+                let other = fixture.contextB
+                for window in [own.window, other.window] {
+                    await window.oracleViewModel.loadSessionsFromWorkspace()
+                    window.apiSettingsViewModel.isOpenAIKeyValid = true
+                    window.promptManager.planningModelName = AIModel.openaiCustom(name: "own-workspace-test").rawValue
+                    window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting { _, _ in
+                        let stream = OracleControlledStream()
+                        let opened = await stream.makeStream()
+                        await stream.yield(ChatStreamOutput(text: "Answer", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                        await stream.finish()
+                        return opened
+                    }
+                }
+                let agents = own.window.agentModeViewModel
+                let session = await agents.ensureSessionReady(tabID: own.tabID)
+                _ = agents.test_installPersistentSessionBinding(sessionID: UUID(), on: session)
+                session.installRunID(runID)
+                session.runState = .running
+                let otherChats = other.window.oracleViewModel.sessions.map(\.id)
+
+                let refused = try await MCPWindowTestSupport.toolResultText(agent.callTool(
+                    name: MCPWindowToolName.askOracle,
+                    arguments: ["message": "Question", "new_chat": true, "context_id": other.tabID.uuidString]
+                ))
+                XCTAssertTrue(refused.contains("A call that names another tab is refused"), refused)
+                let answer = try await MCPWindowTestSupport.toolResultText(agent.callTool(
+                    name: MCPWindowToolName.askOracle,
+                    arguments: ["message": "Question", "new_chat": true]
+                ))
+                XCTAssertTrue(answer.contains("Answer"), answer)
+
+                let chats = own.window.oracleViewModel.sessions.filter { $0.agentModeRunID == runID }
+                XCTAssertEqual(chats.map(\.composeTabID), [own.tabID])
+                XCTAssertEqual(chats.map(\.workspaceID), [own.workspaceID])
+                XCTAssertEqual(other.window.oracleViewModel.sessions.map(\.id), otherChats)
+                for context in [own, other] {
+                    await context.window.oracleViewModel.drainTrackedAutosaves(for: context.workspaceID)
+                    context.window.oracleViewModel.setOraclePostPackagingTransportOverrideForTesting(nil)
+                }
+            }
+        }
+
+        /// An agent asks in the window of its run, also right after a call in another window.
         func testAnAgentAsksOnlyInTheWindowOfItsRun() async throws {
             try await withAgentBesideAnotherWindow(additionalTools: [MCPWindowToolName.askOracle]) { fixture, agent, _ in
                 let own = fixture.contextA
@@ -35,7 +262,7 @@ import XCTest
                 let otherWindow: [String: Any] = ["_windowID": other.window.windowID]
 
                 let named = try await ask(otherWindow)
-                XCTAssertTrue(named.contains("this call named a tab or window. No question was asked."), named)
+                XCTAssertTrue(named.contains("A call that names another tab is refused"), named)
                 XCTAssertEqual(askedIn, [])
                 for ownNames in [[:], ["_windowID": own.window.windowID]] {
                     let answer = try await ask(ownNames)
@@ -48,11 +275,40 @@ import XCTest
                 )
                 XCTAssertFalse(history.rawJSON.contains("\"isError\":true"), history.rawJSON)
                 let afterHistory = try await ask()
-                XCTAssertTrue(afterHistory.contains("Retry the tool call once"), afterHistory)
-                XCTAssertEqual(askedIn.count, 2)
-                let retry = try await ask()
-                XCTAssertTrue(retry.contains("Answer"), retry)
+                XCTAssertTrue(afterHistory.contains("Answer"), afterHistory)
                 XCTAssertEqual(askedIn, [Int](repeating: own.window.windowID, count: 3))
+            }
+        }
+
+        /// `history` runs in the window whose tab or window the call names, and the agent's connection stays in its own.
+        func testAnAgentsHistoryCallRunsInTheWindowThatItNames() async throws {
+            try await withAgentBesideAnotherWindow { fixture, agent, _ in
+                let other = fixture.contextB
+                let manager = fixture.networkManager
+                let windows = CallWindows()
+                await manager.debugSetBeforeToolResultFormattingForTesting { _, _ in
+                    await windows.append(ServerNetworkManager.shared.currentConnectionWindowID())
+                }
+                let named: [[String: Any]] = [["_windowID": other.window.windowID], ["context_id": other.tabID.uuidString]]
+                for named in named {
+                    let history = try await agent.callTool(
+                        name: MCPWindowToolName.history, arguments: ["op": "list_sessions"].merging(named) { $1 }
+                    )
+                    XCTAssertFalse(history.rawJSON.contains("\"isError\":true"), history.rawJSON)
+                }
+                await manager.debugSetBeforeToolResultFormattingForTesting(nil)
+                let seen = await windows.values
+                XCTAssertEqual(seen, [other.window.windowID, other.window.windowID])
+                let stays = await manager.selectedWindow(for: agent.connectionID)
+                XCTAssertEqual(stays, fixture.contextA.window.windowID)
+            }
+        }
+
+        private actor CallWindows {
+            private(set) var values: [Int?] = []
+
+            func append(_ window: Int?) {
+                values.append(window)
             }
         }
 

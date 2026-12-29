@@ -77,6 +77,11 @@ public enum MCPRunPurpose: String, Sendable, Codable {
     case discoverRun // Context Builder agent exploring codebase
     case agentModeRun // Agent mode interactive session
     case unknown // No policy or unspecified
+
+    /// Whether the connection belongs to an agent's run, which has its own tab.
+    var isAgentRun: Bool {
+        self != .unknown
+    }
 }
 
 /// Dispatcher-validated provenance for a one-shot hidden `_windowID` tool argument.
@@ -629,6 +634,38 @@ actor ServerNetworkManager {
     nonisolated static func shouldPersistResolvedLogicalContextWindowMapping(for toolName: String) -> Bool {
         !shouldBypassWindowRouting(for: toolName)
     }
+
+    /// The tools that work in the caller's tab. Of the other tools that an agent has, `app_settings` has no tab,
+    /// `history` reads other chats on purpose, and `agent_run`, `agent_explore` and `agent_manage` work with sessions
+    /// in other tabs and windows on purpose.
+    private static let callersTabTools: Set<String> = [
+        MCPWindowToolName.manageSelection, MCPWindowToolName.workspaceContext, MCPWindowToolName.prompt,
+        MCPWindowToolName.getFileTree, MCPWindowToolName.getCodeStructure, MCPWindowToolName.readFile,
+        MCPWindowToolName.search, MCPWindowToolName.applyEdits, MCPWindowToolName.fileActions, MCPWindowToolName.git,
+        MCPWindowToolName.manageWorktree, MCPWindowToolName.oracleChatLog, MCPWindowToolName.askOracle,
+        MCPWindowToolName.contextBuilder, MCPWindowToolName.askUser, MCPWindowToolName.setStatus,
+        MCPWindowToolName.shareThoughts, MCPWindowToolName.waitForNextInstruction
+    ]
+
+    private nonisolated static func worksInCallersTab(toolName: String, arguments: [String: Value]) -> Bool {
+        let operation = AgentMCPToolHelpers.normalizedString(arguments["op"])?.lowercased()
+        if toolName == MCPWindowToolName.agentManage {
+            // A handoff with file contents reads a tab's selected files, as `workspace_context` does.
+            return ["extract_handoff", "handoff"].contains(operation)
+                && AgentMCPToolHelpers.parseBool(arguments["include_file_contents"]) == true
+        }
+        guard callersTabTools.contains(toolName) else { return false }
+        // With a `session_id`, these operations of `manage_worktree` work on the session that it names, which can be
+        // in another window. The others work on the caller's session or repository.
+        guard toolName == MCPWindowToolName.manageWorktree,
+              AgentMCPToolHelpers.normalizedString(arguments["session_id"]) != nil
+        else { return true }
+        return !["bind", "select", "unbind"].contains(operation)
+    }
+
+    private static let otherTabRefusal = "An agent's tools work in its own tab. A call that names another tab is refused. "
+        + "Leave out context_id, _tabID and _windowID. For files outside your workspace, "
+        + "ask the user to add the folder, or use the shell if you have one."
 
     nonisolated static func isWindowSelectionExempt(toolName: String, args: [String: Value]) -> Bool {
         if toolName == "bind_context" || isAppWideTool(toolName) {
@@ -2903,6 +2940,12 @@ actor ServerNetworkManager {
 
     func currentConnectionWindowID() -> Int? {
         guard let connectionID = Self.currentConnectionID else { return nil }
+        // A call that names a tab or window runs there, also when its connection stays in another window.
+        if let dispatch = Self.currentToolDispatchAuthorization, dispatch.connectionID == connectionID,
+           let window = dispatch.windowIdentity
+        {
+            return window.windowID
+        }
         return presentationWindowByConnection[connectionID]
     }
 
@@ -3824,6 +3867,11 @@ actor ServerNetworkManager {
             }
         }
         return nil
+    }
+
+    /// The tab and window of the run that a connection belongs to.
+    private func runLocation(for connectionID: UUID) async -> (tabID: UUID?, windowID: Int)? {
+        await runIDForConnection(connectionID).flatMap { runPolicyStateByRunID[$0] }.map { ($0.tabID, $0.windowID) }
     }
 
     func runPolicyPurpose(for runID: UUID) -> MCPRunPurpose? {
@@ -12069,6 +12117,19 @@ actor ServerNetworkManager {
             // Do not repeat it on each tools/call; it can re-enter routing notifications
             // while the call is waiting for a response.
 
+            // Checked before anything resolves or binds the named tab or window, so a refused call changes nothing.
+            let isAgentRun = await runPurpose(for: connectionID).isAgentRun
+            let worksInRunTab = isAgentRun && Self.worksInCallersTab(toolName: toolName, arguments: cleanedArguments)
+            if worksInRunTab {
+                let run = await runLocation(for: connectionID)
+                let named = MCPToolArgsNormalizer.namedPlaces(
+                    in: transportAnnotatedArguments, toolNames: [originalName, toolName]
+                )
+                guard named.tabIDs.allSatisfy({ $0 != nil && $0 == run?.tabID }),
+                      named.windowIDs.allSatisfy({ $0 == run?.windowID })
+                else { return Self.toolErrorResult(rawJSON: capturedRawJSON, message: Self.otherTabRefusal) }
+            }
+
             var dispatchTabContextHint: MCPServerViewModel.TabContextHint?
             var preResolvedWindowID: Int?
             do {
@@ -12077,7 +12138,7 @@ actor ServerNetworkManager {
                     EditFlowPerf.Dimensions(toolName: toolName)
                 )
                 defer { EditFlowPerf.end(EditFlowPerf.Stage.MCPToolCall.logicalContextResolution, logicalContextState) }
-                if !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
+                if !worksInRunTab, !Self.shouldBypassLogicalContextPreResolution(for: toolName) {
                     do {
                         let logicalBinding: MCPLogicalContextBindingResolution? = if extractedContextID == nil,
                                                                                      extractedTabID == nil,
@@ -12122,7 +12183,8 @@ actor ServerNetworkManager {
                                 )
                             }
                             preResolvedWindowID = logicalBinding.windowID
-                            if Self.shouldPersistResolvedLogicalContextWindowMapping(for: toolName) {
+                            // An agent's connection stays in the window of its run, whatever a call names.
+                            if !isAgentRun, Self.shouldPersistResolvedLogicalContextWindowMapping(for: toolName) {
                                 await setConnectionWindowMapping(connectionID, windowID: logicalBinding.windowID)
                             }
                             if boundTabOwnsWindowRoute {
@@ -12194,10 +12256,10 @@ actor ServerNetworkManager {
             // them. For migrated tools, context_id/_tabID has already become a one-shot
             // tab-context hint instead of hidden sticky binding args.
             var dispatchArguments = cleanedArguments
-            if let contextID = extractedContextID, Self.shouldRehydrateContextID(for: toolName) {
+            if !worksInRunTab, let contextID = extractedContextID, Self.shouldRehydrateContextID(for: toolName) {
                 dispatchArguments["context_id"] = .string(contextID.uuidString)
             }
-            if let legacyTabID = extractedTabID, Self.shouldRehydrateLegacyTabID(for: toolName) {
+            if !worksInRunTab, let legacyTabID = extractedTabID, Self.shouldRehydrateLegacyTabID(for: toolName) {
                 dispatchArguments["_tabID"] = .string(legacyTabID.uuidString)
             }
             if let windowID = extractedWindowID, Self.shouldRehydrateExplicitWindowID(for: toolName) {
@@ -12592,7 +12654,7 @@ actor ServerNetworkManager {
                                         }
 
                                         chosenID = requestedWindowID
-                                        if existingMapping == nil {
+                                        if existingMapping == nil, !isAgentRun {
                                             await self.setConnectionWindowMapping(connectionID, windowID: requestedWindowID)
                                             connectionLog("Tool call: bound unassigned connection \(connectionID) to window \(requestedWindowID) via _windowID")
                                         } else if let prev = existingMapping, prev != requestedWindowID {
