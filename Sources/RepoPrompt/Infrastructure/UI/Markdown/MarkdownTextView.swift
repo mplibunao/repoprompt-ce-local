@@ -786,6 +786,8 @@ struct MarkdownTextView: View, Equatable {
 
         switch decision {
         case .skip:
+            cancelPendingCompile()
+            isRevealCompilePending = false
             return
         case .compileNow where compilesFirstTextInline && attributedText == nil:
             compileMarkdown(for: context.signature, requestID: beginCompileRequest())

@@ -755,6 +755,49 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             XCTAssertEqual(boundary.utf16Offset, prefix.utf16.count)
         }
 
+        func testRevealSkippedWhenTextRevertsToPublishedDoesNotEmitLaterRevealSignal() async throws {
+            let base = Self.paragraphs(3)
+            let hiddenAppend = base + " extra"
+            let laterVisibleEdit = base + " later"
+            let revealedEdit = laterVisibleEdit + " revealed"
+
+            let host = MarkdownVisibilityHost(text: base)
+            defer { host.close() }
+            let baseOutput = Self.compile(base).string
+            try await waitUntil(host, "initial compile") { host.nativeStrings == [baseOutput] }
+
+            var signals = 0
+            let subscription = host.model.revealedMarkdownInstalls.sink { signals += 1 }
+            defer { subscription.cancel() }
+
+            host.model.isPresentationVisible = false
+            host.layout()
+            host.model.text = hiddenAppend
+            host.layout()
+            host.model.isPresentationVisible = true
+            host.layout()
+            host.model.text = base
+            host.layout()
+            try await idle(host)
+            XCTAssertEqual(signals, 0, "Reverting to the already-displayed text must not emit a reveal signal")
+
+            host.model.text = laterVisibleEdit
+            let laterOutput = Self.compile(laterVisibleEdit).string
+            try await waitUntil(host, "later visible compile") { host.nativeStrings == [laterOutput] }
+            try await idle(host)
+            XCTAssertEqual(signals, 0, "An ordinary edit after a skipped reveal must not emit a reveal signal")
+
+            host.model.isPresentationVisible = false
+            host.layout()
+            host.model.text = revealedEdit
+            host.layout()
+            host.model.isPresentationVisible = true
+            let revealedOutput = Self.compile(revealedEdit).string
+            try await waitUntil(host, "completed reveal compile") { host.nativeStrings == [revealedOutput] }
+            try await idle(host)
+            XCTAssertEqual(signals, 1, "A reveal compile that publishes emits one reveal signal")
+        }
+
         /// Lays out the host and services the main actor until `condition` holds.
         private func waitUntil(
             _ host: MarkdownVisibilityHost,
