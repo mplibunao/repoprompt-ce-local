@@ -8,6 +8,7 @@
 | 4. Preserve paragraph breaks and check the entire reply on replacement | Implemented | Second builder | `fix(markdown): preserve paragraph breaks and refresh the split on replacement` |
 | 5. Keep block spacing and reuse a checked split | Implemented | Second builder | `fix(markdown): keep block spacing and reuse the checked split` |
 | 6. Measure the break once | Implemented | Second builder | `fix(markdown): count the line at a streaming split once` |
+| 7. Keep a byte order mark inside the reply | Implemented | Second builder | `fix(markdown): skip splits before a byte order mark` |
 
 ## 1. Search and fences
 
@@ -26,13 +27,17 @@ A definition at the end of a reply can resolve a link at the start. Like upstrea
 
 ## 4 and 5. Block spacing and changes to the tail
 
-Upstream PR 2049 splits only between paragraphs. This port also splits after headings, lists, closed fences and tables. The compiler now treats the tail as the next block when it adds space after the last top-level block. The test compares the joined text with the whole reply for each kind of block, including both table layouts.
+Upstream PR 2049 splits only between paragraphs. This port also accepts cuts before lists and after headings, closed fences and tables. The compiler now treats the tail as the next block when it adds space after the last top-level block. The test compares the joined text with the whole reply for each kind of block, including both table layouts.
 
 The first replacement check compared the entire previous reply and saved it again on every append. The view now compares just the bytes the parser checked, at most 32 KiB. They include the start of the tail, so a fence inserted there forces a new search. On a match the view keeps the split without parsing again or updating the stored split. The check for link definitions still covers the entire reply.
 
 ## 6. Height at the split
 
 With 13 pt text and a width of 640 pt, AppKit measured two paragraphs at 50 pt together. The separate views totaled 36 pt without the break and 68 pt with it. The stack adds 0 pt between them. The compiler now marks the final break of the frozen part. Its text view leaves the empty line after the break and the usual bottom margin to the tail. The test compares the text and total height of each split with the whole reply at widths of 640 and 320 pt.
+
+## 7. Byte order mark
+
+CommonMark skips U+FEFF at the start of a document. Cutting just before it can turn a literal line of tildes into a code fence. The resolver skips that cut and keeps any earlier valid split.
 
 ## Limits
 

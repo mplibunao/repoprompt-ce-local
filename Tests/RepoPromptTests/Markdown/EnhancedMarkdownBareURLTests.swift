@@ -800,6 +800,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
                 ("block quote", lead + "\n\n> quoted\n\n" + tail, nil),
                 ("setext heading", lead + "\n\nHeading\n===\n\n\n" + tail, lead.utf16.count + 2),
                 ("CRLF", lead + "\r\n\r\n# Next\r\n" + tail, lead.utf16.count + 4),
+                ("byte order mark before a literal fence", lead + "\n\n\u{FEFF}~~~swift\n\n" + tail, nil),
                 ("bare CR", lead + "\n\n# Next\ntext\r" + tail, nil),
                 ("definition first", definition + "\n\n" + paragraphs + "\n\n[text][id]", nil),
                 ("definition past the window", "[text][id]\n\n" + paragraphs + "\n\n" + definition, nil),

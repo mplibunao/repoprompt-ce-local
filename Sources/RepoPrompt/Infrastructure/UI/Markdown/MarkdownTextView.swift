@@ -354,6 +354,11 @@ enum MarkdownStreamingFreezeBoundaryResolver {
         utf8: String.UTF8View,
         probe: BoundaryProbe
     ) -> Bool {
+        // At the start of a document CommonMark strips U+FEFF, which can expose a literal fence.
+        if utf8.dropFirst(offset).starts(with: "\u{FEFF}".utf8) {
+            return false
+        }
+
         // Exclude cuts before tables (which drop their leading hasPredecessor newline) and before
         // code blocks (whose -6pt top background expansion clips at y=0).
         let currentStartLine = currentRange.lowerBound.line
