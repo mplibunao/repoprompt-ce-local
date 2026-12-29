@@ -201,12 +201,13 @@ extension AgentModeViewModel {
             else { return false }
             return pendingRows.allSatisfy { row, sessionID in
                 guard self.sidebarRowIsCurrent(row, workspaceID: workspaceID, sessionID: sessionID) else { return false }
-                guard !presentationTargets.contains(row), let sessionID else { return true }
-                // The index can still list a chat under a related tab after it moved to another tab.
-                let ownsChat: (ComposeTabState) -> Bool = { tab in
-                    tab.id != row.tabID && self.authoritativeSessionID(for: tab) == sessionID
+                guard action == .delete || action == .stash, let sessionID else { return true }
+                let ownsChat: (ComposeTabState) -> Bool = { self.authoritativeSessionID(for: $0) == sessionID }
+                let explicit = switch row {
+                case let .active(id): workspace.composeTabs.contains { $0.id == id && ownsChat($0) }
+                case let .archived(id, _): workspace.stashedTabs.contains { $0.id == id && ownsChat($0.tab) }
                 }
-                return !workspace.composeTabs.contains(where: ownsChat) && !workspace.stashedTabs.contains { ownsChat($0.tab) }
+                return explicit || (!workspace.composeTabs.contains(where: ownsChat) && !workspace.stashedTabs.contains { ownsChat($0.tab) })
             }
         }
         let onProjectionRemovalCommitted: PromptViewModel.ComposeTabsProjectionRemovalCallback = { [weak self] tabIDs in
@@ -278,7 +279,7 @@ extension AgentModeViewModel {
                 )
             }
         }
-        if notice != nil, origin == .selection, action == .delete || action == .stash,
+        if notice != nil, origin == .selection,
            let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID
         {
             promptManager.loadComposeTabsFromWorkspace(workspace)

@@ -6,6 +6,7 @@
 | Keep commands on the original chat and refresh date headers and worktree badges | Implemented | Sidebar port, review | `fix(sidebar): keep pending commands tied to their original chat` |
 | Keep selected chats and related tabs tied to their original IDs | Implemented | Sidebar port, selection review | `fix(sidebar): check selected and related chats before removal` |
 | Stop removal when a related chat is open in another tab or a new archived child appears | Implemented | Sidebar port, archive review | `fix(sidebar): recheck related chats before deleting a parent` |
+| Check indexed chats on selected rows and allow explicit copies | Implemented | Sidebar port, ownership review | `fix(sidebar): distinguish indexed chats from explicit copies` |
 
 ## Scope
 
@@ -23,9 +24,41 @@ When a user selects several rows, the sidebar records each chat ID at selection 
 
 The sidebar consults the indexed merge badge only when the live chat has no merge operations. A completed operation suppresses an old conflict from the index.
 
+### Which tab can Delete or Archive remove?
+
+The sidebar checks each pending row before removal. A live chat ID takes precedence over a stored ID. Either counts as an explicit link. The table traces the rule by reading the code. The other tab has an explicit link to the same chat. “Pass” means this row passes the ownership check. Any other pending row can still stop the action. Only Delete removes archived rows.
+
+| Pending row | Tab | Chat ID source | Other tab | Ownership check |
+| --- | --- | --- | --- | --- |
+| Selected | Open | Explicit | Open | Pass |
+| Selected | Open | Explicit | Archived | Pass |
+| Selected | Open | Index only | Open | Refuse |
+| Selected | Open | Index only | Archived | Refuse |
+| Selected | Archived | Explicit | Open | Pass |
+| Selected | Archived | Explicit | Archived | Pass |
+| Selected | Archived | Index only | Open | Refuse |
+| Selected | Archived | Index only | Archived | Refuse |
+| Added by the plan | Open | Explicit | Open | Pass |
+| Added by the plan | Open | Explicit | Archived | Pass |
+| Added by the plan | Open | Index only | Open | Refuse |
+| Added by the plan | Open | Index only | Archived | Refuse |
+| Added by the plan | Archived | Explicit | Open | Pass |
+| Added by the plan | Archived | Explicit | Archived | Pass |
+| Added by the plan | Archived | Index only | Open | Refuse |
+| Added by the plan | Archived | Index only | Archived | Refuse |
+
+If neither tab has an explicit link, the index alone can't settle which tab belongs to the chat. Deletion by chat ID and Clear remain under #734.
+
 ## Evidence
 
-On the build 89 base, 60 tests passed, including 16 rendering tests and five archive tests. Formatting, strict lint and the RepoPrompt build passed. All 16 rendering tests passed with the temporary switches off. Each of the five regressions failed at the expected assertion.
+On the build 89 base, 62 tests passed, including 18 rendering tests and five archive tests. Formatting, strict lint and the RepoPrompt build passed.
+
+- At `f54a3acbd`, deleting an archived row linked only by the index also closed the open tab with that chat. The sidebar now warns and keeps both rows.
+- At the same commit, Delete refused to remove two archived copies with the same stored chat ID. It now removes both without a warning.
+
+A refused bulk Pin or Unpin now reloads the list through the same branch as Delete and Archive. The reload test exercises Delete.
+
+At `f54a3acbd`, 60 tests passed, including 16 rendering tests and five archive tests. Formatting, strict lint and the RepoPrompt build passed. All 16 rendering tests passed with the temporary switches off. Each of the five regressions failed at the expected assertion.
 
 - A new archived child appeared during preflight. Without the final check for archived children, Delete removed the parent alone.
 - The index placed chat A in a tab showing B, while another tab explicitly owned A. Without the ownership check, deleting A removed both tabs.
