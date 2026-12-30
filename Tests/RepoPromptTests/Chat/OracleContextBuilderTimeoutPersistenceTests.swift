@@ -234,6 +234,38 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
         try await assertShowsATurnFromAnotherWindow(live, in: fixture)
     }
 
+    func testForksOfTheAnswerDoNotStopItsSaves() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let seeded = try await fixture.seedFinalizedExchange()
+        let chatID = seeded.session.id
+        let extendedURL = try seeded.session.addingTurn(afterAnswer: seeded.answerID).replaceFile()
+        // A fork is the last chat to load the answer's ID. One comes before the first save, the other before the second.
+        let forked = await oracle.forkChatSession(from: seeded.answerID, in: chatID)
+        let earlier = try XCTUnwrap(forked)
+        oracle.pinSession(earlier)
+        var saveCount = 0
+
+        try await oracle.persistContextBuilderTimeoutResponse(
+            "partial answer",
+            queryID: seeded.answerID,
+            sessionID: chatID,
+            saveSession: { session in
+                saveCount += 1
+                if saveCount == 1 {
+                    await oracle.loadChatSession(from: extendedURL)
+                    await oracle.forkChatSession(from: seeded.answerID, in: chatID)
+                }
+                return try await oracle.chatData.saveChatSession(session, for: fixture.workspace)
+            }
+        )
+        XCTAssertEqual(saveCount, 2)
+        let saved = try await oracle.chatData.loadChatSession(from: extendedURL)
+        XCTAssertEqual(saved.messages.map(\.rawText), ["question", "partial answer", "follow-up question"])
+        XCTAssertEqual(oracle.messagesSnapshot(for: earlier).map(\.content), ["question", "truncated"])
+    }
+
     func testAnEditDuringTheRepairStaysUnsavedIfItsOwnSaveFails() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }

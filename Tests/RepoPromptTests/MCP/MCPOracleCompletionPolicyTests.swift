@@ -1597,17 +1597,10 @@ import XCTest
             addTeardownBlock { await fixture.cleanup() }
             let oracle = fixture.window.oracleViewModel
             let original = try await openOldChat(in: fixture)
-            // The second fork starts while the first one loads.
-            var second: Task<UUID?, Never>?
-            let watch = whenAForkAppears(in: oracle) {
-                await oracle.switchToSession(fixture.sessionID)
-                second = Task { await oracle.forkChatSession(from: original.messages[1].id, in: original.id) }
-            }
-            defer { watch.cancel() }
+            // The second fork starts while the first one waits for the original's save.
+            let second = Task { await oracle.forkChatSession(from: original.messages[1].id, in: original.id) }
             let first = await oracle.forkChatSession(from: original.messages[0].id, in: original.id)
-            let secondStarted = await MCPWindowTestSupport.waitUntil(timeout: .seconds(30)) { second != nil }
-            XCTAssertTrue(secondStarted, "The second fork didn't start")
-            let forks = await [first, second?.value]
+            let forks = await [first, second.value]
 
             await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
             await oracle.loadSessionsFromWorkspace()
@@ -1651,8 +1644,8 @@ import XCTest
             }
         }
 
-        func testMiddleEditIsSavedInAForkOrStaysPending() async throws {
-            for (staysPending, deletesAChat, agent) in [(false, false, nil), (true, false, nil), (true, true, nil), (false, false, UUID())] {
+        func testMiddleEditIsSavedInAForkEvenIfTheWindowMovesOn() async throws {
+            for (movesOn, agent) in [(false, nil), (true, nil), (false, UUID())] {
                 let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "middle-edit")
                 addTeardownBlock { await fixture.cleanup() }
                 let oracle = fixture.window.oracleViewModel
@@ -1665,33 +1658,29 @@ import XCTest
                 }
                 let shown = oracle.messagesSnapshot(for: original.id)
                 let other = fixture.sessionID
-                let otherChat = try XCTUnwrap(oracle.sessions.first { $0.id == other })
                 let listed = Set(oracle.sessions.map(\.id))
-                let watch = whenAForkAppears(in: oracle) {
-                    if deletesAChat {
-                        await oracle.deleteSession(otherChat)
-                    } else if staysPending {
-                        await oracle.switchToSession(other)
-                    } else if let fork = oracle.sessions.last {
-                        // A save would unload a chat that nobody shows, and the test reads its messages from memory.
-                        oracle.pinSession(fork.id)
-                    }
-                }
-                defer { watch.cancel() }
+                let watch = movesOn ? whenAForkAppears(in: oracle) { await oracle.switchToSession(other) } : nil
+                defer { watch?.cancel() }
 
                 let edit = MessageBubble.Edit(sessionID: original.id, messageID: shown[2].id, text: "Edited")
                 let sent = await edit.submit(to: oracle, policy: .standard)
                 let fork = try XCTUnwrap(oracle.sessions.first { !listed.contains($0.id) }).id
-                XCTAssertEqual(sent, staysPending ? nil : fork)
-                XCTAssertEqual(oracle.currentSessionID, deletesAChat || agent != nil ? original.id : staysPending ? other : fork)
-                XCTAssertNil(oracle.sessionSwitchInProgressID)
-                if !staysPending {
+                XCTAssertEqual(sent, fork)
+                if movesOn {
+                    let moved = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
+                        oracle.currentSessionID == other && oracle.sessionSwitchInProgressID == nil
+                    }
+                    XCTAssertTrue(moved, "The window didn't show the other chat")
+                } else {
+                    XCTAssertEqual(oracle.currentSessionID, agent == nil ? fork : original.id)
+                    XCTAssertNil(oracle.sessionSwitchInProgressID)
                     // The model gets the messages in memory.
                     XCTAssertEqual(oracle.messagesSnapshot(for: fork).filter(\.isUser).map(\.content), ["Question", "Edited"])
                 }
                 let saved = try await savedMessages(of: fork, in: fixture)
-                XCTAssertEqual(saved.filter(\.isUser).map(\.rawText), staysPending ? ["Question"] : ["Question", "Edited"])
-                XCTAssertEqual(oracle.messagesSnapshot(for: original.id).map(\.content), shown.map(\.content))
+                XCTAssertEqual(saved.filter(\.isUser).map(\.rawText), ["Question", "Edited"])
+                let savedOriginal = try await savedMessages(of: original.id, in: fixture)
+                XCTAssertEqual(savedOriginal.map(\.rawText), shown.map(\.content))
                 XCTAssertTrue(oracle.messagesSnapshot(for: other).isEmpty)
             }
         }
@@ -3202,6 +3191,38 @@ import XCTest
             XCTAssertEqual(result.warnings.map(\.message), ["No result saved for Oracle 2."])
         }
 
+        func testForkOfASettledLaneKeepsTheGroupResults() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-fork-lane")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            let beforeLast = OracleTurnGate()
+            defer { beforeLast.open() }
+            let call = turns.run(group, beforeLast: beforeLast)
+            try await turns.answer(ids[0], "First answer")
+            try await turns.wait(until: "Only the last lane is answering") { oracle.answeringOracleLanes[group.groupID] == [ids[1]] }
+
+            let answer = try XCTUnwrap(oracle.messagesSnapshot(for: ids[0]).last)
+            let forked = await oracle.forkChatSession(from: answer.id, in: ids[0])
+            let fork = try XCTUnwrap(forked)
+            XCTAssertEqual(oracle.messagesSnapshot(for: fork).last?.id, answer.id)
+            beforeLast.open()
+            try await turns.answer(ids[1], "Second answer")
+            let turn = try await call.value
+            let result = await oracle.settleOracleGroup(turn)
+            XCTAssertEqual(result.warnings.map(\.message), [])
+
+            await oracle.loadSessionsFromWorkspace()
+            for id in ids {
+                let chat = try XCTUnwrap(oracle.sessions.first { $0.id == id })
+                let outcome = oracle.latestOracleLaneOutcome(for: chat)
+                XCTAssertEqual(outcome?.turnID, turn.turnID)
+                XCTAssertEqual(outcome?.status, .completed)
+            }
+        }
+
         func testGroupSaveDropsTheOutcomeOfAnAnswerRemovedDuringTheWrite() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-remove-answer")
             addTeardownBlock { await fixture.cleanup() }
@@ -4560,7 +4581,7 @@ import XCTest
             return await fixture.window.oracleViewModel.aiQueriesService.isStreamCancelledForTesting(streamID)
         }
 
-        /// Runs the action once a fork is in the list, which is before its messages have loaded.
+        /// Runs the action once a fork is in the list. Its messages are already in memory by then.
         private func whenAForkAppears(in oracle: OracleViewModel, _ action: @escaping @MainActor () async -> Void) -> AnyCancellable {
             oracle.$sessions.first { $0.contains { $0.name.hasSuffix("(Forked)") } }.sink { _ in
                 Task { @MainActor in await action() }

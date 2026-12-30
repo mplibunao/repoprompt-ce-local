@@ -487,6 +487,7 @@ struct MessageBubble: View {
             MessageBubbleContent(
                 message: message,
                 viewModel: viewModel,
+                sessionID: sessionID,
                 isLatestMessage: isLatestMessage
             )
             .padding(12)
@@ -825,6 +826,7 @@ private struct ReasoningButton: View {
 private struct MessageBubbleContent: View {
     let message: AIChatMessage
     @ObservedObject var viewModel: OracleViewModel
+    let sessionID: UUID?
     let isLatestMessage: Bool
     @State private var isCollapsed = true
     @ObservedObject private var fontScale = FontScaleManager.shared
@@ -858,11 +860,10 @@ private struct MessageBubbleContent: View {
     @ViewBuilder
     private var reasoningButtonIfNeeded: some View {
         // Render a zero-size Color.clear placeholder when the reasoning button is hidden to prevent layout shifts.
-        if shouldShowReasoningButton {
-            let binding = viewModel.bindingForReasoningContent(of: message.id)
+        if shouldShowReasoningButton, let sessionID {
             HStack(spacing: 6) {
                 ReasoningButton(
-                    reasoningContent: binding,
+                    reasoningContent: viewModel.bindingForReasoningContent(of: message.id, in: sessionID),
                     isStreaming: isStreamingWithEmptyContent,
                     externalUpdateTick: viewModel.reasoningUpdateTick
                 )
@@ -878,11 +879,7 @@ private struct MessageBubbleContent: View {
 
     private var shouldShowReasoningButton: Bool {
         !message.isUser &&
-            (
-                !message.reasoningContent.isEmpty ||
-                    !viewModel.ephemeralState.reasoningContent(for: message.id).isEmpty ||
-                    (message.hasStartedReasoning && isStreamingWithEmptyContent)
-            )
+            (!message.reasoningContent.isEmpty || (message.hasStartedReasoning && isStreamingWithEmptyContent))
     }
 
     private var isStreamingWithEmptyContent: Bool {
