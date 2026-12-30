@@ -7,7 +7,7 @@ struct AgentStatusPillsRow: View {
     @ObservedObject var oracleViewModel: OracleViewModel
     @ObservedObject var promptManager: PromptViewModel
     let selectionCoordinator: WorkspaceSelectionCoordinator
-    @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel
+    let runtimeVM: AgentRuntimeSidebarViewModel
     let windowID: Int
 
     private var snapshot: AgentStatusPillsSnapshot {
@@ -77,12 +77,7 @@ struct AgentStatusPillsRow: View {
                     promptManager: promptManager,
                     openContextDrawerFiles: openContextDrawerFiles,
                     selectionCoordinator: selectionCoordinator,
-                    runtimeVM: runtimeVM,
-                    currentTabID: snapshot.currentTabID,
-                    activeAgentSessionID: snapshot.activeAgentSessionID,
-                    worktreeBindingsProvider: { sessionID, tabID in
-                        agentModeVM.worktreeBindings(forAgentSessionID: sessionID, tabID: tabID)
-                    }
+                    runtimeVM: runtimeVM
                 )
             }
         }

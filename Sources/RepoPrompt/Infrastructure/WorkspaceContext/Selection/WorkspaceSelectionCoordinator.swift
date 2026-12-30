@@ -142,9 +142,14 @@ final class WorkspaceSelectionCoordinator {
     }
 
     struct Change: Equatable {
-        let tabID: UUID?
+        /// A copy of a workspace has the same tab IDs, so the tab ID alone doesn't tell which tab changed.
+        let identity: WorkspaceSelectionIdentity?
         let selection: StoredSelection
         let source: Source
+
+        var tabID: UUID? {
+            identity?.tabID
+        }
     }
 
     struct TransactionResult: Equatable {
@@ -356,6 +361,13 @@ final class WorkspaceSelectionCoordinator {
         )
     }
 
+    /// Tells an open context panel that another window changed a tab's stored files, or that they can be found now. The
+    /// source makes the file view ignore it, because that is updated separately.
+    func announceStoredSelection(for identity: WorkspaceSelectionIdentity) {
+        guard let selection = workspaceManager?.composeTab(for: identity)?.selection else { return }
+        changeSubject.send(Change(identity: identity, selection: selection, source: .mcpPeerContext))
+    }
+
     func selectionSnapshot(
         for identity: WorkspaceSelectionIdentity,
         flushPendingUIIfActive: Bool = true
@@ -382,10 +394,11 @@ final class WorkspaceSelectionCoordinator {
         workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true, touchModified: false)
         let snapshot = activeSelectionSnapshot(flushPendingUI: false)
         guard snapshot.tabID != previousIdentity?.tabID || snapshot.selection != previousSelection else { return }
-        if let identity = activeSelectionIdentity() {
+        let identity = activeSelectionIdentity()
+        if let identity {
             recordSelectionRevision(for: identity)
         }
-        changeSubject.send(Change(tabID: snapshot.tabID, selection: snapshot.selection, source: .uiFlush))
+        changeSubject.send(Change(identity: identity, selection: snapshot.selection, source: .uiFlush))
     }
 
     @discardableResult
@@ -524,7 +537,7 @@ final class WorkspaceSelectionCoordinator {
                 workspaceManager: workspaceManager
             )
         }
-        let change = Change(tabID: identity.tabID, selection: selection, source: source)
+        let change = Change(identity: identity, selection: selection, source: source)
         if mirrorToUI, source.isMCPSelectionSource {
             changeSubject.send(change)
             await enqueueMCPSelectionMirror(
@@ -590,7 +603,7 @@ final class WorkspaceSelectionCoordinator {
             updateSelectionPresentation(after, for: identity, workspaceManager: workspaceManager)
         }
         if after != before, !mirrorToUI || source.isMCPSelectionSource {
-            changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
+            changeSubject.send(Change(identity: identity, selection: after, source: source))
         }
 
         if mirrorToUI, source.isMCPSelectionSource {
@@ -602,7 +615,7 @@ final class WorkspaceSelectionCoordinator {
             )
         } else if mirrorToUI, after != before {
             await applySelectionMirror {
-                changeSubject.send(Change(tabID: identity.tabID, selection: after, source: source))
+                changeSubject.send(Change(identity: identity, selection: after, source: source))
             }
         }
 

@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 
 struct AgentContextExportSource: Equatable {
+    let workspaceID: UUID?
     let tabID: UUID?
     let promptText: String
     let selection: StoredSelection
@@ -10,12 +11,18 @@ struct AgentContextExportSource: Equatable {
     let activeAgentSessionID: UUID?
     let worktreeBindings: [AgentSessionWorktreeBinding]
 
+    var selectionIdentity: WorkspaceSelectionIdentity? {
+        guard let workspaceID, let tabID else { return nil }
+        return WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+    }
+
     var hasWorktreeBindings: Bool {
         activeAgentSessionID != nil && !worktreeBindings.isEmpty
     }
 
     var exportContextIdentity: AgentContextExportIdentity {
         AgentContextExportIdentity(
+            workspaceID: workspaceID,
             tabID: tabID,
             selection: selection,
             activeAgentSessionID: activeAgentSessionID,
@@ -29,6 +36,8 @@ struct AgentContextExportSource: Equatable {
 }
 
 struct AgentContextExportIdentity: Equatable, Hashable {
+    /// A copy of a workspace has the same tab IDs.
+    let workspaceID: UUID?
     let tabID: UUID?
     let selection: StoredSelection
     let activeAgentSessionID: UUID?
@@ -72,6 +81,7 @@ struct AgentContextSelectionSummary: Equatable {
 }
 
 struct AgentContextExportSourceBuildRequest {
+    let workspaceID: UUID?
     let requestedTabID: UUID?
     let activeComposeTabID: UUID?
     let activePromptText: String
@@ -82,24 +92,43 @@ struct AgentContextExportSourceBuildRequest {
 }
 
 enum AgentContextExportSourceBuilder {
-    static func makeSource(_ request: AgentContextExportSourceBuildRequest) -> AgentContextExportSource {
-        let resolvedTabID = request.requestedTabID
-            ?? request.selectionSnapshot?.tabID
-            ?? request.activeComposeTabID
+    static func resolveSelection(
+        requestedTabID: UUID?,
+        activeComposeTabID: UUID?,
+        selectionSnapshot: WorkspaceSelectionCoordinator.Snapshot?,
+        composeTabs: [ComposeTabState]
+    ) -> (tabID: UUID?, tab: ComposeTabState?, selection: StoredSelection) {
+        let resolvedTabID = requestedTabID ?? selectionSnapshot?.tabID ?? activeComposeTabID
         let tab = resolvedTabID.flatMap { tabID in
-            request.composeTabs.first { $0.id == tabID }
+            composeTabs.first { $0.id == tabID }
         }
-        let selectionSnapshotApplies = request.selectionSnapshot?.tabID == resolvedTabID
+        let selectionSnapshotApplies = selectionSnapshot?.tabID == resolvedTabID
         let selection = selectionSnapshotApplies
-            ? request.selectionSnapshot?.selection ?? StoredSelection()
+            ? selectionSnapshot?.selection ?? StoredSelection()
             : tab?.selection ?? StoredSelection()
+        return (resolvedTabID, tab, selection)
+    }
+
+    static func makeSource(_ request: AgentContextExportSourceBuildRequest) -> AgentContextExportSource {
+        let (resolvedTabID, tab, selection) = resolveSelection(
+            requestedTabID: request.requestedTabID,
+            activeComposeTabID: request.activeComposeTabID,
+            selectionSnapshot: request.selectionSnapshot,
+            composeTabs: request.composeTabs
+        )
         let promptText = resolvedTabID == request.activeComposeTabID
             ? request.activePromptText
             : tab?.promptText ?? request.activePromptText
         let sessionID = request.explicitActiveAgentSessionID ?? tab?.activeAgentSessionID
-        let bindings = sessionID.map { request.worktreeBindingsProvider($0, resolvedTabID) } ?? []
+        let bindings: [AgentSessionWorktreeBinding] = sessionID.map { sessionID in
+            #if DEBUG
+                AgentModePerfDiagnostics.increment("context.exportSource.worktreeBindingsLookup", tabID: resolvedTabID)
+            #endif
+            return request.worktreeBindingsProvider(sessionID, resolvedTabID)
+        } ?? []
 
         return AgentContextExportSource(
+            workspaceID: request.workspaceID,
             tabID: resolvedTabID,
             promptText: promptText,
             selection: selection,
@@ -363,6 +392,9 @@ enum AgentContextExportResolver {
     }
 
     static func selectionSummary(for selection: StoredSelection) -> AgentContextSelectionSummary {
+        #if DEBUG
+            AgentModePerfDiagnostics.increment("context.selectionSummary.compute")
+        #endif
         let selectedFileKeys = Set(selection.selectedPaths.map(normalizedSelectionKey))
         let manualCodemapKeys = Set(selection.manualCodemapPaths.map(normalizedSelectionKey))
         var explicitFileKeys = selectedFileKeys.union(manualCodemapKeys)

@@ -1,8 +1,11 @@
+import Combine
 import SwiftUI
 
 private struct AgentContextDrawerSwitchKey: Equatable {
+    let workspaceID: UUID?
     let tabID: UUID?
     let activeAgentSessionID: UUID?
+    let contextLookupIdentity: AgentWorkspaceLookupContextIdentity
 }
 
 @MainActor
@@ -19,7 +22,8 @@ struct AgentContextControlDrawerView: View {
     @ObservedObject var detailStore: AgentContextDrawerDetailStore
     let isPresented: Bool
     @ObservedObject var promptManager: PromptViewModel
-    @ObservedObject var runtimeVM: AgentRuntimeSidebarViewModel
+    // Only the token estimate observes usage. Redrawing the drawer also resolves worktree bindings.
+    let runtimeVM: AgentRuntimeSidebarViewModel
     let contextBuilderAgentVM: ContextBuilderAgentViewModel
     let oracleViewModel: OracleViewModel
     let selectionCoordinator: WorkspaceSelectionCoordinator
@@ -27,13 +31,17 @@ struct AgentContextControlDrawerView: View {
     let windowID: Int
     let currentTabID: UUID?
     let activeAgentSessionID: UUID?
+    let contextLookupIdentity: AgentWorkspaceLookupContextIdentity
     let worktreeBindingsProvider: @MainActor (UUID, UUID?) -> [AgentSessionWorktreeBinding]
 
-    @StateObject private var modelCoordinator = AgentSelectedFilesModelCoordinator()
+    /// A test can pass its own, to read the list.
+    @StateObject var modelCoordinator = AgentSelectedFilesModelCoordinator()
     @State private var hoveredTab: AgentContextDrawerUIStore.Tab?
     @State private var observedSwitchKey: AgentContextDrawerSwitchKey?
     @State private var selectedFilesBlankingIdentity: AgentSelectedFilesModelIdentity?
     @State private var tokenBlankingSelection: StoredSelection?
+    // On the Context Builder tab no child reloads the model when the selection changes.
+    @State private var selectionChangeRevision: UInt64 = 0
     @ObservedObject private var fontScale = FontScaleManager.shared
 
     private var fontPreset: FontScalePreset {
@@ -41,7 +49,8 @@ struct AgentContextControlDrawerView: View {
     }
 
     private var exportContext: AgentContextExportViewContext {
-        AgentContextExportViewContext(
+        _ = selectionChangeRevision
+        return AgentContextExportViewContext(
             promptManager: promptManager,
             selectionCoordinator: selectionCoordinator,
             currentTabID: currentTabID,
@@ -56,8 +65,10 @@ struct AgentContextControlDrawerView: View {
 
     private var currentSwitchKey: AgentContextDrawerSwitchKey {
         AgentContextDrawerSwitchKey(
+            workspaceID: selectionCoordinator.activeSelectionIdentity()?.workspaceID,
             tabID: currentTabID ?? promptManager.activeComposeTabID,
-            activeAgentSessionID: activeAgentSessionID
+            activeAgentSessionID: activeAgentSessionID,
+            contextLookupIdentity: contextLookupIdentity
         )
     }
 
@@ -104,6 +115,9 @@ struct AgentContextControlDrawerView: View {
     }
 
     var body: some View {
+        #if DEBUG
+            let _ = AgentModePerfDiagnostics.increment("ui.body.contextDrawer")
+        #endif
         VStack(spacing: 0) {
             header
             Divider()
@@ -135,7 +149,16 @@ struct AgentContextControlDrawerView: View {
         }
         .onReceive(exportContext.selectionChangesPublisher) { change in
             guard exportContext.tabMatchesSelectionChange(change) else { return }
-            updateBlankingTargetsIfNeeded()
+            if isPresented {
+                selectionChangeRevision &+= 1
+            }
+            updateBlankingTargetsIfNeeded(reloadsFiles: true)
+        }
+        // The app can store the file view in the tab without sending a selection event.
+        .onReceive(runtimeVM.$snapshot.map(\.selectionSummary).removeDuplicates().dropFirst()) { _ in
+            if isPresented {
+                selectionChangeRevision &+= 1
+            }
         }
         .onChange(of: exportContext.modelRequestIdentity) { _, _ in
             updateBlankingTargetsIfNeeded()
@@ -292,18 +315,19 @@ struct AgentContextControlDrawerView: View {
         clearCompletedTokenBlankingIfNeeded()
     }
 
-    private func updateBlankingTargetsIfNeeded() {
+    private func updateBlankingTargetsIfNeeded(reloadsFiles: Bool = false) {
         if isSwitchBlankingSelectedFiles {
-            updateSwitchBlankingTargetIfNeeded()
+            updateSwitchBlankingTargetIfNeeded(reloadsFiles: reloadsFiles)
         } else {
             updateTokenBlankingSelectionIfNeeded()
         }
     }
 
-    private func updateSwitchBlankingTargetIfNeeded() {
+    /// `reloadsFiles` also reloads the same selection. A load that still runs can have looked before the files were there.
+    private func updateSwitchBlankingTargetIfNeeded(reloadsFiles: Bool) {
         guard isPresented, isSwitchBlankingSelectedFiles, !hasPendingSwitchKeyChange else { return }
         let request = exportContext.makeModelRequest(flushPendingUI: false)
-        let shouldRefreshTarget = selectedFilesBlankingIdentity != request.identity
+        let shouldRefreshTarget = reloadsFiles || selectedFilesBlankingIdentity != request.identity
         selectedFilesBlankingIdentity = request.identity
         captureTokenBlankingSelection()
         if shouldRefreshTarget {
@@ -320,7 +344,10 @@ struct AgentContextControlDrawerView: View {
     }
 
     private func captureTokenBlankingSelection() {
-        tokenBlankingSelection = promptManager.tokenCountingViewModel.currentExpectedSelectionForPublishedSnapshot()
+        // This also runs when a tab got other files. The file view can still have the older ones, so this only reads.
+        tokenBlankingSelection = promptManager.tokenCountingViewModel.expectedSelectionForPublishedSnapshot(
+            of: selectionCoordinator.activeSelectionSnapshot(flushPendingUI: false).selection
+        )
     }
 
     private func clearCompletedSelectedFilesBlankingIfNeeded(
@@ -385,6 +412,7 @@ struct AgentContextControlDrawerView: View {
                 modelCoordinator: modelCoordinator,
                 exportContext: exportContext,
                 isSwitchBlankingRows: isSwitchBlankingSelectedFiles,
+                isSwitchingComposeTab: promptManager.isSwitchingComposeTab,
                 browseModel: fileBrowseModel
             )
         case .builder:

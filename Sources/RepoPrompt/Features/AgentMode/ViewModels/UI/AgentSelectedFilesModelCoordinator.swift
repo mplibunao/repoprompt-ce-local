@@ -6,7 +6,8 @@ struct AgentSelectedFilesModelIdentity: Equatable, Hashable {
     let codeMapUsage: CodeMapUsage
 
     func hasSameMutationRoute(as other: AgentSelectedFilesModelIdentity) -> Bool {
-        exportContextIdentity.tabID == other.exportContextIdentity.tabID
+        exportContextIdentity.workspaceID == other.exportContextIdentity.workspaceID
+            && exportContextIdentity.tabID == other.exportContextIdentity.tabID
             && exportContextIdentity.activeAgentSessionID == other.exportContextIdentity.activeAgentSessionID
             && exportContextIdentity.worktreeBindingFingerprint == other.exportContextIdentity.worktreeBindingFingerprint
             && filePathDisplay == other.filePathDisplay

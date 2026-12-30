@@ -51,9 +51,14 @@ struct AgentContextExportViewContext {
     }
 
     var selectionSummary: AgentContextSelectionSummary {
-        AgentContextExportResolver.selectionSummary(
-            for: makeExportSource(flushPendingUI: false).selection
+        let request = makeSourceBuildRequest(flushPendingUI: false)
+        let resolved = AgentContextExportSourceBuilder.resolveSelection(
+            requestedTabID: request.requestedTabID,
+            activeComposeTabID: request.activeComposeTabID,
+            selectionSnapshot: request.selectionSnapshot,
+            composeTabs: request.composeTabs
         )
+        return AgentContextExportResolver.selectionSummary(for: resolved.selection)
     }
 
     var selectionChangesPublisher: AnyPublisher<WorkspaceSelectionCoordinator.Change, Never> {
@@ -65,7 +70,9 @@ struct AgentContextExportViewContext {
         makeModelRequest(flushPendingUI: false).identity
     }
 
-    func makeModelRequest(flushPendingUI: Bool = true) -> AgentSelectedFilesModelRequest {
+    /// `flushPendingUI` first stores what the file view shows. Pass false after the stored files changed: the file view
+    /// can still have the older ones, which must not be stored again.
+    func makeModelRequest(flushPendingUI: Bool) -> AgentSelectedFilesModelRequest {
         let source = makeExportSource(flushPendingUI: flushPendingUI)
         let cfg = promptManager.resolvePromptContext()
         let filePathDisplay = promptManager.filePathDisplayOption
@@ -89,40 +96,41 @@ struct AgentContextExportViewContext {
     }
 
     func makeExportSource(flushPendingUI: Bool = true) -> AgentContextExportSource {
+        AgentContextExportSourceBuilder.makeSource(makeSourceBuildRequest(flushPendingUI: flushPendingUI))
+    }
+
+    private func makeSourceBuildRequest(flushPendingUI: Bool) -> AgentContextExportSourceBuildRequest {
         let activeComposeTabID = promptManager.activeComposeTabID
         let requestedTabID = currentTabID ?? activeComposeTabID
         let selectionSnapshot = requestedTabID.flatMap {
             selectionCoordinator?.selectionSnapshot(for: $0, flushPendingUIIfActive: flushPendingUI)
         }
-        return AgentContextExportSourceBuilder.makeSource(
-            AgentContextExportSourceBuildRequest(
-                requestedTabID: requestedTabID,
-                activeComposeTabID: activeComposeTabID,
-                activePromptText: promptManager.promptText,
-                selectionSnapshot: selectionSnapshot,
-                composeTabs: promptManager.currentComposeTabs,
-                explicitActiveAgentSessionID: activeAgentSessionID,
-                worktreeBindingsProvider: { sessionID, tabID in
-                    worktreeBindingsProvider?(sessionID, tabID) ?? []
-                }
-            )
+        return AgentContextExportSourceBuildRequest(
+            workspaceID: selectionCoordinator?.activeSelectionIdentity()?.workspaceID,
+            requestedTabID: requestedTabID,
+            activeComposeTabID: activeComposeTabID,
+            activePromptText: promptManager.promptText,
+            selectionSnapshot: selectionSnapshot,
+            composeTabs: promptManager.currentComposeTabs,
+            explicitActiveAgentSessionID: activeAgentSessionID,
+            worktreeBindingsProvider: { sessionID, tabID in
+                worktreeBindingsProvider?(sessionID, tabID) ?? []
+            }
         )
     }
 
     func tabMatchesSelectionChange(_ change: WorkspaceSelectionCoordinator.Change) -> Bool {
-        let tabID = currentTabID
-            ?? selectionCoordinator?.activeTabID()
-            ?? promptManager.activeComposeTabID
-        return change.tabID == tabID
+        let activeIdentity = selectionCoordinator?.activeSelectionIdentity()
+        let tabID = currentTabID ?? activeIdentity?.tabID ?? promptManager.activeComposeTabID
+        return change.tabID == tabID && change.identity?.workspaceID == activeIdentity?.workspaceID
     }
 
     func activeSelectionMutationTarget(
         for source: AgentContextExportSource
     ) -> AgentContextSelectionMutationTarget? {
         guard let selectionCoordinator,
-              let sourceTabID = source.tabID,
               let identity = selectionCoordinator.activeSelectionIdentity(),
-              identity.tabID == sourceTabID
+              identity == source.selectionIdentity
         else { return nil }
         return AgentContextSelectionMutationTarget(
             identity: identity,

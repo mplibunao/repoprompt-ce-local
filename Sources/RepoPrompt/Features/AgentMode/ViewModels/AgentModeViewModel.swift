@@ -19748,9 +19748,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         tabID: UUID,
         rawPaths: [String]
     ) async {
+        // Another workspace can be open once the paths are resolved, and a copy of this one has the same tab IDs.
         guard !rawPaths.isEmpty,
               let promptManager,
-              let workspaceManager
+              let workspaceManager,
+              let workspaceID = workspaceManager.activeWorkspaceID
         else {
             return
         }
@@ -19767,15 +19769,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if promptManager.activeComposeTabID == tabID {
             workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true)
         }
-        guard var tab = workspaceManager.composeTab(with: tabID) else { return }
-        let updatedSelection = Self.selectionByPromotingPathsToFullSelection(
-            tab.selection,
-            paths: resolvedPaths,
-            lookupContext: lookupContext
-        )
-        guard updatedSelection != tab.selection else { return }
-        tab.selection = updatedSelection
-        workspaceManager.updateComposeTabStoredOnly(tab)
+        // The file view has to take the files too. The app stores what it shows before each token count, and the tab
+        // would lose them again.
+        await workspaceManager.selectionCoordinator?.transformSelection(
+            for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+        ) { selection in
+            Self.selectionByPromotingPathsToFullSelection(selection, paths: resolvedPaths, lookupContext: lookupContext)
+        }
+        if tabID == currentTabID {
+            syncRuntimeMetricsUIState()
+        }
     }
 
     static func shouldAttemptTaggedFileAutoSelection(
@@ -19817,6 +19820,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return resolvedPaths
     }
 
+    /// Selects the whole file for each path, but a file with selected lines keeps them. They are the user's own choice.
     nonisolated static func selectionByPromotingPathsToFullSelection(
         _ selection: StoredSelection,
         paths: [String],
@@ -19836,10 +19840,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             mergedPaths.append(path)
         }
 
-        let filteredSlices = existingSlices.filter {
-            !promotedKeys.contains(physicalizedSelectionKey($0.key, lookupContext: lookupContext))
-        }
-
         let normalizedSelection = StoredSelection(
             selectedPaths: existingPaths,
             manualCodemapPaths: logicalSelection.manualCodemapPaths,
@@ -19851,7 +19851,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             manualCodemapPaths: logicalSelection.manualCodemapPaths.filter {
                 !promotedKeys.contains(physicalizedSelectionKey($0, lookupContext: lookupContext))
             },
-            slices: filteredSlices,
+            slices: existingSlices,
             codemapAutoEnabled: selection.codemapAutoEnabled
         )
         return updatedSelection == normalizedSelection && logicalSelection == selection ? selection : updatedSelection

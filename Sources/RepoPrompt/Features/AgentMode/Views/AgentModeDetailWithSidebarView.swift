@@ -158,6 +158,7 @@ struct AgentModeDetailWithSidebarView: View {
                 selectionCoordinator: selectionCoordinator,
                 workspaceSearchService: workspaceSearchService,
                 activeAgentSessionID: statusPillsUI.snapshot.activeAgentSessionID,
+                contextLookupIdentity: statusPillsUI.snapshot.contextLookupIdentity,
                 agentModeVM: agentModeVM,
                 windowID: windowID,
                 currentTabID: currentTabID
@@ -228,6 +229,7 @@ struct AgentModeDetailWithSidebarView: View {
                 selectionCoordinator: selectionCoordinator,
                 workspaceSearchService: workspaceSearchService,
                 activeAgentSessionID: statusPillsUI.snapshot.activeAgentSessionID,
+                contextLookupIdentity: statusPillsUI.snapshot.contextLookupIdentity,
                 agentModeVM: agentModeVM,
                 windowID: windowID,
                 currentTabID: currentTabID
@@ -289,13 +291,11 @@ struct AgentModeDetailWithSidebarView: View {
     }
 
     private func syncRuntimeMetricsSelectionCount() {
-        guard let targetTabID = runtimeMetricsTargetTabID,
-              let snapshot = selectionCoordinator.selectionSnapshot(for: targetTabID, flushPendingUIIfActive: true)
-        else {
-            agentModeVM.syncRuntimeMetricsUIState(liveSelectedFileCount: nil, liveSelectionSummary: nil)
-            return
+        guard runtimeMetricsTargetTabID == agentModeVM.currentTabID else { return }
+        if let tabID = runtimeMetricsTargetTabID, tabID == selectionCoordinator.activeTabID() {
+            selectionCoordinator.flushPendingUISelectionToActiveTab()
         }
-        syncRuntimeMetricsSelectionCount(selection: snapshot.selection)
+        agentModeVM.syncRuntimeMetricsUIState()
     }
 
     private func syncRuntimeMetricsSelectionCountFromActiveUIIfCurrent() {
@@ -304,16 +304,9 @@ struct AgentModeDetailWithSidebarView: View {
     }
 
     private func syncRuntimeMetricsSelectionCount(from change: WorkspaceSelectionCoordinator.Change) {
-        guard change.tabID == runtimeMetricsTargetTabID else { return }
-        syncRuntimeMetricsSelectionCount(selection: change.selection)
-    }
-
-    private func syncRuntimeMetricsSelectionCount(selection: StoredSelection) {
-        let summary = AgentContextExportResolver.selectionSummary(for: selection)
-        agentModeVM.syncRuntimeMetricsUIState(
-            liveSelectedFileCount: summary.totalExplicitFileCount,
-            liveSelectionSummary: summary
-        )
+        guard change.tabID == agentModeVM.currentTabID else { return }
+        // A mirror can finish after another selection has already taken its place.
+        agentModeVM.syncRuntimeMetricsUIState()
     }
 }
 
@@ -363,6 +356,7 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
     let workspaceSearchService: WorkspaceSearchService
     @StateObject private var fileBrowseModel: AgentContextFileBrowseModel
     let activeAgentSessionID: UUID?
+    let contextLookupIdentity: AgentWorkspaceLookupContextIdentity
     let agentModeVM: AgentModeViewModel
     let windowID: Int
     let currentTabID: UUID?
@@ -377,6 +371,7 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
         selectionCoordinator: WorkspaceSelectionCoordinator,
         workspaceSearchService: WorkspaceSearchService,
         activeAgentSessionID: UUID?,
+        contextLookupIdentity: AgentWorkspaceLookupContextIdentity,
         agentModeVM: AgentModeViewModel,
         windowID: Int,
         currentTabID: UUID?,
@@ -405,6 +400,7 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
             )
         })
         self.activeAgentSessionID = activeAgentSessionID
+        self.contextLookupIdentity = contextLookupIdentity
         self.agentModeVM = agentModeVM
         self.windowID = windowID
         self.currentTabID = currentTabID
@@ -431,6 +427,7 @@ private struct AgentContextInspectorPresenter<PrimaryContent: View>: View {
                         windowID: windowID,
                         currentTabID: currentTabID,
                         activeAgentSessionID: activeAgentSessionID,
+                        contextLookupIdentity: contextLookupIdentity,
                         worktreeBindingsProvider: { sessionID, tabID in
                             agentModeVM.worktreeBindings(forAgentSessionID: sessionID, tabID: tabID)
                         }
