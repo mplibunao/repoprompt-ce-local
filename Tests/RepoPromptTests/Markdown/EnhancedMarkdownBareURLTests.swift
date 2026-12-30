@@ -372,7 +372,13 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             return Self.textView(showing: compiler.attributedString(from: Document(parsing: source)))
         }
 
-        func check(_ name: String, _ block: String, then next: String = "Next paragraph.") throws {
+        // `growth` is how much taller the finished reply may be than its two parts.
+        func check(
+            _ name: String,
+            _ block: String,
+            then next: String = "Next paragraph.",
+            growth: ClosedRange<CGFloat> = 0 ... 0
+        ) throws {
             let prefix = block + "\n\n"
             let frozen = render(prefix, frozen: true)
             let tail = render(next)
@@ -382,11 +388,14 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             for width: CGFloat in [640, 320] {
                 // The tail's view starts where the frozen view ends.
                 let tailTop = frozen.measuredHeight(constrainedTo: width)
-                _ = whole.measuredHeight(constrainedTo: width)
+                let wholeHeight = whole.measuredHeight(constrainedTo: width)
                 let layoutManager = try XCTUnwrap(whole.layoutManager)
                 let firstTailGlyph = layoutManager.glyphIndexForCharacter(at: (frozen.string as NSString).length)
                 let expected = layoutManager.lineFragmentRect(forGlyphAt: firstTailGlyph, effectiveRange: nil).minY
                 XCTAssertEqual(tailTop, expected, accuracy: 0.01, "First line after \(name) at \(width) pt")
+
+                let grown = wholeHeight - tailTop - tail.measuredHeight(constrainedTo: width)
+                XCTAssertTrue(growth.contains(grown), "\(name) at \(width) pt grows by \(grown) pt when it finishes")
             }
         }
 
@@ -398,10 +407,15 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         try check("unordered list", list)
         try check("ordered list", "1. First\n2. Second")
         try check("fenced code", "~~~\nx\n~~~")
-        try check("table", table)
         try check("plain text table", table + String(repeating: "\n| x | y |", count: 301))
         try check("paragraph before a list", "First paragraph.", then: list)
-        try check("tables on both sides", table, then: "Next paragraph.\n\n" + table)
+
+        // The tail's view can't see a table above the split, so it keeps the smaller margin for plain text.
+        try check("table", table, growth: 0 ... 3)
+        try check("paragraph and table", "First paragraph.\n\n" + table, growth: 0 ... 3)
+
+        // Both parts have the margin for a table, but the finished reply rounds its height only once.
+        try check("tables on both sides", table, then: "Next paragraph.\n\n" + table, growth: -1.5 ... 1)
     }
 
     #if DEBUG

@@ -10,7 +10,7 @@
 | 6. Measure the break once | Implemented | Second builder | `fix(markdown): count the line at a streaming split once` |
 | 7. Keep a byte order mark inside the reply | Implemented | Second builder | `fix(markdown): skip splits before a byte order mark` |
 | 8. Measure a reply at the width it was asked for | Implemented | Third builder | `fix(markdown): measure a reply at its new width` |
-| 9. Keep the line after a table in place when the reply finishes | Implemented | Third builder | `fix(markdown): keep the line after a split table in place` |
+| 9. Keep the line after a table in place when the reply finishes | Implemented | Third builder | `fix(markdown): keep the line after a split table in place`, `test(markdown): check the total height of a split reply again` |
 
 ## 1. Search and fences
 
@@ -51,11 +51,17 @@ This isn't part of the split. A finished reply is one view, and build 89 has the
 
 ## 9. First line after the split
 
-When a table ended the frozen part, the line after it moved up by 2.5 pt as the reply finished. The frozen view rounded its height up and added 2 pt of the margin that a view with a table gets. The whole reply adds both at its end. The frozen view now reports the exact position of the bottom of its last line. The spacing test compares that height with where the next line starts in the whole reply, at widths of 640 and 320 pt.
+When a table ended the frozen part, the line after it moved up by 2.5 pt as the reply finished. The frozen view rounded its height up and added 2 pt of the margin that a view with a table gets. The whole reply adds both at its end. The frozen view now reports the exact position of the bottom of its last line. The spacing test compares that height with where the next line starts in the whole reply, at widths of 640 and 320 pt. It also compares the total heights and allows only the differences listed under Limits.
 
 ## Limits
 
-When the only table is above the split, the streaming reply is up to 2.5 pt shorter than the finished one, because the tail's view adds the smaller margin for plain text. A reader who follows the end sees the text move by that much once, when the reply finishes.
+The line after a split keeps its place when the reply finishes, but the height of the whole reply can change. Below, a native table is one that AppKit draws, with at most 300 rows and 50,000 characters.
+
+- **Native table only above the split:** the finished reply is taller, by less than 3 pt. The tail's view can't see the table and adds 2 pt less margin than the finished reply. Rounding can add almost 1 pt. With Latin text the difference is 2.5 pt, or 1.5 pt if the reply starts with the table.
+- **Native tables on both sides:** the finished reply is less than 1.5 pt shorter or less than 1 pt taller. With Latin text it's 0.5 pt shorter.
+- **No native table above the split:** the difference is less than 1 pt either way. With Latin text there is none.
+
+The bounds follow from the rounding. The larger differences need text whose lines have fractional heights, such as Arabic, Thai, Tibetan or Khmer. No text is cut off, and a reader who follows the end sees the reply move by the difference once.
 
 A first block longer than 32 KiB never splits, even after it closes. If the second paragraph has no following blank line within that window, the resolver also skips the break before it. With no other break the app compiles the whole reply again on each update it displays.
 
@@ -65,4 +71,4 @@ In separate runs of a debug test build five hours apart, we also measured a fres
 
 The initial debug run passed 40 tests across `MarkdownPresentationUpdateTests`, `EnhancedMarkdownBareURLTests` and `AgentTranscriptRowBoundaryTests`, plus formatting, lint, guardrails and the RepoPrompt build. The fence, block and reveal tests failed against `ef8b04ac3`. Review replaced the extra hosted growth check with a regression test for an emoji at the search limit. The hosted tests measure installed text and signals. I didn't check scrolling in the app.
 
-After items 8 and 9, the same three suites passed with 44 tests, and formatting, lint and the RepoPrompt build passed. Without the flag of item 8, the new test failed at both widths. With the old rounding and margin of item 9, the spacing test failed in all four cases that have a native table above the split. An off-screen window with the text view, its SwiftUI wrapper and the 22,000-character reply showed the 108 pt loss on build 89's code and no loss with the flag. That window didn't change its width when it was minimized, so the live round has to repeat the minimize step in the app.
+After items 8 and 9, the same three suites passed with 44 tests, and formatting, lint and the RepoPrompt build passed. Without the flag of item 8, the new test failed at both widths. With the old rounding and margin of item 9, the spacing test failed in all three cases that have a native table above the split. With a table margin 4 pt larger, or with heights rounded up to multiples of 4 pt, the next line stayed in place and only the comparison of the total heights failed. A temporary sweep compiled 784 splits in seven scripts at 13, 14, 16 and 18 pt. The next line was in place in all of them. The finished reply was 0.81 to 2.83 pt taller with a native table only above the split. With native tables on both sides it was between 1.39 pt shorter and 0.89 pt taller, and without one above the split between 0.89 pt shorter and 0.80 pt taller. An off-screen window with the text view, its SwiftUI wrapper and the 22,000-character reply showed the 108 pt loss on build 89's code and no loss with the flag. That window didn't change its width when it was minimized, so the live round has to repeat the minimize step in the app.
