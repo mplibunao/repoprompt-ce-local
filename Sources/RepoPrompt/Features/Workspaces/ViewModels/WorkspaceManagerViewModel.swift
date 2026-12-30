@@ -6679,11 +6679,6 @@ class WorkspaceManagerViewModel: ObservableObject {
         await fileManager.restoreExpansionState(from: tab.expandedFolders)
         guard fileManager.isNewest(load) else { return }
         await fileManager.onActiveTabChangedHeavy(for: tab.id, selection: tab.selection)
-        // The end of a workspace switch clears the file view's tab. A load that still runs then stops without the files.
-        if fileManager.isNewest(load), fileManager.currentTabID == nil, activeWorkspace?.activeComposeTabID == tab.id {
-            tabToLoad = tab.id
-            Task { await loadTabInFront() }
-        }
         // Files that weren't found stay in the stored selection at least until the load is over. So do files that a
         // merge has stored since.
         if fileManager.isNewest(load), areFoldersShown, let stored = composeTabSnapshot(for: tab.id)?.selection,

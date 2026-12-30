@@ -183,6 +183,55 @@ import XCTest
 
         // MARK: - Working copy on a runtime
 
+        func testSwitchKeepsSelectedLinesThroughATokenCountAndSave() async throws {
+            try await checkSelectedLinesThroughATokenCountAndSave(restoring: false)
+        }
+
+        func testLaunchRestoreKeepsSelectedLinesThroughATokenCountAndSave() async throws {
+            try await checkSelectedLinesThroughATokenCountAndSave(restoring: true)
+        }
+
+        private func checkSelectedLinesThroughATokenCountAndSave(restoring: Bool) async throws {
+            let (window, workspace, fileURL) = try await openWorkspaceWithSelectedLine(restoring: restoring)
+            let tab = workspace.composeTabs[0]
+            func check(_ selection: StoredSelection?, _ place: String) {
+                XCTAssertEqual(selection?.selectedPaths, tab.selection.selectedPaths, place)
+                XCTAssertEqual(selection?.slices, tab.selection.slices, place)
+            }
+
+            check(window.workspaceFilesViewModel.snapshotSelection(), "the file view after opening")
+            XCTAssertTrue(window.promptManager.resolvePromptContext().includeFiles)
+            await window.promptManager.tokenCountingViewModel.forceImmediateRecount()
+            check(window.workspaceManager.composeTab(with: tab.id)?.selection, "the tab after counting tokens")
+
+            window.promptManager.promptText = "edited"
+            try await waitUntil("the tab to store the edit") {
+                window.workspaceManager.composeTab(with: tab.id)?.promptText == "edited"
+            }
+            try await waitForACleanVersion(window.workspaceManager)
+            let saved = try savedWorkspace(at: fileURL).composeTabs.first { $0.id == tab.id }
+            XCTAssertEqual(saved?.promptText, "edited")
+            check(saved?.selection, "the workspace file after saving")
+        }
+
+        func testEditingSelectedLinesAfterASwitchWritesOnlyToTheTab() async throws {
+            let (window, workspace, _) = try await openWorkspaceWithSelectedLine(restoring: false)
+            let files = window.workspaceFilesViewModel
+            let tab = workspace.composeTabs[0]
+            let path = tab.selection.selectedPaths[0]
+            let secondLine = [LineRange(start: 2, end: 2)]
+            _ = try await files.setSelectionSlices(entries: [.init(path: path, ranges: secondLine)], mode: .set)
+
+            let inTab = await files._testLoadSlicesForScope(
+                rootPath: workspace.repoPaths[0], scope: PartitionScope(workspaceID: workspace.id, tabID: tab.id), relativePath: "1.txt"
+            )
+            let inWorkspace = await files._testLoadSlicesForScope(
+                rootPath: workspace.repoPaths[0], scope: PartitionScope(workspaceID: workspace.id), relativePath: "1.txt"
+            )
+            XCTAssertEqual(inTab?.ranges, secondLine, "the tab's saved lines")
+            XCTAssertNil(inWorkspace, "the workspace without a tab")
+        }
+
         func testRestoreKeepsJournalOnlyEditsThroughTheNextSave() async throws {
             let storage = try makeDomainRuntimeStorage()
             let firstTab = ComposeTabState(name: "First", promptText: "first saved")
@@ -848,6 +897,37 @@ import XCTest
         }
 
         // MARK: - Runtime fixture
+
+        private func openWorkspaceWithSelectedLine(restoring: Bool) async throws -> (WindowState, WorkspaceModel, URL) {
+            let root = try makeTestDirectory()
+            let path = root.appendingPathComponent("1.txt").path
+            try "first\nsecond\nthird\n".write(toFile: path, atomically: true, encoding: .utf8)
+            let selection = StoredSelection(selectedPaths: [path], slices: [path: [LineRange(start: 1, end: 1)]])
+            let tab = ComposeTabState(name: "One", selection: selection)
+            let workspace = WorkspaceModel(
+                name: "Selected lines \(UUID().uuidString)", repoPaths: [root.path], composeTabs: [tab], activeComposeTabID: tab.id
+            )
+            let storage = try makeDomainRuntimeStorage()
+            let runtime = try await startDomainRuntime(on: storage)
+            let window: WindowState
+            let fileURL: URL
+            if restoring {
+                fileURL = try await createSavedWorkspace(workspace, in: runtime, storage: storage)
+                _ = await runtime.shutdown()
+                let restarted = try await startDomainRuntime(on: storage)
+                let windowStates = try beginLaunchRestore()
+                window = await makeDomainRuntimeWindow(on: restarted)
+                windowStates.finishRestoreSessionLoadForTesting(entries: [entry(for: workspace)])
+                try await waitUntil("the restore to return") { !window.isWorkspaceRestoreInFlight }
+            } else {
+                window = await makeDomainRuntimeWindow(on: runtime)
+                fileURL = try await createSavedWorkspace(workspace, in: runtime, storage: storage)
+                try await switchWindow(window, to: workspace.id)
+            }
+            await window.workspaceFilesViewModel.waitForPendingPresentationTasks()
+            XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
+            return (window, workspace, fileURL)
+        }
 
         private func makeWorkspace(_ label: String, prompt: String, isPinned: Bool = false) -> WorkspaceModel {
             let tab = ComposeTabState(name: "Prompt", isPinned: isPinned, promptText: prompt)

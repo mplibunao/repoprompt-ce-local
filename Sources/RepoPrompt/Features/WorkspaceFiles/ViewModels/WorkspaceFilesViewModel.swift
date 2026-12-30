@@ -1399,21 +1399,11 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     func setWorkspaceManager(_ manager: WorkspaceManagerViewModel) {
         workspaceManager = manager
-        currentWorkspaceID = manager.activeWorkspaceID
+        setCurrentWorkspaceID(manager.activeWorkspaceID)
         manager.addWorkspaceDidSwitchListener(label: "fileManager") { [weak self] workspace in
             MainActor.assumeIsolated {
-                self?.launchPresentationTask { [weak self] in
-                    await self?.handleWorkspaceSwitch(to: workspace)
-                }
+                self?.setCurrentWorkspaceID(workspace?.id)
             }
-        }
-        if let activeWorkspace = manager.activeWorkspace {
-            launchPresentationTask { [weak self] in
-                await self?.handleWorkspaceSwitch(to: activeWorkspace)
-            }
-        } else {
-            currentSlicesByRoot.removeAll()
-            requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
         }
     }
 
@@ -1428,7 +1418,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         pendingPresentationTasks[taskID] = task
     }
 
-    /// Waits for concrete workspace-switch and stored-selection presentation tasks that were
+    /// Waits for stored-selection presentation tasks that were
     /// synchronously registered before this barrier, including work they register in turn.
     /// Callers must not invoke this from inside a tracked presentation task.
     func waitForPendingPresentationTasks() async {
@@ -1440,66 +1430,16 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    /// Explicitly set the current workspace ID (used during workspace restoration to ensure timing)
+    /// The tab already owns the selected lines when the workspace announces the switch.
+    /// A click during the switch may even have brought another tab to the front.
     @MainActor
     func setCurrentWorkspaceID(_ id: UUID?) {
         currentWorkspaceID = id
-    }
+        guard id == nil else { return }
 
-    @MainActor
-    private func handleWorkspaceSwitch(to workspace: WorkspaceModel?) async {
-        #if DEBUG
-            let switchSlicesStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
-        #endif
-        currentWorkspaceID = workspace?.id
         currentTabID = nil
-        guard let workspaceID = workspace?.id else {
-            currentSlicesByRoot.removeAll()
-            requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-            #if DEBUG
-                WorkspaceRestorePerfLog.event(
-                    "workspaceFiles.workspaceSwitchSlices.clear",
-                    fields: [
-                        "duration": switchSlicesStartMS.map { WorkspaceRestorePerfLog.formatElapsedMS(since: $0) } ?? "notMeasured"
-                    ]
-                )
-            #endif
-            return
-        }
-
-        #if DEBUG
-            WorkspaceRestorePerfLog.event(
-                "workspaceFiles.workspaceSwitchSlices.begin",
-                fields: [
-                    "workspaceID": WorkspaceRestorePerfLog.shortID(workspaceID),
-                    "rootCount": "\(rootFolders.count)"
-                ]
-            )
-        #endif
-        var refreshed: [String: [String: PartitionStore.StoredSlices]] = [:]
-        for root in rootFolders {
-            let rootPath = root.standardizedFullPath
-            let data = await selectionSliceCoordinator.loadSlices(
-                forRootPath: rootPath,
-                scope: PartitionScope(workspaceID: workspaceID)
-            )
-            if !data.isEmpty {
-                refreshed[rootPath] = data
-            }
-        }
-        currentSlicesByRoot = refreshed
+        currentSlicesByRoot.removeAll()
         requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-        #if DEBUG
-            WorkspaceRestorePerfLog.event(
-                "workspaceFiles.workspaceSwitchSlices.end",
-                fields: [
-                    "workspaceID": WorkspaceRestorePerfLog.shortID(workspaceID),
-                    "rootCount": "\(rootFolders.count)",
-                    "rootsWithSlices": "\(refreshed.count)",
-                    "duration": switchSlicesStartMS.map { WorkspaceRestorePerfLog.formatElapsedMS(since: $0) } ?? "notMeasured"
-                ]
-            )
-        #endif
     }
 
     @MainActor

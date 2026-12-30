@@ -140,8 +140,6 @@ import XCTest
             let copy = try await makeCopy(of: stage)
             let identity = WorkspaceSelectionIdentity(workspaceID: copy.id, tabID: tabID)
             try await switchWindow(window, to: copy.id)
-            // The end of a workspace switch clears the line ranges in the file view, so they're only stored after it.
-            await window.workspaceFilesViewModel.waitForPendingPresentationTasks()
             let part = StoredSelection(selectedPaths: [files[0]], slices: [files[0]: [LineRange(start: 1, end: 1)]])
             _ = await window.selectionCoordinator.persistSelection(part, for: identity, source: .mcpTabContext)
             let browseModel = makeBrowseModel(for: window)

@@ -134,8 +134,7 @@ import XCTest
         }
 
         /// During a workspace switch, the file view is empty until the folders are shown. A click must not store that.
-        /// Once they are, the user can change the files of the tab in front while the rest of the switch still runs. The
-        /// end of the switch clears the file view's tab, which must not leave a click without its files.
+        /// Once they are, the user can change the files of the tab in front or click a tab whose files load after the switch.
         func testClickingATabWhileItsWorkspaceOpensOrClosesKeepsBothTabs() async throws {
             enum Moment {
                 case closing, beforeTheFolders, afterTheFolders, afterTheFoldersAndBack, asTheSwitchEnds
@@ -153,11 +152,14 @@ import XCTest
                 let front = moment == .afterTheFoldersAndBack ? 0 : 1
                 var expected = stage.tabs.map(\.selection.selectedPaths)
                 var click: Task<Void, Never>?
-                var isTabCleared = false
                 let clickTabTwo = { @MainActor in click = Task { await prompts.switchComposeTab(stage.tabs[1].id) } }
                 let folderHold = WindowRestoreHold()
+                let clickHold = WindowRestoreHold()
                 defer {
-                    Task { await folderHold.open() }
+                    Task {
+                        await folderHold.open()
+                        await clickHold.open()
+                    }
                     manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting(nil)
                     manager.setComposeTabFastStateDidApplyHandlerForTesting(nil)
                     manager.setWorkspaceFoldersDidShowHandlerForTesting(nil)
@@ -197,14 +199,17 @@ import XCTest
                     }
                 case .asTheSwitchEnds:
                     manager.setWorkspaceFoldersDidShowHandlerForTesting {
-                        if click == nil, manager.activeWorkspaceID == stage.workspaceID {
-                            clickTabTwo()
+                        guard click == nil, manager.activeWorkspaceID == stage.workspaceID else { return }
+                        clickTabTwo()
+                        let held = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                            await clickHold.workspaceID == stage.workspaceID
                         }
+                        XCTAssertTrue(held, "tab Two came to the front before the switch ended")
                     }
-                    // The file view shows tab Two next, but its files are only loaded after this.
+                    // Let the workspace switch finish between showing tab Two and loading its files.
                     manager.setComposeTabFastStateDidApplyHandlerForTesting { tabID in
-                        guard tabID == stage.tabs[1].id, !isTabCleared else { return }
-                        isTabCleared = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) { fileView.currentTabID == nil }
+                        guard tabID == stage.tabs[1].id else { return }
+                        await clickHold.enterAndWait(workspaceID: stage.workspaceID)
                     }
                 }
                 await startupTestAwaitBounded("closing didn't finish: \(label)", seconds: 30) {
@@ -213,12 +218,12 @@ import XCTest
                 await startupTestAwaitBounded("opening didn't finish: \(label)", seconds: 30) {
                     try? await self.switchWindow(stage.first, to: stage.workspaceID)
                 }
+                await clickHold.open()
                 await store.setRootLoadWillStartHandler(nil)
                 let didHold = await folderHold.workspaceID != nil
                 XCTAssertEqual(didHold, moment == .beforeTheFolders, "the folders waited for the click: \(label)")
                 let started = try XCTUnwrap(click, label)
                 await startupTestAwaitBounded("the click didn't finish: \(label)", seconds: 30) { await started.value }
-                XCTAssertEqual(isTabCleared, moment == .asTheSwitchEnds, "the click waited for the end of the switch: \(label)")
 
                 XCTAssertEqual(prompts.activeComposeTabID, stage.tabs[front].id, label)
                 let isShown = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
