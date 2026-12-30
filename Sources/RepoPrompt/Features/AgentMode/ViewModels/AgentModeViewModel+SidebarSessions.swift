@@ -661,6 +661,35 @@ extension AgentModeViewModel {
         return projection
     }
 
+    func clearArchiveConfirmation(for projection: SidebarListProjection) -> SidebarDeleteConfirmation? {
+        let tabs = projection.archivedSessionTabsForHeader
+        guard let workspaceID = projection.workspaceID, !tabs.isEmpty,
+              canPerformDirectSidebarCommand(workspaceID: workspaceID),
+              let resolve = promptManager?.agentSessionCascadeSnapshotResolver
+        else { return nil }
+
+        // A collapsed archive has no row metadata. Resolve the full filtered list only on Clear.
+        let ids = projection.archivedSessionIDByStashedTabID.isEmpty
+            ? archivedSidebarSessionMetadata(for: tabs, lookup: archivedSidebarSessionLookup()).sessionIDByStashedTabID
+            : projection.archivedSessionIDByStashedTabID
+        var archived: Set<PromptViewModel.ArchivedTabMutationTarget> = []
+        var sessionIDs: [AgentSidebarSelectionIdentity: UUID?] = [:]
+        for tab in tabs {
+            archived.insert(.init(stashedTabID: tab.id, tabID: tab.tab.id))
+            sessionIDs.updateValue(ids[tab.id], forKey: .archived(stashedTabID: tab.id, tabID: tab.tab.id))
+        }
+        return SidebarDeleteConfirmation(targets: .init(
+            workspaceID: workspaceID,
+            activeDeleteTabIDs: [],
+            archivedDeleteTargets: archived,
+            stashTabIDs: [],
+            pinTabIDs: [],
+            unpinTabIDs: [],
+            sessionIDs: sessionIDs,
+            confirmedCascade: resolve([], archived, .close)
+        ))
+    }
+
     func sidebarBulkMutationTargets(
         selectionState: AgentSidebarSelectionState,
         projection: SidebarListProjection,

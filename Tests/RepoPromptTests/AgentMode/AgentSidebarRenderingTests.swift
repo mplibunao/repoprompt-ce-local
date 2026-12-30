@@ -141,6 +141,135 @@
             XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.last?.name, "New title")
         }
 
+        func testDeleteKeepsThePreviousChatOfTheSameTab() async throws {
+            enum Path: CaseIterable { case open, archived, workspaceChanged }
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let store = AgentSessionDataService()
+            await store.test_setWorkspaceRootOverride(root)
+            addTeardownBlock {
+                await store.test_finishMetadataIndexJobs()
+                try FileManager.default.removeItem(at: root)
+            }
+
+            for path in Path.allCases {
+                let fixture = Fixture(chatCount: 2)
+                fixture.enableRowCommands()
+                let vm = fixture.viewModel
+                let prompt = fixture.prompt
+                vm.test_setSidebarAutoArchiveDependencies(promptManager: prompt, workspaceManager: fixture.manager)
+                _ = prompt.setComposeTabsRemovalPreflight { tabs, reason, workspace in
+                    await vm.preflightComposeTabsRemoval(tabs, reason: reason, workspaceID: workspace)
+                }
+                _ = prompt.addComposeTabsDidRemoveListener { tabs, ids, reason, workspace in
+                    await vm.handleComposeTabsDidRemove(tabs, sessionIDsByTabID: ids, reason: reason, workspaceID: workspace)
+                }
+                vm.test_setAgentSessionDeleter { id, workspace in
+                    try await store.deleteAgentSession(id: id, for: workspace)
+                }
+
+                let tab = fixture.workspace.composeTabs[1]
+                let selected = try XCTUnwrap(tab.activeAgentSessionID)
+                let old = AgentSession(composeTabID: tab.id, name: "Earlier")
+                let current = AgentSession(id: selected, composeTabID: tab.id, name: "Current")
+                let oldFile = try await store.saveAgentSession(old, for: fixture.workspace)
+                let before = try Data(contentsOf: oldFile)
+                let currentFile = try await store.saveAgentSession(current, for: fixture.workspace)
+                var entries = vm.ownerValidatedSessionIndex
+                // The index prefers the previous chat once the tab loses its explicit link.
+                entries[old.id] = indexedChat(old.id, tabID: tab.id, at: .distantFuture)
+                fixture.installIndex(entries)
+
+                var archived: Set<PromptViewModel.ArchivedTabMutationTarget> = []
+                if path == .archived {
+                    let stash = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+                    fixture.workspace.stashedTabs = [stash]
+                    archived.insert(.init(stashedTabID: stash.id, tabID: tab.id))
+                    fixture.publishTabs()
+                }
+                let report = await prompt.deleteComposeAndStashedTabs(
+                    composeTabIDs: path == .archived ? [] : [tab.id],
+                    archivedTargets: archived,
+                    onProjectionRemovalCommitted: { _ in
+                        if path == .workspaceChanged {
+                            let other = WorkspaceModel(name: "Other", repoPaths: [], ephemeralFlag: true)
+                            fixture.manager.workspaces.append(other)
+                            fixture.manager.activeWorkspace = other
+                        }
+                    }
+                )
+
+                XCTAssertTrue(report.rejections.isEmpty && report.cleanupIssues.isEmpty, "\(path) failed to remove the chat")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: currentFile.path), "The confirmed file must go (\(path))")
+                XCTAssertEqual(try? Data(contentsOf: oldFile), before, "The earlier file must stay (\(path))")
+                if path != .workspaceChanged {
+                    XCTAssertEqual(vm.ownerValidatedSessionIndex[old.id], entries[old.id], "The earlier index entry must stay (\(path))")
+                    XCTAssertNil(vm.ownerValidatedSessionIndex[selected], "The confirmed index entry must go (\(path))")
+                }
+            }
+        }
+
+        func testClearKeepsChatsArchivedAfterConfirmationOpened() async throws {
+            enum Archive: CaseIterable { case collapsed, paged, filtered }
+            for archive in Archive.allCases {
+                let fixture = Fixture(chatCount: 4)
+                fixture.enableRowCommands()
+                let vm = fixture.viewModel
+                vm.test_setSidebarAutoArchiveDependencies(promptManager: fixture.prompt, workspaceManager: fixture.manager)
+                let original = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+                let second = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+                fixture.workspace.stashedTabs = [original, second]
+                vm.sessionSidebarArchivedVisibleSessionCount = 1
+                if archive == .filtered {
+                    vm.setSessionSidebarSearchText("\"\(original.tab.name)\"")
+                }
+                fixture.publishTabs()
+                let projection = fixture.projection(expanded: archive != .collapsed)
+                let confirmation = try XCTUnwrap(vm.clearArchiveConfirmation(for: projection))
+                let later = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+                fixture.workspace.stashedTabs.append(later)
+                fixture.publishTabs()
+                vm.clearSessionSidebarSearchText()
+
+                await vm.performSidebarBulkAction(
+                    .delete, origin: .command, commandProgressPlacement: .archivedHeader,
+                    targets: confirmation.targets, promptManager: fixture.prompt
+                )
+                let kept = archive == .filtered ? [second.id, later.id] : [later.id]
+                XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs.map(\.id), kept, "Clear must remove only the original matches (\(archive))")
+            }
+        }
+
+        func testClearStopsWhenAnArchivedChatOrItsChildrenChange() async throws {
+            for replaceParent in [true, false] {
+                let fixture = Fixture(chatCount: 3)
+                fixture.enableRowCommands()
+                let vm = fixture.viewModel
+                vm.test_setSidebarAutoArchiveDependencies(promptManager: fixture.prompt, workspaceManager: fixture.manager)
+                let original = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+                fixture.workspace.stashedTabs = [original]
+                fixture.publishTabs()
+                let confirmation = try XCTUnwrap(vm.clearArchiveConfirmation(for: fixture.projection()))
+                let other = fixture.workspace.composeTabs[1]
+                if replaceParent {
+                    fixture.workspace.stashedTabs[0].tab.activeAgentSessionID = UUID()
+                    fixture.publishTabs(refreshList: false)
+                } else {
+                    var entries = vm.ownerValidatedSessionIndex
+                    try entries[XCTUnwrap(other.activeAgentSessionID)]?.parentSessionID = original.tab.activeAgentSessionID
+                    fixture.installIndex(entries)
+                }
+
+                await vm.performSidebarBulkAction(
+                    .delete, origin: .command, commandProgressPlacement: .archivedHeader,
+                    targets: confirmation.targets, promptManager: fixture.prompt
+                )
+                XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, fixture.workspace.stashedTabs, "Clear must spare a changed family (replacement \(replaceParent))")
+                XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.last?.id, other.id, "Clear must spare a new child")
+                XCTAssertEqual(vm.ui.sessionSidebar.selectionState.notice?.severity, .warning)
+                XCTAssertEqual(fixture.prompt.sidebarWorkspaceSnapshot?.stashedTabs, fixture.workspace.stashedTabs, "A refused Clear must refresh the archive")
+            }
+        }
+
         func testDeleteStopsIfTheTabChangesChatDuringPreflight() async throws {
             let fixture = Fixture(chatCount: 2)
             fixture.enableRowCommands()
@@ -158,7 +287,7 @@
             let token = fixture.prompt.setComposeTabsRemovalPreflight { ids, _, _ in
                 XCTAssertEqual(ids, [tabID])
                 fixture.replaceSecondChat(with: replacement)
-                return .proceed
+                return .proceed(sessionIDsByTabID: [:])
             }
             defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
 
@@ -210,7 +339,7 @@
                     if duringPreflight {
                         fixture.replaceSecondChat(with: replacement, refreshList: false)
                     }
-                    return .proceed
+                    return .proceed(sessionIDsByTabID: [:])
                 }
                 defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
                 try await perform(.delete, targets: targets, in: fixture)
@@ -250,7 +379,7 @@
             var reachedPreflight = false
             let token = fixture.prompt.setComposeTabsRemovalPreflight { _, _, _ in
                 reachedPreflight = true
-                return .proceed
+                return .proceed(sessionIDsByTabID: [:])
             }
             defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
             try await perform(.delete, targets: targets, in: fixture)
@@ -278,7 +407,7 @@
                 entries[childID]?.parentSessionID = parentID
                 fixture.installIndex(entries)
                 fixture.publishTabs(refreshList: false)
-                return .proceed
+                return .proceed(sessionIDsByTabID: [:])
             }
             defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
             try await deleteArchivedRow(parent, chatID: parentID, in: fixture)
@@ -699,14 +828,14 @@
                 return host
             }
 
-            func projection() -> AgentModeViewModel.SidebarListProjection {
+            func projection(expanded: Bool = true) -> AgentModeViewModel.SidebarListProjection {
                 viewModel.sidebarListProjection(
                     workspaceID: workspace.id,
                     composeTabs: workspace.composeTabs,
                     stashedTabs: workspace.stashedTabs,
                     currentTabID: workspace.activeComposeTabID,
                     sidebarSnapshot: viewModel.ui.sessionSidebar.snapshot,
-                    archivedSessionsExpanded: true,
+                    archivedSessionsExpanded: expanded,
                     showComposeTabsWithoutAgentSessions: true
                 )
             }

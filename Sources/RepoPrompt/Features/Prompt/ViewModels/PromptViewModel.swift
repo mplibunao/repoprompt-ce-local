@@ -273,7 +273,7 @@ class PromptViewModel: ObservableObject {
     }
 
     enum ComposeTabRemovalDecision: Equatable {
-        case proceed
+        case proceed(sessionIDsByTabID: [UUID: UUID])
         case abort(ComposeTabRemovalFailure)
     }
 
@@ -298,6 +298,7 @@ class PromptViewModel: ObservableObject {
     typealias ComposeTabsProjectionRemovalCallback = @MainActor (_ actualRemovedTabIDs: Set<UUID>) -> Void
     typealias ComposeTabsDidRemoveListener = @MainActor @Sendable (
         _ tabIDs: Set<UUID>,
+        _ sessionIDsByTabID: [UUID: UUID],
         _ reason: ComposeTabRemovalReason,
         _ workspaceID: UUID
     ) async -> [ComposeTabPostRemovalIssue]
@@ -2715,19 +2716,20 @@ class PromptViewModel: ObservableObject {
         reason: ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> ComposeTabRemovalDecision {
-        guard let hook = composeTabsRemovalPreflight?.hook else { return .proceed }
+        guard let hook = composeTabsRemovalPreflight?.hook else { return .proceed(sessionIDsByTabID: [:]) }
         return await hook(tabIDs, reason, workspaceID)
     }
 
     @MainActor
     private func notifyComposeTabsDidRemove(
         _ tabIDs: Set<UUID>,
+        sessionIDsByTabID: [UUID: UUID],
         reason: ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> [ComposeTabPostRemovalIssue] {
         var issues: [ComposeTabPostRemovalIssue] = []
         for listener in Array(composeTabsDidRemoveListeners.values) {
-            await issues.append(contentsOf: listener(tabIDs, reason, workspaceID))
+            await issues.append(contentsOf: listener(tabIDs, sessionIDsByTabID, reason, workspaceID))
         }
         return issues.sorted { $0.tabID.uuidString < $1.tabID.uuidString }
     }
@@ -2761,6 +2763,7 @@ class PromptViewModel: ObservableObject {
     @MainActor
     private func runPostProjectionComposeTabCleanup(
         _ tabIDs: Set<UUID>,
+        sessionIDsByTabID: [UUID: UUID],
         worktreeScopedTabIDs: Set<UUID>,
         reason: ComposeTabRemovalReason,
         workspaceID: UUID
@@ -2770,7 +2773,9 @@ class PromptViewModel: ObservableObject {
         }
         await notifyComposeTabsWillClose(tabIDs, reason: reason)
         await cleanupMCPStateForClosingTabs(tabIDs)
-        let issues = await notifyComposeTabsDidRemove(tabIDs, reason: reason, workspaceID: workspaceID)
+        let issues = await notifyComposeTabsDidRemove(
+            tabIDs, sessionIDsByTabID: sessionIDsByTabID, reason: reason, workspaceID: workspaceID
+        )
         await releaseTabWorktreeScopes(worktreeScopedTabIDs, keepingActiveWorkspaceTabs: true)
         #if DEBUG
             for tabID in tabIDs {
@@ -4255,13 +4260,14 @@ class PromptViewModel: ObservableObject {
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed before preflight.")
         }
+        let sessionIDsByTabID: [UUID: UUID]
         switch await runComposeTabsRemovalPreflight(
             tabsBeingClosed,
             reason: reason,
             workspaceID: workspace.id
         ) {
-        case .proceed:
-            break
+        case let .proceed(ids):
+            sessionIDsByTabID = ids
         case let .abort(failure):
             logComposeTabRemovalAbort(failure)
             return ComposeTabMutationReport(rejections: [ComposeTabMutationRejection(
@@ -4375,6 +4381,7 @@ class PromptViewModel: ObservableObject {
             manager.pollAndSaveState()
             await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
                 tabsBeingClosed,
+                sessionIDsByTabID: sessionIDsByTabID,
                 worktreeScopedTabIDs: worktreeScopedTabIDs,
                 reason: reason,
                 workspaceID: workspace.id
@@ -4433,6 +4440,7 @@ class PromptViewModel: ObservableObject {
         manager.pollAndSaveState()
         await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
             tabsBeingClosed,
+            sessionIDsByTabID: sessionIDsByTabID,
             worktreeScopedTabIDs: worktreeScopedTabIDs,
             reason: reason,
             workspaceID: workspace.id
@@ -4748,13 +4756,14 @@ class PromptViewModel: ObservableObject {
         }
         let stashedTabsToDelete = currentStashedTabs.filter { stashedTabIDs.contains($0.id) }
         let tabIDs = Set(stashedTabsToDelete.map(\.tab.id))
+        let sessionIDsByTabID: [UUID: UUID]
         switch await runComposeTabsRemovalPreflight(
             tabIDs,
             reason: .deleteStashed,
             workspaceID: workspace.id
         ) {
-        case .proceed:
-            break
+        case let .proceed(ids):
+            sessionIDsByTabID = ids
         case let .abort(failure):
             logComposeTabRemovalAbort(failure)
             report.rejections.append(ComposeTabMutationRejection(
@@ -4796,6 +4805,7 @@ class PromptViewModel: ObservableObject {
         report.removedStashedTabIDs.formUnion(stashedTabsToDelete.map(\.id))
         await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
             tabIDs,
+            sessionIDsByTabID: sessionIDsByTabID,
             worktreeScopedTabIDs: Set(stashedTabsToDelete.lazy.filter { $0.tab.worktreeScope != nil }.map(\.tab.id)),
             reason: .deleteStashed,
             workspaceID: workspace.id

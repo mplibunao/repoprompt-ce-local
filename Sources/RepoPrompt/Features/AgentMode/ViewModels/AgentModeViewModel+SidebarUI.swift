@@ -145,6 +145,10 @@ extension AgentModeViewModel {
             && !selectionState.showsSelectionPresentation
     }
 
+    func archivedSessionID(for tab: ComposeTabState) -> UUID? {
+        tab.activeAgentSessionID ?? preferredSidebarEntry(for: tab.id, tabName: tab.name)?.id
+    }
+
     func sidebarRowIsCurrent(_ identity: AgentSidebarSelectionIdentity, workspaceID: UUID?, sessionID: UUID?) -> Bool {
         guard let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID else { return false }
         switch identity {
@@ -156,8 +160,7 @@ extension AgentModeViewModel {
             return boundSessionID(for: tabID) == sessionID
         case let .archived(stashedTabID, tabID):
             guard let stashed = workspace.stashedTabs.first(where: { $0.id == stashedTabID && $0.tab.id == tabID }) else { return false }
-            let currentID = stashed.tab.activeAgentSessionID ?? preferredSidebarEntry(for: tabID, tabName: stashed.tab.name)?.id
-            return currentID == sessionID
+            return archivedSessionID(for: stashed.tab) == sessionID
         }
     }
 
@@ -182,9 +185,12 @@ extension AgentModeViewModel {
         ) else { return }
 
         let workspaceID = targets.workspaceID
-        var pendingRows: [(row: AgentSidebarSelectionIdentity, sessionID: UUID?)] = commandProgressPlacement == .archivedHeader
-            ? [] : presentationTargets.map { ($0, targets.sessionIDs[$0] ?? nil) }
+        var pendingRows = presentationTargets.map { (row: $0, sessionID: targets.sessionIDs[$0] ?? nil) }
+        var cascadeChanged = false
         let onCascadeResolved: @MainActor (PromptViewModel.AgentSessionCascadePlan) -> Void = { plan in
+            if let confirmed = targets.confirmedCascade, plan != confirmed {
+                cascadeChanged = true
+            }
             for (tabID, sessionIDs) in plan.composeSessionIDs {
                 for id in sessionIDs {
                     pendingRows.append((.active(tabID: tabID), id))
@@ -196,7 +202,7 @@ extension AgentModeViewModel {
             }
         }
         let contextIsCurrent: @MainActor () -> Bool = { [weak self] in
-            guard let self, let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID,
+            guard !cascadeChanged, let self, let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID,
                   ui.sessionSidebar.isCurrentBulkAction(token: token, workspaceID: workspaceID)
             else { return false }
             return pendingRows.allSatisfy { row, sessionID in
@@ -279,7 +285,7 @@ extension AgentModeViewModel {
                 )
             }
         }
-        if notice != nil, origin == .selection,
+        if notice != nil, origin == .selection || commandProgressPlacement == .archivedHeader,
            let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID
         {
             promptManager.loadComposeTabsFromWorkspace(workspace)

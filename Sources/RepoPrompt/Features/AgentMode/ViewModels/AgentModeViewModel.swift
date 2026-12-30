@@ -3532,7 +3532,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // Required persistence is the only vetoable removal phase.
         listeners.addToken(
             promptManager.setComposeTabsRemovalPreflight { [weak self] tabIDs, reason, workspaceID in
-                guard let self else { return .proceed }
+                guard let self else { return .proceed(sessionIDsByTabID: [:]) }
                 return await preflightComposeTabsRemoval(tabIDs, reason: reason, workspaceID: workspaceID)
             }
         ) { [weak promptManager] token in
@@ -3547,9 +3547,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             promptManager?.removeComposeTabsWillCloseListener(token)
         }
         listeners.addToken(
-            promptManager.addComposeTabsDidRemoveListener { [weak self] tabIDs, reason, workspaceID in
+            promptManager.addComposeTabsDidRemoveListener { [weak self] tabIDs, sessionIDsByTabID, reason, workspaceID in
                 guard let self else { return [] }
-                return await handleComposeTabsDidRemove(tabIDs, reason: reason, workspaceID: workspaceID)
+                return await handleComposeTabsDidRemove(
+                    tabIDs, sessionIDsByTabID: sessionIDsByTabID, reason: reason, workspaceID: workspaceID
+                )
             }
         ) { [weak promptManager] token in
             promptManager?.removeComposeTabsDidRemoveListener(token)
@@ -16108,7 +16110,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 message: "A target session changed after required persistence completed."
             ))
         }
-        return .proceed
+        // After the tabs leave the workspace, looking up a tab can find an older chat.
+        var sessionIDsByTabID: [UUID: UUID] = [:]
+        if reason == .deleteStashed {
+            for stash in workspaceManager?.activeWorkspace?.stashedTabs ?? [] where tabIDs.contains(stash.tab.id) {
+                sessionIDsByTabID[stash.tab.id] = archivedSessionID(for: stash.tab)
+            }
+        } else {
+            for tabID in tabIDs {
+                sessionIDsByTabID[tabID] = boundSessionID(for: tabID)
+            }
+        }
+        return .proceed(sessionIDsByTabID: sessionIDsByTabID)
     }
 
     /// The archive removes the tab's MCP routing before it drops the chat. A Codex start that waits for
@@ -16124,16 +16137,31 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     func handleComposeTabsDidRemove(
         _ tabIDs: Set<UUID>,
+        sessionIDsByTabID: [UUID: UUID] = [:],
         reason: PromptViewModel.ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> [PromptViewModel.ComposeTabPostRemovalIssue] {
         if reason != .stash {
-            // Deleting by tab doesn't find a chat whose first file is still being written.
+            // A chat's first write can still be choosing its destination.
             await savedChats.waitForAllWrites()
         }
         let removalWorkspace = workspaceManager?.workspaces.first(where: { $0.id == workspaceID })
         var issues: [PromptViewModel.ComposeTabPostRemovalIssue] = []
         let orderedTabIDs = tabIDs.sorted(by: { $0.uuidString < $1.uuidString })
+
+        func deleteChats(for removedTabIDs: Set<UUID>, in workspace: WorkspaceModel) async -> [UUID: Error] {
+            var failures: [UUID: Error] = [:]
+            var visited: Set<UUID> = []
+            for tabID in orderedTabIDs where removedTabIDs.contains(tabID) {
+                guard let id = sessionIDsByTabID[tabID], visited.insert(id).inserted else { continue }
+                do {
+                    try await agentSessionDeleter(id, workspace)
+                } catch {
+                    failures[tabID] = error
+                }
+            }
+            return failures
+        }
 
         func tabIsRemoved(_ tabID: UUID, from workspace: WorkspaceModel) -> Bool {
             !workspace.composeTabs.contains(where: { $0.id == tabID })
@@ -16176,7 +16204,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             message: "The chat was recreated before durable cleanup."
                         )
                     })
-                    let failures = await agentSessionsBatchDeleter(durableTabIDs, removalWorkspace)
+                    let failures = await deleteChats(for: durableTabIDs, in: removalWorkspace)
                     issues.append(contentsOf: failures.map { tabID, failure in
                         .init(tabID: tabID, reason: reason, message: failure.localizedDescription)
                     })
@@ -16262,7 +16290,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             #endif
             let capturedSession = capturedSessionsByTabID[tabID] ?? nil
-            let boundID = capturedBoundSessionIDByTabID[tabID] ?? nil
+            let boundID = sessionIDsByTabID[tabID] ?? capturedSession?.activeAgentSessionID
             if let session = capturedSession {
                 if sessions[tabID] == nil {
                     removePendingUIRefresh(for: tabID)
@@ -16315,9 +16343,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                workspaceManager == nil || workspaceManager?.activeWorkspaceID == workspaceID,
                tabCleanupIsStillOwned
             {
-                removeSessionIndex(forTabID: tabID)
+                if let id = sessionIDsByTabID[tabID] {
+                    removeSessionIndex(sessionID: id)
+                }
                 tabDraftText.removeValue(forKey: tabID)
-                sessionIndexStore.removeSortDate(forTabID: tabID)
+                if !ownerValidatedSessionIndex.values.contains(where: { $0.tabID == tabID }) {
+                    sessionIndexStore.removeSortDate(forTabID: tabID)
+                }
             }
             #if DEBUG
                 AgentModePerfDiagnostics.markSidebarDeleteAgentCleanupComplete(
@@ -16341,7 +16373,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                         message: "The chat was recreated before durable cleanup."
                     )
                 })
-                let failures = await agentSessionsBatchDeleter(durableTabIDs, durableWorkspace)
+                let failures = await deleteChats(for: durableTabIDs, in: durableWorkspace)
                 for tabID in failures.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
                     guard let failure = failures[tabID] else { continue }
                     print("[AgentModeVM] Failed to delete removed session data for \(tabID): \(failure)")
