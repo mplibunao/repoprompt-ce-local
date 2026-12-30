@@ -711,7 +711,8 @@ final class ClaudeCompatiblePluginBridgeTests: XCTestCase {
             _ = try XCTUnwrap(viewModel.test_installPersistentSessionBinding(sessionID: legacyID, on: initial, updateWorkspaceMetadata: true))
             initial.hasLoadedPersistedState = false
             let legacy = await viewModel.ensureSessionReady(tabID: tabID)
-            XCTAssertEqual(legacy.selectedModelRaw, model)
+            // The chat was saved without an effort, so it also gets the last one picked for its model.
+            XCTAssertEqual(ClaudeModelSpecifier(raw: legacy.selectedModelRaw).baseModel, model)
             XCTAssertNil(legacy.contextWindowCapacity, "A stored window is never promoted to capacity")
             XCTAssertEqual(legacy.codexContextUsage?.lastTotalTokens, 180_000, "The legacy cap is not a ceiling")
             XCTAssertEqual(legacy.codexContextUsage?.modelContextWindow, 150_000, "It stays as historical display data")
