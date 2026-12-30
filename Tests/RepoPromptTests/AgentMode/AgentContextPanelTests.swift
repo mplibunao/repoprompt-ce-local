@@ -286,26 +286,48 @@ import XCTest
         /// A pick in the composer's `@` list and the send both add their files like this. The app often stores what the file
         /// view shows, also while it sends the message.
         func testAFileTaggedInAMessageStaysInTheTabAndShowsInTheOpenPanel() async throws {
-            let stage = try await makeStage()
-            let (window, files, tab) = (stage.window, stage.files, stage.workspace.composeTabs[0])
-            let identity = WorkspaceSelectionIdentity(workspaceID: stage.workspace.id, tabID: tab.id)
-            let part = StoredSelection(selectedPaths: [files[0]], slices: [files[0]: [LineRange(start: 1, end: 1)]])
-            let list = AgentSelectedFilesModelCoordinator()
-            _ = openPanel(of: window, browseModel: makeBrowseModel(for: window), list: list)
-            _ = await window.selectionCoordinator.persistSelection(part, for: identity, source: .mcpTabContext)
-            try await waitUntil("the part in the panel") { list.model?.source.selection == part && !list.isLoading }
-
-            await window.agentModeViewModel.promoteSelectionPathsToFullContext(tabID: tab.id, rawPaths: ["2.txt"])
-            await window.workspaceFilesViewModel.waitForPendingPresentationTasks()
-            window.selectionCoordinator.flushPendingUISelectionToActiveTab()
-
-            let stored = window.workspaceManager.composeTab(for: identity)?.selection
-            XCTAssertEqual(Set(stored?.selectedPaths ?? []), Set(files), "the tab after storing the file view")
+            let (stage, part, list) = try await openPanelWithASelectedLine()
+            let stored = await tag(["2.txt"], in: stage)
+            XCTAssertEqual(Set(stored?.selectedPaths ?? []), Set(stage.files), "the tab after storing the file view")
             XCTAssertEqual(stored?.slices, part.slices)
             try await waitUntil("both files in the panel") { list.rowSplit.rows.count == 2 && !list.isLoading }
         }
 
+        /// The composer's `@` list starts with the tab's own files, and each send tags the mentioned files once more.
+        func testAFileWithASelectedLineKeepsItWhenItIsTagged() async throws {
+            let (stage, part, list) = try await openPanelWithASelectedLine()
+            // The other file makes the panel load its list again.
+            let stored = await tag(["1.txt", "2.txt"], in: stage)
+            XCTAssertEqual(stored?.slices, part.slices, "the tab after storing the file view")
+            try await waitUntil("both files in the panel") { list.rowSplit.rows.count == 2 && !list.isLoading }
+            let row = list.rowSplit.rows.first { $0.displayName == "1.txt" }
+            XCTAssertEqual(row?.kind, .slices, "the file in the panel")
+            XCTAssertEqual(row?.lineRanges, part.slices[stage.files[0]], "the lines in the panel")
+        }
+
         // MARK: - Helpers
+
+        /// Tab One has only the first line of its file selected, and the panel shows that.
+        private func openPanelWithASelectedLine() async throws -> (Stage, StoredSelection, AgentSelectedFilesModelCoordinator) {
+            let stage = try await makeStage()
+            let (window, file) = (stage.window, stage.files[0])
+            let identity = WorkspaceSelectionIdentity(workspaceID: stage.workspace.id, tabID: stage.workspace.composeTabs[0].id)
+            let part = StoredSelection(selectedPaths: [file], slices: [file: [LineRange(start: 1, end: 1)]])
+            let list = AgentSelectedFilesModelCoordinator()
+            _ = openPanel(of: window, browseModel: makeBrowseModel(for: window), list: list)
+            _ = await window.selectionCoordinator.persistSelection(part, for: identity, source: .mcpTabContext)
+            try await waitUntil("the part in the panel") { list.model?.source.selection == part && !list.isLoading }
+            return (stage, part, list)
+        }
+
+        /// Tags files in tab One like a pick or a send, and stores what the file view shows after that.
+        private func tag(_ names: [String], in stage: Stage) async -> StoredSelection? {
+            let (window, tab) = (stage.window, stage.workspace.composeTabs[0])
+            await window.agentModeViewModel.promoteSelectionPathsToFullContext(tabID: tab.id, rawPaths: names)
+            await window.workspaceFilesViewModel.waitForPendingPresentationTasks()
+            window.selectionCoordinator.flushPendingUISelectionToActiveTab()
+            return window.workspaceManager.composeTab(with: tab.id)?.selection
+        }
 
         /// Lets the windows save in turn until a whole round changes nothing. A window can save once more shortly after a
         /// change, so the first round isn't quiet yet.

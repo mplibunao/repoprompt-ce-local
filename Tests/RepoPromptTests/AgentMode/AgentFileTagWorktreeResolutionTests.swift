@@ -82,7 +82,7 @@ final class AgentFileTagWorktreeResolutionTests: XCTestCase {
         )
 
         XCTAssertEqual(updated.selectedPaths, [logicalPath])
-        XCTAssertTrue(updated.slices.isEmpty)
+        XCTAssertEqual(updated.slices, [logicalPath: [LineRange(start: 1, end: 1)]])
         XCTAssertFalse(updated.selectedPaths.contains { $0.contains(fixture.worktreeRoot.path) })
     }
 

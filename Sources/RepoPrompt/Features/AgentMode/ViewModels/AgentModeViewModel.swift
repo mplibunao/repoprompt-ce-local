@@ -19415,6 +19415,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return resolvedPaths
     }
 
+    /// Selects the whole file for each path, but a file with selected lines keeps them. They are the user's own choice.
     nonisolated static func selectionByPromotingPathsToFullSelection(
         _ selection: StoredSelection,
         paths: [String],
@@ -19434,10 +19435,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             mergedPaths.append(path)
         }
 
-        let filteredSlices = existingSlices.filter {
-            !promotedKeys.contains(physicalizedSelectionKey($0.key, lookupContext: lookupContext))
-        }
-
         let normalizedSelection = StoredSelection(
             selectedPaths: existingPaths,
             manualCodemapPaths: logicalSelection.manualCodemapPaths,
@@ -19449,7 +19446,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             manualCodemapPaths: logicalSelection.manualCodemapPaths.filter {
                 !promotedKeys.contains(physicalizedSelectionKey($0, lookupContext: lookupContext))
             },
-            slices: filteredSlices,
+            slices: existingSlices,
             codemapAutoEnabled: selection.codemapAutoEnabled
         )
         return updatedSelection == normalizedSelection && logicalSelection == selection ? selection : updatedSelection
