@@ -6360,6 +6360,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         defer {
             session.finishPersistentBindingTransition(generation: transitionGeneration)
             republishCurrentTabAfterUnchangedBindingTransition(session, bindingBefore: transitionToken.binding)
+            // Opening a chat again can leave the index unchanged, and then nothing else refreshes the
+            // sidebar. The tab's row would keep the replaced chat's ID, which its commands act on.
+            syncSidebarUIState(refresh: true, reason: .metadataUpdated)
         }
         let hydrationRequest = AgentSessionHydrationRequest(
             workspace: workspace,

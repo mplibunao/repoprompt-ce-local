@@ -7,6 +7,7 @@
 | Keep selected chats and related tabs tied to their original IDs | Implemented | Sidebar port, selection review | `fix(sidebar): check selected and related chats before removal` |
 | Stop removal when a related chat is open in another tab or a new archived child appears | Implemented | Sidebar port, archive review | `fix(sidebar): recheck related chats before deleting a parent` |
 | Check indexed chats on selected rows and allow explicit copies | Implemented | Sidebar port, ownership review | `fix(sidebar): distinguish indexed chats from explicit copies` |
+| Refresh a tab's row after a link opens another chat in it | Implemented | Sidebar port, debug-app check | `fix(sidebar): refresh a tab's row after a link changes its chat` |
 
 ## Scope
 
@@ -21,6 +22,8 @@ Following upstream PR 1147 (`e0de86492`), the open list and the archive each ide
 A reorder should keep an unfinished rename, but a different chat can open in the same tab. The row now ties its editor and confirmation to the chat ID. Rename checks that ID before changing the title. Delete checks again after the app prepares to remove the tab. The lists share a date that updates when the calendar day changes. As in upstream PR 1374, the sidebar compares live worktree bindings and merge status even before the session index has an entry for the chat.
 
 When a user selects several rows, the sidebar records each chat ID at selection time, including tabs that have yet to get one. A replacement clears the selection and closes the confirmation when the list refreshes. Delete and Archive check the remaining rows after waits. They also check which chat led the app to include each child tab. An older child can share a tab with an unrelated chat, so comparing tab IDs alone could remove both.
+
+A link can open another chat in a tab. Until this port, the row changed only if loading the chat changed the session index or its dates. Opening an earlier chat again often changes neither, so the row kept the ID of the chat it replaced. The link now refreshes the sidebar when it ends, whether or not it opened the chat.
 
 The sidebar consults the indexed merge badge only when the live chat has no merge operations. A completed operation suppresses an old conflict from the index.
 
@@ -50,6 +53,15 @@ The sidebar checks each pending row before removal. A live chat ID takes precede
 If neither tab has an explicit link, the index alone can't settle which tab belongs to the chat. Deletion by chat ID and Clear remain under #734.
 
 ## Evidence
+
+With the refresh after a link, 211 tests passed in eight sidebar, chat loading and link suites. Formatting, strict lint and the RepoPrompt build passed.
+
+- In the debug app, before this fix, Rename was open on chat A's row when a link opened chat B in the same tab. The sheet didn't close, and pressing Rename changed B's title. Build 89's code has the same link route and a Rename without a chat check, so the fault isn't new.
+- A temporary test repeated those steps with the real list and rename sheet in an off-screen window. Without the refresh, the row still held B's ID while the tab showed A, and Rename gave B the title typed for A. With the refresh, the row held A's ID, the link to B closed the sheet, and both chats kept their titles.
+- The same temporary test ran with the refresh but without the chat ID as the row's view identity. The sheet didn't close and Rename changed B's title, so closing the sheet needs both.
+- The committed test follows a link to another chat and a link back, and checks the ID in the row after each. Without the refresh it fails after the link back. It doesn't open the sheet.
+
+The debug app hasn't run with this fix yet. The temporary test didn't open the Delete confirmation.
 
 On the build 89 base, 62 tests passed, including 18 rendering tests and five archive tests. Formatting, strict lint and the RepoPrompt build passed.
 
