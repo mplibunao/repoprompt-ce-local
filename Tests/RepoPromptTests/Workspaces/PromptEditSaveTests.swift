@@ -1925,6 +1925,7 @@ import XCTest
             guard var tab = manager.composeTab(for: row.identity(tabID)) else { return XCTFail("\(row.label): no tab for \(text)") }
             tab.promptText = text
             XCTAssertTrue(manager.updateComposeTabStoredOnly(tab, inWorkspaceID: row.workspace.id), row.label)
+            manager.showReplacedPrompt(of: tab, in: row.workspace.id)
         }
 
         /// Another writer changes the runtime's newest document and saves it, or only commits it to the journal
