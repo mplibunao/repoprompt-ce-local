@@ -23,6 +23,15 @@ import XCTest
         private let routingUnavailableMessage = "Codex startup failed: MCP routing was not confirmed for this run."
         private let savedThreadID = "saved-thread"
         private let savedRolloutPath = "/tmp/codex-routing-readiness-saved-rollout.jsonl"
+        private let signInFailure = CodexNativeSessionController.Event.serverRequestIssue(.init(
+            requestID: .int(2),
+            method: "account/chatgptAuthTokens/refresh",
+            kind: .authTokensRefreshFailed,
+            message: "token refresh failed"
+        ))
+        private let signInRefusal = CodexAppServerClient.ClientError.requestFailed(
+            .init(method: "turn/start", code: -32600, message: "external auth is active", data: nil, isAnswer: true)
+        )
         private var storageRoot: URL!
 
         override func setUp() async throws {
@@ -149,9 +158,8 @@ import XCTest
         }
 
         /// A resumed thread whose route never confirms replaces nothing: what a save would write
-        /// still names the saved thread, and the run fails once without a first turn. A caller
-        /// outside startup that already installed a policy for its run, as the event-stream restart
-        /// does, still stages its start behind one routing wait of its own.
+        /// still names the saved thread, and the run fails once without a first turn. A restart
+        /// outside a send, as a recovery makes, also stages its start behind one routing wait.
         func testUnroutedResumePublishesNothing() async throws {
             try await withRoutingFixture(routesOnPolicyInstall: false) { fixture in
                 installSavedThread(on: fixture.session)
@@ -170,7 +178,7 @@ import XCTest
             }
 
             try await withRoutingFixture(routesOnPolicyInstall: false, routingTimeoutMs: 60000) { fixture in
-                let label = "policy already installed"
+                let label = "restart outside a send"
                 installSavedThread(on: fixture.session)
                 fixture.session.runState = .running
                 fixture.session.beginRunAttempt(source: "codex-routing-readiness-restart")
@@ -178,7 +186,6 @@ import XCTest
                 let restart = Task {
                     await coordinator.ensureCodexNativeSession(
                         session: fixture.session,
-                        policyAlreadyInstalled: true,
                         preserveExistingRunID: true
                     )
                 }
@@ -443,14 +450,8 @@ import XCTest
                 XCTAssertFalse(recoveryFailed, "stall recovery reported the held start unrecoverable")
                 XCTAssertEqual(fixture.controller.snapshotReadCount, 0, "stall recovery probed the held start's thread")
 
-                let authIssue = CodexNativeSessionController.ServerRequestIssue(
-                    requestID: .int(1),
-                    method: "account/chatgptAuthTokens/refresh",
-                    kind: .authTokensRefreshFailed,
-                    message: "token refresh failed"
-                )
                 await coordinator.test_handleCodexNativeEvent(
-                    .serverRequestIssue(authIssue),
+                    signInFailure,
                     session: session,
                     sourceController: fixture.controller
                 )
@@ -498,15 +499,9 @@ import XCTest
                 await MCPRoutingWaiter.cleanup(runID: runID)
 
                 let coordinator = fixture.viewModel.test_codexCoordinator
-                let authIssue = CodexNativeSessionController.ServerRequestIssue(
-                    requestID: .int(2),
-                    method: "account/chatgptAuthTokens/refresh",
-                    kind: .authTokensRefreshFailed,
-                    message: "token refresh failed"
-                )
                 let recovery = Task {
                     await coordinator.test_handleCodexNativeEvent(
-                        .serverRequestIssue(authIssue),
+                        signInFailure,
                         session: fixture.session,
                         sourceController: fixture.controller
                     )
@@ -559,6 +554,443 @@ import XCTest
             }
         }
 
+        /// A run that took the chat over while an earlier run's sign-in was being refreshed isn't
+        /// touched by that refresh: it goes on, its message isn't sent a second time, and it doesn't
+        /// fail with the earlier run's reason.
+        func testLateSignInRefreshLeavesTheRunThatReplacedItsOwnAlone() async throws {
+            for result in [CodexManagedAuthRefreshResult.recovered(account: nil), .requiresUserLogin(message: "Sign in again.")] {
+                let refreshGate = StartupTestHeldGate()
+                let controllers = StartupTestCodexControllerRecorder()
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: true,
+                    controllers: controllers,
+                    authRecovery: CountingAuthRecovery(gate: refreshGate, result: result)
+                ) { fixture in
+                    fixture.cleanup.heldGates.append(refreshGate)
+                    let first = try fixture.submit("first")
+                    try await startupTestJoin(first.task)
+                    let recovery = Task {
+                        await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                            signInFailure,
+                            session: fixture.session,
+                            sourceController: fixture.controller
+                        )
+                    }
+                    fixture.cleanup.join(recovery)
+                    try await startupTestEventually { refreshGate.isWaiting }
+
+                    try await startupTestSettle(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                    let second = try fixture.submit("second")
+                    try await startupTestJoin(second.task)
+                    refreshGate.release()
+                    guard await startupTestJoinBounded(recovery, "\(result): the late recovery didn't finish") else { return }
+
+                    XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts), [["first"], ["second"]], "\(result)")
+                    XCTAssertEqual(fixture.session.runState, .running, "\(result)")
+                    XCTAssertEqual(fixture.errorTexts, [], "\(result)")
+                }
+            }
+        }
+
+        /// A sign-in failure during a turn arrives in the task that reads Codex's events, and its repair
+        /// replaces the connection which that task reads. The message still goes out once more, on the
+        /// new connection, also when the send itself fails during the refresh, because the reconnect closed
+        /// its connection, or only after the message went out again. A follow-up typed during the refresh comes back instead of taking its
+        /// place. An attempt gets one refresh, so a second sign-in failure ends the run, even while the
+        /// message is still on its way.
+        func testSignInFailureDuringATurnResendsTheMessageOnceAndASecondOneEndsTheRun() async throws {
+            enum SendFailure: CaseIterable {
+                case none
+                case duringTheRefresh
+                case afterTheReconnect
+                case afterTheResend
+            }
+            for sendFailure in SendFailure.allCases {
+                let label = "send failure: \(sendFailure)"
+                let refreshGate = StartupTestHeldGate()
+                let authRecovery = CountingAuthRecovery(gate: refreshGate)
+                let controllers = StartupTestCodexControllerRecorder()
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: true,
+                    controllers: controllers,
+                    authRecovery: authRecovery
+                ) { fixture in
+                    let sendHold = StartupTestHeldGate()
+                    let resendHold = StartupTestHeldGate()
+                    fixture.cleanup.heldGates.append(contentsOf: [refreshGate, sendHold, resendHold])
+                    let events = AsyncStream<CodexNativeSessionController.Event>.makeStream()
+                    fixture.controller.liveEvents = events
+                    if sendFailure != .none {
+                        fixture.controller.startUserTurnHold = sendHold
+                        fixture.controller.startUserTurnError = signInRefusal
+                    }
+                    let first = try fixture.submit("first")
+                    try await startupTestEventually { fixture.controller.startUserTurnTexts == ["first"] }
+                    if sendFailure == .none {
+                        try await startupTestJoin(first.task)
+                    }
+
+                    events.continuation.yield(signInFailure)
+                    try await startupTestEventually { refreshGate.isWaiting }
+                    if sendFailure == .none {
+                        XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "follow-up", tabID: fixture.tabID), .submitted)
+                        try await startupTestEventually { !fixture.session.codexDispatchSerialGate.hasOutstandingTicket }
+                        XCTAssertEqual(fixture.session.draftText, "follow-up")
+                        // What the Agent Mode view does when it disappears. Its runs go on.
+                        fixture.viewModel.test_codexCoordinator.stop()
+                    }
+                    if sendFailure == .duringTheRefresh {
+                        sendHold.release()
+                        try await startupTestEventually { fixture.controller.failedStartUserTurnCount == 1 }
+                    } else {
+                        controllers.configure = { $0.startUserTurnHold = resendHold }
+                    }
+                    let errorsBeforeResend = fixture.errorTexts
+                    refreshGate.release()
+                    let resent = await startupTestWaitBounded {
+                        controllers.controllers.map(\.startUserTurnTexts) == [["first"], ["first"]]
+                    }
+                    XCTAssertTrue(resent, "\(label): \(controllers.controllers.map(\.startUserTurnTexts))")
+                    guard resent, let replacement = controllers.controllers.last else { return }
+                    if sendFailure == .afterTheResend {
+                        resendHold.release()
+                        try await startupTestEventually { fixture.session.runningStatusText == "Waiting for response…" }
+                    }
+                    if sendFailure == .afterTheReconnect || sendFailure == .afterTheResend {
+                        sendHold.release()
+                        try await startupTestEventually { fixture.controller.failedStartUserTurnCount == 1 }
+                        resendHold.release()
+                    }
+                    try await startupTestJoin(first.task)
+                    XCTAssertEqual(first.phase, .accepted, label)
+                    XCTAssertEqual(fixture.session.runState, .running, label)
+                    XCTAssertNotNil(fixture.session.activeRunOwnership, label)
+                    XCTAssertEqual(fixture.errorTexts, errorsBeforeResend, label)
+
+                    try await startupTestSettle(on: fixture) {
+                        await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                            self.signInFailure,
+                            session: fixture.session,
+                            sourceController: replacement
+                        )
+                    }
+                    XCTAssertEqual(fixture.session.runState, .failed, label)
+                    XCTAssertEqual(fixture.errorTexts, errorsBeforeResend + ["token refresh failed"], label)
+                    XCTAssertEqual(authRecovery.refreshCount, 1, label)
+                    XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts), [["first"], ["first"]], label)
+                }
+            }
+        }
+
+        /// Codex can leave the message that goes out again unanswered. The run's watchdog then reads the
+        /// thread, also when the Agent Mode view has disappeared. The waiting send doesn't end the run
+        /// before that. If the thread can't be read either, nothing shows that Codex has the message, so the
+        /// run fails and a handoff that went with the message stays for the next one.
+        func testWatchdogSettlesAnUnansweredResend() async throws {
+            for threadIsReadable in [true, false] {
+                let label = threadIsReadable ? "readable thread" : "unreadable thread"
+                let controllers = StartupTestCodexControllerRecorder()
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: true,
+                    controllers: controllers,
+                    authRecovery: CountingAuthRecovery(),
+                    stallWatchdogThreshold: 60
+                ) { fixture in
+                    let session = fixture.session
+                    let resendHold = StartupTestHeldGate()
+                    let shutdownHold = StartupTestHeldGate()
+                    fixture.cleanup.heldGates.append(contentsOf: [resendHold, shutdownHold])
+                    session.pendingHandoff = .init(payload: "handoff", createdAt: Date())
+                    fixture.controller.startUserTurnError = signInRefusal
+                    controllers.configure = { [first = fixture.controller] controller in
+                        guard controller !== first else { return }
+                        controller.startUserTurnHold = resendHold
+                        controller.startUserTurnError = CodexAppServerClient.ClientError.processNotRunning
+                        controller.snapshotError = CodexAppServerClient.ClientError.processNotRunning
+                    }
+                    let first = try fixture.submit("first")
+                    try await startupTestEventually { controllers.controllers.map(\.startUserTurnTexts.count) == [1, 1] }
+
+                    fixture.viewModel.setAgentModeActive(false)
+                    controllers.configure = { controller in
+                        controller.snapshotActiveTurnID = "resent-turn"
+                        controller.snapshotError = threadIsReadable ? nil : CodexAppServerClient.ClientError.processNotRunning
+                    }
+                    controllers.shutdownHold = shutdownHold
+                    try await startupTestLetWatchdogRecover(session)
+                    try await startupTestEventually { shutdownHold.isWaiting }
+                    resendHold.release()
+                    try await startupTestEventually { controllers.controllers[1].failedStartUserTurnCount == 1 }
+                    shutdownHold.release()
+                    try await startupTestJoin(first.task)
+
+                    XCTAssertEqual(first.phase, threadIsReadable ? .accepted : .rejected, label)
+                    XCTAssertEqual(session.runState, threadIsReadable ? .running : .failed, label)
+                    XCTAssertEqual(session.activeRunOwnership != nil, threadIsReadable, label)
+                    XCTAssertEqual(fixture.publishedStates, threadIsReadable ? [] : [.failed], label)
+                    XCTAssertEqual(session.pendingHandoff.payload, threadIsReadable ? nil : "handoff", label)
+                    XCTAssertFalse(session.pendingHandoff.isStagedForSend, label)
+                    XCTAssertEqual(fixture.errorTexts, threadIsReadable ? [] : [
+                        "Codex may have received this message.",
+                        "Repo Prompt could not verify whether the Codex run is still active. Reconnect required."
+                    ], label)
+                    XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts.count), [1, 1, 0], label)
+                    if !threadIsReadable {
+                        let next = try fixture.submit("next")
+                        try await startupTestJoin(next.task)
+                        let sent = try XCTUnwrap(controllers.controllers.last?.startUserTurnTexts.last)
+                        XCTAssertTrue(sent.contains("handoff") && sent.contains("next"), sent)
+                    }
+                }
+            }
+        }
+
+        /// An archive takes its chats out of their tabs first, and then ends their runs one by one. A chat that
+        /// waits for its turn there doesn't send its message again.
+        func testArchivedChatDoesNotSendItsMessageAgain() async throws {
+            let controllers = StartupTestCodexControllerRecorder()
+            try await withRoutingFixture(
+                routesOnPolicyInstall: true,
+                controllers: controllers,
+                authRecovery: CountingAuthRecovery()
+            ) { fixture in
+                let viewModel = fixture.viewModel
+                let hookListHold = StartupTestHeldGate()
+                let teardownHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(contentsOf: [hookListHold, teardownHold])
+                let first = try fixture.submit("first")
+                try await startupTestJoin(first.task)
+                controllers.configure = { $0.hookListHold = hookListHold }
+                let recovery = Task {
+                    await viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                        signInFailure,
+                        session: fixture.session,
+                        sourceController: fixture.controller
+                    )
+                }
+                fixture.cleanup.join(recovery)
+                try await startupTestEventually { hookListHold.isWaiting }
+
+                // The archive goes by tab ID, so this chat's run ends first.
+                let earlierTabID = try XCTUnwrap(UUID(uuidString: "00000000-0000-0000-0000-000000000000"))
+                viewModel.test_installLiveSession(startupTestCodexSession(tabID: earlierTabID))
+                viewModel.test_setComposeTabRemovalTeardownObserver { tabID in
+                    if tabID == earlierTabID {
+                        await teardownHold.wait()
+                    }
+                }
+                let archive = Task {
+                    _ = await viewModel.handleComposeTabsDidRemove(
+                        [earlierTabID, fixture.tabID],
+                        reason: .stash,
+                        workspaceID: UUID()
+                    )
+                }
+                fixture.cleanup.join(archive)
+                try await startupTestEventually { teardownHold.isWaiting }
+                hookListHold.release()
+                guard await startupTestJoinBounded(recovery, "the recovery didn't finish") else { return }
+                teardownHold.release()
+                guard await startupTestJoinBounded(archive, "the archive didn't finish") else { return }
+
+                XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts), [["first"], []])
+                XCTAssertEqual(fixture.session.runState, .cancelled)
+                XCTAssertEqual(fixture.publishedStates, [.cancelled])
+            }
+        }
+
+        /// The message goes out again only in the conversation it was written for. A start that opened
+        /// another one during the refresh ends the run with an error instead.
+        func testSignInRecoveryDoesNotSendIntoAnotherConversation() async throws {
+            let refreshGate = StartupTestHeldGate()
+            let controllers = StartupTestCodexControllerRecorder()
+            controllers.scriptedStartsByController = [
+                [.succeed(threadID: "original-thread")],
+                [.succeed(threadID: "other-thread")]
+            ]
+            try await withRoutingFixture(
+                routesOnPolicyInstall: true,
+                controllers: controllers,
+                authRecovery: CountingAuthRecovery(gate: refreshGate)
+            ) { fixture in
+                fixture.cleanup.heldGates.append(refreshGate)
+                let session = fixture.session
+                let coordinator = fixture.viewModel.test_codexCoordinator
+                let first = try fixture.submit("first")
+                try await startupTestJoin(first.task)
+                let recovery = Task {
+                    await coordinator.test_handleCodexNativeEvent(
+                        signInFailure,
+                        session: session,
+                        sourceController: fixture.controller
+                    )
+                }
+                fixture.cleanup.join(recovery)
+                try await startupTestEventually { refreshGate.isWaiting }
+
+                session.codexNeedsReconnect = true
+                let reopening = Task { await coordinator.ensureCodexNativeSession(session: session) }
+                fixture.cleanup.join(reopening)
+                guard await startupTestJoinBounded(reopening, "the chat didn't reopen") else { return }
+                XCTAssertEqual(session.codexConversationID, "other-thread")
+                refreshGate.release()
+                guard await startupTestJoinBounded(recovery, "the recovery didn't finish") else { return }
+
+                XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["first"])
+                XCTAssertEqual(session.runState, .failed)
+                XCTAssertEqual(fixture.errorTexts, [
+                    "Codex authentication was refreshed, but the chat changed before the message was resent. Send it again."
+                ])
+            }
+        }
+
+        /// A message that was stopped stays stopped: when the sign-in expires during a later `/compact`,
+        /// there is no message to send again, and the compaction fails.
+        func testSignInFailureDuringACompactionDoesNotSendAStoppedMessage() async throws {
+            let controllers = StartupTestCodexControllerRecorder()
+            try await withRoutingFixture(
+                routesOnPolicyInstall: true,
+                controllers: controllers,
+                authRecovery: CountingAuthRecovery()
+            ) { fixture in
+                let session = fixture.session
+                let first = try fixture.submit("stopped")
+                try await startupTestJoin(first.task)
+                try await startupTestSettle(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                    .submittedControlPlaneCommand
+                )
+                try await startupTestEventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
+                let compacting = try XCTUnwrap(controllers.controllers.last)
+                try await startupTestSettle(on: fixture) {
+                    await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                        self.signInFailure,
+                        session: session,
+                        sourceController: compacting
+                    )
+                }
+                XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["stopped"])
+                XCTAssertEqual(session.runState, .failed)
+                XCTAssertEqual(fixture.errorTexts, ["token refresh failed"])
+            }
+        }
+
+        /// A first message that Codex refuses with a sign-in error goes out again after the refresh. It
+        /// comes back to the message box if the refresh fails or Codex refuses it again. When the process
+        /// exits instead of answering, Codex may have acted on the message, so it isn't sent again,
+        /// whatever the process printed last.
+        func testFirstMessageGoesOutAgainOnlyIfCodexRefusedIt() async throws {
+            typealias ClientError = CodexAppServerClient.ClientError
+            let exited = ClientError.processExited(.init(
+                executablePath: "/usr/local/bin/codex",
+                launchDirectory: "/tmp",
+                pid: 4242,
+                status: .exited(code: 1),
+                stderrTail: Data("external auth is active".utf8),
+                stderrWasTruncated: false,
+                stderrWasSettled: true
+            ))
+            // Read from Codex's own answer, whose text names a timeout of its own.
+            let refusedForATimeout = try ClientError.requestFailed(XCTUnwrap(CodexAppServerClient.requestFailure(
+                method: "turn/start",
+                errorObject: ["code": -32600, "message": "external auth is active, account lookup timed out after 5s"]
+            )))
+            // The client's own error when no answer came. Its text names the sign-in, so that only the missing
+            // answer keeps the message from going out again.
+            let noAnswer = ClientError.requestFailed(.init(
+                method: "turn/start",
+                code: nil,
+                message: "Request timed out after 120.0s, external auth is active",
+                data: nil
+            ))
+            let mayHaveArrived = "Codex may have received this message."
+            let signIn = "Sign in to Codex again."
+            let cases: [(label: String, error: ClientError, refresh: CodexManagedAuthRefreshResult, sent: [[String]], draft: String, shownError: String?)] = [
+                ("refused", signInRefusal, .recovered(account: nil), [["first"], ["first"]], "", nil),
+                ("refused for a timeout", refusedForATimeout, .recovered(account: nil), [["first"], ["first"]], "", nil),
+                ("refused twice", signInRefusal, .recovered(account: nil), [["first"], ["first"]], "first", CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage),
+                ("refused, sign-in needed", signInRefusal, .requiresUserLogin(message: signIn), [["first"]], "first", signIn),
+                ("process exited", exited, .recovered(account: nil), [["first"]], "", mayHaveArrived),
+                ("no answer in time", noAnswer, .recovered(account: nil), [["first"]], "", mayHaveArrived)
+            ]
+            for (label, error, refresh, sent, draft, shownError) in cases {
+                let controllers = StartupTestCodexControllerRecorder()
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: true,
+                    controllers: controllers,
+                    authRecovery: CountingAuthRecovery(result: refresh)
+                ) { fixture in
+                    controllers.configure = { [first = fixture.controller] controller in
+                        controller.startUserTurnError = controller === first || label == "refused twice" ? error : nil
+                    }
+                    let first = try fixture.submit("first")
+                    try await startupTestJoin(first.task)
+                    XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts), sent, label)
+                    XCTAssertEqual(fixture.session.runState, shownError == nil ? .running : .failed, label)
+                    XCTAssertEqual(fixture.session.draftText, draft, label)
+                    XCTAssertEqual(fixture.errorTexts.contains { $0 == shownError }, shownError != nil, "\(label): \(fixture.errorTexts)")
+                    XCTAssertEqual(fixture.errorTexts.contains(mayHaveArrived), shownError == mayHaveArrived, label)
+                }
+            }
+        }
+
+        /// Codex never got a message that it refused, so Stop during the refresh that follows returns it,
+        /// and doesn't wait for the refresh, which can take minutes.
+        func testStopDuringTheRefreshReturnsARefusedMessage() async throws {
+            let refreshGate = StartupTestHeldGate()
+            try await withRoutingFixture(
+                routesOnPolicyInstall: true,
+                authRecovery: CountingAuthRecovery(gate: refreshGate)
+            ) { fixture in
+                fixture.cleanup.heldGates.append(refreshGate)
+                fixture.controller.startUserTurnError = signInRefusal
+                let first = try fixture.submit("first")
+                try await startupTestEventually { refreshGate.isWaiting }
+                try await startupTestSettle(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                try await startupTestJoin(first.task)
+                XCTAssertTrue(refreshGate.isWaiting)
+                XCTAssertEqual(fixture.session.runState, .cancelled)
+                XCTAssertEqual(fixture.session.draftText, "first")
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+            }
+        }
+
+        /// Stop also ends a sign-in recovery that is reconnecting, so the next message isn't refused
+        /// while the abandoned start waits for its route.
+        func testStopDuringASignInReconnectLetsTheNextMessageOut() async throws {
+            let controllers = StartupTestCodexControllerRecorder()
+            try await withRoutingFixture(
+                routesOnPolicyInstall: false,
+                routingTimeoutMs: 60000,
+                controllers: controllers,
+                authRecovery: CountingAuthRecovery()
+            ) { fixture in
+                let events = AsyncStream<CodexNativeSessionController.Event>.makeStream()
+                fixture.controller.liveEvents = events
+                let first = try fixture.submit("first")
+                try await MCPRoutingWaiter.notifyRouted(runID: awaitRoutingWait(fixture))
+                try await startupTestJoin(first.task)
+
+                events.continuation.yield(signInFailure)
+                try await startupTestEventually { fixture.policies.runIDs.count == 2 }
+                _ = try await awaitRoutingWait(fixture, runID: fixture.policies.runIDs[1])
+                try await startupTestSettle(on: fixture) { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                XCTAssertEqual(fixture.session.runState, .cancelled)
+                try await startupTestEventually {
+                    !fixture.viewModel.test_codexCoordinator.test_hasCodexStartupClaim(for: fixture.session)
+                }
+
+                let second = try fixture.submit("second")
+                try await startupTestEventually { fixture.policies.runIDs.count == 3 }
+                try await MCPRoutingWaiter.notifyRouted(runID: awaitRoutingWait(fixture, runID: fixture.policies.runIDs[2]))
+                try await startupTestJoin(second.task)
+                XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts), [["first"], [], ["second"]])
+                XCTAssertEqual(fixture.session.runState, .running)
+                XCTAssertEqual(fixture.errorTexts, [])
+            }
+        }
+
         /// After a successful refresh, a reconnect that times out reports the timeout instead of
         /// asking the user to sign in, and the turn that waited for the refresh isn't sent again.
         func testManagedAuthRecoveryReportsATimedOutReconnect() async throws {
@@ -581,15 +1013,9 @@ import XCTest
                 try await startupTestJoin(first.task)
                 let threadID = try XCTUnwrap(fixture.session.codexConversationID)
 
-                let authIssue = CodexNativeSessionController.ServerRequestIssue(
-                    requestID: .int(2),
-                    method: "account/chatgptAuthTokens/refresh",
-                    kind: .authTokensRefreshFailed,
-                    message: "token refresh failed"
-                )
                 try await startupTestSettle(on: fixture) {
                     await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
-                        .serverRequestIssue(authIssue),
+                        self.signInFailure,
                         session: fixture.session,
                         sourceController: fixture.controller
                     )
@@ -608,9 +1034,10 @@ import XCTest
             }
         }
 
-        /// When Codex's process ends during a compaction and the reconnect's resume times out, the run
-        /// keeps its ID through the failed start, so the recovery ends it with the timeout. The chat
-        /// then takes the next message, which resumes the saved thread under a run of its own.
+        /// When the watchdog reconnects a silent compaction and that resume times out, the run
+        /// keeps its ID through the failed start, so the recovery ends it with the timeout, also when a
+        /// Codex setting changes while the old process shuts down. The chat then takes the next message,
+        /// which resumes the saved thread under a run of its own.
         func testTimedOutReconnectDuringACompactionEndsTheRun() async throws {
             let controllers = StartupTestCodexControllerRecorder()
             controllers.scriptedStartsByController = [
@@ -618,10 +1045,13 @@ import XCTest
                 [.requestTimeout(method: "thread/resume")],
                 [.succeed(threadID: savedThreadID, rolloutPath: savedRolloutPath)]
             ]
-            try await withRoutingFixture(routesOnPolicyInstall: true, controllers: controllers) { fixture in
+            try await withRoutingFixture(
+                routesOnPolicyInstall: true,
+                controllers: controllers,
+                stallWatchdogThreshold: 60
+            ) { fixture in
                 let session = fixture.session
                 installSavedThread(on: session)
-                fixture.controller.liveEvents = AsyncStream.makeStream()
                 XCTAssertEqual(
                     fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
                     .submittedControlPlaneCommand
@@ -629,7 +1059,13 @@ import XCTest
                 try await startupTestEventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
                 let compactionRunID = try XCTUnwrap(session.runID)
 
-                fixture.controller.loseTransport()
+                let shutdownHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(shutdownHold)
+                controllers.shutdownHold = shutdownHold
+                try await startupTestLetWatchdogRecover(session)
+                try await startupTestEventually { shutdownHold.isWaiting }
+                fixture.viewModel.test_codexCoordinator.handleToolPreferencesChanged(for: session)
+                shutdownHold.release()
                 let runEnded = await startupTestWaitBounded {
                     controllers.controllers.count == 2 && !session.runState.isActive && !session.terminalCommitInProgress
                 }
@@ -849,12 +1285,14 @@ import XCTest
 
         private final class CountingAuthRecovery: CodexManagedAuthRecovering, @unchecked Sendable {
             let gate: StartupTestHeldGate?
+            private let result: CodexManagedAuthRefreshResult
             private let lock = NSLock()
             private var refreshes = 0
 
             @MainActor
-            init(gate: StartupTestHeldGate? = nil) {
+            init(gate: StartupTestHeldGate? = nil, result: CodexManagedAuthRefreshResult = .recovered(account: nil)) {
                 self.gate = gate
+                self.result = result
             }
 
             var refreshCount: Int {
@@ -864,7 +1302,7 @@ import XCTest
             func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
                 lock.withLock { refreshes += 1 }
                 await gate?.wait()
-                return .recovered(account: nil)
+                return result
             }
 
             func checkManagedAccount() async -> CodexManagedAuthRefreshResult {
@@ -926,6 +1364,7 @@ import XCTest
             shouldManageCodexTooling: Bool = true,
             controllers: StartupTestCodexControllerRecorder? = nil,
             authRecovery: (any CodexManagedAuthRecovering)? = nil,
+            stallWatchdogThreshold: TimeInterval? = nil,
             routeOwnerValidator: @escaping CodexAgentModeCoordinator.CodexRouteOwnerValidator = { _, _, _, _ in true },
             _ body: @MainActor (RoutingFixture) async throws -> Void
         ) async throws {
@@ -936,6 +1375,7 @@ import XCTest
                     shouldManageCodexTooling: shouldManageCodexTooling,
                     controllers: controllers,
                     authRecovery: authRecovery,
+                    stallWatchdogThreshold: stallWatchdogThreshold,
                     routeOwnerValidator: routeOwnerValidator
                 )
                 var bodyError: Error?
@@ -965,6 +1405,7 @@ import XCTest
             shouldManageCodexTooling: Bool,
             controllers: StartupTestCodexControllerRecorder?,
             authRecovery: (any CodexManagedAuthRecovering)?,
+            stallWatchdogThreshold: TimeInterval?,
             routeOwnerValidator: @escaping CodexAgentModeCoordinator.CodexRouteOwnerValidator
         ) -> RoutingFixture {
             let readiness = StartupTestGatedReadiness(gatedCalls: [])
@@ -1015,7 +1456,10 @@ import XCTest
                 mcpServerReadinessRequirement: { try await readiness.require() },
                 testCodexManagedAuthRecovery: authRecovery,
                 testCodexLeaseRoutingTimeoutMs: routingTimeoutMs,
-                testCodexRouteOwnerValidator: routeOwnerValidator
+                testCodexRouteOwnerValidator: routeOwnerValidator,
+                testCodexStallWatchdogPollIntervalNanos: 10_000_000,
+                testCodexStallWatchdogProbeThreshold: stallWatchdogThreshold,
+                testCodexStallWatchdogRecoveryThreshold: stallWatchdogThreshold
             )
             let fixture = RoutingFixture(
                 viewModel: viewModel,

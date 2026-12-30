@@ -1100,7 +1100,7 @@ import XCTest
                     )
                     fixture.controller.snapshotLatestTurnStatus = .completed
                     fixture.controller.snapshotLatestTerminalTurnID = "turn-1"
-                    try await letWatchdogRecover(session)
+                    try await startupTestLetWatchdogRecover(session)
                 }
                 try await eventually { recorder.revisions.count == 1 && !session.terminalCommitInProgress }
 
@@ -1122,15 +1122,6 @@ import XCTest
             let viewModel = fixture.viewModel
             viewModel.test_setCurrentTabIDOverride(fixture.tabID)
             fixture.cleanup.releases.append { [weak viewModel] in viewModel?.test_setCurrentTabIDOverride(nil) }
-        }
-
-        /// Makes the run look stalled until the watchdog acts on it. The watchdog confirms a first late
-        /// probe with a second one before it does.
-        private func letWatchdogRecover(_ session: AgentModeViewModel.TabSession) async throws {
-            session.codexWatchdogState.lastProgressAt = .distantPast
-            try await eventually { session.codexWatchdogState.lastAmbiguousProbeFingerprint != nil }
-            session.codexWatchdogState.suppressUntil = nil
-            session.codexWatchdogState.lastProgressAt = .distantPast
         }
 
         /// Sends a typed message before Codex reports the start of the turn it accepted last, so the
@@ -2563,94 +2554,88 @@ import XCTest
             }
         }
 
-        /// When the Codex process ends during a compaction, the compaction ends with it, so the run
-        /// fails and the chat takes messages again. What the new process lists for the thread can be out
-        /// of date, so it changes nothing. Only a turn whose start the new process reports before the chat
-        /// is ready again keeps the refusal, until that turn ends.
-        func testCodexProcessEndingDuringACompactionReopensTheChat() async throws {
-            enum NewProcess: CaseIterable {
-                case listsAnEarlierTurn
-                case listsTheEndedTurnAsRunning
-                case startsATurn
+        /// When a chat's Codex process ends during a run, the run fails at once and says so. What had
+        /// arrived stays, a question that the process asked closes, a queued message goes back to the message
+        /// box, and no process starts by itself.
+        /// The next message resumes the same thread in a new process.
+        func testCodexProcessEndingFailsItsRunAndTheNextMessageResumesTheThread() async throws {
+            enum Work: CaseIterable {
+                case reply
+                case openQuestion
+                case queuedMessage
+                case compaction
             }
-            for testCase in NewProcess.allCases {
+            for work in Work.allCases {
                 let replacement = StartupTestCodexController(gatesStartup: false)
-                replacement.snapshotLatestTurnStatus = .completed
-                replacement.snapshotLatestTerminalTurnID = "earlier-turn"
-                if testCase == .listsTheEndedTurnAsRunning {
-                    replacement.snapshotActiveTurnID = "compaction-turn"
-                }
-                let resume = StartupTestHeldGate()
-                replacement.startupHook = { _ in await resume.wait() }
                 let fixture = makeFixture(replacementController: replacement)
-                fixture.cleanup.heldGates.append(resume)
                 let session = fixture.session
-                let coordinator = fixture.viewModel.test_codexCoordinator
-                fixture.controller.liveEvents = AsyncStream.makeStream()
-                session.codexConversationID = "startup-ticket-test"
-                XCTAssertEqual(
-                    fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
-                    .submittedControlPlaneCommand
-                )
-                try await eventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
-                await coordinator.test_handleCodexNativeEvent(
-                    .turnStarted(turnID: "compaction-turn"),
-                    session: session,
-                    sourceController: fixture.controller
-                )
+                let events = AsyncStream<CodexNativeSessionController.Event>.makeStream()
+                fixture.controller.liveEvents = events
+                if work == .compaction {
+                    session.codexConversationID = "startup-ticket-test"
+                    XCTAssertEqual(
+                        fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                        .submittedControlPlaneCommand
+                    )
+                    try await eventually { session.items.contains { $0.text == "Requested Codex context compaction." } }
+                } else {
+                    let first = try fixture.submit("first")
+                    try await startupTestJoin(first.task)
+                }
+                events.continuation.yield(.turnStarted(turnID: "interrupted-turn"))
+                if work == .reply {
+                    events.continuation.yield(.assistantDelta("partial reply"))
+                } else if work == .openQuestion {
+                    events.continuation.yield(.approvalRequest(AgentApprovalRequest(
+                        requestID: .codex(.int(7)),
+                        method: "item/commandExecution/requestApproval",
+                        kind: .commandExecution,
+                        threadID: "startup-ticket-test",
+                        turnID: "interrupted-turn",
+                        itemID: "command"
+                    )))
+                    try await eventually { session.pendingApproval != nil }
+                } else if work == .queuedMessage {
+                    try await eventually { session.codexAuthoritativeActiveTurn != nil }
+                    fixture.controller.steerError = turnIsNotSteerable
+                    XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued", tabID: fixture.tabID), .submitted)
+                    try await eventually { !session.codexFallbackQueue.isEmpty }
+                }
 
                 fixture.controller.loseTransport()
-                try await eventually { resume.isWaiting }
-                switch testCase {
-                case .listsAnEarlierTurn:
-                    break
-                case .listsTheEndedTurnAsRunning:
-                    await coordinator.test_handleCodexNativeEvent(
-                        .turnCompleted(turnID: "compaction-turn", status: .completed),
-                        session: session,
-                        sourceController: replacement
-                    )
-                case .startsATurn:
-                    await coordinator.test_handleCodexNativeEvent(
-                        .turnStarted(turnID: "compaction-turn"),
-                        session: session,
-                        sourceController: replacement
-                    )
-                }
-                resume.release()
-
-                if testCase == .startsATurn {
-                    try await eventually { replacement.hasActiveThread && session.runningStatusText != "Reconnecting…" }
-                    XCTAssertEqual(
-                        fixture.viewModel.submitUserTurn(text: "sent while Codex compacts", tabID: fixture.tabID),
-                        .blocked(message: compactionRefusal)
-                    )
-                    await coordinator.test_handleCodexNativeEvent(
-                        .turnCompleted(turnID: "compaction-turn", status: .completed),
-                        session: session,
-                        sourceController: replacement
-                    )
-                }
-                try await eventually {
+                let runEnded = await startupTestWaitBounded {
                     !session.runState.isActive && session.activeRunOwnership == nil && !session.terminalCommitInProgress
                 }
-                XCTAssertEqual(session.runState, testCase == .startsATurn ? .completed : .failed, "\(testCase)")
+                XCTAssertTrue(runEnded, "\(work): the run went on without its process")
+                XCTAssertEqual(session.runState, .failed, "\(work)")
+                XCTAssertEqual(session.lastTerminalCommitRevision?.failureReason, .processCrash, "\(work)")
                 XCTAssertEqual(
-                    fixture.errorTexts,
-                    testCase == .startsATurn
-                        ? []
-                        : ["Codex events stream ended unexpectedly. The run may need to be restarted."],
-                    "\(testCase)"
+                    // The message that comes back has an error of its own above this one.
+                    work == .queuedMessage ? Array(fixture.errorTexts.suffix(1)) : fixture.errorTexts,
+                    ["Codex's process ended before it finished. The conversation is kept. Send a message to continue."],
+                    "\(work)"
                 )
+                XCTAssertEqual(session.draftText, work == .queuedMessage ? "queued" : "", "\(work)")
+                XCTAssertNil(session.pendingApproval, "\(work)")
+                XCTAssertEqual(session.items.contains { $0.text == "partial reply" }, work == .reply, "\(work)")
+                XCTAssertEqual(replacement.startOrResumeCount, 0, "\(work): a process started without a message")
+                guard runEnded else { continue }
+
                 _ = try fixture.submit("after the process ended")
                 try await eventually { replacement.startUserTurnTexts == ["after the process ended"] }
+                XCTAssertEqual(
+                    replacement.startOrResumeTargets.map { $0?.conversationID },
+                    ["startup-ticket-test"],
+                    "\(work)"
+                )
             }
         }
 
         /// When a compaction's turn stops reporting and the watchdog finds the thread idle, the run takes
         /// the result of the compaction's own turn, and the chat then shows that its context was
         /// compacted. An earlier turn's success doesn't count, and neither does any result when Codex never
-        /// gave the compaction's turn an ID. The run then fails with an error.
+        /// gave the compaction's turn an ID. The run then fails with an error. It also ends when the Agent
+        /// Mode view disappears while the watchdog reconnects.
         func testStalledCompactionTakesOnlyTheResultOfItsOwnTurn() async throws {
             enum LatestTurn: CaseIterable {
                 case compaction
@@ -2678,9 +2663,18 @@ import XCTest
                     sourceController: fixture.controller
                 )
 
-                try await letWatchdogRecover(session)
+                let snapshotHold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(snapshotHold)
+                fixture.controller.snapshotHold = snapshotHold
+                try await startupTestLetWatchdogRecover(session)
+                try await eventually { snapshotHold.isWaiting }
+                fixture.viewModel.setAgentModeActive(false)
+                snapshotHold.release()
                 try await eventually {
-                    !session.runState.isActive && session.activeRunOwnership == nil && !session.terminalCommitInProgress
+                    // Whichever watchdog covers the run now finds it silent, and doesn't wait for its second probe.
+                    session.codexWatchdogState.lastProgressAt = .distantPast
+                    session.codexWatchdogState.suppressUntil = nil
+                    return !session.runState.isActive && session.activeRunOwnership == nil && !session.terminalCommitInProgress
                 }
 
                 XCTAssertEqual(session.runState, latest == .compaction ? .completed : .failed, "\(latest)")

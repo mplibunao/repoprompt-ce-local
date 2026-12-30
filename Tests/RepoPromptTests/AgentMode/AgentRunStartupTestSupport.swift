@@ -36,6 +36,16 @@ import XCTest
         throw ConditionTimeout()
     }
 
+    /// Makes the run look stalled until the watchdog acts on it. The watchdog confirms a first late
+    /// probe with a second one before it does.
+    @MainActor
+    func startupTestLetWatchdogRecover(_ session: AgentModeViewModel.TabSession) async throws {
+        session.codexWatchdogState.lastProgressAt = .distantPast
+        try await startupTestEventually { session.codexWatchdogState.lastAmbiguousProbeFingerprint != nil }
+        session.codexWatchdogState.suppressUntil = nil
+        session.codexWatchdogState.lastProgressAt = .distantPast
+    }
+
     /// Runs `operation` in its own task and returns a flag set when it finishes, so the caller can
     /// bound its wait for work that may never finish. The operation stays registered with
     /// `tracking` until it finishes, so that owner's teardown can cancel one a timed-out wait left
@@ -252,6 +262,8 @@ import XCTest
         private(set) var events: [Event] = []
         /// When set, every controller's `shutdown()` waits for it.
         var shutdownHold: StartupTestHeldGate?
+        /// Prepares each controller made from now on, before its start.
+        var configure: (StartupTestCodexController) -> Void = { _ in }
         /// The `scriptedStarts` of each controller made from now on, in creation order.
         var scriptedStartsByController: [[StartupTestCodexController.ScriptedStart]] = []
 
@@ -264,6 +276,7 @@ import XCTest
             if !scriptedStartsByController.isEmpty {
                 controller.scriptedStarts = scriptedStartsByController.removeFirst()
             }
+            configure(controller)
             controller.shutdownHold = { [weak self] in self?.shutdownHold }
             controller.onShutdownFinished = { [weak self] in
                 self?.events.append(.shutdownFinished(controller: index))
@@ -1383,6 +1396,8 @@ import XCTest
         var compactHold: StartupTestHeldGate?
         /// Answers hook discovery when set; otherwise discovery reports an empty inventory.
         var hookList: (() throws -> CodexHookInventory)?
+        /// Holds each hook discovery until the test releases it.
+        var hookListHold: StartupTestHeldGate?
         /// Answers a hook-trust write with the verified inventory when set; otherwise the write
         /// fails as unsupported, like a controller without hook trust.
         var hookTrust: (([CodexHookTrustCandidate], String) throws -> CodexHookInventory)?
@@ -1553,6 +1568,7 @@ import XCTest
         func setThreadName(_: String, threadID _: String?) async throws {}
 
         func listHooksForCurrentWorkspace() async throws -> CodexHookInventory {
+            await hookListHold?.wait()
             if let hookList {
                 return try hookList()
             }

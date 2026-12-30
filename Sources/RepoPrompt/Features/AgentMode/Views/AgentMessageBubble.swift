@@ -568,9 +568,9 @@ struct AgentMessageBubble: View {
         }
         let tooltip = switch metadata.action {
         case .setObjective where hasWorkflow:
-            "This message set a Codex goal. The selected workflow was applied as goal context, not as a separate user turn."
+            "The objective of a Codex goal. The selected workflow is its context, not a separate user turn."
         case .setObjective:
-            "This message set a Codex goal."
+            "The objective of a Codex goal."
         case .show, .pause, .resume, .clear:
             "Codex goal control command."
         }

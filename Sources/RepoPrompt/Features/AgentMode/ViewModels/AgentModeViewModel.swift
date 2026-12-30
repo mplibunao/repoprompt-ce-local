@@ -2640,7 +2640,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             testCodexStallWatchdogProbeThreshold: TimeInterval? = nil,
             testCodexStallWatchdogRecoveryThreshold: TimeInterval? = nil,
             testCodexStallWatchdogInactivityThreshold: TimeInterval? = nil,
-            testCodexTransportClosedRecoveryGraceInterval: TimeInterval? = nil,
             testIdleProviderShutdownMinutes: (() -> Int)? = nil,
             testIdleClock: AgentProviderIdleClock? = nil,
             testClaudeActiveMCPToolQuery: ClaudeAgentModeCoordinator.MCPActiveToolQuery? = nil,
@@ -2742,7 +2741,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 stallWatchdogPollIntervalNanos: testCodexStallWatchdogPollIntervalNanos ?? 5_000_000_000,
                 stallWatchdogProbeThreshold: testWatchdogProbeThreshold,
                 stallWatchdogRecoveryThreshold: testWatchdogRecoveryThreshold,
-                transportClosedRecoveryGraceInterval: testCodexTransportClosedRecoveryGraceInterval ?? 1.5,
                 initialLastUsedReasoningEffort: CodexAgentToolPreferences.lastUsedReasoningEffort(),
                 initialLastUsedReasoningEffortsByModelSlug: CodexAgentToolPreferences.lastUsedReasoningEffortsByModelSlug()
             )
@@ -19093,7 +19091,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let progressStillDisplayed = session.runningStatusText == restoreState.progressStatusText
             && session.runningStatusSource == .transport
         session.nativeControlProgressID = nil
-        guard progressStillDisplayed else {
+        // A sign-in refresh replaces the text. If the command began on an idle chat and no run or turn
+        // started since, the running state is still the command's.
+        let stillIdle = !restoreState.previousRunState.isActive
+            && session.activeRunOwnership == nil
+            && session.codexAuthoritativeActiveTurn == nil
+            && session.codexAnonymousActiveTurn == nil
+        guard progressStillDisplayed || stillIdle else {
             requestUIRefresh(tabID: restoreState.tabID, urgent: true)
             return
         }
