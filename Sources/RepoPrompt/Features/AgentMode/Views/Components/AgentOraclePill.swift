@@ -69,10 +69,14 @@ enum AgentOraclePillLogic {
 
     static func isGroupAnchor(_ session: ChatSession, agentID: UUID?, runID: UUID?) -> Bool {
         guard session.validOracleGroup != nil else { return false }
-        if session.agentModeSessionID == nil, session.agentModeRunID == nil {
+        if isUnowned(session) {
             return true
         }
         return session.agentModeSessionID == agentID && (agentID != nil || session.agentModeRunID == runID)
+    }
+
+    private static func isUnowned(_ session: ChatSession) -> Bool {
+        session.agentModeSessionID == nil && session.agentModeRunID == nil
     }
 
     static func eligibleSessions(
@@ -91,35 +95,32 @@ enum AgentOraclePillLogic {
         }
         guard activeAgentSessionID != nil || activeRunID != nil else { return renderable }
 
-        func isUnownedLegacy(_ session: ChatSession) -> Bool {
-            session.agentModeSessionID == nil && session.agentModeRunID == nil
-        }
         func matchesAgent(_ session: ChatSession) -> Bool {
             guard let activeAgentSessionID else { return true }
             return session.agentModeSessionID == activeAgentSessionID
         }
-
-        if let activeRunID {
-            let exactRunMatches = renderable.filter { matchesAgent($0) && $0.agentModeRunID == activeRunID }
-            if !exactRunMatches.isEmpty {
-                return exactRunMatches
-            }
+        let exactRunMatches = activeRunID == nil ? [] : renderable.filter {
+            matchesAgent($0) && $0.agentModeRunID == activeRunID
         }
-
-        if let activeAgentSessionID {
+        let own: [ChatSession] = if !exactRunMatches.isEmpty {
+            exactRunMatches
+        } else if let activeAgentSessionID {
             // A new process run must not hide completed Oracle results from the same agent session.
-            let sameAgentMatches = renderable.filter { $0.agentModeSessionID == activeAgentSessionID }
-            if !sameAgentMatches.isEmpty {
-                return sameAgentMatches
-            }
+            renderable.filter { $0.agentModeSessionID == activeAgentSessionID }
         } else {
-            let legacyRunMatches = renderable.filter { $0.agentModeSessionID != nil && $0.agentModeRunID == nil }
-            if !legacyRunMatches.isEmpty {
-                return legacyRunMatches
-            }
+            // A pill that knows only its run shows the chats that have an agent session but no run.
+            renderable.filter { $0.agentModeSessionID != nil && $0.agentModeRunID == nil }
         }
 
-        return renderable.filter(isUnownedLegacy)
+        // A chat of an MCP client or of the user has no owner. If the agent has no chat, all of them show. Otherwise only
+        // those that are answering show, after the agent's own. A group shows with all of its chats, because its primary
+        // stands for it in the menu and can finish first.
+        let unowned = renderable.filter(isUnowned)
+        guard !own.isEmpty else { return unowned }
+        let answering = unowned.filter { streamingSessionIDs.contains($0.id) }
+        return own + unowned.filter { chat in
+            answering.contains { $0.id == chat.id || $0.sharesOracleGroup(with: chat) }
+        }
     }
 
     static func latestSession(
@@ -136,6 +137,13 @@ enum AgentOraclePillLogic {
     ) -> ChatSession? {
         let latest = sessions.filter { streamingSessionIDs.contains($0.id) }.max { $0.savedAt < $1.savedAt }
         return primaryChat(for: latest, in: sessions)
+    }
+
+    /// The chat that the agent's running card opens while it doesn't know its chat yet. A chat without an owner counts only
+    /// if no chat of the agent is eligible, running or finished.
+    static func runningCardSession(in eligible: [ChatSession], streamingSessionIDs: Set<UUID>) -> ChatSession? {
+        let own = eligible.filter { !isUnowned($0) }
+        return latestStreamingSession(in: own.isEmpty ? eligible : own, streamingSessionIDs: streamingSessionIDs)
     }
 
     /// The chat that stands for `chat`'s group: its primary, or the first other one if the primary has no messages left.
@@ -156,19 +164,15 @@ enum AgentOraclePillLogic {
     ) -> UUID? {
         let sameWorkspaceSessions = sameTabSessions.filter { $0.workspaceID == currentWorkspaceID }
         let sameWorkspaceEligibleSessions = eligibleSessions.filter { $0.workspaceID == currentWorkspaceID }
+        let shown = sameWorkspaceSessions.first { $0.id == currentSessionID }
         if isExplicit {
-            guard let currentSessionID,
-                  sameWorkspaceSessions.contains(where: { $0.id == currentSessionID })
-            else {
-                return nil
-            }
-            return currentSessionID
+            return shown?.id
         }
 
-        if let currentSessionID,
-           sameWorkspaceEligibleSessions.contains(where: { $0.id == currentSessionID })
-        {
-            return currentSessionID
+        // A chat without an owner is eligible beside the agent's own chats only while it's answering, but the user can
+        // still be reading it when the agent's run changes.
+        if let shown, isUnowned(shown) || sameWorkspaceEligibleSessions.contains(where: { $0.id == shown.id }) {
+            return shown.id
         }
         return latestSession(in: sameWorkspaceEligibleSessions, streamingSessionIDs: streamingSessionIDs)?.id
     }
@@ -252,8 +256,8 @@ struct AgentOraclePill: View {
         )
     }
 
-    /// The chat that the popover shows and those it can switch to, newest first. For an agent, that's every chat it owns,
-    /// because a fork has no run. A group is one entry.
+    /// The chat that the popover shows and those it can switch to, newest first. They are the pill's chats, for an
+    /// agent from all of its runs, because a fork has no run. A group is one entry.
     func menuSessions(showing shown: ChatSession) -> [ChatSession] {
         var chats = eligibleTabSessions(runID: activeAgentSessionID == nil ? activeRunID : nil)
         if !chats.contains(where: { $0.id == shown.id }) {
@@ -399,7 +403,7 @@ struct AgentOraclePill: View {
                   route.tabID == currentTabID,
                   route.workspaceID == oracleViewModel.workspaceManager.activeWorkspaceID
             else { return }
-            openLatestStreamingPopover()
+            openRunningCardSession()
         }
         .popover(isPresented: Binding(
             get: { presentedPopover != nil },
@@ -603,8 +607,8 @@ struct AgentOraclePill: View {
         }
     }
 
-    private func openLatestStreamingPopover() {
-        guard let target = AgentOraclePillLogic.latestStreamingSession(
+    private func openRunningCardSession() {
+        guard let target = AgentOraclePillLogic.runningCardSession(
             in: eligibleTabSessions,
             streamingSessionIDs: oracleViewModel.streamingSessions
         ) else { return }
