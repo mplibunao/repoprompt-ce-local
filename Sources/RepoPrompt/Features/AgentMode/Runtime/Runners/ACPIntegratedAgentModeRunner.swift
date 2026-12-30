@@ -537,12 +537,13 @@ final class ACPIntegratedAgentModeRunner {
         )
 
         guard takeSteers() else { return false }
+        let binding = session.persistentSessionBindingIdentity
         do {
             log("active steering session/prompt begin attempt=\(runAttemptID)", runID: runID)
             try await controller.prompt(agentMessage, request: runRequest)
             log("active steering session/prompt completed attempt=\(runAttemptID)", runID: runID)
             let identity = await controller.currentProviderSessionIdentity()
-            applyProviderSessionIdentity(identity, session: session)
+            applyProviderSessionIdentity(identity, binding: binding, session: session)
             // A successful prompt return means the steering prompt was delivered and
             // completed at the ACP layer. The event consumer may already have handled
             // the terminal and finalized the run, so do not require the original
@@ -551,7 +552,7 @@ final class ACPIntegratedAgentModeRunner {
         } catch {
             let agentHasMessage = await controller.promptWasWritten
             let identity = await controller.refreshProviderSessionIdentityAfterPromptInterruption()
-            applyProviderSessionIdentity(identity, session: session)
+            applyProviderSessionIdentity(identity, binding: binding, session: session)
             let normalized = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalized)
             log("active steering session/prompt failed attempt=\(runAttemptID) raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
@@ -685,6 +686,7 @@ final class ACPIntegratedAgentModeRunner {
                     await controller.shutdown()
                     return .superseded
                 }
+                let binding = session.persistentSessionBindingIdentity
                 var initialMessageForPromptTurn = initialMessageForRun
                 if bootstrap.didFallbackToNewSessionAfterLoadFailure {
                     await hooks.providerInput.stageResumeRecoveryHandoffIfNeeded(session)
@@ -701,6 +703,7 @@ final class ACPIntegratedAgentModeRunner {
                 applyProviderSessionIdentity(
                     bootstrap.providerSessionIdentity,
                     invalidatedResumeSessionID: bootstrap.invalidatedResumeSessionID,
+                    binding: binding,
                     session: session
                 )
                 _ = syncACPSelectedModelFromRegistryIfNeeded(agentKind: runRequest.agentKind, session: session)
@@ -734,6 +737,7 @@ final class ACPIntegratedAgentModeRunner {
 
                 return await runPromptTurn(
                     session: session,
+                    binding: binding,
                     runID: runID,
                     runAttemptID: runAttemptID,
                     initialMessageForRun: initialMessageForPromptTurn,
@@ -804,6 +808,7 @@ final class ACPIntegratedAgentModeRunner {
                     return .superseded
                 }
 
+                let binding = session.persistentSessionBindingIdentity
                 if let deferredLease {
                     let acquired = await deferredLease.acquire()
                     guard acquired else {
@@ -822,6 +827,7 @@ final class ACPIntegratedAgentModeRunner {
 
                 return await runPromptTurn(
                     session: session,
+                    binding: binding,
                     runID: runID,
                     runAttemptID: runAttemptID,
                     initialMessageForRun: initialMessageForRun,
@@ -853,6 +859,7 @@ final class ACPIntegratedAgentModeRunner {
 
     private func runPromptTurn(
         session: AgentTabSession,
+        binding: AgentPersistentSessionBindingIdentity?,
         runID: UUID,
         runAttemptID: UUID,
         initialMessageForRun: String,
@@ -897,11 +904,11 @@ final class ACPIntegratedAgentModeRunner {
             log("controller.prompt begin", runID: runID)
             try await controller.prompt(agentMessage, request: runRequest)
             let identity = await controller.currentProviderSessionIdentity()
-            applyProviderSessionIdentity(identity, session: session)
+            applyProviderSessionIdentity(identity, binding: binding, session: session)
             log("controller.prompt returned; awaiting event consumer", runID: runID)
         } catch {
             let identity = await controller.refreshProviderSessionIdentityAfterPromptInterruption()
-            applyProviderSessionIdentity(identity, session: session)
+            applyProviderSessionIdentity(identity, binding: binding, session: session)
             let normalizedError = await controller.normalizeError(error)
             let normalizedText = displayText(for: normalizedError)
             log("controller.prompt failed raw=\(String(describing: error)) normalized=\(normalizedText)", runID: runID)
@@ -917,8 +924,10 @@ final class ACPIntegratedAgentModeRunner {
     private func applyProviderSessionIdentity(
         _ identity: ACPProviderSessionIdentity,
         invalidatedResumeSessionID: String? = nil,
+        binding: AgentPersistentSessionBindingIdentity?,
         session: AgentTabSession
     ) {
+        guard binding == session.persistentSessionBindingIdentity else { return }
         let providerSessionID = identity.loadSessionID ?? identity.runtimeSessionID
         var changed = false
         let invalidated = invalidatedResumeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)

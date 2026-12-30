@@ -25,7 +25,7 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
                 windowState.beginClose()
             }
             return shouldClose
-        case .background, .confirm, .denyDuplicatePrompt:
+        case .confirm, .denyDuplicatePrompt:
             return false
         }
     }
@@ -34,17 +34,10 @@ final class InterceptingWindowDelegateProxy: NSObject, NSWindowDelegate {
         windowState?.closeCoordinator.windowWillClose()
         // Backstop: ensure beginClose is called even if windowShouldClose was bypassed.
         windowState?.beginClose()
-
-        if let windowID = windowState?.windowID {
-            MCPBackgroundModeCoordinator.shared.clearIfBackgroundedWindow(windowID: windowID)
-        }
         forwardedDelegate?.windowWillClose?(notification)
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        if let windowID = windowState?.windowID {
-            MCPBackgroundModeCoordinator.shared.clearIfBackgroundedWindow(windowID: windowID)
-        }
         forwardedDelegate?.windowDidBecomeKey?(notification)
     }
 

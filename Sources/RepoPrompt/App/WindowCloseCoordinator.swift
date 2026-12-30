@@ -4,20 +4,13 @@ import Foundation
 enum WindowCloseDecision: Equatable {
     case allow
     case confirm(WindowCloseConfirmation)
-    case background
     case denyDuplicatePrompt
 }
 
-struct WindowCloseAuthorization: Equatable {
-    enum Source: Equatable {
-        case userConfirmed
-        case workspaceDelete
-        case system
-    }
-
-    let source: Source
-    let bypassConfirmation: Bool
-    let bypassBackgroundPreservation: Bool
+enum WindowCloseAuthorization: Equatable {
+    case userConfirmed
+    case workspaceDelete
+    case system
 }
 
 struct WindowCloseActivityItem: Equatable, Hashable {
@@ -34,32 +27,31 @@ struct WindowCloseActivityItem: Equatable, Hashable {
 
 struct WindowCloseImpactSnapshot: Equatable {
     let isTerminating: Bool
-    let isLastAppWindow: Bool
-    let isLastMCPEnabledWindow: Bool
     let activeItems: [WindowCloseActivityItem]
     let mcp: WindowMCPCloseSafetyState
-}
-
-enum WindowCloseSecondaryAction: Equatable {
-    case backgroundWindow
 }
 
 struct WindowCloseConfirmation: Equatable {
     let title: String
     let message: String
     let confirmButtonTitle: String
-    let secondaryButtonTitle: String?
-    let secondaryAction: WindowCloseSecondaryAction?
 }
 
 @MainActor
 final class WindowCloseCoordinator {
+    typealias ConfirmationPresenter = @MainActor (
+        WindowCloseConfirmation,
+        NSWindow,
+        @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) -> NSAlert?
+
     private struct PendingCloseAttempt {
         let id: UUID
         let confirmation: WindowCloseConfirmation
     }
 
     weak var windowState: WindowState?
+    var presentConfirmation: ConfirmationPresenter = WindowCloseCoordinator.presentConfirmationSheet
     private var pendingAuthorization: WindowCloseAuthorization?
     private var pendingConfirmation: PendingCloseAttempt?
     private var presentedAlert: NSAlert?
@@ -68,8 +60,11 @@ final class WindowCloseCoordinator {
         self.windowState = windowState
     }
 
-    func enqueueAuthorization(_ authorization: WindowCloseAuthorization) {
+    func requestClose(for window: NSWindow, authorization: WindowCloseAuthorization?) {
         pendingAuthorization = authorization
+        // AppKit can refuse the close before it asks the delegate.
+        defer { pendingAuthorization = nil }
+        window.performClose(nil)
     }
 
     func handleCloseAttempt(for window: NSWindow) -> WindowCloseDecision {
@@ -93,9 +88,6 @@ final class WindowCloseCoordinator {
                 return .denyDuplicatePrompt
             }
             return .confirm(confirmation)
-        case .background:
-            MCPBackgroundModeCoordinator.shared.background(windowState: windowState)
-            return .background
         case .allow, .denyDuplicatePrompt:
             return decision
         }
@@ -128,15 +120,6 @@ final class WindowCloseCoordinator {
             return .confirm(activeWorkConfirmation(activeItems: activeItems))
         }
 
-        if snapshot.isLastMCPEnabledWindow {
-            if snapshot.isLastAppWindow, snapshot.mcp.toolsEnabled {
-                return .confirm(lastWindowMCPContinuityConfirmation(connectionCount: snapshot.mcp.liveConnectionCount))
-            }
-            if snapshot.mcp.hasIdleLiveConnections {
-                return .confirm(mcpContinuityConfirmation(connectionCount: snapshot.mcp.liveConnectionCount))
-            }
-        }
-
         return .allow
     }
 
@@ -144,6 +127,35 @@ final class WindowCloseCoordinator {
         let authorization = pendingAuthorization
         pendingAuthorization = nil
         return authorization
+    }
+
+    static func makeConfirmationAlert(for confirmation: WindowCloseConfirmation) -> NSAlert {
+        let alert = NSAlert()
+        alert.messageText = confirmation.title
+        alert.informativeText = confirmation.message
+        alert.alertStyle = .warning
+        let confirmButton = alert.addButton(withTitle: confirmation.confirmButtonTitle)
+        confirmButton.hasDestructiveAction = true
+        // Clear Return so a reflex keypress does not terminate running sessions.
+        confirmButton.keyEquivalent = ""
+        let cancelButton = alert.addButton(withTitle: "Cancel")
+        cancelButton.keyEquivalent = "\u{1b}"
+        alert.window.preventsApplicationTerminationWhenModal = false
+        return alert
+    }
+
+    private static func presentConfirmationSheet(
+        _ confirmation: WindowCloseConfirmation,
+        for window: NSWindow,
+        completion: @escaping @MainActor (NSApplication.ModalResponse) -> Void
+    ) -> NSAlert? {
+        let alert = makeConfirmationAlert(for: confirmation)
+        alert.beginSheetModal(for: window) { response in
+            Task { @MainActor in
+                completion(response)
+            }
+        }
+        return alert
     }
 
     private func presentConfirmationIfNeeded(_ confirmation: WindowCloseConfirmation, for window: NSWindow) -> Bool {
@@ -154,50 +166,27 @@ final class WindowCloseCoordinator {
         let attempt = PendingCloseAttempt(id: UUID(), confirmation: confirmation)
         pendingConfirmation = attempt
 
-        let alert = NSAlert()
-        alert.messageText = confirmation.title
-        alert.informativeText = confirmation.message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: confirmation.confirmButtonTitle)
-        let hasSecondaryAction = confirmation.secondaryButtonTitle != nil && confirmation.secondaryAction != nil
-        if let secondaryButtonTitle = confirmation.secondaryButtonTitle {
-            alert.addButton(withTitle: secondaryButtonTitle)
-        }
-        alert.addButton(withTitle: "Cancel")
-        presentedAlert = alert
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak windowState] response in
+            guard let self, pendingConfirmation?.id == attempt.id else { return }
 
-        alert.beginSheetModal(for: window) { [weak self, weak windowState] response in
-            Task { @MainActor in
-                guard let self, self.pendingConfirmation?.id == attempt.id else { return }
+            pendingConfirmation = nil
+            presentedAlert = nil
 
-                self.pendingConfirmation = nil
-                self.presentedAlert = nil
-
-                guard let windowState,
-                      windowState.nsWindow != nil,
-                      !windowState.isClosing
-                else {
-                    return
-                }
-
-                if response == .alertFirstButtonReturn {
-                    windowState.requestClose(
-                        authorization: WindowCloseAuthorization(
-                            source: .userConfirmed,
-                            bypassConfirmation: true,
-                            bypassBackgroundPreservation: true
-                        )
-                    )
-                    return
-                }
-
-                if hasSecondaryAction,
-                   response == .alertSecondButtonReturn,
-                   let action = confirmation.secondaryAction
-                {
-                    self.performSecondaryAction(action, for: windowState)
-                }
+            guard let windowState,
+                  windowState.nsWindow != nil,
+                  !windowState.isClosing
+            else {
+                return
             }
+
+            if response == .alertFirstButtonReturn {
+                windowState.requestClose(authorization: .userConfirmed)
+            }
+        }
+
+        let alert = presentConfirmation(confirmation, window, handleResponse)
+        if pendingConfirmation?.id == attempt.id {
+            presentedAlert = alert
         }
 
         return true
@@ -228,48 +217,11 @@ final class WindowCloseCoordinator {
         return items.sorted { $0.id < $1.id }
     }
 
-    private func performSecondaryAction(_ action: WindowCloseSecondaryAction, for windowState: WindowState) {
-        switch action {
-        case .backgroundWindow:
-            MCPBackgroundModeCoordinator.shared.background(windowState: windowState)
-        }
-    }
-
     private static func activeWorkConfirmation(activeItems: [WindowCloseActivityItem]) -> WindowCloseConfirmation {
         WindowCloseConfirmation(
             title: "Close Window?",
             message: "Closing this window will terminate \(summaryText(for: activeItems)). Do you want to continue?",
-            confirmButtonTitle: "Close and End Sessions",
-            secondaryButtonTitle: nil,
-            secondaryAction: nil
-        )
-    }
-
-    private static func mcpContinuityConfirmation(connectionCount: Int) -> WindowCloseConfirmation {
-        let label = connectionCount == 1 ? "client" : "clients"
-        return WindowCloseConfirmation(
-            title: "Disconnect MCP?",
-            message: "Closing this window will disconnect \(connectionCount) MCP \(label).",
-            confirmButtonTitle: "Close and Disconnect",
-            secondaryButtonTitle: nil,
-            secondaryAction: nil
-        )
-    }
-
-    private static func lastWindowMCPContinuityConfirmation(connectionCount: Int) -> WindowCloseConfirmation {
-        let message: String
-        if connectionCount > 0 {
-            let label = connectionCount == 1 ? "client" : "clients"
-            message = "This is the last MCP-enabled window. Close to disconnect \(connectionCount) \(label) and stop MCP, or hide it to keep MCP running from the menu bar."
-        } else {
-            message = "This is the last MCP-enabled window. Close to stop MCP, or hide it to keep MCP running from the menu bar."
-        }
-        return WindowCloseConfirmation(
-            title: "Keep MCP running?",
-            message: message,
-            confirmButtonTitle: "Close and Stop MCP",
-            secondaryButtonTitle: "Hide and Keep Running",
-            secondaryAction: .backgroundWindow
+            confirmButtonTitle: "Close and End Sessions"
         )
     }
 

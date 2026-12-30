@@ -525,7 +525,7 @@ class OracleViewModel: ObservableObject {
     /// An empty set means all lanes finished but the group is still saving.
     @Published var answeringOracleLanes: [UUID: Set<UUID>] = [:]
     private var oracleLaneQueryIDs: Set<UUID> = []
-    private var isStoppingForTermination = false
+    private(set) var isStoppingForTermination = false
 
     // Sessions pinned in memory (e.g. MCP tool calls building a reply).
     /// Kept across a workspace switch, because every holder still releases its own pin afterwards.
@@ -4278,7 +4278,7 @@ class OracleViewModel: ObservableObject {
     }
 
     /// Stops every answer in this window the way Stop does, which saves the question and the part that had arrived.
-    /// Then waits until the providers' processes have ended and the chats are saved. At `limit` the quit goes on.
+    /// Then waits until the providers' processes have ended and the chats are saved. At `limit` the window can finish closing.
     func stopAnswersForTermination(limit: Duration = .seconds(2)) async {
         isStoppingForTermination = true
         let deadline = ContinuousClock.now.advanced(by: limit)
@@ -4291,7 +4291,7 @@ class OracleViewModel: ObservableObject {
             guard isProviderRunning || groups + saves > 0 else { return }
             guard ContinuousClock.now < deadline else {
                 Logger(subsystem: "com.repoprompt.chat", category: "OracleQuit").warning(
-                    "Quitting before every Oracle has stopped. Provider still running: \(isProviderRunning). Groups not saved: \(groups). Chat saves left: \(saves)."
+                    "Closing the window before every Oracle has stopped. Provider still running: \(isProviderRunning). Groups not saved: \(groups). Chat saves left: \(saves)."
                 )
                 return
             }

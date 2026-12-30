@@ -1126,11 +1126,6 @@ class WindowStatesManager: ObservableObject {
         allWindows.first { $0.mcpServer.windowToolsEnabled }
     }
 
-    /// Get all window IDs that have MCP tools enabled.
-    func mcpEnabledWindowIDs() -> [Int] {
-        allWindows.filter(\.mcpServer.windowToolsEnabled).map(\.windowID)
-    }
-
     /// Returns window count and multi-window mode status in a single call.
     func windowCountAndMode() -> (count: Int, isMultiWindowActive: Bool) {
         (allWindows.count, allWindows.count > 1)

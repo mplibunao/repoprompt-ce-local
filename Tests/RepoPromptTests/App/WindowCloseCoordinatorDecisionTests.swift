@@ -1,3 +1,4 @@
+import AppKit
 @testable import RepoPromptApp
 import XCTest
 
@@ -30,8 +31,6 @@ final class WindowPresentationVisibilityPolicyTests: XCTestCase {
 final class WindowCloseCoordinatorPolicyTests: XCTestCase {
     func testTerminationAndAuthorizationAllowDespiteOtherwiseBlockingImpact() {
         let otherwiseBlockingSnapshot = makeSnapshot(
-            isLastAppWindow: true,
-            isLastMCPEnabledWindow: true,
             activeItems: [activity(id: "workspace-session", count: 1, singular: "active workspace session", plural: "active workspace sessions")],
             mcp: mcp(toolsEnabled: true, liveConnectionCount: 2, activeExecutionCount: 1, hasIdleLiveConnections: true)
         )
@@ -40,16 +39,14 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
                 "termination",
                 makeSnapshot(
                     isTerminating: true,
-                    isLastAppWindow: true,
-                    isLastMCPEnabledWindow: true,
                     activeItems: otherwiseBlockingSnapshot.activeItems,
                     mcp: otherwiseBlockingSnapshot.mcp
                 ),
                 nil
             ),
-            ("user confirmation", otherwiseBlockingSnapshot, authorization(source: .userConfirmed)),
-            ("workspace deletion", otherwiseBlockingSnapshot, authorization(source: .workspaceDelete)),
-            ("system", otherwiseBlockingSnapshot, authorization(source: .system))
+            ("user confirmation", otherwiseBlockingSnapshot, .userConfirmed),
+            ("workspace deletion", otherwiseBlockingSnapshot, .workspaceDelete),
+            ("system", otherwiseBlockingSnapshot, .system)
         ]
 
         for testCase in cases {
@@ -61,7 +58,7 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
         }
     }
 
-    func testActiveWorkConfirmationPrecedesMCPContinuityAndFormatsDeterministically() {
+    func testConfirmationListsOnlyActiveWorkInOrder() {
         let cases: [(name: String, snapshot: WindowCloseImpactSnapshot, expected: WindowCloseDecision)] = [
             (
                 "workspace activity",
@@ -74,10 +71,8 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
                 .allow
             ),
             (
-                "MCP execution precedes MCP continuity",
+                "MCP execution prompts even with idle connections",
                 makeSnapshot(
-                    isLastAppWindow: true,
-                    isLastMCPEnabledWindow: true,
                     mcp: mcp(toolsEnabled: true, liveConnectionCount: 2, activeExecutionCount: 1, hasIdleLiveConnections: true)
                 ),
                 .confirm(activeWorkConfirmation("1 active MCP tool execution"))
@@ -104,28 +99,15 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
         }
     }
 
-    func testMCPContinuityConfirmationAndOrdinaryAllowCases() {
+    func testMCPClientsAloneAndOrdinaryCloseAllow() {
         let cases: [(name: String, snapshot: WindowCloseImpactSnapshot, expected: WindowCloseDecision)] = [
+            ("tools enabled without connections", makeSnapshot(mcp: mcp(toolsEnabled: true)), .allow),
             (
-                "last tools-enabled window without connections",
-                makeSnapshot(isLastAppWindow: true, isLastMCPEnabledWindow: true, mcp: mcp(toolsEnabled: true)),
-                .confirm(lastWindowMCPConfirmation(connectionCount: 0))
+                "tools enabled with idle connections",
+                makeSnapshot(mcp: mcp(toolsEnabled: true, liveConnectionCount: 2, hasIdleLiveConnections: true)),
+                .allow
             ),
-            (
-                "last tools-enabled window with connections",
-                makeSnapshot(
-                    isLastAppWindow: true,
-                    isLastMCPEnabledWindow: true,
-                    mcp: mcp(toolsEnabled: true, liveConnectionCount: 2, hasIdleLiveConnections: true)
-                ),
-                .confirm(lastWindowMCPConfirmation(connectionCount: 2))
-            ),
-            (
-                "last MCP-enabled window with idle connection",
-                makeSnapshot(isLastMCPEnabledWindow: true, mcp: mcp(liveConnectionCount: 1, hasIdleLiveConnections: true)),
-                .confirm(disconnectMCPConfirmation(connectionCount: 1))
-            ),
-            ("non-last MCP-enabled window with idle connection", makeSnapshot(mcp: mcp(liveConnectionCount: 1, hasIdleLiveConnections: true)), .allow),
+            ("idle MCP connection alone", makeSnapshot(mcp: mcp(liveConnectionCount: 1, hasIdleLiveConnections: true)), .allow),
             ("ordinary close", makeSnapshot(), .allow)
         ]
 
@@ -138,12 +120,216 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
         }
     }
 
-    private func authorization(source: WindowCloseAuthorization.Source) -> WindowCloseAuthorization {
-        WindowCloseAuthorization(
-            source: source,
-            bypassConfirmation: true,
-            bypassBackgroundPreservation: true
+    func testConfirmationAlertMarksConfirmDestructiveWithoutReturnKey() {
+        _ = NSApplication.shared
+        let confirmation = activeWorkConfirmation("1 active agent session")
+        let alert = WindowCloseCoordinator.makeConfirmationAlert(for: confirmation)
+
+        XCTAssertFalse(alert.window.preventsApplicationTerminationWhenModal, "The sheet must allow a quit")
+        XCTAssertEqual(alert.messageText, "Close Window?")
+        XCTAssertEqual(
+            alert.informativeText,
+            "Closing this window will terminate 1 active agent session. Do you want to continue?"
         )
+        XCTAssertEqual(alert.buttons.count, 2)
+        guard alert.buttons.count == 2 else { return }
+
+        let confirmButton = alert.buttons[0]
+        let cancelButton = alert.buttons[1]
+        XCTAssertEqual(confirmButton.title, "Close and End Sessions")
+        XCTAssertTrue(confirmButton.hasDestructiveAction, "Confirm button must be marked destructive")
+        XCTAssertEqual(confirmButton.keyEquivalent, "", "Return must not trigger destructive close")
+        XCTAssertEqual(cancelButton.title, "Cancel")
+        XCTAssertEqual(cancelButton.keyEquivalent, "\u{1b}", "Escape must trigger Cancel")
+    }
+
+    #if DEBUG
+        func testCloseAsksAfterSubmissionBeforeTheAgentStarts() async {
+            _ = NSApplication.shared
+            let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+            GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+            defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+
+            let state = WindowState()
+            let window = makeTestWindow()
+            state.attachWindow(window)
+            var prompt: WindowCloseConfirmation?
+            state.closeCoordinator.presentConfirmation = { confirmation, _, _ in
+                prompt = confirmation
+                return nil
+            }
+
+            let agent = state.agentModeViewModel
+            agent.test_agentAvailabilityForRunOverride = { _ in true }
+            let session = startupTestCodexSession()
+            agent.test_installLiveSession(session)
+            XCTAssertEqual(agent.submitUserTurn(text: "Check the diff", tabID: session.tabID), .submitted)
+            XCTAssertTrue(session.hasPendingStartup)
+            XCTAssertFalse(agent.tabsWithActiveAgentRun.contains(session.tabID))
+            XCTAssertEqual(
+                state.workspaceManager.activeSessionSnapshot().items.map { $0.formattedCount() },
+                ["1 active agent session"],
+                "Switching before startup must ask"
+            )
+
+            window.performClose(nil)
+            XCTAssertEqual(prompt, activeWorkConfirmation("1 active agent session"), "Closing before startup must ask")
+            XCTAssertFalse(state.isClosing)
+
+            if let task = session.invalidatePendingStartup(.superseded)?.task {
+                await startupTestJoinBounded(task)
+            }
+            state.attachWindow(nil)
+            await state.tearDown()
+            window.close()
+        }
+
+        func testFirstSendCountsOnceWhileCreatingItsWorktree() async throws {
+            let state = WindowState()
+            let agent = state.agentModeViewModel
+            let source = startupTestCodexSession()
+            let destination = startupTestCodexSession()
+            agent.test_installLiveSession(source)
+            agent.test_installLiveSession(destination)
+            source.pendingInitialStartLocation = .newWorktree
+
+            var snapshot: WindowCloseImpactSnapshot?
+            await agent.submitUserTurnCreatingSessionIfNeeded(text: "Check the diff", sourceTabID: source.tabID) {
+                destination.isPreparingInitialWorktree = true
+                snapshot = state.makeCloseImpactSnapshot()
+                XCTAssertEqual(
+                    state.workspaceManager.activeSessionSnapshot().items.map { $0.formattedCount() },
+                    ["1 active agent session"],
+                    "Switching during worktree creation must count the send once"
+                )
+                await state.workspaceManager.cancelActiveSessions()
+                XCTAssertFalse(source.isComposerSubmissionInFlight, "The switch must withdraw the send before the worktree is ready")
+                destination.isPreparingInitialWorktree = false
+                return nil
+            }
+            await state.tearDown()
+
+            let impact = try XCTUnwrap(snapshot)
+            XCTAssertEqual(
+                WindowCloseCoordinator.decide(snapshot: impact, authorization: nil),
+                .confirm(activeWorkConfirmation("1 active agent session")),
+                "Creating one worktree for two tabs must count once"
+            )
+        }
+    #endif
+
+    func testRealWindowCloseAsksBeforeEndingRunningWork() async {
+        _ = NSApplication.shared
+        let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
+        GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
+        defer { GlobalSettingsStore.shared.setMCPAutoStart(previousAutoStart, commit: false) }
+
+        let manager = WindowStatesManager.shared
+        let busyState = WindowState()
+        let idleState = WindowState()
+        let authorizedState = WindowState()
+        let states = [busyState, idleState, authorizedState]
+        for state in states {
+            manager.registerWindowState(state)
+        }
+
+        let busyWindow = makeTestWindow()
+        let idleWindow = makeTestWindow()
+        let authorizedWindow = makeTestWindow()
+        let busyDelegate = RecordingCloseDelegate()
+        let idleDelegate = RecordingCloseDelegate()
+        let authorizedDelegate = RecordingCloseDelegate()
+        busyWindow.delegate = busyDelegate
+        idleWindow.delegate = idleDelegate
+        authorizedWindow.delegate = authorizedDelegate
+
+        busyState.attachWindow(busyWindow)
+        idleState.attachWindow(idleWindow)
+        authorizedState.attachWindow(authorizedWindow)
+
+        var busyPresentations: [(confirmation: WindowCloseConfirmation, complete: @MainActor (NSApplication.ModalResponse) -> Void)] = []
+        var idlePresentations: [WindowCloseConfirmation] = []
+        var authorizedPresentations: [WindowCloseConfirmation] = []
+
+        busyState.closeCoordinator.presentConfirmation = { confirmation, _, complete in
+            busyPresentations.append((confirmation, complete))
+            return nil
+        }
+        idleState.closeCoordinator.presentConfirmation = { confirmation, _, _ in
+            idlePresentations.append(confirmation)
+            return nil
+        }
+        authorizedState.closeCoordinator.presentConfirmation = { confirmation, _, _ in
+            authorizedPresentations.append(confirmation)
+            return nil
+        }
+
+        let busyTabID = UUID()
+        let authorizedTabID = UUID()
+        busyState.agentModeViewModel.setAgentRunActive(busyTabID, isActive: true)
+        authorizedState.agentModeViewModel.setAgentRunActive(authorizedTabID, isActive: true)
+
+        idleWindow.performClose(nil)
+        XCTAssertTrue(idlePresentations.isEmpty, "Closing an idle window must not ask")
+        XCTAssertTrue(idleState.isClosing, "Idle window should begin closing")
+        XCTAssertTrue(idleDelegate.didClose, "Idle window should close")
+        XCTAssertFalse(busyState.isClosing, "Closing idle window must not affect busy window")
+        XCTAssertTrue(busyState.agentModeViewModel.tabsWithActiveAgentRun.contains(busyTabID))
+
+        busyWindow.refusesClose = true
+        busyState.requestClose(authorization: .workspaceDelete)
+        busyWindow.refusesClose = false
+
+        busyWindow.performClose(nil)
+        XCTAssertEqual(busyPresentations.count, 1, "Closing a window with a running agent must present confirmation")
+        XCTAssertEqual(busyPresentations.first?.confirmation, activeWorkConfirmation("1 active agent session"))
+        XCTAssertFalse(busyState.isClosing, "Busy window must stay open while confirmation is pending")
+        XCTAssertFalse(busyDelegate.didClose, "Busy window must not close before user confirms")
+        XCTAssertTrue(busyState.agentModeViewModel.tabsWithActiveAgentRun.contains(busyTabID))
+
+        busyWindow.performClose(nil)
+        XCTAssertEqual(busyPresentations.count, 1, "Pending confirmation must suppress duplicate prompts")
+
+        if let first = busyPresentations.first {
+            first.complete(.alertSecondButtonReturn)
+            XCTAssertFalse(busyState.isClosing, "Cancelling must keep window open")
+            XCTAssertFalse(busyDelegate.didClose, "Cancelling must not close window")
+            XCTAssertTrue(busyState.agentModeViewModel.tabsWithActiveAgentRun.contains(busyTabID))
+
+            busyWindow.performClose(nil)
+            XCTAssertEqual(busyPresentations.count, 2, "Closing again after Cancel must ask again")
+            if busyPresentations.count == 2 {
+                busyPresentations[1].complete(.alertFirstButtonReturn)
+                XCTAssertEqual(busyPresentations.count, 2, "Confirmed close must not re-prompt")
+                XCTAssertTrue(busyState.isClosing, "Confirmed close must close window")
+                XCTAssertTrue(busyDelegate.didClose, "Confirmed close must deliver windowWillClose")
+            }
+        }
+
+        authorizedState.requestClose(authorization: .workspaceDelete)
+        XCTAssertTrue(authorizedPresentations.isEmpty, "Authorized close must not ask")
+        XCTAssertTrue(authorizedState.isClosing, "Authorized close must close window")
+        XCTAssertTrue(authorizedDelegate.didClose, "Authorized close must deliver windowWillClose")
+
+        busyState.agentModeViewModel.setAgentRunActive(busyTabID, isActive: false)
+        authorizedState.agentModeViewModel.setAgentRunActive(authorizedTabID, isActive: false)
+        for (state, window) in zip(states, [busyWindow, idleWindow, authorizedWindow]) {
+            state.attachWindow(nil)
+            manager.unregisterWindowState(state)
+            await state.tearDown()
+            window.close()
+        }
+    }
+
+    private func makeTestWindow() -> CloseTestWindow {
+        let window = CloseTestWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        return window
     }
 
     private func activity(id: String, count: Int, singular: String, plural: String) -> WindowCloseActivityItem {
@@ -152,15 +338,11 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
     private func makeSnapshot(
         isTerminating: Bool = false,
-        isLastAppWindow: Bool = false,
-        isLastMCPEnabledWindow: Bool = false,
         activeItems: [WindowCloseActivityItem] = [],
         mcp: WindowMCPCloseSafetyState = .inactive
     ) -> WindowCloseImpactSnapshot {
         WindowCloseImpactSnapshot(
             isTerminating: isTerminating,
-            isLastAppWindow: isLastAppWindow,
-            isLastMCPEnabledWindow: isLastMCPEnabledWindow,
             activeItems: activeItems,
             mcp: mcp
         )
@@ -185,37 +367,25 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
         WindowCloseConfirmation(
             title: "Close Window?",
             message: "Closing this window will terminate \(summary). Do you want to continue?",
-            confirmButtonTitle: "Close and End Sessions",
-            secondaryButtonTitle: nil,
-            secondaryAction: nil
+            confirmButtonTitle: "Close and End Sessions"
         )
     }
+}
 
-    private func disconnectMCPConfirmation(connectionCount: Int) -> WindowCloseConfirmation {
-        let label = connectionCount == 1 ? "client" : "clients"
-        return WindowCloseConfirmation(
-            title: "Disconnect MCP?",
-            message: "Closing this window will disconnect \(connectionCount) MCP \(label).",
-            confirmButtonTitle: "Close and Disconnect",
-            secondaryButtonTitle: nil,
-            secondaryAction: nil
-        )
-    }
+private final class CloseTestWindow: NSWindow {
+    var refusesClose = false
 
-    private func lastWindowMCPConfirmation(connectionCount: Int) -> WindowCloseConfirmation {
-        let message: String
-        if connectionCount > 0 {
-            let label = connectionCount == 1 ? "client" : "clients"
-            message = "This is the last MCP-enabled window. Close to disconnect \(connectionCount) \(label) and stop MCP, or hide it to keep MCP running from the menu bar."
-        } else {
-            message = "This is the last MCP-enabled window. Close to stop MCP, or hide it to keep MCP running from the menu bar."
+    override func performClose(_ sender: Any?) {
+        if !refusesClose {
+            super.performClose(sender)
         }
-        return WindowCloseConfirmation(
-            title: "Keep MCP running?",
-            message: message,
-            confirmButtonTitle: "Close and Stop MCP",
-            secondaryButtonTitle: "Hide and Keep Running",
-            secondaryAction: .backgroundWindow
-        )
+    }
+}
+
+private final class RecordingCloseDelegate: NSObject, NSWindowDelegate {
+    private(set) var didClose = false
+
+    func windowWillClose(_ notification: Notification) {
+        didClose = true
     }
 }

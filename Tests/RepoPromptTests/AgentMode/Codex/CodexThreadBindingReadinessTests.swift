@@ -274,6 +274,61 @@ import XCTest
             }
         }
 
+        func testSavedChatStartsItsOwnCodexThread() async throws {
+            try await checkSavedCodexChat(resuming: nil)
+        }
+
+        func testSavedChatContinuesItsOwnCodexThread() async throws {
+            try await checkSavedCodexChat(resuming: "thread-b")
+        }
+
+        private func checkSavedCodexChat(resuming savedThreadID: String?) async throws {
+            let recorder = StartupTestCodexControllerRecorder()
+            recorder.scriptedStartsByController = [[.succeed(threadID: "thread-a")], [.succeed(threadID: "thread-b")]]
+            let fixture = makeFixture(controllers: recorder)
+            let viewModel = fixture.viewModel
+
+            func send(_ text: String, threadID: String) async throws {
+                let ticket = try fixture.submit(text)
+                try await startupTestJoin(ticket.task)
+                let controller = try XCTUnwrap(recorder.controllers.last)
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+                let startedThread = try XCTUnwrap(fixture.session.codexConversationID, "Codex started the saved chat's thread")
+                XCTAssertEqual(startedThread, threadID)
+                try await startupTestSettle(on: fixture) {
+                    do {
+                        try await fixture.completeActiveTurn(turnID: text, on: controller)
+                    } catch {
+                        XCTFail("Completing the turn failed: \(error)")
+                    }
+                }
+                try await fixture.awaitCompletedTurn()
+            }
+
+            try await send("first", threadID: "thread-a")
+            let workspace = try await fixture.openSavedChat(in: storageRoot, codexConversationID: savedThreadID)
+            XCTAssertNil(fixture.session.codexController)
+            viewModel.test_setPersistenceWorkspace(workspace)
+            viewModel.test_setAgentSessionSaver { chat, workspace, _ in
+                try await AgentSessionDataService.shared.saveAgentSession(chat, for: workspace)
+            }
+            try await send("second", threadID: "thread-b")
+
+            XCTAssertEqual(recorder.controllers.map(\.startUserTurnTexts), [["first"], ["second"]])
+            XCTAssertEqual(recorder.controllers.last?.startOrResumeTargets.map { $0?.conversationID }, [savedThreadID])
+            try await startupTestSettle(on: fixture) { await viewModel.flushSave(for: fixture.tabID) }
+            let file = try XCTUnwrap(fixture.session.persistedSourceFileURL)
+            let saved = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: file))
+            XCTAssertEqual(saved.codexConversationID, "thread-b")
+
+            let controller = try XCTUnwrap(fixture.session.codexController)
+            try await startupTestSettle(on: fixture) {
+                let result = await viewModel.activateRoutedAgentSession(tabID: fixture.tabID, sessionID: saved.id, workspace: workspace)
+                XCTAssertEqual(result, .ready)
+            }
+            XCTAssertTrue(fixture.session.codexController === controller)
+        }
+
         func testResumeWhoseBindingNamedNoThreadKeepsTheSavedThread() async throws {
             let fixture = makeFixture()
             startupTestInstallSavedCodexHistory(on: fixture.session, conversationID: "saved-thread", rolloutPath: nil)

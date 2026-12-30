@@ -4327,8 +4327,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
     }
 
-    /// Whether this chat has a Codex thread. The tab's controller doesn't answer that, because it can
-    /// still hold the thread of the chat that was on the tab before.
+    /// The chat's saved thread ID or rollout path tells us whether it has a thread, even when the
+    /// tab has no running Codex process.
     private func hasKnownCodexThread(_ session: AgentTabSession) -> Bool {
         if let conversationID = session.codexConversationID?.trimmingCharacters(in: .whitespacesAndNewlines),
            !conversationID.isEmpty
@@ -6160,10 +6160,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     /// conversation and rollout so the next start resumes the thread in a new app-server. The
     /// retirement task holds everything it cleans up and touches no session state, so a start
     /// admitted once the controller is detached waits for it and is never cleaned up by it. Returns
-    /// nil when `expectedController` is no longer the session's controller.
+    /// nil when `expectedController` is no longer the session's controller. Pass `markForReconnect: false`
+    /// when the tab changes chats to skip scheduling another save of the tab's earlier chat.
     func beginCodexRetirement(
         _ session: AgentTabSession,
-        expectedController: any CodexSessionControlling
+        expectedController: any CodexSessionControlling,
+        markForReconnect: Bool = true
     ) -> Task<Void, Never>? {
         guard let controller = session.codexController,
               Self.sameCodexControllerInstance(controller, expectedController)
@@ -6172,7 +6174,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         let tabID = session.tabID
         let runID = session.runID
-        markCodexReconnectNeeded(for: session, source: "idle-provider-retirement")
+        if markForReconnect {
+            markCodexReconnectNeeded(for: session, source: "idle-provider-retirement")
+        }
         cancelCodexThreadNameSync(for: tabID)
         cancelCodexTabScopedControllerTasks(for: tabID)
         clearCodexControllerRuntimeState(for: session)

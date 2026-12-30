@@ -2371,6 +2371,31 @@ import XCTest
             }
         }
 
+        func testClosingTheWindowWaitsForTheLastOracleSave() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "window-close")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let answer = StoredMessage(isUser: false, rawText: "Finished answer", sequenceIndex: 0)
+            let chat = ChatSession(workspaceID: fixture.workspaceID, messages: [answer])
+            oracle.refreshOracleChat(chat)
+            oracle.currentSessionID = chat.id
+
+            let resume = try await holdFileSaves(in: fixture)
+            oracle.autosaveChatHistory(for: chat.id, force: true)
+            let release = Task { @MainActor in
+                _ = await MCPWindowTestSupport.waitUntil { oracle.isStoppingForTermination || Task.isCancelled }
+                resume.signal()
+            }
+            await fixture.window.tearDown()
+            release.cancel()
+            let file = try XCTUnwrap(
+                oracle.sessions.first { $0.id == chat.id }?.fileURL,
+                "The window finished closing before the reply was saved"
+            )
+            let saved = try await oracle.chatData.loadChatSession(from: file)
+            XCTAssertEqual(saved.messages.last?.rawText, "Finished answer")
+        }
+
         func testQuitKeepsTheQuestionAndThePartThatHadArrived() async throws {
             for part in ["Half an answer", nil] {
                 let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "quit")

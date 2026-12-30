@@ -492,6 +492,7 @@ class WindowState: ObservableObject {
         chatDataService = composition.chatDataService
         workspaceManager = composition.workspaceManager
         domainWorkspacePresentationBridge = composition.domainWorkspacePresentationBridge
+        closeCoordinator.windowState = self
 
         // Set up additional actions
         setupSendPromptAction()
@@ -869,8 +870,6 @@ class WindowState: ObservableObject {
 
     func makeCloseImpactSnapshot() -> WindowCloseImpactSnapshot {
         let manager = windowStatesManager ?? WindowStatesManager.shared
-        let allWindows = manager.allWindows
-        let mcpEnabledWindowIDs = Set(manager.mcpEnabledWindowIDs())
         let activityItems = workspaceManager.activeSessionSnapshot().items.map {
             WindowCloseActivityItem(
                 id: $0.id,
@@ -882,8 +881,6 @@ class WindowState: ObservableObject {
 
         return WindowCloseImpactSnapshot(
             isTerminating: manager.isTerminating,
-            isLastAppWindow: allWindows.count == 1 && allWindows.first === self,
-            isLastMCPEnabledWindow: mcpEnabledWindowIDs.count == 1 && mcpEnabledWindowIDs.contains(windowID),
             activeItems: activityItems,
             mcp: mcpServer.closeSafetyState
         )
@@ -913,10 +910,8 @@ class WindowState: ObservableObject {
     }
 
     func requestClose(authorization: WindowCloseAuthorization? = nil) {
-        if let authorization {
-            closeCoordinator.enqueueAuthorization(authorization)
-        }
-        nsWindow?.performClose(nil)
+        guard let nsWindow else { return }
+        closeCoordinator.requestClose(for: nsWindow, authorization: authorization)
     }
 
     // MARK: - Agent Mode Titlebar Accessory
@@ -1932,8 +1927,8 @@ class WindowState: ObservableObject {
             keepingActiveWorkspaceTabs: false
         )
 
-        // Cancel any ongoing AI query
-        aiQueriesService.cancelQuery()
+        // A reply can finish streaming before its last save reaches disk.
+        await oracleViewModel.stopAnswersForTermination()
 
         await workspaceFileContextStore.stopWatchingForWindowClose()
 

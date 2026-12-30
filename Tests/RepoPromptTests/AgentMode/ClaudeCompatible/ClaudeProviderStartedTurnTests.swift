@@ -3187,27 +3187,6 @@ import XCTest
                 return try (runID, XCTUnwrap(claude.sentTurnIDs.last))
             }
 
-            /// Let the barrier prepare the real teardown at publication, then hold its async work.
-            func holdAttemptCleanup() throws -> @MainActor () async throws -> Void {
-                let resources = try XCTUnwrap(session.runAttemptTerminalResources)
-                let hold = StartupTestHeldGate()
-                cleanup.heldGates.append(hold)
-                var finished = false
-                session.installRunAttemptTerminalResources(ownership: resources.ownership) { state in
-                    let teardown = resources.claim(for: resources.ownership, terminalState: state)
-                    return {
-                        await hold.wait()
-                        await teardown?()
-                        finished = true
-                    }
-                }
-                return {
-                    try await startupTestEventually { hold.isWaiting }
-                    hold.release()
-                    try await startupTestEventually { finished }
-                }
-            }
-
             func checkNextMessageDuringCleanup(_ finishCleanup: @MainActor () async throws -> Void) async throws {
                 let turn = try await sendHostTurn("next message", routed: false)
                 let runID = try XCTUnwrap(session.runID)

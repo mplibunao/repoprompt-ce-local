@@ -161,6 +161,7 @@ final class ClaudeAgentModeCoordinator {
     }
 
     struct DetachedClaudeController {
+        fileprivate let binding: AgentPersistentSessionBindingIdentity?
         fileprivate let controller: any NativeAgentRuntimeControlling
         fileprivate let toolHandler: ClaudeAgentToolTrackingHandler?
         /// Permission requests the process raised that nobody answered. Cleanup denies them before
@@ -1086,6 +1087,7 @@ final class ClaudeAgentModeCoordinator {
         let pendingPermissionIDs = openClaudePermissionIDs(for: session)
         clearClaudeControllerLaunchMetadata(for: session, preservingAttemptEvents: preservingAttemptEvents)
         return DetachedClaudeController(
+            binding: session.persistentSessionBindingIdentity,
             controller: controller,
             toolHandler: toolHandler,
             pendingPermissionIDs: pendingPermissionIDs
@@ -2222,26 +2224,25 @@ final class ClaudeAgentModeCoordinator {
     }
 
     /// Returns the transfer that shuts `oldController` down, with its generation when it was
-    /// installed as the tab's pending transfer. When a transfer is already pending, the new one goes
-    /// to the retired list and has no generation. Returns nil when there is no controller to retire.
+    /// installed as the tab's pending transfer. A transfer for the tab's earlier chat or one that
+    /// would replace a pending transfer only shuts the process down. It has no generation.
     @discardableResult
     func beginClaudeResumeTransferIfNeeded(
         for session: AgentTabSession,
         oldController: DetachedClaudeController?
     ) -> (task: Task<NativeAgentRuntimeSessionRef, Never>, generation: UUID?)? {
         guard let oldController else { return nil }
-        guard pendingResumeTransferTasksByTabID[session.tabID] == nil else {
-            let task = Task { @MainActor [self, session] in
-                await cancelClaudeRunAndCaptureSessionRef(session, oldController: oldController)
-            }
+        let task = Task { @MainActor [self, session] in
+            await cancelClaudeRunAndCaptureSessionRef(session, oldController: oldController)
+        }
+        guard oldController.binding == session.persistentSessionBindingIdentity,
+              pendingResumeTransferTasksByTabID[session.tabID] == nil
+        else {
             retiredResumeTransferTasksByTabID[session.tabID, default: []].append(task)
             return (task, nil)
         }
         let generation = UUID()
         pendingResumeTransferGenerationByTabID[session.tabID] = generation
-        let task = Task { @MainActor [self, session] in
-            await cancelClaudeRunAndCaptureSessionRef(session, oldController: oldController)
-        }
         pendingResumeTransferTasksByTabID[session.tabID] = task
         return (task, generation)
     }
@@ -2249,10 +2250,11 @@ final class ClaudeAgentModeCoordinator {
     func awaitPendingClaudeResumeTransferIfNeeded(
         for session: AgentTabSession
     ) async {
-        let retiredTasks = retiredResumeTransferTasksByTabID.removeValue(forKey: session.tabID) ?? []
-        for task in retiredTasks {
+        while let task = retiredResumeTransferTasksByTabID[session.tabID]?.first {
             _ = await task.value
+            retiredResumeTransferTasksByTabID[session.tabID]?.removeAll { $0 == task }
         }
+        retiredResumeTransferTasksByTabID[session.tabID] = nil
 
         guard let task = pendingResumeTransferTasksByTabID[session.tabID],
               let generation = pendingResumeTransferGenerationByTabID[session.tabID]
