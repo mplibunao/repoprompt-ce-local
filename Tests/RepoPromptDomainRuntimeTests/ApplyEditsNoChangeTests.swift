@@ -1,7 +1,49 @@
+import MCP
 import RepoPromptDomainRuntime
 import XCTest
 
 final class ApplyEditsNoChangeTests: XCTestCase {
+    func testJSONTextReachesTheWriteHostWithOrWithoutAnArgumentWrapper() async throws {
+        let object = "{\n  \"a\": 1\n}\n"
+        var cases: [(edit: [String: Value], expected: String)] = [
+            (["rewrite": .string(object)], object)
+        ]
+        for key in ["replace", "with", "content"] {
+            cases.append((["search": .string("{}"), key: .string("[]")], "[]\n"))
+        }
+
+        for (edit, expected) in cases {
+            let plain = edit.merging(["path": .string("config.json")]) { $1 }
+            let encoded = String(decoding: try JSONEncoder().encode(plain), as: UTF8.self)
+            for sent in [plain, ["args": .object(plain)], ["apply_edits": .object(plain)], ["args": .string(encoded)]] {
+                let host = RecordingEditHost(text: "{}\n")
+                let service = ApplyEditsService(engine: .default, host: host)
+                let request = try normalizedEdit(sent)
+                _ = try await service.run(request)
+                let stored = await host.text
+                XCTAssertEqual(Array(try XCTUnwrap(stored).utf8), Array(expected.utf8), "\(sent)")
+            }
+        }
+    }
+
+    func testJSONRewriteStillConflictsWithAReplacement() {
+        XCTAssertThrowsError(try normalizedEdit([
+            "path": .string("config.json"), "rewrite": .string("[]"),
+            "search": .string("old"), "replace": .string("new")
+        ])) { error in
+            XCTAssertEqual(error as? ApplyEditsError, .invalidParams(
+                "Multiple edit shapes provided. Use only one of: `rewrite`, `replace`, or `edits`."
+            ))
+        }
+    }
+
+    private func normalizedEdit(_ arguments: [String: Value]) throws -> ApplyEditsRequest {
+        let normalized = MCPToolArgsNormalizer.normalize(
+            params: arguments, originalToolName: "apply_edits", canonicalToolName: "apply_edits"
+        )
+        return try ApplyEditsRequestBuilder().buildFromNormalizedPayload(normalized.payload)
+    }
+
     func testNetZeroBatchesKeepMatchesButNeverWrite() async throws {
         struct Case {
             let name: String
