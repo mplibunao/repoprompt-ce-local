@@ -349,6 +349,21 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         XCTAssertEqual(textView.contentVersion, version + 1, "An attribute-only change replaces text storage once")
     }
 
+    /// SwiftUI asks for the height at a new width before it changes the frame, for example when a scroller
+    /// appears beside the chat. A height for the old width draws the next message over the last lines.
+    func testHeightAtANewWidthDoesNotDependOnTheCurrentFrame() {
+        let text = NSAttributedString(string: String(repeating: "These words wrap at every width. ", count: 40))
+        for width: CGFloat in [320, 900] {
+            let placed = Self.textView(showing: text)
+            placed.setFrameSize(NSSize(width: 640, height: placed.measuredHeight(constrainedTo: 640)))
+            XCTAssertEqual(
+                placed.measuredHeight(constrainedTo: width),
+                Self.textView(showing: text).measuredHeight(constrainedTo: width),
+                "From 640 to \(width) pt"
+            )
+        }
+    }
+
     func testFrozenBlockKeepsTheSameSpacingAsTheWholeReply() {
         func render(_ source: String, frozen: Bool = false) -> CodeBlockTextView {
             var compiler = EnhancedMarkdownCompiler()
@@ -942,6 +957,16 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
                 .joined(separator: "\n\n")
         }
     #endif
+
+    private static func textView(showing text: NSAttributedString) -> CodeBlockTextView {
+        let view = CodeBlockTextView()
+        view.textContainerInset = .zero
+        view.textContainer?.widthTracksTextView = false
+        view.textContainer?.lineFragmentPadding = 0
+        AttributedTextView(attributedString: text, isEditable: false, allowsTextSelection: true)
+            .updateTextView(view, coordinator: MarkdownTextViewCoordinator(), presentationVisible: true)
+        return view
+    }
 
     private static func compile(_ markdown: String, useMonospaced: Bool = false, frozen: Bool = false) -> NSAttributedString {
         var compiler = EnhancedMarkdownCompiler()

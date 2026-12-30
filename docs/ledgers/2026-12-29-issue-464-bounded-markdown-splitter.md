@@ -9,6 +9,7 @@
 | 5. Keep block spacing and reuse a checked split | Implemented | Second builder | `fix(markdown): keep block spacing and reuse the checked split` |
 | 6. Measure the break once | Implemented | Second builder | `fix(markdown): count the line at a streaming split once` |
 | 7. Keep a byte order mark inside the reply | Implemented | Second builder | `fix(markdown): skip splits before a byte order mark` |
+| 8. Measure a reply at the width it was asked for | Implemented | Third builder | `fix(markdown): measure a reply at its new width` |
 
 ## 1. Search and fences
 
@@ -38,6 +39,14 @@ With 13 pt text and a width of 640 pt, AppKit measured two paragraphs at 50 pt t
 ## 7. Byte order mark
 
 CommonMark skips U+FEFF at the start of a document. Cutting just before it can turn a literal line of tildes into a code fence. The resolver skips that cut and keeps any earlier valid split.
+
+## 8. Height at a new width
+
+In the live round of build 90, a finished reply of 22,000 characters lost 108 pt of its height after the window was minimized and shown again. The next message covered its last six lines.
+
+SwiftUI asks the text view for its height at a new width before it changes the view's frame. The view sets that width on its text container, and AppKit answers by calling `setFrameSize` with the current frame. The view's own override then put the old width back. The view laid the text out at the old width and stored that height for the new one. A scroller that appears beside the chat changes the width by 16 or 17 pt, and that's enough. With 16 pt text the reply needs 3,872 pt at a width of 1,017 pt and 3,980 pt at 1,000 pt.
+
+This isn't part of the split. A finished reply is one view, and build 89 has the same code. It's fixed here because nobody can read the covered lines, and the fix is a flag that skips the override during a measurement. Upstream PR 2043 (`8f17b4ae3`) added the same flag. The new test places a view at 640 pt and asks for its height at 320 and 900 pt. Each must equal the height of a view that was never placed.
 
 ## Limits
 

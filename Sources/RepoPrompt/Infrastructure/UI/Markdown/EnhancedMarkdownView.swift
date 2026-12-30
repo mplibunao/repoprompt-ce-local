@@ -102,6 +102,10 @@ final class CodeBlockTextView: NSTextView {
     /// The (contentVersion, width) pair that produced `lastMeasuredSize`.
     private var cachedMeasurementKey: (version: UInt64, width: CGFloat) = (0, 0)
 
+    /// Setting the container width makes AppKit call `setFrameSize` with the current frame. Syncing the
+    /// container there would put the old width back before `measuredHeight` lays out the text.
+    private var isMeasuringHeight = false
+
     func scrollWheelForwardingTarget() -> NSScrollView? {
         var ancestor = superview
         while let current = ancestor {
@@ -166,7 +170,7 @@ final class CodeBlockTextView: NSTextView {
     /// causes text to render at the wrong width.
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        guard newSize.width > 1 else { return }
+        guard !isMeasuringHeight, newSize.width > 1 else { return }
         if let container = textContainer,
            abs(container.containerSize.width - newSize.width) > 0.5
         {
@@ -197,6 +201,9 @@ final class CodeBlockTextView: NSTextView {
         {
             return lastMeasuredSize.height
         }
+
+        isMeasuringHeight = true
+        defer { isMeasuringHeight = false }
 
         textContainer?.containerSize = NSSize(
             width: measureWidth,
