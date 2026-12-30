@@ -10,6 +10,7 @@ Fixes #649 and #668. Builds on [#460](2026-12-27-issue-460-keep-unsent-messages.
 | One live copy of a chat | done | `fix(agent-mode): open a chat in only one window at a time` |
 | Say why a chat can't be stashed (#668) | done | `fix(agent-mode): say why a chat can't be stashed` |
 | Stash a chat although the app saved it meanwhile (#668) | done | `fix(agent-mode): stash a chat although the app saved it meanwhile` |
+| Keep an agent's child after another window took its chat | done | `fix(mcp): keep an agent's child after another window took its chat` |
 | Close, archive and delete a tab only after taking its chats | next pull request | |
 | `agent_run` poll, wait and cancel for a run in another window | later pull request | |
 
@@ -29,6 +30,7 @@ Each window loaded a chat once and then wrote everything it had with every save.
 - **Reading doesn't take a chat.** File tools, the Oracle and `agent_manage` read the worktree and the transcript from the window that has the chat.
 - **Letting go keeps the chat's worktree loaded in that window.** Each window loads worktrees for itself. Releasing it would mean a new scan each time the chat comes back. Closing the window releases it.
 - **The result of a finished run is kept when another window takes the chat,** so an agent that waits for it still gets it.
+- **An agent's child stays its child when another window takes the chat.** The window that let the chat go remembers the parent and that the child was an Explore agent. Everything else comes from the chat's saved entry or its file, because that window has nothing else of the chat.
 - **A stash goes on after another save only because one window has the chat.** Its last write comes after the tab has moved to the archive. With a copy in a second window, that write could replace newer text from there.
 
 - **Only the window that has a chat can save it.** A closing window still has the loaded chat for a while, and a save that was running can ask for another one. That one would replace what the next window has saved since.
@@ -81,6 +83,11 @@ DeepSeek and Astra read that version. Fixed:
 - A chat that came back after a failed stash still had its run, but without the MCP connection to the tab.
 - If the archived tab was deleted during the failed save, the chat stayed loaded without a tab, and the window said that it was still open.
 
+Opus and DeepSeek read the three commits on top of the change that lets agents control only their own sessions. Fixed after that, in a fourth commit:
+
+- After another window had taken a finished child's chat, `agent_explore` refused the child's own parent agent, and `cleanup_sessions` skipped the child as not started by MCP.
+- `cleanup_sessions` would have deleted such a chat without its Codex conversation. I found this one while I fixed the others.
+
 Known and left:
 
 - If a second window selects a new chat while the first one is still creating it, both can say that it's open elsewhere. The timing is narrow, and **Continue Here** in the second window gets the chat.
@@ -93,6 +100,7 @@ Known and left:
 - If an agent reads a chat in the moment in which another window loads it, the reading window can take it.
 - If a link opens a second chat in a tab whose chat is moving, the window can drop the second chat too and say that it's open elsewhere.
 - After a chat has moved, `agent_run` poll in the first window can show the state of a newer run in the second one.
+- After a finished chat has moved, `agent_run` cancel in the first window says that the handle has expired. Nothing was running, and wait and poll still return the result. I tried a more exact answer and took it out again, because it also changed the answer for a session without a live handle, and `testAgentCancelWithoutALiveHandleStopsNothing` failed.
 
 ## Evidence
 
@@ -125,9 +133,14 @@ The tests are in `AgentTranscriptRestorationBindingTests`. They use real windows
 | the same test, without ending the run | fails: the run goes on in the tab that comes back | passes |
 | `testAChatDeletedDuringTheArchivesFailedSaveIsDropped` | fails: the message says that the chat is still open | passes |
 | `testAChatRestoredDuringTheArchivesLastSaveKeepsItsRun` | fails: the stash stops the new run | passes |
+| `testAnAgentGetsTheResultOfItsExploreAgentAfterAMove`, without keeping the parent | fails: the chat "is not an explore child of the current agent session" | passes |
+| the same test, without keeping that it was an Explore agent | fails with the same error | passes |
+| `testAnAgentStillListsItsChildAfterAMove` | fails: the child is listed as idle, not as completed | passes |
+| `testAnAgentCleansUpItsMovedChildOnceNoWindowHasIt`, without reading the file | fails: the child is skipped as `not_mcp_originated`, also when no window has the chat | passes |
+| the same test, without the cleanup of the Codex conversation | fails: the conversation isn't cleaned up | passes |
 
-I ran the other new tests only with the change.
+I ran the other new tests only with the change. The last five rows ran on the final code, the others before the fourth commit. In the last row, a stand-in for Codex reports which conversation it was asked to clean up.
 
-On December 30 I ran the 63 related suites on the code as it lands, on top of the change that lets agents control only their own sessions. Of 1,292 tests, 1,290 passed, along with lint and the app build. The two others, `testAChatThatCannotBeSavedStaysInItsWindow` and `testReadingAChatNeverReturnsAnotherChatOfItsTab`, had mistakes in their own setup and had never run in that form before. I corrected only those two tests. Then all 89 tests of their suite passed, and I repeated the runs without the fix for both.
+On December 30 I ran all 63 related suites in one run on the four commits, on top of the change that lets agents control only their own sessions. All 1,295 tests passed, along with lint and the app build. The two runs before it had failures. In the first, `testAChatThatCannotBeSavedStaysInItsWindow` and `testReadingAChatNeverReturnsAnotherChatOfItsTab` had mistakes in their own setup, which I corrected. In the second, `testAgentCancelWithoutALiveHandleStopsNothing` failed because of the answer that I then took out.
 
 I haven't run this in the debug app yet.
