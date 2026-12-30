@@ -125,8 +125,8 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
         XCTAssertEqual(codex.count, 2, "Codex isn't checked again after it has passed")
     }
 
-    /// A run that Codex refused, and a click on Login, need to know whether a refresh works. A check that is
-    /// still running can't tell them.
+    /// A run that Codex refused needs to know whether a refresh works. A check that is still running can't
+    /// tell it.
     func testARefreshDoesNotTakeTheResultOfARunningCheck() async {
         let gate = StartupTestHeldGate()
         let service = CodexManagedAuthRecoveryService { UnrefreshableCodex(tokenWorks: true, checkGate: gate) }
@@ -144,6 +144,27 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
         let results = await (check: check.value, refresh: refresh.value)
         XCTAssertEqual(results.check, .recovered(account: CodexManagedAccount(accountType: "chatgpt")))
         XCTAssertEqual(results.refresh, .requiresUserLogin(message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage))
+    }
+
+    /// A login waits for a running check to end. The account that the check finds isn't the new sign-in, so
+    /// the login still opens the browser.
+    func testALoginOpensTheBrowserAfterARunningCheck() async {
+        let gate = StartupTestHeldGate()
+        let browser = Browser()
+        let service = CodexManagedAuthRecoveryService { UnrefreshableCodex(tokenWorks: true, checkGate: gate) }
+        let check = Task { await service.checkManagedAccount() }
+        let checkRuns = await startupTestWaitBounded { gate.isWaiting }
+        XCTAssertTrue(checkRuns)
+
+        let login = Task { await service.startManagedChatgptLogin { browser.pages.append($0) } }
+        let opensDuringTheCheck = await startupTestWaitBounded(seconds: 0.3) { !browser.pages.isEmpty }
+        XCTAssertFalse(opensDuringTheCheck)
+        gate.release()
+
+        let result = await login.value
+        XCTAssertEqual(browser.pages, [UnrefreshableCodex.loginPage])
+        guard case .authenticated = result else { return XCTFail("\(result)") }
+        _ = await check.value
     }
 
     /// The Run button follows the same rule: the run fails with the reason and launches no agent, not
@@ -371,19 +392,35 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
         }
     }
 
-    /// Codex with a sign-in that can't be refreshed any more. Asked for a refresh, it answers as if nobody
-    /// were signed in, even while its current token still works.
-    private struct UnrefreshableCodex: CodexManagedAuthRPCClient {
-        let tokenWorks: Bool
-        var checkGate: StartupTestHeldGate?
+    @MainActor
+    private final class Browser {
+        var pages: [URL] = []
+    }
 
-        func request(method _: String, params: [String: Any]?, timeout _: TimeInterval?) async throws -> [String: Any] {
+    /// Codex with a sign-in that can't be refreshed any more. Asked for a refresh, it answers as if nobody
+    /// were signed in, even while its current token still works. A login gives it a new sign-in.
+    private actor UnrefreshableCodex: CodexManagedAuthRPCClient {
+        static let loginPage = URL(string: "https://login.invalid")!
+        private let tokenWorks: Bool
+        private let checkGate: StartupTestHeldGate?
+        private var hasNewSignIn = false
+
+        init(tokenWorks: Bool, checkGate: StartupTestHeldGate? = nil) {
+            self.tokenWorks = tokenWorks
+            self.checkGate = checkGate
+        }
+
+        func request(method: String, params: [String: Any]?, timeout _: TimeInterval?) async throws -> [String: Any] {
+            if method == "account/login/start" {
+                hasNewSignIn = true
+                return ["type": "chatgpt", "loginId": "login", "authUrl": Self.loginPage.absoluteString]
+            }
             let asksForRefresh = params?["refreshToken"] as? Bool == true
             if !asksForRefresh {
                 await checkGate?.wait()
             }
-            let account: Any = tokenWorks && !asksForRefresh ? ["type": "chatgpt"] : NSNull()
-            return ["account": account, "requiresOpenaiAuth": true]
+            let isSignedIn = hasNewSignIn || (tokenWorks && !asksForRefresh)
+            return ["account": isSignedIn ? ["type": "chatgpt"] : NSNull() as Any, "requiresOpenaiAuth": true]
         }
 
         func updateDefaultRequestTimeout(_: TimeInterval?) async {}

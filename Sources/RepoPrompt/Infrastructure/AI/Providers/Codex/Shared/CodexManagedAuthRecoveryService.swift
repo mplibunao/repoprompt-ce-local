@@ -458,6 +458,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         }
         let operationGeneration = authMutationGeneration
         var waitedForRefresh = false
+        var lastCheckID: UUID?
         while true {
             guard operationGeneration == authMutationGeneration else {
                 return .failed(message: "Codex sign-in was canceled because sign out started.")
@@ -476,6 +477,13 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                     inFlightLogin = nil
                     currentDeviceCode = nil
                 }
+                continue
+            }
+
+            // A login waits for a running check to end.
+            if let check = inFlightReads[false], check.id != lastCheckID {
+                lastCheckID = check.id
+                _ = await check.task.value
                 continue
             }
 
