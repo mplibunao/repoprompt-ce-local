@@ -25,6 +25,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
     var useMonospaced: Bool = false
     var bareURLLinkificationPolicy: BareURLLinkificationPolicy = .disabled
     var suppressBareLinksTouchingEndBoundary = false
+    var hasStreamingTail = false
 
     private static let maxTextTableRowsForInlineLayout = 300
     private static let maxTextTableCharactersForInlineLayout = 50000
@@ -33,10 +34,17 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
     private var currentListDepth: Int = 0
     private var currentListTracker: OrderedListMarkerGenerator? // For ordered lists
 
+    private func hasFollowingBlock(_ block: any Markdown.Markup) -> Bool {
+        block.hasSuccessor || (hasStreamingTail && block.parent is Markdown.Document)
+    }
+
     mutating func attributedString(from markup: Markdown.Markup) -> NSAttributedString {
         let result = visit(markup).mutableCopy() as! NSMutableAttributedString
         if suppressBareLinksTouchingEndBoundary {
             removeBareLinksTouchingEndBoundary(from: result)
+        }
+        if hasStreamingTail, result.length > 0 {
+            result.addAttribute(.streamingBlockBreak, value: true, range: NSRange(location: result.length - 1, length: 1))
         }
         guard useMonospaced else {
             return result
@@ -110,7 +118,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         for child in paragraph.children {
             result.append(visit(child))
         }
-        if paragraph.hasSuccessorConsideringBlockElements {
+        if hasFollowingBlock(paragraph) {
             // Inside list items use a single LF, elsewhere keep two.
             let isInListItem = paragraph.parent is Markdown.ListItem
             let lf = isInListItem ? "\n" : "\n\n"
@@ -228,7 +236,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
             string: "\n",
             attributes: compactSpacerAttributes
         )
-        let hasBlockSuccessor = codeBlock.hasSuccessorConsideringBlockElements
+        let hasBlockSuccessor = hasFollowingBlock(codeBlock)
         let usesCompactTrailingSpacer = !hasBlockSuccessor || codeBlock.parent is Markdown.ListItem
         let trailingSpacerText = hasBlockSuccessor ? "\n\n" : "\n"
         let trailingSpacer = NSAttributedString(
@@ -314,7 +322,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         // self.fontSize = originalFontSize
         forceTextColor = originalForceTextColor
 
-        if blockQuote.hasSuccessorConsideringBlockElements {
+        if hasFollowingBlock(blockQuote) {
             result.append(NSAttributedString(string: "\n\n", attributes: attributes(font: NSFont.systemFont(ofSize: fontSize).rounded())))
         }
         return result
@@ -342,7 +350,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         let headingFont = NSFont.systemFont(ofSize: headingFontSize, weight: .bold).rounded()
         result.addAttribute(.font, value: headingFont, range: NSRange(location: 0, length: result.length))
 
-        if heading.hasSuccessorConsideringBlockElements {
+        if hasFollowingBlock(heading) {
             result.append(NSAttributedString(string: "\n\n", attributes: attributes(font: NSFont.systemFont(ofSize: fontSize).rounded())))
         }
         return result
@@ -374,7 +382,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         }
 
         // Trailing newline (single) when there are more items following
-        if listItem.hasSuccessorConsideringBlockElements {
+        if hasFollowingBlock(listItem) {
             result.append(NSAttributedString(
                 string: "\n",
                 attributes: attributes(font: NSFont.systemFont(ofSize: fontSize).rounded())
@@ -460,7 +468,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         }
 
         // Trailing spacing rules (single NL if nested, double otherwise)
-        if orderedList.hasSuccessorConsideringBlockElements {
+        if hasFollowingBlock(orderedList) {
             let gap = orderedList.isContainedInList ? "\n" : "\n\n"
             result.append(NSAttributedString(
                 string: gap,
@@ -518,7 +526,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
         }
 
         // After the list, insert two new-lines unless this list is itself inside another one
-        if unorderedList.hasSuccessorConsideringBlockElements {
+        if hasFollowingBlock(unorderedList) {
             result.append(NSAttributedString(
                 string: "\n\n",
                 attributes: attributes(font: font)
@@ -633,7 +641,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
                 result.append(cell)
             }
         }
-        if sourceTable.hasSuccessorConsideringBlockElements {
+        if hasFollowingBlock(sourceTable) {
             result.append(NSAttributedString(string: "\n", attributes: bodyAttributes))
         }
         return result
@@ -720,7 +728,7 @@ struct EnhancedMarkdownCompiler: Markdown.MarkupVisitor {
             }
         }
 
-        if sourceTable.hasSuccessorConsideringBlockElements {
+        if hasFollowingBlock(sourceTable) {
             result.append(NSAttributedString(string: "\n", attributes: bodyAttributes))
         }
         return result
@@ -966,17 +974,6 @@ extension Markdown.Markup {
         guard let parent else { return false }
         return indexInParent < parent.childCount - 1
     }
-
-    /// More robust successor check, especially for block elements needing double newlines.
-    var hasSuccessorConsideringBlockElements: Bool {
-        guard let parent else { return false }
-        if indexInParent < parent.childCount - 1 {
-            // Check if the current element is a block element that typically has space after it
-            // This is a heuristic; specific Markdown elements might have their own rules.
-            return true
-        }
-        return false
-    }
 }
 
 extension Markdown.OrderedList {
@@ -1042,6 +1039,8 @@ extension NSAttributedString.Key {
     static let quoteDepth = NSAttributedString.Key("quoteDepth")
     /// Marks a range as inline code so the text view can draw a rounded background.
     static let inlineCode = NSAttributedString.Key("inlineCode")
+    /// The next line starts in the streaming tail's text view.
+    static let streamingBlockBreak = NSAttributedString.Key("streamingBlockBreak")
 }
 
 private func makeMonospaced(_ src: NSAttributedString, baseFont mono: NSFont) -> NSAttributedString {

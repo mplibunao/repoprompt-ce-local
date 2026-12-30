@@ -349,6 +349,75 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         XCTAssertEqual(textView.contentVersion, version + 1, "An attribute-only change replaces text storage once")
     }
 
+    /// SwiftUI asks for the height at a new width before it changes the frame, for example when a scroller
+    /// appears beside the chat. A height for the old width draws the next message over the last lines.
+    func testHeightAtANewWidthDoesNotDependOnTheCurrentFrame() {
+        let text = NSAttributedString(string: String(repeating: "These words wrap at every width. ", count: 40))
+        for width: CGFloat in [320, 900] {
+            let placed = Self.textView(showing: text)
+            placed.setFrameSize(NSSize(width: 640, height: placed.measuredHeight(constrainedTo: 640)))
+            XCTAssertEqual(
+                placed.measuredHeight(constrainedTo: width),
+                Self.textView(showing: text).measuredHeight(constrainedTo: width),
+                "From 640 to \(width) pt"
+            )
+        }
+    }
+
+    func testFrozenBlockKeepsTheSameSpacingAsTheWholeReply() throws {
+        func render(_ source: String, frozen: Bool = false) -> CodeBlockTextView {
+            var compiler = EnhancedMarkdownCompiler()
+            compiler.fontSize = 13
+            compiler.hasStreamingTail = frozen
+            return Self.textView(showing: compiler.attributedString(from: Document(parsing: source)))
+        }
+
+        // `growth` is how much taller the finished reply may be than its two parts.
+        func check(
+            _ name: String,
+            _ block: String,
+            then next: String = "Next paragraph.",
+            growth: ClosedRange<CGFloat> = 0 ... 0
+        ) throws {
+            let prefix = block + "\n\n"
+            let frozen = render(prefix, frozen: true)
+            let tail = render(next)
+            let whole = render(prefix + next)
+
+            XCTAssertTrue(frozen.string + tail.string == whole.string, "Spacing after \(name)")
+            for width: CGFloat in [640, 320] {
+                // The tail's view starts where the frozen view ends.
+                let tailTop = frozen.measuredHeight(constrainedTo: width)
+                let wholeHeight = whole.measuredHeight(constrainedTo: width)
+                let layoutManager = try XCTUnwrap(whole.layoutManager)
+                let firstTailGlyph = layoutManager.glyphIndexForCharacter(at: (frozen.string as NSString).length)
+                let expected = layoutManager.lineFragmentRect(forGlyphAt: firstTailGlyph, effectiveRange: nil).minY
+                XCTAssertEqual(tailTop, expected, accuracy: 0.01, "First line after \(name) at \(width) pt")
+
+                let grown = wholeHeight - tailTop - tail.measuredHeight(constrainedTo: width)
+                XCTAssertTrue(growth.contains(grown), "\(name) at \(width) pt grows by \(grown) pt when it finishes")
+            }
+        }
+
+        let table = "| A | B |\n| --- | --- |\n| x | y |"
+        let list = "- First\n- Second"
+        try check("paragraph", "First paragraph.")
+        try check("wrapped paragraph", String(repeating: "The same words wrap at a narrower width. ", count: 2))
+        try check("heading", "# Heading")
+        try check("unordered list", list)
+        try check("ordered list", "1. First\n2. Second")
+        try check("fenced code", "~~~\nx\n~~~")
+        try check("plain text table", table + String(repeating: "\n| x | y |", count: 301))
+        try check("paragraph before a list", "First paragraph.", then: list)
+
+        // The tail's view can't see a table above the split, so it keeps the smaller margin for plain text.
+        try check("table", table, growth: 0 ... 3)
+        try check("paragraph and table", "First paragraph.\n\n" + table, growth: 0 ... 3)
+
+        // Both parts have the margin for a table, but the finished reply rounds its height only once.
+        try check("tables on both sides", table, then: "Next paragraph.\n\n" + table, growth: -1.5 ... 1)
+    }
+
     #if DEBUG
         func testHiddenCompileCancellationRevealsOnlyLatestSignature() async throws {
             var compiles = 0
@@ -403,15 +472,12 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             // Segmented rendering. The prefix and tail children each defer while hidden.
             let longBase = Self.paragraphs(300)
             let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: longBase))
-            func expectedOutputs(_ text: String) throws -> [String] {
-                let parts = try XCTUnwrap(
-                    MarkdownStreamingFreezeBoundaryResolver.split(text: text, atUTF16Offset: boundary.utf16Offset)
-                )
-                return [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted()
+            func expectedOutputs(_ text: String) -> [String] {
+                [Self.compile(boundary.prefix, frozen: true).string, Self.compile(boundary.tail(in: text)).string].sorted()
             }
             let segmented = MarkdownVisibilityHost(text: longBase)
             defer { segmented.close() }
-            let mountedOutputs = try expectedOutputs(longBase)
+            let mountedOutputs = expectedOutputs(longBase)
             try await waitUntil(segmented, "segmented first compile") { segmented.nativeStrings == mountedOutputs }
 
             segmented.model.isPresentationVisible = false
@@ -428,7 +494,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             XCTAssertEqual(segmented.nativeStrings, mountedOutputs)
 
             segmented.model.isPresentationVisible = true
-            let revealedOutputs = try expectedOutputs(segmentedLatest)
+            let revealedOutputs = expectedOutputs(segmentedLatest)
             try await waitUntil(segmented, "segmented reveal") { segmented.nativeStrings == revealedOutputs }
         }
 
@@ -489,7 +555,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             let base = Self.paragraphs(110)
             let long = Self.paragraphs(300)
             let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
-            let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
+            let parts = (prefix: boundary.prefix, tail: boundary.tail(in: long))
             let host = MarkdownVisibilityHost(text: base)
             defer { host.close() }
             let baseOutput = Self.compile(base).string
@@ -499,7 +565,7 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             host.model.text = long
             host.layout()
             XCTAssertTrue(
-                host.nativeStrings == [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted(),
+                host.nativeStrings == [Self.compile(parts.prefix, frozen: true).string, Self.compile(parts.tail).string].sorted(),
                 "Single to segmented: the view shows \(host.nativeStrings == [parts.prefix, parts.tail].sorted() ? "the parts' source text" : "other text")"
             )
 
@@ -522,8 +588,8 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             let base = Self.paragraphs(110)
             let long = Self.paragraphs(300)
             let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: long))
-            let parts = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.split(text: long, atUTF16Offset: boundary.utf16Offset))
-            let partOutputs = [Self.compile(parts.prefix).string, Self.compile(parts.tail).string].sorted()
+            let parts = (prefix: boundary.prefix, tail: boundary.tail(in: long))
+            let partOutputs = [Self.compile(parts.prefix, frozen: true).string, Self.compile(parts.tail).string].sorted()
 
             // The reply ends while the window is hidden, after the parts cleared the single renderer.
             let host = MarkdownVisibilityHost(text: long)
@@ -588,6 +654,281 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
             XCTAssertEqual(compiles, 1)
         }
 
+        func testFreezeBoundaryRespectsFenceRules() throws {
+            let longLine = String(repeating: "a", count: 60)
+            let filler200 = Array(repeating: longLine, count: 200).joined(separator: "\n")
+            let filler150 = Array(repeating: longLine, count: 150).joined(separator: "\n")
+            let laterParagraphs = (0 ..< 80)
+                .map { "Later paragraph \($0) with **bold** text and `code` after the block." }
+                .joined(separator: "\n\n")
+
+            struct FenceCase {
+                let name: String
+                let text: String
+                let expectedSplitAfter: String?
+            }
+
+            let cases: [FenceCase] = [
+                FenceCase(
+                    name: "three backticks inside open four-backtick block",
+                    text: "````\n" + filler200 + "\n```\n\n" + filler150,
+                    expectedSplitAfter: nil
+                ),
+                FenceCase(
+                    name: "closed four-backtick block followed by paragraphs",
+                    text: "````\n" + filler200 + "\n```\n\n" + filler150 + "\n````\n\n" + laterParagraphs,
+                    expectedSplitAfter: "\n````\n\n"
+                ),
+                FenceCase(
+                    name: "backticks inside open three-tilde block",
+                    text: "~~~\n" + filler200 + "\n```\n\n" + filler150,
+                    expectedSplitAfter: nil
+                ),
+                FenceCase(
+                    name: "three tildes inside open four-tilde block",
+                    text: "~~~~\n" + filler200 + "\n~~~\n\n" + filler150,
+                    expectedSplitAfter: nil
+                ),
+                FenceCase(
+                    name: "closed three-tilde block followed by paragraphs",
+                    text: "~~~\n" + filler200 + "\n```\n\n" + filler150 + "\n~~~\n\n" + laterParagraphs,
+                    expectedSplitAfter: "\n~~~\n\n"
+                ),
+                FenceCase(
+                    name: "three-space indented open fence",
+                    text: "   ```\n" + filler200 + "\n\n" + filler150,
+                    expectedSplitAfter: nil
+                ),
+                FenceCase(
+                    name: "four-space indented backticks do not open a fence",
+                    text: "    ```\n\n" + Self.paragraphs(250),
+                    expectedSplitAfter: "    ```\n\n"
+                )
+            ]
+
+            for testCase in cases {
+                let boundary = MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: testCase.text)
+                if let marker = testCase.expectedSplitAfter {
+                    let resolved = try XCTUnwrap(boundary, "\(testCase.name): expected a split boundary")
+                    let markerRange = try XCTUnwrap(testCase.text.range(of: marker))
+                    let minOffset = testCase.text.utf16.distance(from: testCase.text.startIndex, to: markerRange.upperBound)
+                    XCTAssertGreaterThanOrEqual(
+                        resolved.utf16Offset,
+                        minOffset,
+                        "\(testCase.name): split must fall at or after the closing fence"
+                    )
+                } else {
+                    XCTAssertNil(boundary, "\(testCase.name): open fence must not split")
+                }
+            }
+        }
+
+        func testFreezeBoundaryRespectsBlockBoundariesAndSpacing() throws {
+            // Loose list with blank lines must stay whole.
+            let looseList = (0 ..< 300)
+                .map { "- List item \($0) with enough prose to cross the streaming limit cleanly." }
+                .joined(separator: "\n\n")
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: looseList),
+                "Blank lines inside a loose list must not split"
+            )
+
+            // Indented block directly after a list must not split at that blank line.
+            let tightList = (0 ..< 220)
+                .map { "- Tight list item \($0) padding the list past the prefix threshold." }
+                .joined(separator: "\n")
+            let growingLines = Array(repeating: String(repeating: "g", count: 55), count: 130).joined(separator: "\n")
+            let listThenIndented = tightList + "\n\n Indented paragraph directly after list.\n\n" + growingLines
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: listThenIndented),
+                "Must not split directly after a list when the next block is indented"
+            )
+
+            // Growing last paragraph (no blank line after it) must not split before it.
+            let longParagraph = Array(repeating: String(repeating: "p", count: 60), count: 230).joined(separator: "\n")
+            let growingTailParagraph = longParagraph + "\n\n" + growingLines
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: growingTailParagraph),
+                "Must not split before an unterminated trailing paragraph"
+            )
+
+            // Before a non-indented ATX heading splits even without a trailing blank line after the heading.
+            let headingMarker = "## Next Section\n"
+            let beforeATXHeading = longParagraph + "\n\n" + headingMarker + growingLines
+            let headingBoundary = try XCTUnwrap(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: beforeATXHeading),
+                "Should split before an ATX heading"
+            )
+            let expectedHeadingOffset = try XCTUnwrap(beforeATXHeading.range(of: headingMarker)).lowerBound
+            XCTAssertEqual(
+                headingBoundary.utf16Offset,
+                beforeATXHeading.utf16.distance(from: beforeATXHeading.startIndex, to: expectedHeadingOffset)
+            )
+
+            // Never split directly before a pipe table or code block (spacing and top-border clipping).
+            let pipeTable = "| Col A | Col B |\n| --- | --- |\n" +
+                Array(repeating: "| alpha value | beta value |", count: 300).joined(separator: "\n")
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: longParagraph + "\n\n" + pipeTable),
+                "Must not split directly before a table"
+            )
+            let codeBlock = "```swift\n" + Array(repeating: "let item = computeValue(42)", count: 320).joined(separator: "\n") + "\n```"
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: longParagraph + "\n\n" + codeBlock),
+                "Must not split directly before a code block"
+            )
+
+            // Splits after a table or closed fenced code block followed by a blank line.
+            let afterTableMarker = "## After Table\n"
+            let afterTable = pipeTable + "\n\n" + afterTableMarker + growingLines
+            let tableBoundary = try XCTUnwrap(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: afterTable),
+                "Should split after a table followed by a blank line"
+            )
+            let expectedTableOffset = try XCTUnwrap(afterTable.range(of: afterTableMarker)).lowerBound
+            XCTAssertEqual(
+                tableBoundary.utf16Offset,
+                afterTable.utf16.distance(from: afterTable.startIndex, to: expectedTableOffset)
+            )
+
+            let afterCodeMarker = "## After Code\n"
+            let afterCode = codeBlock + "\n\n" + afterCodeMarker + growingLines
+            let codeBoundary = try XCTUnwrap(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: afterCode),
+                "Should split after a closed fenced code block"
+            )
+            let expectedCodeOffset = try XCTUnwrap(afterCode.range(of: afterCodeMarker)).lowerBound
+            XCTAssertEqual(
+                codeBoundary.utf16Offset,
+                afterCode.utf16.distance(from: afterCode.startIndex, to: expectedCodeOffset)
+            )
+
+            // Never split directly before or after a thematic break (extra +19pt gap).
+            let afterHR = codeBlock + "\n\n---\n\n## After HR\n" + growingLines
+            XCTAssertNil(
+                MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: afterHR),
+                "Must not split directly before or after a thematic break"
+            )
+        }
+
+        func testFreezeBoundaryRequiresIndependentBlocksWithinTheWindow() {
+            let lead = String(repeating: "a", count: 9000)
+            let tail = String(repeating: "b", count: 12000)
+            let longBlock = String(repeating: "A line of a long block.\n", count: 1500)
+            let paragraphs = Self.paragraphs(450)
+            let definition = "[id]: https://example.com"
+            let cases: [(String, String, Int?)] = [
+                ("block quote", lead + "\n\n> quoted\n\n" + tail, nil),
+                ("setext heading", lead + "\n\nHeading\n===\n\n\n" + tail, lead.utf16.count + 2),
+                ("CRLF", lead + "\r\n\r\n# Next\r\n" + tail, lead.utf16.count + 4),
+                ("byte order mark before a literal fence", lead + "\n\n\u{FEFF}~~~swift\n\n" + tail, nil),
+                ("bare CR", lead + "\n\n# Next\ntext\r" + tail, nil),
+                ("definition first", definition + "\n\n" + paragraphs + "\n\n[text][id]", nil),
+                ("definition past the window", "[text][id]\n\n" + paragraphs + "\n\n" + definition, nil),
+                ("long first block", "```\n" + longBlock + "```\n\n" + paragraphs, nil),
+                ("long second paragraph", lead + "\n\n" + longBlock + "\n" + paragraphs, nil)
+            ]
+
+            for (name, text, offset) in cases {
+                let boundary = MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text)
+                XCTAssertEqual(boundary?.utf16Offset, offset, name)
+            }
+        }
+
+        func testReplacingStreamingTextResetsTheSplitAndKeepsItAsTheReplyGrows() async throws {
+            let first = String(repeating: "a", count: 9000) + "\n\n"
+            let replacement = String(repeating: "a", count: 12000) + "\n\n"
+            let tail = "## Next\n" + String(repeating: "b", count: 12000)
+            let growth = "\n\n## Later\n" + String(repeating: "c", count: 5000)
+            let host = MarkdownVisibilityHost(text: first + tail)
+            defer { host.close() }
+
+            let renderedTail = Self.compile(tail).string
+            let initial = [Self.compile(first, frozen: true).string, renderedTail].sorted()
+            try await waitUntil(host, "first split") { host.nativeStrings == initial }
+
+            host.model.text = replacement + tail
+            let prefix = Self.compile(replacement, frozen: true).string
+            let replaced = [prefix, renderedTail].sorted()
+            try await waitUntil(host, "replacement prefix") { host.nativeStrings != initial }
+            guard host.nativeStrings == replaced else {
+                return XCTFail("The old split cuts the replacement paragraph in two")
+            }
+
+            let withFence = replacement + "~~~\nx\n~~~\n\n"
+            host.model.text = withFence + tail
+            let afterFence = Self.compile(withFence, frozen: true).string
+            try await waitUntil(host, "replacement fence") { host.nativeStrings != replaced }
+            guard host.nativeStrings == [afterFence, renderedTail].sorted() else {
+                return XCTFail("The split must move past the fence")
+            }
+
+            XCTAssertTrue(afterFence + renderedTail == Self.compile(withFence + tail).string, "Spacing after the inserted fence")
+
+            let searches = MarkdownTextView.boundarySearchCount
+            host.model.text += growth
+            let grown = [afterFence, Self.compile(tail + growth).string].sorted()
+            try await waitUntil(host, "visible growth after replacement") { host.nativeStrings == grown }
+            XCTAssertEqual(MarkdownTextView.boundarySearchCount, searches, "Appending to a valid split must not search again")
+
+            host.model.text += "\n\n[id]: https://example.com"
+            let whole = Self.compile(host.model.text).string
+            try await waitUntil(host, "late link definition") { host.nativeStrings == [whole] }
+        }
+
+        func testFreezeBoundaryStopsAtTheLastCompleteLineInTheFirst32KiB() throws {
+            // The heading ends at byte 32,766. The next character crosses the window edge.
+            let prefix = String(repeating: "🌊", count: 8190) + "\n\n"
+            let text = prefix + "# A\n🌊\n\n" + Self.paragraphs(180)
+
+            let boundary = try XCTUnwrap(MarkdownStreamingFreezeBoundaryResolver.resolveBoundary(in: text))
+
+            XCTAssertEqual(boundary.utf16Offset, prefix.utf16.count)
+        }
+
+        func testRevealSkippedWhenTextRevertsToPublishedDoesNotEmitLaterRevealSignal() async throws {
+            let base = Self.paragraphs(3)
+            let hiddenAppend = base + " extra"
+            let laterVisibleEdit = base + " later"
+            let revealedEdit = laterVisibleEdit + " revealed"
+
+            let host = MarkdownVisibilityHost(text: base)
+            defer { host.close() }
+            let baseOutput = Self.compile(base).string
+            try await waitUntil(host, "initial compile") { host.nativeStrings == [baseOutput] }
+
+            var signals = 0
+            let subscription = host.model.revealedMarkdownInstalls.sink { signals += 1 }
+            defer { subscription.cancel() }
+
+            host.model.isPresentationVisible = false
+            host.layout()
+            host.model.text = hiddenAppend
+            host.layout()
+            host.model.isPresentationVisible = true
+            host.layout()
+            host.model.text = base
+            host.layout()
+            try await idle(host)
+            XCTAssertEqual(signals, 0, "Reverting to the already-displayed text must not emit a reveal signal")
+
+            host.model.text = laterVisibleEdit
+            let laterOutput = Self.compile(laterVisibleEdit).string
+            try await waitUntil(host, "later visible compile") { host.nativeStrings == [laterOutput] }
+            try await idle(host)
+            XCTAssertEqual(signals, 0, "An ordinary edit after a skipped reveal must not emit a reveal signal")
+
+            host.model.isPresentationVisible = false
+            host.layout()
+            host.model.text = revealedEdit
+            host.layout()
+            host.model.isPresentationVisible = true
+            let revealedOutput = Self.compile(revealedEdit).string
+            try await waitUntil(host, "completed reveal compile") { host.nativeStrings == [revealedOutput] }
+            try await idle(host)
+            XCTAssertEqual(signals, 1, "A reveal compile that publishes emits one reveal signal")
+        }
+
         /// Lays out the host and services the main actor until `condition` holds.
         private func waitUntil(
             _ host: MarkdownVisibilityHost,
@@ -623,9 +964,20 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         }
     #endif
 
-    private static func compile(_ markdown: String, useMonospaced: Bool = false) -> NSAttributedString {
+    private static func textView(showing text: NSAttributedString) -> CodeBlockTextView {
+        let view = CodeBlockTextView()
+        view.textContainerInset = .zero
+        view.textContainer?.widthTracksTextView = false
+        view.textContainer?.lineFragmentPadding = 0
+        AttributedTextView(attributedString: text, isEditable: false, allowsTextSelection: true)
+            .updateTextView(view, coordinator: MarkdownTextViewCoordinator(), presentationVisible: true)
+        return view
+    }
+
+    private static func compile(_ markdown: String, useMonospaced: Bool = false, frozen: Bool = false) -> NSAttributedString {
         var compiler = EnhancedMarkdownCompiler()
         compiler.useMonospaced = useMonospaced
+        compiler.hasStreamingTail = frozen
         return compiler.attributedString(from: Document(parsing: markdown))
     }
 }

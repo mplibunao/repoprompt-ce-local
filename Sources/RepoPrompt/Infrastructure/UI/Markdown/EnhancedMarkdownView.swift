@@ -102,6 +102,10 @@ final class CodeBlockTextView: NSTextView {
     /// The (contentVersion, width) pair that produced `lastMeasuredSize`.
     private var cachedMeasurementKey: (version: UInt64, width: CGFloat) = (0, 0)
 
+    /// Setting the container width makes AppKit call `setFrameSize` with the current frame. Syncing the
+    /// container there would put the old width back before `measuredHeight` lays out the text.
+    private var isMeasuringHeight = false
+
     func scrollWheelForwardingTarget() -> NSScrollView? {
         var ancestor = superview
         while let current = ancestor {
@@ -166,7 +170,7 @@ final class CodeBlockTextView: NSTextView {
     /// causes text to render at the wrong width.
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        guard newSize.width > 1 else { return }
+        guard !isMeasuringHeight, newSize.width > 1 else { return }
         if let container = textContainer,
            abs(container.containerSize.width - newSize.width) > 0.5
         {
@@ -198,6 +202,9 @@ final class CodeBlockTextView: NSTextView {
             return lastMeasuredSize.height
         }
 
+        isMeasuringHeight = true
+        defer { isMeasuringHeight = false }
+
         textContainer?.containerSize = NSSize(
             width: measureWidth,
             height: .greatestFiniteMagnitude
@@ -210,11 +217,19 @@ final class CodeBlockTextView: NSTextView {
             #endif
             layoutManager?.ensureLayout(for: container)
         }
-        let used = layoutManager?.usedRect(for: textContainer!).size ?? .zero
-        let heightAllowance = containsTextTableBlocks()
-            ? Self.textTableLayoutHeightAllowance
-            : Self.plainTextLayoutHeightAllowance
-        let height = ceil(used.height) + heightAllowance
+        let used = layoutManager?.usedRect(for: textContainer!) ?? .zero
+        let height: CGFloat = if let storage = textStorage, storage.length > 0,
+                                 storage.attribute(.streamingBlockBreak, at: storage.length - 1, effectiveRange: nil) != nil
+        {
+            // The tail starts on AppKit's empty line after the final newline. Rounding and the bottom
+            // margin come after the tail, so its first line sits where the whole reply puts it. The used
+            // area of a table at the top starts below its border, so take the bottom edge.
+            used.maxY - (layoutManager?.extraLineFragmentRect.height ?? 0)
+        } else {
+            ceil(used.height) + (containsTextTableBlocks()
+                ? Self.textTableLayoutHeightAllowance
+                : Self.plainTextLayoutHeightAllowance)
+        }
 
         lastMeasuredSize = CGSize(width: measureWidth, height: height)
         cachedMeasurementKey = (contentVersion, measureWidth)
