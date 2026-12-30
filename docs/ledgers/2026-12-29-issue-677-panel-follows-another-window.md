@@ -7,6 +7,7 @@ When two windows showed the same tab, the open Agent context panel in one didn't
 | Item | Outcome | Agent session | Commits |
 | --- | --- | --- | --- |
 | 1. Tell the open panel about files from another window | done | none, written by the orchestrator; pair, for the reviews and the refactor pass | `fix(agent-mode): show another window's files in the open context panel` |
+| 2. Split the file list's modifiers for an older compiler | done, waits for the hosted run | none, written by one builder | `refactor(agent-mode): split the modifiers of the panel's file list` |
 
 ## 1. Tell the open panel about files from another window
 
@@ -29,3 +30,11 @@ When two windows showed the same tab, the open Agent context panel in one didn't
 - Deferred: a new folder with a selected file that arrives during a tab switch can leave that file's row out of the panel until the tab's files change again. That takes both at the same moment, so it isn't handled here, see #728. Source: review finding, orchestrator judgment.
 - Deferred: an order-only save while a folder still loads, see #732. Source: review findings, request.
 - Deferred: the live check in the debug app, for #677.
+
+## 2. Split the file list's modifiers for an older compiler
+
+- The hosted run of the release candidate failed. GitHub's runner has Xcode 26.6, and its compiler couldn't type-check the file list's body in reasonable time. Xcode 27.3 compiles it, so the local checks passed. #676 had made that chain of modifiers longer.
+- Decision: the chain is split into properties of the same view, and its longer closures are functions. The modifiers, their order and the view's type don't change. View modifiers of their own would have added a layer. Source: request, orchestrator judgment.
+- Evidence: Xcode 27.3's compiler shows the same error if its newer solver optimizations are switched off. The smallest solver limit with which the file compiles that way is about 207,000 for build 89 (`e32f0cf7b`), over 1,000,000 before the split and 352 after it. With its normal settings, it is 664, 808 and 124. This isn't the runner's compiler, so only the hosted run shows whether that accepts the file.
+- Evidence: the five other views that this branch changed need the same limit as on build 89, so they aren't split.
+- Evidence: all 66 tests in the six suites around the panel and the selection passed, ten of them with the panel open in a real window, along with formatting, lint and the `RepoPrompt` build.
