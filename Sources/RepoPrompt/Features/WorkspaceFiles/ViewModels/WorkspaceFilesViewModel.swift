@@ -8823,21 +8823,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     }
 
     @MainActor
-    private func refreshSlicesFromDisk(forRootURL rootURL: URL) async {
-        guard let scope = try? currentPartitionScope() else { return }
-        let rootPath = StandardizedPath.absolute(rootURL.path)
-        let data = await selectionSliceCoordinator.loadSlices(forRootPath: rootPath, scope: scope)
-        if data.isEmpty {
-            if currentSlicesByRoot.removeValue(forKey: rootPath) != nil {
-                requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-            }
-            return
-        }
-        currentSlicesByRoot[rootPath] = data
-        requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-    }
-
-    @MainActor
     private func migrateSlicesForRename(rootPath: String, from oldRelativePath: String, to newRelativePath: String) async {
         guard let scope = try? currentPartitionScope() else { return }
 
@@ -13066,13 +13051,13 @@ extension WorkspaceFilesViewModel {
                 #if DEBUG
                     MCPApplyEditsRebaseProbeRecorder.recordPartitionWrite(fullPath: fullPath)
                 #endif
-                if let activeScope, commit.scope == activeScope {
+                // The saved lines can be older than the file view's, because an agent's selection isn't saved there.
+                // So only this file changes, and only if its lines were the same in both.
+                if let activeScope, commit.scope == activeScope,
+                   currentSlicesByRoot[rootKey]?[relativePath]?.ranges == commit.expectedStoredSlices.ranges
+                {
                     activeScopeChanged = true
-                    if post.isEmpty {
-                        currentSlicesByRoot.removeValue(forKey: rootKey)
-                    } else {
-                        currentSlicesByRoot[rootKey] = post
-                    }
+                    currentSlicesByRoot[rootKey]?[relativePath] = post[relativePath]
                 }
             } catch {
                 persistenceSucceeded = false
@@ -13181,6 +13166,7 @@ extension WorkspaceFilesViewModel {
         showEmptyFolders = settings.showEmptyFolders
     }
 
+    /// Another window's change to the selected lines arrives with the tab. The saved lines can be older.
     private func subscribeToPartitionStoreSaves() {
         partitionStoreSaveCancellable = NotificationCenter.default
             .publisher(for: PartitionStore.didSaveNotification)
@@ -13192,27 +13178,6 @@ extension WorkspaceFilesViewModel {
                           let ws = wsAny as? UUID,
                           ws == self.currentWorkspaceID else { return }
                     self.partitionSliceSaveRevision &+= 1
-
-                    // Ignore our own writes to avoid redundant reload churn in this VM.
-                    if let sourceAny = note.userInfo?[PartitionStore.notifSourceIDKey],
-                       let sourceID = sourceAny as? UUID,
-                       sourceID == self.selectionSliceCoordinator.notificationSourceID
-                    {
-                        return
-                    }
-
-                    guard let rootAny = note.userInfo?[PartitionStore.notifRootPathKey],
-                          let nsRoot = rootAny as? String else { return }
-                    let stdRoot = (nsRoot as NSString).standardizingPath
-                    // Only refresh if this root folder is actually loaded in this window
-                    guard self.isRootFolderLoaded(stdRoot) else { return }
-
-                    // Tab must match (nil == nil is fine)
-                    let tabAny = note.userInfo?[PartitionStore.notifTabIDKey]
-                    let eventTab = tabAny as? UUID
-                    guard eventTab == self.currentTabID else { return }
-
-                    await self.refreshSlicesFromDisk(forRootURL: URL(fileURLWithPath: stdRoot))
                 }
             }
     }
