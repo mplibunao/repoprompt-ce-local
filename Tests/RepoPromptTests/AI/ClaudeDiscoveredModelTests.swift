@@ -919,9 +919,8 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             let sub = settings.$availableModels.dropFirst().filter { !$0.contains(xhigh) }.sink { _ in published.fulfill() }
             let report = #"[{"value":"sonnet","resolvedModel":"claude-sonnet-5-6","supportedEffortLevels":["low","high"]}]"#
             store.accept(modelsJSON: report, reportedAt: .now)
-            await fulfillment(of: [published], timeout: 5)
-            sub.cancel()
-
+            // The store calls its subscribers before `accept` returns, so the open chat is checked here. During the wait
+            // below, another refresh of the chat can replace the file count that was set by hand.
             XCTAssertEqual(metrics.runtimeVM.snapshot.effectiveContextWindowTokens, 1_000_000)
             XCTAssertGreaterThan(metrics.revision, revisionBefore)
             XCTAssertEqual(metrics.runtimeVM.snapshot.selectionFileCount, 0)
@@ -929,6 +928,10 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Sonnet Latest (5.6)")
             XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.low, .high])
             XCTAssertNil(agentMode.ui.composer.props.selectedClaudeEffort, "The CLI gets its default effort")
+
+            await fulfillment(of: [published], timeout: 5)
+            sub.cancel()
+
             XCTAssertEqual(idleSession.selectedModelRaw, "sonnet:xhigh")
             XCTAssertEqual(runningSession.runState, .running)
             XCTAssertEqual(runningSession.selectedModelRaw, "sonnet")
