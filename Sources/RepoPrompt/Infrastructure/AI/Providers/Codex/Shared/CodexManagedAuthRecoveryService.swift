@@ -14,6 +14,9 @@ protocol CodexManagedAuthRPCClient: Sendable {
 
 protocol CodexManagedAuthRecovering: Sendable {
     func refreshManagedAccount() async -> CodexManagedAuthRefreshResult
+    /// Whether Codex is signed in, without asking for a new token. When Codex can't get one, it answers a
+    /// refresh as if nobody were signed in, but it can still run until its current token ends.
+    func checkManagedAccount() async -> CodexManagedAuthRefreshResult
     func managedAccountSnapshot() async -> CodexManagedAccount?
     func startManagedChatgptLogin(
         openURL: @MainActor @escaping @Sendable (URL) -> Void
@@ -248,7 +251,9 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     private let now: @Sendable () -> Date
     private let sleep: @Sendable (TimeInterval) async throws -> Void
     private let retirementSleep: @Sendable (TimeInterval) async throws -> Void
-    private var inFlightRefresh: InFlightRefresh?
+    /// By whether they ask for a new token. A refresh must not take the result of a check, which says
+    /// nothing about the refresh.
+    private var inFlightReads: [Bool: InFlightRefresh] = [:]
     private var inFlightLogin: InFlightLogin?
     private var inFlightLogout: InFlightLogout?
     private var latestManagedAccount: CodexManagedAccount?
@@ -283,6 +288,14 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
     }
 
     func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
+        await readManagedAccount(refreshToken: true)
+    }
+
+    func checkManagedAccount() async -> CodexManagedAuthRefreshResult {
+        await readManagedAccount(refreshToken: false)
+    }
+
+    private func readManagedAccount(refreshToken: Bool) async -> CodexManagedAuthRefreshResult {
         if let inFlightLogout {
             switch await inFlightLogout.task.value {
             case .signedOut:
@@ -312,8 +325,8 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 return .requiresUserLogin(message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)
             }
         }
-        if let inFlightRefresh {
-            let result = await inFlightRefresh.task.value
+        if let inFlightRead = inFlightReads[refreshToken] {
+            let result = await inFlightRead.task.value
             guard operationGeneration == authMutationGeneration else {
                 return .requiresUserLogin(message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)
             }
@@ -329,7 +342,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 try await client.startIfNeeded()
                 let response = try await client.request(
                     method: "account/read",
-                    params: ["refreshToken": true],
+                    params: ["refreshToken": refreshToken],
                     timeout: refreshRequestTimeout
                 )
                 if Self.isValidAccountReadResult(response) {
@@ -348,10 +361,10 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
             return result
         }
         let refreshID = UUID()
-        inFlightRefresh = InFlightRefresh(id: refreshID, task: task)
+        inFlightReads[refreshToken] = InFlightRefresh(id: refreshID, task: task)
         let result = await task.value
-        if inFlightRefresh?.id == refreshID {
-            inFlightRefresh = nil
+        if inFlightReads[refreshToken]?.id == refreshID {
+            inFlightReads[refreshToken] = nil
         }
         guard operationGeneration == authMutationGeneration else {
             return .requiresUserLogin(message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage)
@@ -466,7 +479,7 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
                 continue
             }
 
-            if !waitedForRefresh, let refresh = inFlightRefresh {
+            if !waitedForRefresh, let refresh = inFlightReads[true] {
                 waitedForRefresh = true
                 let refreshResult = await refresh.task.value
                 guard operationGeneration == authMutationGeneration else {
@@ -523,17 +536,17 @@ actor CodexManagedAuthRecoveryService: CodexManagedAuthRecovering {
         if inFlightLogin != nil {
             inFlightLogin = nil
         }
-        let refreshTask = inFlightRefresh?.task
-        refreshTask?.cancel()
-        inFlightRefresh = nil
+        let readTasks = inFlightReads.values.map(\.task)
+        readTasks.forEach { $0.cancel() }
+        inFlightReads = [:]
         currentDeviceCode = nil
 
         var retirementTasks: [Task<Void, Never>] = []
         if let loginTask {
             retirementTasks.append(Task { _ = await loginTask.value })
         }
-        if let refreshTask {
-            retirementTasks.append(Task { _ = await refreshTask.value })
+        for readTask in readTasks {
+            retirementTasks.append(Task { _ = await readTask.value })
         }
 
         let id = UUID()
