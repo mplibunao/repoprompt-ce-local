@@ -1170,10 +1170,15 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             defer { fixture.cleanup() }
             let oracle = fixture.oracleViewModel
             let chats = (0 ..< 3).map {
-                ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Chat \($0)", messages: [])
+                ChatSession(
+                    workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Chat \($0)",
+                    savedAt: Date(timeIntervalSince1970: Double($0)), messages: []
+                )
             }
             oracle.sessions = chats
-            oracle.currentSessionID = chats[0].id
+            // The tab change that the fixture queued can arrive at any time. It shows the tab's own chat.
+            oracle.workspaceManager.setActiveChatSessionID(chats[0].id, forTabID: fixture.tabID)
+            await oracle.ensureActiveSessionForCurrentTab()
             let models = chats.map { AIModel.openaiCustom(name: $0.name) }
             let streams = installStreams(in: fixture, models: models)
             defer { streams.forEach { $0.finish() } }
@@ -1193,11 +1198,15 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                 progress = delivered
                 streams[i].yield(ChatStreamOutput(text: text, reasoning: reasoning, tokens: ChatTokenInfo()))
                 await fulfillment(of: [delivered], timeout: 5)
+                XCTAssertEqual(oracle.currentSessionID, chats[0].id)
+                XCTAssertEqual(oracle.messages.last, oracle.messagesSnapshot(for: chats[0].id).last)
             }
             for i in chats.indices {
                 await deliver(i, text: "Start")
             }
             XCTAssertEqual(oracle.streamingSessions, Set(chats.map(\.id)))
+            let shown = await oracle.ensureActiveSessionForCurrentTab()
+            XCTAssertEqual(shown, chats[0].id)
 
             var subscriptions = Set<AnyCancellable>()
             var global = 0
@@ -1220,9 +1229,6 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                     XCTAssertEqual(counts, i == 0 ? [1, 0, 0] : [0, 1, 0])
                     let message = try XCTUnwrap(oracle.messagesSnapshot(for: chats[i].id).last)
                     XCTAssertEqual(message.content, "Start word")
-                    if i == 0 {
-                        XCTAssertEqual(oracle.messages.last, message)
-                    }
                     XCTAssertFalse(message.isFinalized)
                     if reasoning {
                         XCTAssertEqual(oracle.bindingForReasoningContent(of: message.id).wrappedValue, "thought")
