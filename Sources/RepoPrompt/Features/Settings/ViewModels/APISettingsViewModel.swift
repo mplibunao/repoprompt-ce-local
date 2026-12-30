@@ -599,8 +599,13 @@ public class APISettingsViewModel: ObservableObject {
         }
     }
 
+    /// The last Context Builder run on Codex failed. Its sign-in can end while the app is open, so the next
+    /// run checks it again. Until then it still counts as ready, because no check has failed.
+    var checksCodexBeforeNextRun = false
+
     private func checkContextBuilderAgent(_ agent: AgentProviderKind) async {
-        guard !AgentModelCatalog.isAgentAvailable(agent, availability: contextBuilderRestorationAvailabilityContext) else { return }
+        let checksAgain = agent == .codexExec && checksCodexBeforeNextRun
+        guard checksAgain || !AgentModelCatalog.isAgentAvailable(agent, availability: contextBuilderRestorationAvailabilityContext) else { return }
         let isConnected = contextBuilderProviderIsConnected(agent)
         let passed: Bool
         switch agent {
@@ -608,6 +613,10 @@ public class APISettingsViewModel: ObservableObject {
             passed = await probeCachedClaudeCodeConnection(ifNeeded: isConnected, verifyBinaryForCompatibleBackends: false)
         case .codexExec:
             passed = await probeCachedCodexConnection(ifNeeded: isConnected)
+            checksCodexBeforeNextRun = false
+            if checksAgain, !passed {
+                setContextBuilderProviderVerified(agent, verified: false)
+            }
         case .openCode:
             passed = await probeCachedOpenCodeConnection(ifNeeded: isConnected)
         case .cursor:

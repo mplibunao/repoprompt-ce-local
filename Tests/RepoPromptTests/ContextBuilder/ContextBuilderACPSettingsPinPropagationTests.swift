@@ -100,6 +100,31 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
         }
     }
 
+    /// Codex passed its check, and then its sign-in ended while the app was open. The run fails, so the next
+    /// call checks Codex again and says what's wrong. The failed run alone isn't shown as a failed check.
+    func testACallAfterAFailedRunChecksCodexAgain() async throws {
+        let codex = CodexCheck()
+        let setup = try await makeSetup(codex, codexIsReady: true)
+        _ = try await failureOfRun(setup)
+        XCTAssertEqual(setup.started.agents, [.codexExec])
+        XCTAssertEqual(codex.count, 0)
+        XCTAssertNil(setup.viewModel.selectionProblem)
+
+        do {
+            let authority = try await resolveAuthority(setup.viewModel, setup.window, setup.tabID)
+            XCTFail("The call was resolved to \(authority.agentKind)")
+        } catch {
+            XCTAssertEqual(error as? ContextBuilderSelectionProblem, .checkFailed(.codexExec))
+        }
+
+        codex.passes = true
+        for _ in 1 ... 2 {
+            let authority = try await resolveAuthority(setup.viewModel, setup.window, setup.tabID)
+            XCTAssertEqual(authority.agentKind, .codexExec)
+        }
+        XCTAssertEqual(codex.count, 2, "Codex isn't checked again after it has passed")
+    }
+
     /// A run that Codex refused, and a click on Login, need to know whether a refresh works. A check that is
     /// still running can't tell them.
     func testARefreshDoesNotTakeTheResultOfARunningCheck() async {
