@@ -12,6 +12,8 @@ enum AgentTranscriptPanePresentation: Equatable {
     /// The tab's saved chat couldn't be read. The pane offers Retry, in place of any rows the
     /// session gained since, which aren't part of the saved chat.
     case unavailable
+    /// Another window has the tab's chat.
+    case inOtherWindow(AgentChatInOtherWindow, showsMessageBox: Bool)
 }
 
 struct AgentTranscriptUISnapshot: Equatable {

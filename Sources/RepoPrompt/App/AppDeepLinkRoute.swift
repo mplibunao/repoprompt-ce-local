@@ -220,6 +220,7 @@ enum AgentRouteSessionActivationResult: Equatable {
     case sessionWorkspaceMismatch
     case sessionTabMismatch
     case blockedByActiveDifferentSession
+    case blockedByUnsentText
 }
 
 enum AgentSessionRouteResult: Equatable {
@@ -230,6 +231,7 @@ enum AgentSessionRouteResult: Equatable {
     case sessionUnavailable
     case sessionMismatch
     case blockedByActiveDifferentSession
+    case blockedByUnsentText
 }
 
 enum AppDeepLinkRouteUserInfoKey {

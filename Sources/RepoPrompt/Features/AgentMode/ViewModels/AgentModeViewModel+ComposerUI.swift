@@ -25,7 +25,9 @@ extension AgentModeViewModel {
             currentTabID: tabID,
             agentSessionID: session?.activeAgentSessionID,
             submitTarget: submitTarget,
-            chatLoadingMessage: session?.isSavedChatLoading == true ? TabSession.savedChatLoadingMessage : nil,
+            chatLoadingMessage: session?.isSavedChatLoading == true
+                ? session?.chatInOtherWindow?.message ?? TabSession.savedChatLoadingMessage
+                : nil,
             attachments: AgentAttachmentStripSnapshot(
                 scopeTabID: tabID,
                 imageAttachments: pendingImageAttachments,

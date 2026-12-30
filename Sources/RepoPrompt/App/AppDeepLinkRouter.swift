@@ -169,7 +169,7 @@ final class AppDeepLinkRouter {
         switch result {
         case .workspaceUnavailable, .workspaceSwitchBlocked, .tabUnavailable:
             true
-        case .routed, .sessionUnavailable, .sessionMismatch, .blockedByActiveDifferentSession:
+        case .routed, .sessionUnavailable, .sessionMismatch, .blockedByActiveDifferentSession, .blockedByUnsentText:
             false
         }
     }

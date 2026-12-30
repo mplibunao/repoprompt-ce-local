@@ -543,6 +543,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         guard let sessionID = explicitSessionID ?? resolved?.snapshot.activeAgentSessionID else {
             throw MCPError.invalidParams("session_id is required because current MCP routing does not resolve an active Agent session.")
         }
+        try dependencies.execution.requireTargetWindow().agentModeViewModel.requireChatInThisWindow(sessionID)
 
         let invocation: AgentModeViewModel.WorktreeBindingMutationInvocationIdentity? = if metadata.runPurpose == .agentModeRun,
                                                                                            MCPClientIdentity.matches(

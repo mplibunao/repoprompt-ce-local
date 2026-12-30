@@ -1502,6 +1502,12 @@ class WindowState: ObservableObject {
                 workspace: activeWorkspace
             )
             guard activationResult == .ready else {
+                if activationResult == .blockedByUnsentText {
+                    showWarning(
+                        "Chat Not Opened",
+                        "This tab's message box has text for another chat, which isn't loaded in this window. Move or delete the text, then open the chat again."
+                    )
+                }
                 return agentSessionRouteResult(for: activationResult)
             }
         }
@@ -1571,6 +1577,8 @@ class WindowState: ObservableObject {
             .sessionMismatch
         case .blockedByActiveDifferentSession:
             .blockedByActiveDifferentSession
+        case .blockedByUnsentText:
+            .blockedByUnsentText
         }
     }
 

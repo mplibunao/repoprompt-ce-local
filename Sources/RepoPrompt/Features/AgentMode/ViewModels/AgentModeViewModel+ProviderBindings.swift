@@ -18,9 +18,14 @@ extension AgentModeViewModel {
         // control turns Auto Edit on for its run, and a load must not keep that value. The load
         // applies the choice and saves it. Marked changed, so archiving the chat waits for its load.
         let session = session(for: tabID)
-        if !session.isSavedChatLoaded {
+        if !session.canBeSaved {
             session.autoEditChoiceWhileUnloaded = enabled
             session.isDirty = true
+        } else if session.mcpControlContext == nil {
+            // Another window can take the chat before the store has answered.
+            session.autoEditEnabled = enabled
+            session.isDirty = true
+            scheduleSave(for: tabID)
         }
         let scope = applyEditsScope(for: tabID)
         Task { [applyEditsApprovalStore] in

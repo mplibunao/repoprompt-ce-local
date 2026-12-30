@@ -66,6 +66,10 @@ extension AgentModeViewModel {
         if isMarkedLoading || session.bindingTransitionInProgress {
             return .restoring
         }
+        if let use = session.chatInOtherWindow {
+            // What was typed while the chat was loading stays in sight.
+            return .inOtherWindow(use, showsMessageBox: session.unsentMessage?.hasContent == true)
+        }
         if session.hasCurrentRestorationFailure {
             return .unavailable
         }

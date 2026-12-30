@@ -172,6 +172,7 @@ extension AgentModeViewModel {
     }
 
     enum PersistentBindingMutationError: Error, Equatable {
+        case blockedByUnsentText
         case staleTransition
         case blockedByOwnership
         case ambiguous
