@@ -50,7 +50,8 @@ final class AgentSessionSidebarUIStore: ObservableObject {
         _ gesture: AgentSidebarSelectionGesture,
         identity: AgentSidebarSelectionIdentity,
         renderedOrder: [AgentSidebarSelectionIdentity],
-        workspaceID: UUID
+        workspaceID: UUID,
+        projection: AgentModeViewModel.SidebarListProjection? = nil
     ) -> AgentSidebarSelectionGestureDisposition {
         var next = selectionState
         let disposition = next.handle(
@@ -59,14 +60,14 @@ final class AgentSessionSidebarUIStore: ObservableObject {
             renderedOrder: renderedOrder,
             workspaceID: workspaceID
         )
-        publishSelection(next, eventName: "sessionSidebar.selection.gesture")
+        publishSelection(next, eventName: "sessionSidebar.selection.gesture", projection: projection)
         return disposition
     }
 
-    func selectAll(renderedOrder: [AgentSidebarSelectionIdentity], workspaceID: UUID) {
+    func selectAll(renderedOrder: [AgentSidebarSelectionIdentity], workspaceID: UUID, projection: AgentModeViewModel.SidebarListProjection? = nil) {
         var next = selectionState
         next.selectAll(renderedOrder: renderedOrder, workspaceID: workspaceID)
-        publishSelection(next, eventName: "sessionSidebar.selection.selectAll")
+        publishSelection(next, eventName: "sessionSidebar.selection.selectAll", projection: projection)
     }
 
     func clearSelection() {
@@ -175,6 +176,13 @@ final class AgentSessionSidebarUIStore: ObservableObject {
         var next = AgentSidebarSelectionState()
         next.revision = selectionState.revision &+ 1
         publishSelection(next, eventName: "sessionSidebar.selection.workspaceChange")
+    }
+
+    func showStaleChatNotice() {
+        var next = selectionState
+        next.notice = .init(severity: .warning, title: "No chats were changed", message: "The chat changed before the action could be applied.")
+        next.revision &+= 1
+        publishSelection(next, eventName: "sessionSidebar.selection.staleChat")
     }
 
     func dismissBulkActionNotice() {
@@ -302,8 +310,14 @@ final class AgentSessionSidebarUIStore: ObservableObject {
         _ = publish(snapshot, eventName: "sessionSidebar.refresh", force: true)
     }
 
-    private func publishSelection(_ next: AgentSidebarSelectionState, eventName: String) {
-        guard next != selectionState else { return }
+    private func publishSelection(_ state: AgentSidebarSelectionState, eventName: String, projection: AgentModeViewModel.SidebarListProjection? = nil) {
+        guard state != selectionState else { return }
+        var next = state
+        // A redrawn confirmation must keep the chat that was selected, including an unbound tab.
+        if let projection {
+            next.selectedSessionIDs.merge(projection.sessionIDs(for: state.selectedIdentities)) { original, _ in original }
+        }
+        next.selectedSessionIDs = next.selectedSessionIDs.filter { state.selectedIdentities.contains($0.key) }
         selectionState = next
         #if DEBUG
             AgentModePerfDiagnostics.recordStoreUpdate(

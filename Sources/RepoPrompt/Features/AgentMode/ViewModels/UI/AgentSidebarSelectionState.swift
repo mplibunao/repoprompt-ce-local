@@ -95,6 +95,7 @@ struct AgentSidebarBulkActionNotice: Equatable {
 struct AgentSidebarSelectionState: Equatable {
     var workspaceID: UUID?
     var selectedIdentities: Set<AgentSidebarSelectionIdentity> = []
+    var selectedSessionIDs: [AgentSidebarSelectionIdentity: UUID?] = [:]
     var anchor: AgentSidebarSelectionIdentity?
     var inFlightAction: AgentSidebarBulkActionOperation?
     var notice: AgentSidebarBulkActionNotice?

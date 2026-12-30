@@ -233,6 +233,18 @@ extension AgentModeViewModel {
         let existingSelectionIdentities: Set<AgentSidebarSelectionIdentity>
         let renderedSelectionOrder: [AgentSidebarSelectionIdentity]
 
+        func sessionIDs(for selection: Set<AgentSidebarSelectionIdentity>) -> [AgentSidebarSelectionIdentity: UUID?] {
+            var ids: [AgentSidebarSelectionIdentity: UUID?] = [:]
+            for row in pagedSessions where selection.contains(.active(tabID: row.tabID)) {
+                ids.updateValue(row.sessionID, forKey: .active(tabID: row.tabID))
+            }
+            for id in renderedSelectionOrder where selection.contains(id) {
+                guard case let .archived(stashID, _) = id else { continue }
+                ids.updateValue(archivedSessionIDByStashedTabID[stashID], forKey: id)
+            }
+            return ids
+        }
+
         var hasMoreSessions: Bool {
             filteredSessions.count > effectiveVisibleSessionCount
         }
@@ -257,6 +269,7 @@ extension AgentModeViewModel {
         let stashTabIDs: Set<UUID>
         let pinTabIDs: Set<UUID>
         let unpinTabIDs: Set<UUID>
+        var sessionIDs: [AgentSidebarSelectionIdentity: UUID?] = [:]
 
         func presentationTargets(
             for action: AgentSidebarBulkActionKind
@@ -313,6 +326,9 @@ extension AgentModeViewModel {
         let runState: AgentSessionRunState
         let lastActivityAt: Date
         let lastUserMessageAt: Date?
+        let worktreeBindingSummaries: [AgentSessionWorktreeBindingSummary]
+        let hasLiveMergeOperations: Bool
+        let worktreeMergeAttention: AgentWorktreeMergeAttention?
     }
 
     /// Fingerprint of every VM-level input that affects the rendered session sidebar.

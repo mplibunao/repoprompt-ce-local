@@ -2868,6 +2868,24 @@
             }
         }
 
+        /// Links can open another chat in the tab and then the first one again. The sidebar row follows
+        /// each time, because Rename and Delete act on the chat the row holds.
+        func testSidebarRowFollowsLinksToAnotherChatInTheTabAndBack() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                _ = try await loadSavedChat(fixture)
+                let linkedChat = AgentSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, name: "Linked")
+                _ = try await AgentSessionDataService.shared.saveAgentSession(linkedChat, for: fixture.workspace)
+
+                for (step, sessionID) in [("another chat", linkedChat.id), ("the first chat again", fixture.sessionID)] {
+                    let result = await viewModel.activateRoutedAgentSession(tabID: fixture.tabID, sessionID: sessionID, workspace: fixture.workspace)
+                    XCTAssertEqual(result, .ready, "Precondition: the link opened \(step).")
+                    let row = viewModel.agentChatsSidebarSessions(for: fixture.prompt.currentComposeTabs).first
+                    XCTAssertEqual(row?.sessionID, sessionID, "The row must hold \(step)")
+                }
+            }
+        }
+
         /// Closing a window waits for a chat that is still loading, so the text typed meanwhile
         /// reaches its file.
         func testClosingTheWindowDuringALoadKeepsTheTypedText() async throws {
