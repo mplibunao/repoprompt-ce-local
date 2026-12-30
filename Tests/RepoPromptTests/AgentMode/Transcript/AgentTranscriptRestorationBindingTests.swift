@@ -3579,6 +3579,82 @@
             }
         }
 
+        /// An Explore agent has finished in window 1, and window 2 takes its chat. The agent that started it
+        /// still gets the result.
+        func testAnAgentGetsTheResultOfItsExploreAgentAfterAMove() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let child = try await loadSavedChat(fixture).session
+                let parent = try await makeFinishedChild(child, of: .engineer, as: .explore, in: fixture)
+                await withSecondWindow(fixture) { second in
+                    let moved = await second.agentModeViewModel.ensureSessionReady(tabID: fixture.tabID)
+                    XCTAssertTrue(moved.isSavedChatLoaded, "Precondition: window 2 has the chat.")
+                    let service = makeAgentExploreService(fixture.window, caller: parent)
+                    for op in ["poll", "wait"] {
+                        let reply = try await service.execute(args: [
+                            "op": .string(op), "session_id": .string(fixture.sessionID.uuidString)
+                        ])
+                        XCTAssertTrue(String(describing: reply).contains("The result"), "\(op): \(reply)")
+                    }
+                }
+            }
+        }
+
+        /// Window 2 takes the chat of an agent's finished child. The agent's list still has the child, with its
+        /// saved state.
+        func testAnAgentStillListsItsChildAfterAMove() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let child = try await loadSavedChat(fixture).session
+                let parent = try await makeFinishedChild(child, of: .engineer, as: .explore, in: fixture)
+                let service = makeAgentManageService(fixture.window, caller: parent)
+                func listedStates() async throws -> [String?: String?] {
+                    let reply = try await service.execute(args: ["op": .string("list_sessions")])
+                    let sessions = try XCTUnwrap(reply.objectValue?["sessions"]?.arrayValue).compactMap(\.objectValue)
+                    return Dictionary(uniqueKeysWithValues: sessions.map { ($0["session_id"]?.stringValue, $0["state"]?.stringValue) })
+                }
+                let before = try await listedStates()
+                XCTAssertEqual(before, [fixture.sessionID.uuidString: "completed"], "Precondition: the list has the child.")
+                await withSecondWindow(fixture) { second in
+                    let moved = await second.agentModeViewModel.ensureSessionReady(tabID: fixture.tabID)
+                    XCTAssertTrue(moved.isSavedChatLoaded, "Precondition: window 2 has the chat.")
+                    let after = try await listedStates()
+                    XCTAssertEqual(after, before)
+                }
+            }
+        }
+
+        /// Window 2 takes the chat of an agent's finished child. The agent's cleanup leaves the chat alone until
+        /// window 2 has closed. Then it deletes the chat and its Codex conversation.
+        func testAnAgentCleansUpItsMovedChildOnceNoWindowHasIt() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let child = try await loadSavedChat(fixture).session
+                child.selectedAgent = .codexExec
+                child.codexConversationID = "conversation"
+                let parent = try await makeFinishedChild(child, of: .engineer, as: .explore, in: fixture)
+                // Window 1 would load the chat again by itself if it showed it.
+                fixture.viewModel.setAgentModeActive(false)
+                fixture.viewModel.test_setPersistedProviderConversationCleaner { handle, _ in
+                    .succeeded(message: handle.conversationID)
+                }
+                let service = makeAgentManageService(fixture.window, caller: parent)
+                func cleanUp(_ list: String) async throws -> [String: Value] {
+                    let reply = try await service.execute(args: [
+                        "op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionID.uuidString)])
+                    ])
+                    return try XCTUnwrap(reply.objectValue?[list]?.arrayValue?.first?.objectValue, "\(reply)")
+                }
+                await withSecondWindow(fixture) { second in
+                    let moved = await second.agentModeViewModel.ensureSessionReady(tabID: fixture.tabID)
+                    XCTAssertTrue(moved.isSavedChatLoaded, "Precondition: window 2 has the chat.")
+                    let skipped = try await cleanUp("skipped_sessions")
+                    XCTAssertEqual(skipped["reason"], "open_in_another_window")
+                }
+                XCTAssertEqual(fixture.viewModel.sessions[fixture.tabID]?.isSavedChatLoaded, false, "Precondition: no window has the chat.")
+                let deleted = try await cleanUp("deleted_sessions")
+                XCTAssertEqual(deleted["provider_cleanup"]?.objectValue?["message"], "conversation")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
+            }
+        }
+
         // MARK: - Scenario steps
 
         private func loadSavedChat(_ fixture: SavedTabFixture) async throws -> HeldActivation {
@@ -3912,7 +3988,8 @@
 
         private func makeAgentManageService(
             _ window: WindowState,
-            cleanupDependencies: AgentManageMCPToolService.CleanupDependencies = .live
+            cleanupDependencies: AgentManageMCPToolService.CleanupDependencies = .live,
+            caller: AgentModeViewModel.TabSession? = nil
         ) -> AgentManageMCPToolService {
             AgentManageMCPToolService(
                 toolName: MCPWindowToolName.agentManage,
@@ -3925,7 +4002,10 @@
                 },
                 requireTargetWindow: { window },
                 requireSpawnAllowed: { _ in },
-                callingAgent: { _ in nil },
+                callingAgent: { _ in
+                    guard let caller, let sessionID = caller.activeAgentSessionID else { return nil }
+                    return .init(tabID: caller.tabID, windowID: window.windowID, sessionID: sessionID)
+                },
                 bindCurrentRequestToTab: { _, _ in },
                 restrictDiscoveryToRoleLabels: { _ in false },
                 cleanupDependencies: cleanupDependencies
@@ -3951,6 +4031,54 @@
                     throw MCPError.internalError("startRun isn't used here")
                 }
             )
+        }
+
+        private func makeAgentExploreService(
+            _ window: WindowState,
+            caller: AgentModeViewModel.TabSession
+        ) -> AgentExploreMCPToolService {
+            AgentExploreMCPToolService(
+                toolName: MCPWindowToolName.agentExplore,
+                captureRequestMetadata: {
+                    MCPServerViewModel.RequestMetadata(
+                        connectionID: UUID(),
+                        clientName: "agent-transcript-restoration-tests",
+                        windowID: window.windowID
+                    )
+                },
+                requireTargetWindow: { window },
+                resolveSpawnSourceTabID: { _ in caller.tabID },
+                withHeartbeat: { _, _, _, _, operation in try await operation() },
+                startRun: { _, _, _, _, _, _, _, _, _, _, _ in
+                    throw MCPError.internalError("startRun isn't used here")
+                }
+            )
+        }
+
+        /// Makes the chat the finished child of an agent that runs in another tab of window 1. Returns that agent.
+        private func makeFinishedChild(
+            _ child: AgentModeViewModel.TabSession,
+            of parentRole: AgentModelCatalog.TaskLabelKind,
+            as role: AgentModelCatalog.TaskLabelKind,
+            in fixture: SavedTabFixture
+        ) async throws -> AgentModeViewModel.TabSession {
+            let parent = fixture.viewModel.session(for: UUID())
+            parent.testInstallPersistentSessionBinding(sessionID: UUID())
+            let runs = try await [
+                beginAgentRun(on: parent, status: .running, role: parentRole),
+                beginAgentRun(on: child, status: .completed, preview: "The result", role: role)
+            ]
+            addTeardownBlock {
+                for run in runs {
+                    await AgentRunSessionStore.cleanup(registration: run)
+                }
+            }
+            child.parentSessionID = parent.activeAgentSessionID
+            child.isMCPOriginated = true
+            child.runState = .completed
+            child.isDirty = true
+            await fixture.viewModel.flushSave(for: child.tabID)
+            return parent
         }
 
         /// Lists a chat in the window's sidebar index under `name`, for `tabID`.
@@ -4306,7 +4434,8 @@
         private func beginAgentRun(
             on session: AgentModeViewModel.TabSession,
             status: AgentRunMCPSnapshot.Status,
-            preview: String? = nil
+            preview: String? = nil,
+            role: AgentModelCatalog.TaskLabelKind? = nil
         ) async throws -> AgentRunSessionStore.Registration {
             let sessionID = try XCTUnwrap(session.activeAgentSessionID)
             let registration = await AgentRunSessionStore.register(sessionID: sessionID)
@@ -4326,7 +4455,7 @@
                 preparedEpoch: nil, pendingEpochTransition: nil, originatingConnectionID: nil,
                 interactionTransport: .mcp(sessionID: sessionID, originatingConnectionID: nil),
                 suppressUserNotifications: true, forceAutoEditEnabled: false,
-                autoEditEnabledBeforeOverride: session.autoEditEnabled, taskLabelKind: nil
+                autoEditEnabledBeforeOverride: session.autoEditEnabled, taskLabelKind: role
             )
             return registration
         }

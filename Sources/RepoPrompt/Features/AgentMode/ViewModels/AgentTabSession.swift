@@ -210,6 +210,16 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
+    /// The chat of an Explore agent whose control ended because another window took the chat. The agent
+    /// that started it can still ask for its result.
+    var releasedExploreSessionID: UUID?
+    var isExploreAgent: Bool {
+        guard let mcpControlContext else {
+            return releasedExploreSessionID != nil && releasedExploreSessionID == activeAgentSessionID
+        }
+        return mcpControlContext.taskLabelKind == .explore
+    }
+
     /// Whether this session was originally created by an MCP client.
     var isMCPOriginated: Bool = false
     /// Lifetime classification for sessions created, controlled, parented, or pending activation through MCP.

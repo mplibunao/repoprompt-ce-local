@@ -4652,6 +4652,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .notSaved
         }
         guard session.window === self else { return nil }
+        if session.isExploreAgent {
+            session.releasedExploreSessionID = sessionID
+        }
         await endRuntime(of: session, keepsRunResult: true)
         await cleanupMCPRunRoutingIfPresent(boundSessionID: sessionID, liveSession: session, reason: "chat_taken")
         // Claude can name its conversation as late as its shutdown, and text can have been typed since the save.
@@ -4672,6 +4675,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         mcpControlledTabIDs.remove(tabID)
         if let replacement = self.session(for: tabID, createIfNeeded: false) {
             replacement.chatInOtherWindow = .open
+            replacement.parentSessionID = session.parentSessionID
+            replacement.releasedExploreSessionID = session.releasedExploreSessionID
             if tabID == currentTabID {
                 applySessionToBindings(replacement)
             }

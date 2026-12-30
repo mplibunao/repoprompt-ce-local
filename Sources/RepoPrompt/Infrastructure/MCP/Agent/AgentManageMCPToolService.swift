@@ -365,6 +365,10 @@ struct AgentManageMCPToolService {
 
         for session in agentModeVM.sessions.values {
             guard let activeSessionID = session.activeAgentSessionID else { continue }
+            // This session holds nothing of a chat that another window took. Its saved entry does.
+            if session.chatInOtherWindow != nil, entriesByID[activeSessionID] != nil {
+                continue
+            }
             let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name
             // A chat that's idle in this window can be running in another one.
             let runState = session.runState.isActive ? session.runState : activeRunStates[activeSessionID] ?? session.runState
@@ -1132,14 +1136,19 @@ struct AgentManageMCPToolService {
             }
 
             let candidate: CleanupSessionCandidate?
+            // Only its file knows who started a chat that isn't loaded here, and its provider conversation.
+            var unloadedChat: AgentSession?
             do {
                 if let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID) {
+                    if !liveSession.hasLoadedPersistedState {
+                        unloadedChat = try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
+                    }
                     candidate = CleanupSessionCandidate(
                         sessionID: sessionID,
                         name: targetWindow.workspaceManager.composeTab(with: liveSession.tabID)?.name ?? "Agent Session",
                         tabID: liveSession.tabID,
                         isLive: true,
-                        isMCPOriginated: liveSession.isMCPOriginated,
+                        isMCPOriginated: unloadedChat?.isMCPOriginated ?? liveSession.isMCPOriginated,
                         runStateRaw: liveSession.runState.rawValue,
                         isEffectivelyActive: isEffectivelyActive(liveSession, in: agentModeVM)
                     )
@@ -1284,6 +1293,9 @@ struct AgentManageMCPToolService {
                         workspace
                     )
                     durableDeletionCommitted = true
+                    if let unloadedChat {
+                        providerCleanupOutcome = await agentModeVM.cleanupProviderConversationForPersistedAgentSession(unloadedChat)
+                    }
                     #if DEBUG
                         AgentModePerfDiagnostics.durationEvent(
                             "cleanup.sessions.deleteOpen",
