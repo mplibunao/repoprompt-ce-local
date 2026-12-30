@@ -752,12 +752,20 @@ private struct ReasoningPopover: View {
     }
 
     private var popoverContent: some View {
-        TextKitView(
-            text: $reasoningContent,
-            isEditable: false,
-            isSpellCheckEnabled: false,
-            externalUpdateTick: externalUpdateTick
-        )
+        Group {
+            if reasoningContent.isEmpty {
+                Text("The model has started thinking. No reasoning text has arrived so far.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                TextKitView(
+                    text: $reasoningContent,
+                    isEditable: false,
+                    isSpellCheckEnabled: false,
+                    externalUpdateTick: externalUpdateTick
+                )
+            }
+        }
         .frame(width: fontPreset.scaledClamped(500, max: 660), height: fontPreset.scaledClamped(300, max: 440))
         .padding()
     }
@@ -837,6 +845,12 @@ private struct MessageBubbleContent: View {
             } else {
                 assistantContent
             }
+
+            if viewModel.isCutOffAnswer(message.id) {
+                Label("Stopped before it finished", systemImage: "stop.circle")
+                    .font(fontPreset.captionFont)
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }
@@ -846,11 +860,16 @@ private struct MessageBubbleContent: View {
         // Render a zero-size Color.clear placeholder when the reasoning button is hidden to prevent layout shifts.
         if shouldShowReasoningButton {
             let binding = viewModel.bindingForReasoningContent(of: message.id)
-            ReasoningButton(
-                reasoningContent: binding,
-                isStreaming: isStreamingWithEmptyContent,
-                externalUpdateTick: viewModel.reasoningUpdateTick
-            )
+            HStack(spacing: 6) {
+                ReasoningButton(
+                    reasoningContent: binding,
+                    isStreaming: isStreamingWithEmptyContent,
+                    externalUpdateTick: viewModel.reasoningUpdateTick
+                )
+                if isStreamingWithEmptyContent {
+                    answeringTime
+                }
+            }
         } else {
             Color.clear
                 .frame(width: 0, height: 0)
@@ -861,7 +880,8 @@ private struct MessageBubbleContent: View {
         !message.isUser &&
             (
                 !message.reasoningContent.isEmpty ||
-                    !viewModel.ephemeralState.reasoningContent(for: message.id).isEmpty
+                    !viewModel.ephemeralState.reasoningContent(for: message.id).isEmpty ||
+                    (message.hasStartedReasoning && isStreamingWithEmptyContent)
             )
     }
 
@@ -878,10 +898,19 @@ private struct MessageBubbleContent: View {
     }
 
     private var loadingView: some View {
-        ProgressView()
-            .progressViewStyle(CircularProgressViewStyle())
-            .scaleEffect(0.7)
-            .frame(height: 20)
+        HStack(spacing: 6) {
+            ProgressView()
+                .progressViewStyle(CircularProgressViewStyle())
+                .scaleEffect(0.7)
+                .frame(height: 20)
+            answeringTime
+        }
+    }
+
+    private var answeringTime: some View {
+        AnsweringTimeText(since: message.timestamp)
+            .font(fontPreset.captionFont)
+            .foregroundStyle(.secondary)
     }
 
     private var debugContent: some View {

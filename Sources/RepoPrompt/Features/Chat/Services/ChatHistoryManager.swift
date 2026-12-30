@@ -19,6 +19,7 @@ struct ChatSessionMeta {
     let selectedFilePaths: [String]
     let messageCount: Int
     let oracleGroup: OracleGroupMembership?
+    let oracleLaneOutcome: OracleLaneOutcome?
 }
 
 /// Failure information for a chat session stub load in a batch.
@@ -609,7 +610,8 @@ actor ChatDataService {
                     lastModified: modified ?? session.savedAt,
                     selectedFilePaths: session.selectedFilePaths,
                     messageCount: session.effectiveMessageCount,
-                    oracleGroup: session.oracleGroup
+                    oracleGroup: session.oracleGroup,
+                    oracleLaneOutcome: session.oracleLaneOutcome
                 )
                 metadataList.append(meta)
 

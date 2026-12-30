@@ -362,6 +362,8 @@ struct AIStreamResult {
     static let lifecycleType = "lifecycle"
     /// Transport-level activity with no semantic assistant payload.
     static let transportActivityType = "transport_activity"
+    /// The model started to think. Its text, if the provider gives any, follows as `reasoning`.
+    static let reasoningStartedType = "reasoning_started"
     /// Provider-reported terminal state that preserves partial output without declaring success.
     static let incompleteType = "message_incomplete"
 

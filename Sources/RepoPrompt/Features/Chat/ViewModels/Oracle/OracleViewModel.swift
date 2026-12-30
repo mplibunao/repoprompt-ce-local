@@ -3708,6 +3708,13 @@ class OracleViewModel: ObservableObject {
                             if activityKind != nil {
                                 self.recordObservedStreamActivity(for: aiResponseId, at: Date())
                             }
+                            guard output.startsReasoning,
+                                  self.ownsActiveResponse(queryID: aiResponseId, sessionID: targetSessionID) else { return }
+                            self.withSessionMessages(targetSessionID) { msgs in
+                                if let idx = msgs.firstIndex(where: { $0.id == aiResponseId }) {
+                                    msgs[idx].startReasoning()
+                                }
+                            }
                         }
                         continue
                     }

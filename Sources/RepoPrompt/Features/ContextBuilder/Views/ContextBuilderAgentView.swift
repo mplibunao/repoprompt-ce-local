@@ -298,7 +298,8 @@ struct ContextBuilderAgentView: View {
             return raw.capitalized
         }()
 
-        if let activeRunBehavior {
+        // The run's settings end with discovery, but the MCP call keeps the tab until its answer is done.
+        if activeRunBehavior != nil || !isContextBuilderRunningForTab {
             HStack(spacing: 8) {
                 Image(systemName: "server.rack")
                     .font(.system(size: 14, weight: .medium))
@@ -316,12 +317,14 @@ struct ContextBuilderAgentView: View {
                     .font(.callout)
                     .foregroundColor(.primary)
 
-                Text("•")
-                    .foregroundColor(.secondary)
+                if let activeRunBehavior {
+                    Text("•")
+                        .foregroundColor(.secondary)
 
-                Text("\(activeRunBehavior.tokenBudget / 1000)k tokens")
-                    .font(.callout)
-                    .foregroundColor(.secondary)
+                    Text("\(activeRunBehavior.tokenBudget / 1000)k tokens")
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                }
 
                 if let model = viewModel.mcpPlanModel, wantsResponse {
                     Text("•")
