@@ -901,6 +901,7 @@ final class MCPServerViewModel: ObservableObject {
                 )
             },
             requireCurrentTabContext: { [self] toolName in try await requireCurrentTabContext(toolName: toolName) },
+            requireAgentRunTabContext: { [self] toolName in try await requireAgentRunTabContext(toolName: toolName) },
             stabilizedVirtualContext: { [self] context in
                 await followingLiveSource(stabilizedVirtualContext(for: context))
             },
@@ -931,11 +932,8 @@ final class MCPServerViewModel: ObservableObject {
                     startsNewChat: startsNewChat
                 )
             },
-            resolveTabIDForAgentMode: { [self] args, connectionID in
-                try await resolveTabIDForAgentMode(args: args, connectionID: connectionID)
-            },
+            resolveRequestedTabID: { [self] args in try resolveRequestedTabIDForAgentControl(args: args) },
             requireTargetWindow: { [self] in try requireTargetWindow() },
-            rawExplicitTabID: { [self] args in rawExplicitTabID(args: args) },
             sendStageProgress: { [self] connectionID, tool, stage, message in
                 await sendStageProgress(connectionID: connectionID, tool: tool, stage: stage, message: message)
             },
@@ -987,11 +985,8 @@ final class MCPServerViewModel: ObservableObject {
             validateSpawnRouting: { [self] metadata, sourceTabID in
                 try await validateAgentRunStartRouting(metadata: metadata, resolvedSourceTabID: sourceTabID)
             },
-            resolveSpawnParentSessionID: { [self] metadata, targetWindow in
-                await resolveSpawnParentSessionID(metadata: metadata, targetWindow: targetWindow)
-            },
-            resolveSpawnParentSessionIDFromSourceTabID: { sourceTabID, targetWindow in
-                targetWindow.agentModeViewModel.mcpSpawnParentSessionID(sourceTabID: sourceTabID)
+            callingAgent: { metadata in
+                try await Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentRun)
             },
             withHeartbeat: { [self] connectionID, tool, stage, message, operation in
                 try await withHeartbeat(
@@ -1287,9 +1282,6 @@ final class MCPServerViewModel: ObservableObject {
             resolveSpawnSourceTabID: { [self] metadata in
                 await resolveSpawnSourceTabIDForAgentSessionCreation(metadata: metadata)
             },
-            resolveSpawnParentSessionID: { [self] metadata, targetWindow in
-                await resolveSpawnParentSessionID(metadata: metadata, targetWindow: targetWindow)
-            },
             withHeartbeat: { [self] connectionID, tool, stage, message, operation in
                 try await withHeartbeat(
                     connectionID: connectionID,
@@ -1311,7 +1303,7 @@ final class MCPServerViewModel: ObservableObject {
                     message: message,
                     metadata: metadata,
                     bindCurrentRequestToTab: { tabID, requestMetadata in
-                        try await bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: requestMetadata)
+                        try bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: requestMetadata)
                     },
                     agentModeVM: agentModeVM,
                     agentRaw: agentRaw,
@@ -1329,14 +1321,16 @@ final class MCPServerViewModel: ObservableObject {
             toolName: MCPWindowToolName.agentManage,
             captureRequestMetadata: { [self] in await captureRequestMetadata() },
             requireTargetWindow: { [self] in try requireTargetWindow() },
-            resolveSpawnSourceTabID: { [self] metadata in
-                await resolveSpawnSourceTabIDForAgentSessionCreation(metadata: metadata)
+            requireSpawnAllowed: { metadata in
+                try await Self.requireSpawnAllowed(
+                    for: Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentManage)
+                )
             },
-            resolveSpawnParentSessionID: { [self] metadata, targetWindow in
-                await resolveSpawnParentSessionID(metadata: metadata, targetWindow: targetWindow)
+            callingAgent: { metadata in
+                try await Self.requireCallingAgent(metadata: metadata, toolName: MCPWindowToolName.agentManage)
             },
             bindCurrentRequestToTab: { [self] tabID, metadata in
-                try await bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: metadata)
+                try bindCurrentRequestToTabIfPossible(tabID: tabID, metadata: metadata)
             }
         )
     }
@@ -1566,6 +1560,7 @@ final class MCPServerViewModel: ObservableObject {
         },
         executeAskOracle: { [weak self] args in
             guard let self else { throw MCPError.internalError("Window deallocated while executing ask_oracle") }
+            _ = try await requireAgentRunTabContext(toolName: MCPWindowToolName.askOracle)
             let metadata = await captureRequestMetadata()
             try await MCPServerViewModel.requireReadFileAutoSelectionPrerequisite {
                 try await self.drainReadFileAutoSelection(
@@ -4453,55 +4448,6 @@ final class MCPServerViewModel: ObservableObject {
         )
     }
 
-    /// Resolve the tab ID for agent mode MCP tool calls.
-    /// Uses explicit _tabID arg, then MCP tab context binding, then falls back to active compose tab.
-    private func resolveTabIDForAgentMode(
-        args: [String: Value],
-        connectionID: UUID?
-    ) async throws -> UUID {
-        // Oracle tools use this only to anchor context packaging to a compose tab;
-        // they do not mutate or start the tab's Agent session identity.
-        let explicitRaw = rawExplicitTabID(args: args)
-        let workspaceTabIDs = Set(workspaceManager?.activeWorkspace?.composeTabs.map(\.id) ?? [])
-        let availableTabIDs = workspaceTabIDs.isEmpty
-            ? Set(promptVM.currentComposeTabs.map(\.id))
-            : workspaceTabIDs
-        if let explicitUUID = try Self.resolveExplicitTabIDForAgentMode(
-            rawTabID: explicitRaw,
-            availableTabIDs: availableTabIDs
-        ) {
-            return explicitUUID
-        }
-
-        let resolvedConnectionID: UUID? = if let connectionID {
-            connectionID
-        } else {
-            await service.currentRequestConnectionID()
-        }
-        if let resolvedConnectionID,
-           let boundTab = boundTabID(forConnection: resolvedConnectionID),
-           composeTabExists(boundTab)
-        {
-            return boundTab
-        }
-
-        if let activeTab = promptVM.activeComposeTabID,
-           composeTabExists(activeTab)
-        {
-            return activeTab
-        }
-
-        if let newTab = await promptVM.ensureActiveComposeTab(
-            nil,
-            creationStrategy: .blank,
-            name: nil
-        ) {
-            return newTab.id
-        }
-
-        throw MCPError.invalidParams("No active compose tab available; open or create a tab first.")
-    }
-
     private func resolveAgentSessionLifecycleMutationTarget(
         args: [String: Value],
         connectionID: UUID?,
@@ -4630,13 +4576,14 @@ final class MCPServerViewModel: ObservableObject {
     func bindCurrentRequestToTabIfPossible(
         tabID: UUID,
         metadata: RequestMetadata
-    ) async throws {
+    ) throws {
         guard let connectionID = metadata.connectionID,
               let workspaceID = workspaceManager?.activeWorkspace?.id
         else {
             return
         }
-        if await shouldPreserveAgentRunSourceBinding(connectionID: connectionID, metadata: metadata) {
+        // An agent that creates or resumes a session stays in its own tab.
+        if metadata.runPurpose?.isAgentRun == true {
             mcpServerViewModelDebugLog("bindCurrentRequestToTabIfPossible preserved agent-run source binding connectionID=\(connectionID) targetTab=\(tabID)")
             return
         }
@@ -4647,22 +4594,6 @@ final class MCPServerViewModel: ObservableObject {
             workspaceID: workspaceID,
             windowID: windowID
         )
-    }
-
-    private func shouldPreserveAgentRunSourceBinding(
-        connectionID: UUID,
-        metadata: RequestMetadata
-    ) async -> Bool {
-        guard await ServerNetworkManager.shared.runPurpose(for: connectionID) == .agentModeRun else {
-            return false
-        }
-        if (try? resolveTabContextSnapshot(
-            from: metadata,
-            toolName: "agent_run_source_binding"
-        )) != nil {
-            return true
-        }
-        return false
     }
 
     private func requireTargetWindow() throws -> WindowState {
@@ -4735,7 +4666,8 @@ final class MCPServerViewModel: ObservableObject {
     }
 
     private func existingTabContextBindingAcrossWindows(for connectionID: UUID) -> ConnectionBindingSnapshot? {
-        let snapshots = WindowStatesManager.shared.allWindows.map {
+        // This window first: a run that names another window in one call is bound there as well.
+        let snapshots = [connectionBindingSnapshot(forConnection: connectionID)] + WindowStatesManager.shared.allWindows.map {
             $0.mcpServer.connectionBindingSnapshot(forConnection: connectionID)
         }
         if let explicit = snapshots.first(where: { $0.bindingKind == .tabContext && $0.explicitlyBound && $0.runID == nil }) {

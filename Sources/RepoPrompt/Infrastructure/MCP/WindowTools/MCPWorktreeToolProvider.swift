@@ -495,6 +495,28 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let invocation: AgentModeViewModel.WorktreeBindingMutationInvocationIdentity?
     }
 
+    /// The refusal for an agent that would change the worktree of a session that is neither its own nor below it.
+    /// `windowID` is the window that the call names. The dispatcher asks before it binds anything, so this only reads.
+    static func refusal(
+        for agent: MCPServerViewModel.CallingAgent?, arguments: [String: Value], windowID: Int?
+    ) -> String? {
+        func text(_ key: String) -> String? {
+            arguments[key]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let operation = text("op").flatMap { Operation(rawValue: $0.lowercased()) }
+        guard let operation, [.create, .bind, .select, .unbind].contains(operation),
+              let rawSessionID = text("session_id"), !rawSessionID.isEmpty
+        else { return nil }
+        if let agent, let sessionID = UUID(uuidString: rawSessionID),
+           let window = WindowStatesManager.shared.window(withID: windowID ?? agent.windowID),
+           window.agentModeViewModel.isSession(sessionID, inTreeOf: agent.sessionID)
+        {
+            return nil
+        }
+        return "An agent can change the worktree only of its own session, sessions that it started, and those below them. "
+            + "For another session, ask the user."
+    }
+
     private func resolveBindingRequest(args: [String: Value]) async throws -> BindingRequest {
         let metadata = await dependencies.context.captureRequestMetadata()
         let explicitSessionID: UUID?

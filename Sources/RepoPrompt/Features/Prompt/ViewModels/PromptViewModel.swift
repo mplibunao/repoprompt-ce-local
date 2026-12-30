@@ -4084,14 +4084,17 @@ class PromptViewModel: ObservableObject {
         )
     }
 
+    /// Closes a tab and, with `expandCascade`, the tabs of the sessions below its session.
     @discardableResult
     @MainActor
     func closeComposeTab(
         _ id: UUID,
+        expandCascade: Bool = true,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil
     ) async -> ComposeTabMutationReport {
         await removeComposeTabs(
             withIDs: [id],
+            expandCascade: expandCascade,
             isMutationContextCurrent: isMutationContextCurrent
         )
     }

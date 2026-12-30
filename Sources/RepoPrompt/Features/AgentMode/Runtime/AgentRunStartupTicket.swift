@@ -83,6 +83,8 @@ final class AgentRunStartupTicket {
     /// Returns the typed message of a start that fails, and says whether it did. Codex may have the
     /// message already.
     var returnMessageOfFailedStart: ((_ error: String) -> Bool)?
+    /// The owner of the pending start that this ticket took over, if there was one.
+    var pendingStartOwner: UUID?
     /// The queued follow-up this start is to deliver, until a runner has it or it goes back.
     var followUp: AgentQueuedInstruction?
     /// The follower promoted to head after this start resolved. It carries the queued work this

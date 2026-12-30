@@ -3613,7 +3613,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         }
         guard activateCodexFallbackAttachmentReservation(head, session: session) else { return nil }
         if beginsSuccessorAttempt {
-            _ = session.beginRunAttempt(source: "codex.fallback.successor")
+            let run = session.beginRunAttempt(source: "codex.fallback.successor")
+            session.codexFallbackSuccessor = (head.id, run.attemptID)
         }
         _ = session.codexFallbackQueue.removeFirst()
         head.state = .dispatching

@@ -1116,6 +1116,30 @@
             }
         }
 
+        /// `cleanup_sessions` deletes only chats that were started over MCP. A chat that a person started stays one
+        /// after an MCP client resumed it.
+        func testMCPCleanupLeavesAPersonsChatAfterAResume() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                _ = try await loadSavedChat(fixture)
+                let service = makeAgentManageService(fixture.window)
+                _ = try await service.execute(args: [
+                    "op": .string("resume_session"),
+                    "session_id": .string(fixture.sessionID.uuidString)
+                ])
+                let resumed = try XCTUnwrap(fixture.viewModel.mcpControlledSession(sessionID: fixture.sessionID))
+                resumed.isDirty = true
+                await fixture.viewModel.flushSave(for: resumed.tabID)
+                let reply = try await service.execute(args: [
+                    "op": .string("cleanup_sessions"),
+                    "session_ids": .array([.string(fixture.sessionID.uuidString)])
+                ])
+                let skipped = reply.objectValue?["skipped_sessions"]?.arrayValue?.first?.objectValue
+                XCTAssertEqual(skipped?["reason"], .string("not_mcp_originated"))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
+                await fixture.viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
+            }
+        }
+
         /// A link that opens another chat in the tab writes the replaced chat in the background. A
         /// resume of that chat waits for the write before it takes the name, or the next save would
         /// bring the old name back.
@@ -2633,8 +2657,8 @@
                     )
                 },
                 requireTargetWindow: { window },
-                resolveSpawnSourceTabID: { _ in nil },
-                resolveSpawnParentSessionID: { _, _ in nil },
+                requireSpawnAllowed: { _ in },
+                callingAgent: { _ in nil },
                 bindCurrentRequestToTab: { _, _ in },
                 restrictDiscoveryToRoleLabels: { _ in false },
                 cleanupDependencies: cleanupDependencies

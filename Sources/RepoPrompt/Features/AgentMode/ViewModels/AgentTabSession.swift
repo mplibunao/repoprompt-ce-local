@@ -752,6 +752,8 @@ final class AgentTabSession: ObservableObject {
     var codexPendingSteerLifecycleReconciliation: CodexPendingSteerLifecycleReconciliation?
     var codexFallbackQueue: [CodexFallbackQueueEntry] = []
     var codexFallbackDispatchInFlight: CodexFallbackQueueEntry?
+    /// The last queued message that began a run of its own after a turn, and that run's attempt.
+    var codexFallbackSuccessor: (queueID: UUID, attemptID: UUID)?
     /// Bridges follow-ups that were queued before their turn had an identity to that turn. For a
     /// hook-gate owner's turn, whichever of the accepted `turn/start` receipt or the lifecycle
     /// start arrives first supplies the value, because the two race. For any other turn, the
@@ -1435,6 +1437,7 @@ final class AgentTabSession: ObservableObject {
             self?.onStartAdmissionReleased?()
         }
         startupTicket = ticket
+        ticket.pendingStartOwner = mcpPendingStartOwner
         mcpPendingStartOwner = nil
         return ticket
     }

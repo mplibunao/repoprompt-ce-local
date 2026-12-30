@@ -11,7 +11,6 @@ struct AgentExploreMCPToolService {
     let captureRequestMetadata: () async -> RequestMetadata
     let requireTargetWindow: () throws -> WindowState
     let resolveSpawnSourceTabID: (_ metadata: RequestMetadata) async -> UUID?
-    let resolveSpawnParentSessionID: (_ metadata: RequestMetadata, _ targetWindow: WindowState) async -> UUID?
     let withHeartbeat: (_ connectionID: UUID?, _ tool: String, _ stage: String, _ message: String, _ operation: @escaping HeartbeatOperation) async throws -> Value
     var beginAgentRunWait: (_ metadata: RequestMetadata, _ sessionIDs: Set<UUID>, _ timeoutSeconds: TimeInterval?) async -> AgentRunWaitScopeRegistration? = { _, _, _ in nil }
     var endAgentRunWait: (_ token: UUID, _ completion: AgentRunWaitScopeCompletion) async -> Void = { _, _ in }
@@ -133,7 +132,8 @@ struct AgentExploreMCPToolService {
             requireTargetWindow: requireTargetWindow,
             resolveRequestedTabID: { _ in nil },
             resolveSpawnParentSourceTabID: resolveSpawnSourceTabID,
-            resolveSpawnParentSessionID: resolveSpawnParentSessionID,
+            // `executeControl` starts nothing and accepts only the caller's explore children.
+            callingAgent: { _ in nil },
             withHeartbeat: withHeartbeat,
             beginAgentRunWait: beginAgentRunWait,
             endAgentRunWait: endAgentRunWait,

@@ -59,8 +59,9 @@ struct AgentManageMCPToolService {
     let toolName: String
     let captureRequestMetadata: () async -> RequestMetadata
     let requireTargetWindow: () throws -> WindowState
-    let resolveSpawnSourceTabID: (_ metadata: RequestMetadata) async -> UUID?
-    let resolveSpawnParentSessionID: (_ metadata: RequestMetadata, _ targetWindow: WindowState) async -> UUID?
+    let requireSpawnAllowed: (_ metadata: RequestMetadata) async throws -> Void
+    /// The agent whose run makes the call, or nil for another client.
+    let callingAgent: (_ metadata: RequestMetadata) async throws -> MCPServerViewModel.CallingAgent?
     let bindCurrentRequestToTab: (_ tabID: UUID, _ metadata: RequestMetadata) async throws -> Void
     let restrictDiscoveryToRoleLabels: @MainActor (_ workspaceID: UUID?) -> Bool
     let cleanupDependencies: CleanupDependencies
@@ -85,13 +86,17 @@ struct AgentManageMCPToolService {
     static let stopShuttingDownMessage = "The process is still shutting down. The next message waits for it."
     static let stopBlockedMessage = "The stop didn't release the process. Retry it once the blocker clears."
     static let stopAlreadyGoneMessage = "The session had no agent process attached."
+    static let resumeRefusal = "An agent can resume only sessions that it started, and those below them. "
+        + "For another chat, it asks the user."
+    static let handoffFilesRefusal = "An agent can include file contents only for its own session, sessions that it "
+        + "started, and those below them. Leave out include_file_contents, or ask the user."
 
     init(
         toolName: String,
         captureRequestMetadata: @escaping () async -> RequestMetadata,
         requireTargetWindow: @escaping () throws -> WindowState,
-        resolveSpawnSourceTabID: @escaping (_ metadata: RequestMetadata) async -> UUID?,
-        resolveSpawnParentSessionID: @escaping (_ metadata: RequestMetadata, _ targetWindow: WindowState) async -> UUID?,
+        requireSpawnAllowed: @escaping (_ metadata: RequestMetadata) async throws -> Void,
+        callingAgent: @escaping (_ metadata: RequestMetadata) async throws -> MCPServerViewModel.CallingAgent?,
         bindCurrentRequestToTab: @escaping (_ tabID: UUID, _ metadata: RequestMetadata) async throws -> Void,
         restrictDiscoveryToRoleLabels: @escaping @MainActor (_ workspaceID: UUID?) -> Bool = { workspaceID in
             GlobalSettingsStore.shared.effectiveAgentModelsProfile(workspaceID: workspaceID).restrictMCPAgentDiscoveryToRoleLabels
@@ -105,8 +110,8 @@ struct AgentManageMCPToolService {
         self.toolName = toolName
         self.captureRequestMetadata = captureRequestMetadata
         self.requireTargetWindow = requireTargetWindow
-        self.resolveSpawnSourceTabID = resolveSpawnSourceTabID
-        self.resolveSpawnParentSessionID = resolveSpawnParentSessionID
+        self.requireSpawnAllowed = requireSpawnAllowed
+        self.callingAgent = callingAgent
         self.bindCurrentRequestToTab = bindCurrentRequestToTab
         self.restrictDiscoveryToRoleLabels = restrictDiscoveryToRoleLabels
         self.cleanupDependencies = cleanupDependencies
@@ -311,7 +316,7 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("No active workspace available for agent_manage.list_sessions.")
         }
         let agentModeVM = agentModeViewModel(of: targetWindow)
-        let scopedParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
+        let scopedParentSessionID = try await callingAgent(metadata)?.sessionID
         let agentFilter = normalizedString(args["agent"])?.lowercased()
         let stateFilter = normalizedString(args["state"])
         let limit = max(1, args["limit"]?.intValue ?? 100)
@@ -535,7 +540,14 @@ struct AgentManageMCPToolService {
             guard sessionInfo.isLive, let sourceTabID = sessionInfo.sourceTabID else {
                 throw MCPError.invalidParams("include_file_contents is only available for a live Agent Mode session; persisted sessions can export transcript-only handoff payloads.")
             }
-            guard agentModeVM.currentTabID == sourceTabID else {
+            if let caller = try await callingAgent(captureRequestMetadata()),
+               !agentModeVM.isSession(sessionInfo.sessionID, inTreeOf: caller.sessionID)
+            {
+                throw MCPError.invalidParams(Self.handoffFilesRefusal)
+            }
+            guard agentModeVM.currentTabID == sourceTabID,
+                  agentModeVM.sessions[sourceTabID]?.activeAgentSessionID == sessionInfo.sessionID
+            else {
                 throw MCPError.invalidParams("include_file_contents requires the live source session's tab to be the active tab so the current file selection can be snapshotted reliably.")
             }
             let block = await agentModeVM.buildCurrentTabHandoffFileContentsBlock(tokenCap: 60000)
@@ -600,9 +612,8 @@ struct AgentManageMCPToolService {
             throw MCPError.invalidParams("No active workspace available for agent_manage.create_session.")
         }
         let agentModeVM = targetWindow.agentModeViewModel
-        let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
-        let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
+        try await requireSpawnAllowed(metadata)
+        let spawnParentSessionID = try await callingAgent(metadata)?.sessionID
         // create_session always creates a new session — default to the effective engineer role when model_id is omitted.
         // Validate selection before creating a target to avoid phantom sessions on bad model_id.
         let selection = try AgentMCPSelectionResolver.resolve(
@@ -737,12 +748,11 @@ struct AgentManageMCPToolService {
         }
         let sessionReference = try requireNonEmptyString(args["session_id"], name: "session_id")
         let agentModeVM = targetWindow.agentModeViewModel
-        let sourceTabID = await resolveSpawnSourceTabID(metadata)
-        try agentModeVM.mcpValidateAgentRunSpawnAllowed(sourceTabID: sourceTabID)
-        let spawnParentSessionID = await resolveSpawnParentSessionID(metadata, targetWindow)
+        try await requireSpawnAllowed(metadata)
         guard let sessionID = try await agentModeVM.mcpResolveSessionID(reference: sessionReference, workspace: workspace) else {
             throw MCPError.invalidParams("Session '\(sessionReference)' was not found in the active workspace.")
         }
+        try await agentModeVM.mcpRequireSession(sessionID, below: callingAgent(metadata)?.sessionID, refusal: Self.resumeRefusal)
         let selection = try AgentMCPSelectionResolver.resolve(
             modelID: normalizedString(args["model_id"]),
             availability: targetWindow.apiSettingsViewModel.agentModeAvailabilityContext,
@@ -754,7 +764,6 @@ struct AgentManageMCPToolService {
             sessionID: sessionID,
             createIfNeeded: true,
             sessionName: nil,
-            parentSessionID: spawnParentSessionID,
             inheritWorktreeBindings: false,
             expectedWorkspaceID: workspace.id
         )
@@ -824,6 +833,7 @@ struct AgentManageMCPToolService {
                     originatingConnectionID: metadata.connectionID,
                     taskLabelKind: selection.taskLabelKind,
                     startPending: false,
+                    markSessionAsMCPOriginated: false,
                     requireInactiveRunState: hasExplicitConfigurationChange
                 )
                 try agentModeVM.requireCurrentMCPWorkspaceTarget(
@@ -924,6 +934,7 @@ struct AgentManageMCPToolService {
         guard let sessionID = try await agentModeVM.mcpResolveSessionID(reference: sessionReference, workspace: workspace) else {
             throw MCPError.invalidParams("Session '\(sessionReference)' was not found in the active workspace.")
         }
+        try await agentModeVM.mcpRequireSession(sessionID, below: callingAgent(captureRequestMetadata())?.sessionID)
 
         let notLiveError = MCPError.invalidParams("Session '\(sessionReference)' is not currently live and cannot be stopped.")
         guard let session = try agentModeVM.mcpSettledLiveSessionForStop(sessionID: sessionID) else {
@@ -1086,6 +1097,12 @@ struct AgentManageMCPToolService {
             firstIndexBySessionID[sessionID] = index
             requestedIDs.append(sessionID)
         }
+        // Read once, because deleting a session cuts off the ones below it. Nil for a client that isn't an agent.
+        let sessionsBelowCaller: Set<UUID>? = if let caller = try await callingAgent(captureRequestMetadata()) {
+            await agentModeVM.sessions(requestedIDs, below: caller.sessionID)
+        } else {
+            nil
+        }
 
         #if DEBUG
             let cleanupStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
@@ -1199,6 +1216,16 @@ struct AgentManageMCPToolService {
                     "session_id": .string(sessionID.uuidString),
                     "name": .string("Unknown"),
                     "reason": .string("already_absent")
+                ])
+                continue
+            }
+
+            guard sessionsBelowCaller?.contains(sessionID) ?? true else {
+                skippedSessions.append([
+                    "session_id": .string(sessionID.uuidString),
+                    "name": .string(candidate.name),
+                    "reason": .string("not_below_caller"),
+                    "message": .string(AgentModeViewModel.mcpNotBelowCallerRefusal)
                 ])
                 continue
             }

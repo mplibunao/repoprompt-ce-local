@@ -3474,17 +3474,44 @@ extension MCPServerViewModel {
         throw MCPError.invalidParams("agent_run.start was invoked from an Agent Mode run, but RepoPrompt could not resolve its run-scoped tab context. Refusing to create an unparented top-level run; reconnect the agent MCP client or retry after the run is routed.")
     }
 
+    /// An agent whose run makes a call.
+    struct CallingAgent {
+        let tabID: UUID
+        let windowID: Int
+        let sessionID: UUID
+    }
+
+    /// The agent whose run makes a call, read from the window of that run, whatever tab or window the call names.
+    /// Nothing is bound or created. Nil for another client, and for an agent whose window no longer has its session.
     @MainActor
-    func resolveSpawnParentSessionID(
-        metadata: RequestMetadata,
-        targetWindow: WindowState
-    ) async -> UUID? {
-        guard let sourceTabID = await resolveSpawnParentSourceTabIDForAgentSessionCreation(
-            metadata: metadata
-        ) else {
-            return nil
+    static func callingAgent(connectionID: UUID) async -> CallingAgent? {
+        guard let run = await ServerNetworkManager.shared.runLocation(for: connectionID),
+              run.purpose == .agentModeRun, let tabID = run.tabID,
+              let window = WindowStatesManager.shared.window(withID: run.windowID),
+              let sessionID = window.agentModeViewModel.sessions[tabID]?.activeAgentSessionID
+        else { return nil }
+        return CallingAgent(tabID: tabID, windowID: run.windowID, sessionID: sessionID)
+    }
+
+    /// The calling agent, or nil for another client. An agent whose session can't be found gets an error, so that it
+    /// doesn't pass for another client.
+    @MainActor
+    static func requireCallingAgent(metadata: RequestMetadata, toolName: String) async throws -> CallingAgent? {
+        guard let connectionID = metadata.connectionID else { return nil }
+        if let agent = await callingAgent(connectionID: connectionID) {
+            return agent
         }
-        return targetWindow.agentModeViewModel.mcpSpawnParentSessionID(sourceTabID: sourceTabID)
+        let run = await ServerNetworkManager.shared.runLocation(for: connectionID)
+        guard metadata.runPurpose == .agentModeRun || run?.purpose == .agentModeRun else { return nil }
+        throw MCPError.invalidParams(agentModeRoutingRecoveryMessage(toolName: toolName))
+    }
+
+    /// Refuses a sub-agent that would start or resume another session, whatever window the call names.
+    @MainActor
+    static func requireSpawnAllowed(for agent: CallingAgent?) throws {
+        guard let agent else { return }
+        try WindowStatesManager.shared.window(withID: agent.windowID)?.agentModeViewModel
+            .mcpValidateAgentRunSpawnAllowed(sourceTabID: agent.tabID)
     }
 
     nonisolated static func tabContextRoutingErrorMessage(
@@ -3728,6 +3755,38 @@ extension MCPServerViewModel {
     func requireCurrentTabContext(toolName: String) async throws -> TabContextSnapshot {
         let (_, context) = try await contextForCurrentRequest(toolName: toolName)
         return context
+    }
+
+    /// The tab of the agent run that makes the call, in the window of that run. Another tab or window that the call
+    /// names can't stand in for it. After a refusal, the connection is back in the run's window.
+    @MainActor
+    func requireAgentRunTabContext(toolName: String) async throws -> TabContextSnapshot {
+        let metadata = await captureRequestMetadata()
+        let networkManager = ServerNetworkManager.shared
+        let resolved = try? resolveTabContextSnapshot(from: metadata, toolName: toolName)
+        var runWindowID: Int?
+        if let runID = resolved?.snapshot.runID {
+            runWindowID = await networkManager.cachedRunPolicyWindowID(for: runID)
+        }
+        // Without a record of the run's window, a call may not name one.
+        let isInRunWindow = runWindowID.map { $0 == windowID } ?? (metadata.explicitWindowRoutingHint == nil)
+        guard let resolved,
+              isInRunWindow,
+              Self.isExactRunScopedTabContext(resolved),
+              workspaceManager?.composeTab(with: resolved.snapshot.tabID) != nil
+        else {
+            if let connectionID = metadata.connectionID {
+                await networkManager.rehydrateRunTabContextForConnectionIfPossible(connectionID)
+            }
+            let namesTabOrWindow = metadata.tabContextHint != nil || metadata.explicitWindowRoutingHint != nil
+            throw MCPError.invalidParams(
+                namesTabOrWindow
+                    ? "\(toolName) works only in the agent's own tab, and this call named a tab or window. "
+                    + "No question was asked. Tell the user."
+                    : Self.agentModeRoutingRecoveryMessage(toolName: toolName)
+            )
+        }
+        return resolved.snapshot
     }
 
     @MainActor

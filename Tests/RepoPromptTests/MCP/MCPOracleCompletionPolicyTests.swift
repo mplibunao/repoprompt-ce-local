@@ -774,6 +774,70 @@ import XCTest
             XCTAssertEqual(manager.activeChatSessionID(forTabID: fixture.tabID), fixture.sessionID)
         }
 
+        func testAskOracleUsesOnlyTheAgentsOwnTab() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "own-tab")
+            addTeardownBlock { await fixture.cleanup() }
+            let server = fixture.window.mcpServer
+            let prompts = fixture.window.promptManager
+            let createdTab = await prompts.createBackgroundComposeTab(strategy: .blank, name: "Shown")
+            let shownTab = try XCTUnwrap(createdTab)
+            await prompts.switchComposeTab(shownTab.id)
+            server.setRequestMetadataOverrideForTesting(nil)
+            let tools = await server.windowMCPTools
+            let askOracle = try XCTUnwrap(tools.first { $0.name == MCPWindowToolName.askOracle })
+            var askedIn: [UUID?] = []
+            server.setOracleChatSendOverrideForTesting { _, _, context, _ in
+                askedIn.append(context?.tabID)
+                return ["chat_id": .string("own-tab"), "response": .string("ok")]
+            }
+            defer { server.setOracleChatSendOverrideForTesting(nil) }
+            func refusal(on connectionID: UUID, naming tabID: UUID?) async -> String? {
+                let named = tabID.map {
+                    MCPServerViewModel.TabContextHint(tabID: $0, workspaceID: fixture.workspaceID, windowID: fixture.window.windowID)
+                }
+                do {
+                    _ = try await ServerNetworkManager.$currentConnectionID.withValue(connectionID) {
+                        try await ServerNetworkManager.$currentTabContextHint.withValue(named) {
+                            try await askOracle(["message": .string("Question")])
+                        }
+                    }
+                    return nil
+                } catch {
+                    return "\(error)"
+                }
+            }
+
+            for named in [nil, fixture.tabID] {
+                let refused = await refusal(on: fixture.connectionID, naming: named)
+                XCTAssertNil(refused)
+            }
+            XCTAssertEqual(askedIn, [fixture.tabID, fixture.tabID], "The agent's tab is in the background")
+
+            func binding(to tabID: UUID, runID: UUID?) -> MCPServerViewModel.TabContextSnapshot {
+                .init(
+                    tabID: tabID, windowID: fixture.window.windowID, workspaceID: fixture.workspaceID,
+                    promptText: "", selection: StoredSelection(), selectedMetaPromptIDs: [], tabName: "Tab",
+                    runID: runID, explicitlyBound: runID == nil
+                )
+            }
+            for (label, binding, named) in [
+                ("its own tab, but another named", binding(to: fixture.tabID, runID: UUID()), shownTab.id),
+                ("closed tab", binding(to: UUID(), runID: UUID()), nil),
+                ("a tab chosen without a run", binding(to: shownTab.id, runID: nil), nil),
+                ("no tab", nil, nil), ("no tab, but a named one", nil, shownTab.id)
+            ] {
+                let connectionID = UUID()
+                server.tabContextByConnectionID[connectionID] = binding
+                let refused = await refusal(on: connectionID, naming: named) ?? "The question was asked"
+                let reason = named == nil
+                    ? "could not route ask_oracle to the active Agent Mode run"
+                    : "ask_oracle works only in the agent's own tab, and this call named a tab or window. No question was asked."
+                XCTAssertTrue(refused.contains(reason), "\(label): \(refused)")
+                XCTAssertEqual(refused.contains("Retry"), named == nil, "\(label): \(refused)")
+            }
+            XCTAssertEqual(askedIn.count, 2)
+        }
+
         func testFollowUpRefusesAChatThatCannotBeLoadedAndLeavesItsFile() async throws {
             for tool in [MCPWindowToolName.oracleSend, MCPWindowToolName.askOracle] {
                 let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unreadable-\(tool)")
@@ -3417,38 +3481,43 @@ import XCTest
         }
 
         func testDelayedAgentCancelLeavesTheNextRunsOracleRunning() async throws {
-            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "delayed-agent-cancel")
-            addTeardownBlock { await fixture.cleanup() }
-            let turns = makeTurnDriver(for: fixture)
-            let window = fixture.window
-            let agents = window.agentModeViewModel
-            let agentSessionID = UUID()
-            let session = await agents.ensureSessionReady(tabID: fixture.tabID)
-            _ = agents.test_installPersistentSessionBinding(sessionID: agentSessionID, on: session)
-            await startAgentRun(fixture.runID, in: fixture)
-            let first = session.beginRunAttempt(source: "first")
-            _ = try await agents.mcpActivateControlContext(
-                forTabID: fixture.tabID,
-                sessionID: agentSessionID,
-                originatingConnectionID: nil
-            )
+            for wait in CancelWait.allCases {
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "delayed-agent-cancel-\(wait)")
+                addTeardownBlock { await fixture.cleanup() }
+                let turns = makeTurnDriver(for: fixture)
+                let window = fixture.window
+                let agents = window.agentModeViewModel
+                let agentSessionID = UUID()
+                let session = await agents.ensureSessionReady(tabID: fixture.tabID)
+                _ = agents.test_installPersistentSessionBinding(sessionID: agentSessionID, on: session)
+                await startAgentRun(fixture.runID, in: fixture)
+                let first = session.beginRunAttempt(source: "first")
+                _ = try await agents.mcpActivateControlContext(
+                    forTabID: fixture.tabID,
+                    sessionID: agentSessionID,
+                    originatingConnectionID: nil
+                )
 
-            let cancellation = OracleTurnGate()
-            defer { cancellation.open() }
-            let cancel = cancelAgent(in: window, sessionID: agentSessionID, metadata: cancellation)
-            try await turns.wait(until: "The cancel of the first run is held") { cancellation.isHolding }
+                let cancellation = OracleTurnGate()
+                defer { cancellation.open() }
+                let cancel = cancelAgent(in: window, sessionID: agentSessionID, gate: cancellation, heldAt: wait)
+                try await turns.wait(until: "The cancel of the first run is held at \(wait)") { cancellation.isHolding }
 
-            XCTAssertTrue(session.endRunAttempt(ifCurrent: first, source: "completed"))
-            session.runState = .completed
-            session.beginRunAttempt(source: "follow-up")
-            session.runState = .running
-            let turn = try await turns.start("Question of the next run", in: fixture.sessionID, through: MCPWindowToolName.oracleSend)
-            cancellation.open()
+                XCTAssertTrue(session.endRunAttempt(ifCurrent: first, source: "completed"))
+                session.runState = .completed
+                session.beginRunAttempt(source: "follow-up")
+                session.runState = .running
+                let turn = try await turns.start("Question of the next run", in: fixture.sessionID, through: MCPWindowToolName.oracleSend)
+                cancellation.open()
 
-            let reply = try await turns.outcome(of: cancel).get()
-            XCTAssertEqual(reply.objectValue?["status"]?.stringValue, "running")
-            guard session.runState == .running else { return XCTFail("The delayed stop ended the follow-up") }
-            try await finish(turn, in: fixture, turns: turns)
+                let reply = try await turns.outcome(of: cancel).get()
+                XCTAssertEqual(reply.objectValue?["status"]?.stringValue, "running", "\(wait)")
+                XCTAssertEqual(reply.objectValue?["status_text"]?.stringValue, AgentRunMCPToolService.cancelLeftLaterWork, "\(wait)")
+                let shown = ToolOutputFormatter.formatAgentRun(args: ["op": .string("cancel")], value: reply)
+                XCTAssertTrue(String(describing: shown).contains(AgentRunMCPToolService.cancelLeftLaterWork), "\(wait): \(shown)")
+                guard session.runState == .running else { return XCTFail("The delayed stop ended the follow-up: \(wait)") }
+                try await finish(turn, in: fixture, turns: turns)
+            }
         }
 
         func testAgentCancelDuringStartupStopsOnlyTheAcceptedStart() async throws {
@@ -3456,8 +3525,8 @@ import XCTest
                 case queued, betweenProcesses, dispatching
             }
 
-            for start in Start.allCases {
-                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "cancel-\(start)")
+            for (start, wait) in Start.allCases.flatMap({ start in [CancelWait.caller, .snapshot].map { (start, $0) } }) {
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "cancel-\(start)-\(wait)")
                 addTeardownBlock { await fixture.cleanup() }
                 let agents = fixture.window.agentModeViewModel
                 let session = await agents.ensureSessionReady(tabID: fixture.tabID)
@@ -3483,10 +3552,10 @@ import XCTest
 
                 let metadata = OracleTurnGate()
                 defer { metadata.open() }
-                let cancel = cancelAgent(in: fixture.window, sessionID: sessionID, metadata: metadata)
+                let cancel = cancelAgent(in: fixture.window, sessionID: sessionID, gate: metadata, heldAt: wait)
                 guard await MCPWindowTestSupport.waitUntil({
                     metadata.isHolding || session.runState == .cancelled
-                }) else { return XCTFail("The stop never reached startup or metadata for \(start)") }
+                }) else { return XCTFail("The stop never reached \(wait) for \(start)") }
 
                 if start == .dispatching {
                     // ACP can install its fresh process ID while the stop waits.
@@ -3495,8 +3564,8 @@ import XCTest
                     }
                     metadata.open()
                     _ = try await cancel.value
-                    XCTAssertEqual(ticket.phase, .cancelled)
-                    XCTAssertEqual(session.runState, .cancelled)
+                    XCTAssertEqual(ticket.phase, .cancelled, "\(wait)")
+                    XCTAssertEqual(session.runState, .cancelled, "\(wait)")
                 } else {
                     // Finish withdrawing the first start, then admit a replacement in its tab.
                     if ticket.isUnresolved {
@@ -3508,29 +3577,192 @@ import XCTest
                     session.runState = .running
                     metadata.open()
                     _ = try await cancel.value
-                    XCTAssertEqual(session.activeRunAttemptID, replacement.attemptID, "\(start)")
-                    XCTAssertEqual(session.runState, .running, "\(start)")
+                    XCTAssertEqual(session.activeRunAttemptID, replacement.attemptID, "\(start), \(wait)")
+                    XCTAssertEqual(session.runState, .running, "\(start), \(wait)")
                 }
             }
         }
 
-        private func cancelAgent(in window: WindowState, sessionID: UUID, metadata: OracleTurnGate) -> Task<Value, Error> {
-            let service = AgentRunMCPToolService(
+        /// A cancel stops the run, start or pending follow-up that the session had when the call arrived, also when that
+        /// start or follow-up has become its run meanwhile. It leaves other work alone, and its answer says so.
+        func testAgentCancelStopsOnlyWhatTheSessionHadWhenItArrived() async throws {
+            enum Found: CaseIterable {
+                case start, ownedStart, queuedMessage, followUp, run, runWithAQueuedMessage, nothing
+            }
+            enum Change {
+                case none, itsRun, itsRunAndAnotherOne, anotherRun, queuedStart, raisedAgain, activatedAgain, boundAgain, ended
+            }
+            let left = AgentRunMCPToolService.cancelLeftLaterWork
+            let nothing = AgentRunMCPToolService.cancelStoppedNothing
+            // Without a note, the cancel stops what it found.
+            let cases: [(found: Found, change: Change, wait: CancelWait, note: String?)] = [
+                (.start, .itsRun, .snapshot, nil), (.start, .itsRunAndAnotherOne, .snapshot, left), (.start, .boundAgain, .snapshot, left),
+                (.ownedStart, .itsRun, .snapshot, nil), (.ownedStart, .itsRunAndAnotherOne, .snapshot, left),
+                (.queuedMessage, .itsRun, .snapshot, nil), (.queuedMessage, .anotherRun, .snapshot, left),
+                (.followUp, .none, .snapshot, nil), (.followUp, .anotherRun, .snapshot, left), (.followUp, .raisedAgain, .snapshot, left),
+                (.run, .activatedAgain, .snapshot, left), (.run, .activatedAgain, .heartbeat, left), (.run, .ended, .snapshot, nothing),
+                (.runWithAQueuedMessage, .queuedStart, .snapshot, left),
+                // The state of an idle session is a stored result, which a cancel reads without asking for the live one.
+                (.nothing, .anotherRun, .caller, left)
+            ]
+            for (index, (found, change, wait, note)) in cases.enumerated() {
+                let label = "\(found), then \(change), at \(wait)"
+                let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "cancel-case-\(index)")
+                addTeardownBlock { await fixture.cleanup() }
+                let agents = fixture.window.agentModeViewModel
+                let session = await agents.ensureSessionReady(tabID: fixture.tabID)
+                let sessionID = UUID()
+                _ = agents.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+                session.selectedAgent = .openCode
+                @MainActor
+                func activate(startPending: Bool, owner: UUID? = nil) async throws {
+                    _ = try await agents.mcpActivateControlContext(
+                        forTabID: fixture.tabID, sessionID: sessionID, originatingConnectionID: nil,
+                        startPending: startPending, pendingStartOwner: owner
+                    )
+                }
+                @MainActor
+                func begin(_ ticket: AgentRunStartupTicket?) -> AgentRunOwnership {
+                    ticket?.markDispatching()
+                    if session.runID == nil {
+                        session.installRunID(ticket?.reservedRunID ?? UUID())
+                    }
+                    let run = session.beginRunAttempt(source: label)
+                    session.runState = .running
+                    session.mcpFollowUpRunPending = false
+                    ticket?.resolve(.accepted)
+                    return run
+                }
+
+                // An idle session without a pending start stores a result, so a run is pending before it begins.
+                try await activate(startPending: found != .nothing, owner: found == .ownedStart ? UUID() : nil)
+                let messageID = UUID()
+                if found == .queuedMessage || found == .runWithAQueuedMessage {
+                    session.startupTestQueueFollowUp("Next task", itemID: messageID)
+                }
+                var ticket = found == .start ? try XCTUnwrap(session.admitStartIfFree(submissionID: nil)) : nil
+                let first = found == .run || found == .runWithAQueuedMessage ? begin(nil) : nil
+
+                let gate = OracleTurnGate()
+                defer { gate.open() }
+                let cancel = cancelAgent(in: fixture.window, sessionID: sessionID, gate: gate, heldAt: wait)
+                guard await MCPWindowTestSupport.waitUntil({ gate.isHolding }) else {
+                    return XCTFail("The cancel never waited: \(label)")
+                }
+
+                switch change {
+                case .none:
+                    break
+                case .itsRun, .itsRunAndAnotherOne:
+                    if found == .ownedStart {
+                        ticket = try XCTUnwrap(session.installStartupTicketIfAbsent(), label)
+                    } else if found == .queuedMessage {
+                        ticket = try XCTUnwrap(session.admitStartIfFree(submissionID: messageID), label)
+                    }
+                    let run = begin(ticket)
+                    if change == .itsRunAndAnotherOne {
+                        XCTAssertTrue(session.endRunAttempt(ifCurrent: run, source: "completed"), label)
+                        _ = begin(nil)
+                    }
+                case .anotherRun:
+                    _ = begin(nil)
+                case .queuedStart, .ended:
+                    XCTAssertTrue(try session.endRunAttempt(ifCurrent: XCTUnwrap(first), source: "completed"), label)
+                    session.runState = .completed
+                    if change == .queuedStart {
+                        ticket = try XCTUnwrap(session.admitStartIfFree(submissionID: messageID), label)
+                    }
+                case .raisedAgain:
+                    session.mcpFollowUpRunPending = false
+                    session.mcpFollowUpRunPending = true
+                case .activatedAgain:
+                    try await activate(startPending: false)
+                case .boundAgain:
+                    let transition = session.beginPersistentBindingTransition()
+                    session.finishPersistentBindingTransition(generation: transition)
+                }
+                gate.open()
+
+                let reply = try await cancel.value
+                let shown = String(describing: ToolOutputFormatter.formatAgentRun(args: ["op": .string("cancel")], value: reply))
+                for text in [left, nothing] {
+                    XCTAssertEqual(reply.objectValue?["status_text"]?.stringValue == text, note == text, "\(label): \(reply)")
+                    XCTAssertEqual(shown.contains(text), note == text, "\(label): \(shown)")
+                }
+                let goesOn = session.runState.isActive || session.mcpFollowUpRunPending || session.hasPendingStartup
+                XCTAssertEqual(goesOn, note == left, label)
+            }
+        }
+
+        /// A session without a live handle gets the expired-handle error, also when a steer takes it up during the call.
+        func testAgentCancelWithoutALiveHandleStopsNothing() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "cancel-without-a-handle")
+            addTeardownBlock { await fixture.cleanup() }
+            let agents = fixture.window.agentModeViewModel
+            let session = await agents.ensureSessionReady(tabID: fixture.tabID)
+            let sessionID = UUID()
+            _ = agents.test_installPersistentSessionBinding(sessionID: sessionID, on: session)
+
+            let gate = OracleTurnGate()
+            defer { gate.open() }
+            let cancel = cancelAgent(in: fixture.window, sessionID: sessionID, gate: gate)
+            guard await MCPWindowTestSupport.waitUntil({ gate.isHolding }) else {
+                return XCTFail("The cancel never waited for its caller")
+            }
+            _ = try await agents.mcpActivateControlContext(
+                forTabID: fixture.tabID, sessionID: sessionID, originatingConnectionID: nil
+            )
+            let run = session.beginRunAttempt(source: "steer")
+            session.runState = .running
+            gate.open()
+
+            do {
+                let reply = try await cancel.value
+                XCTFail("Expected the expired-handle error: \(reply)")
+            } catch {
+                XCTAssertTrue(String(describing: error).contains("handle has expired"), "\(error)")
+            }
+            XCTAssertEqual(session.activeRunAttemptID, run.attemptID)
+            XCTAssertEqual(session.runState, .running)
+        }
+
+        /// The waits of a cancel: for the caller, for the session's state, and for the progress messages.
+        private enum CancelWait: CaseIterable {
+            case caller, snapshot, heartbeat
+        }
+
+        private func cancelAgent(
+            in window: WindowState, sessionID: UUID, gate: OracleTurnGate, heldAt wait: CancelWait = .caller
+        ) -> Task<Value, Error> {
+            var service = AgentRunMCPToolService(
                 toolName: MCPWindowToolName.agentRun,
                 captureRequestMetadata: {
-                    await metadata.hold()
+                    if wait == .caller {
+                        await gate.hold()
+                    }
                     return .init(connectionID: nil, clientName: nil, windowID: window.windowID)
                 },
                 requireTargetWindow: { window },
                 resolveRequestedTabID: { _ in nil },
                 resolveSpawnParentSourceTabID: { _ in nil },
-                resolveSpawnParentSessionID: { _, _ in nil },
-                withHeartbeat: { _, _, _, _, operation in try await operation() },
+                callingAgent: { _ in nil },
+                withHeartbeat: { _, _, _, _, operation in
+                    if wait == .heartbeat {
+                        await gate.hold()
+                    }
+                    return try await operation()
+                },
                 startRun: { _, _, _, _, _, _, _, _, _, _, _ in
                     throw MCPError.internalError("A cancel must not start a run")
                 }
             )
-            return Task { @MainActor in
+            service.currentSnapshotProvider = { _, _ in
+                if wait == .snapshot {
+                    await gate.hold()
+                }
+                return nil
+            }
+            return Task { @MainActor [service] in
                 try await service.execute(args: [
                     "op": .string("cancel"),
                     "session_id": .string(sessionID.uuidString)

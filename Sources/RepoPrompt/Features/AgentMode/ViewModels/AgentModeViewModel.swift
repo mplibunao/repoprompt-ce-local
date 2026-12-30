@@ -4171,6 +4171,43 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return nodes
     }
 
+    /// Whether this window has a session that is `rootSessionID` or below it, through any number of parents.
+    func isSession(_ sessionID: UUID, inTreeOf rootSessionID: UUID) -> Bool {
+        let nodes = sessionTreeNodes()
+        return nodes[sessionID] != nil
+            && descendantSessionTreeIDs(startingWith: [rootSessionID], nodes: nodes).contains(sessionID)
+    }
+
+    /// Those of `sessionIDs` that are below `rootSessionID`, through any number of parents. If a session's tab is closed
+    /// or its chat hasn't loaded yet, its parent comes from its file. If that can't be read, the session doesn't count.
+    func sessions(_ sessionIDs: [UUID], below rootSessionID: UUID) async -> Set<UUID> {
+        var nodes = sessionTreeNodes()
+        for sessionID in sessionIDs where nodes[sessionID]?.parentSessionID == nil {
+            nodes[sessionID] = await savedParentSessionID(of: sessionID).map { SessionTreeNode(parentSessionID: $0) }
+        }
+        return descendantSessionTreeIDs(startingWith: [rootSessionID], nodes: nodes)
+            .subtracting([rootSessionID]).intersection(sessionIDs)
+    }
+
+    private func savedParentSessionID(of sessionID: UUID) async -> UUID? {
+        guard let workspace = workspaceManager?.activeWorkspace else { return nil }
+        await savedChats.waitForWrites(sessionID: sessionID)
+        return try? await dataService.metadataRecordForSessionID(sessionID, for: workspace)?.parentSessionID
+    }
+
+    static let mcpNotBelowCallerRefusal = "An agent can stop, clean up, steer, cancel or answer only sessions that it "
+        + "started, and those below them. If you started this one in another window, pass its _windowID. "
+        + "Otherwise ask the user."
+
+    /// Refuses an agent whose call would control a session that isn't below its own. `callersSessionID` is nil for
+    /// another client, which can control every session.
+    func mcpRequireSession(
+        _ sessionID: UUID, below callersSessionID: UUID?, refusal: String = AgentModeViewModel.mcpNotBelowCallerRefusal
+    ) async throws {
+        guard let callersSessionID, await sessions([sessionID], below: callersSessionID).isEmpty else { return }
+        throw MCPError.invalidParams(refusal)
+    }
+
     private func descendantSessionTreeIDs(
         startingWith rootSessionIDs: Set<UUID>,
         nodes: [UUID: SessionTreeNode]
@@ -8118,31 +8155,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         )
     }
 
-    func mcpSpawnParentSessionID(sourceTabID: UUID?) -> UUID? {
-        guard let sourceTabID else {
-            return nil
-        }
-
-        let sourceSession: TabSession? = if let liveSession = sessions[sourceTabID] {
-            liveSession
-        } else if workspaceManager?.composeTab(with: sourceTabID) != nil {
-            session(for: sourceTabID, createIfNeeded: true)
-        } else {
-            nil
-        }
-
-        guard let sourceSession else {
-            return nil
-        }
-        return ensureSessionBoundToTab(sourceSession)
-    }
-
     func mcpReconcileRoutedSpawnWorktreeBindings(
-        sourceTabID: UUID,
+        sourceSession: TabSession?,
         expectedParentSessionID: UUID,
         target: MCPSessionTarget
     ) throws -> [AgentSessionWorktreeBinding] {
-        guard let sourceSession = sessions[sourceTabID] else {
+        guard let sourceSession else {
             throw MCPError.invalidParams(
                 "agent_run.start could not find the routed source Agent session for worktree inheritance."
             )
@@ -17943,6 +17961,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard sessions[tabID] === session, !session.runState.isActive else { return nil }
         let previousTicket = session.startupTicket
         guard let ticket = session.installStartupTicketIfAbsent() else { return nil }
+        // This submission was queued on its own, so it isn't the start that the owner prepared.
+        ticket.pendingStartOwner = nil
         syncComposerUIStateIfCurrent(session)
         ticket.bindOptimisticUserItem(optimisticUserItemID)
         if let dispatchTask {
@@ -22464,7 +22484,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         mcpControlledTabIDs.remove(tabID)
         sessionIndexStore.removeSortDate(forTabID: tabID)
         removePendingUIRefresh(for: tabID)
-        await promptManager?.closeComposeTab(tabID)
+        // Only this session was approved for deletion, not those below it.
+        await promptManager?.closeComposeTab(tabID, expandCascade: false)
         if let sessionID {
             await finalizeDeletedAgentSessionReferences(
                 sessionID: sessionID,

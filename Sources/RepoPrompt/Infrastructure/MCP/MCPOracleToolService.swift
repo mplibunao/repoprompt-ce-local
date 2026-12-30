@@ -33,12 +33,12 @@ struct MCPOracleToolService {
     let captureRequestMetadata: () async -> RequestMetadata
     let resolveTabContextSnapshot: (RequestMetadata) throws -> ResolvedTabContextSnapshot
     let requireCurrentTabContext: (String) async throws -> TabContextSnapshot
+    let requireAgentRunTabContext: (String) async throws -> TabContextSnapshot
     let stabilizedVirtualContext: StabilizedVirtualContext
     let resolveDelegatedReviewPackaging: ResolveDelegatedReviewPackaging
     let rebindChatSessionIfNeeded: (_ metadata: RequestMetadata, _ chatIDString: String, _ startsNewChat: Bool) throws -> Void
-    let resolveTabIDForAgentMode: (_ args: [String: Value], _ connectionID: UUID?) async throws -> UUID
+    let resolveRequestedTabID: (_ args: [String: Value]) throws -> UUID?
     let requireTargetWindow: () throws -> WindowState
-    let rawExplicitTabID: (_ args: [String: Value]) -> String?
     let sendStageProgress: (_ connectionID: UUID?, _ tool: String, _ stage: String, _ message: String) async -> Void
     let withHeartbeat: (_ connectionID: UUID?, _ tool: String, _ stage: String, _ message: String, _ operation: @escaping ChatSendOperation) async throws -> [String: Value]
     let sendChat: SendChat
@@ -65,7 +65,7 @@ struct MCPOracleToolService {
     }
 
     func executeOracleChatLog(args: [String: Value]) async throws -> Value {
-        guard let connectionID = ServerNetworkManager.currentConnectionID else {
+        guard ServerNetworkManager.currentConnectionID != nil else {
             throw MCPError.invalidParams("oracle_chat_log requires an active MCP connection")
         }
 
@@ -91,11 +91,10 @@ struct MCPOracleToolService {
             throw MCPError.invalidParams("chat_id cannot be empty when provided")
         }
 
-        let hasExplicitTabID = rawExplicitTabID(args) != nil
         let tabID: UUID
         let tabContext: TabContextSnapshot?
-        if hasExplicitTabID {
-            tabID = try await resolveTabIDForAgentMode(args, connectionID)
+        if let requestedTabID = try resolveRequestedTabID(args) {
+            tabID = requestedTabID
             let requestContext = try? await requireCurrentTabContext(oracleChatLogToolName)
             tabContext = (requestContext?.tabID == tabID) ? requestContext : nil
         } else {
@@ -132,9 +131,8 @@ struct MCPOracleToolService {
         let normalizedChatID = (chatID?.isEmpty == false) ? chatID : nil
         let targetWindow = try requireTargetWindow()
 
-        let tabID = try await resolveTabIDForAgentMode(args, connectionID)
-        let requestContext = try? await requireCurrentTabContext(askOracleToolName)
-        let virtualContext = (requestContext?.tabID == tabID) ? requestContext : nil
+        let ownContext = try await requireAgentRunTabContext(askOracleToolName)
+        let tabID = ownContext.tabID
         if let normalizedChatID {
             guard let session = try await oracleVM.resolveSessionForExplicitContinuation(id: normalizedChatID, tabID: tabID) else {
                 throw MCPError.invalidParams("Chat with ID '\(normalizedChatID)' not found")
@@ -151,61 +149,13 @@ struct MCPOracleToolService {
             }
         }
 
-        let owner = await resolveAgentOracleOwner(tabID: tabID, targetWindow: targetWindow, tabContext: virtualContext)
-        let tabContext: OracleViewModel.OracleSendTabContext
-        if let virtualContext, virtualContext.tabID == tabID {
-            tabContext = try await oracleSendTabContext(
-                from: virtualContext,
-                owner: owner,
-                origin: .askOracle,
-                mode: modeRaw
-            )
-        } else {
-            guard let tabSnapshot = targetWindow.workspaceManager.composeTabSnapshot(for: tabID) else {
-                throw MCPError.internalError("Unable to resolve compose tab context for ask_oracle")
-            }
-            let lookupContext = try await oraclePackagingLookupContext(owner: owner)
-            let reviewGitContext = await promptVM.freezePromptGitReviewContext(
-                workspaceID: targetWindow.workspaceManager.activeWorkspace?.id,
-                tabID: tabID,
-                sessionID: owner.agentSessionID,
-                bindings: owner.worktreeBindingState.bindings ?? [],
-                base: "HEAD"
-            )
-            let workspaceID = targetWindow.workspaceManager.activeWorkspace?.id
-            let directPackaging = OracleViewModel.OracleSendPackagingContext(
-                sourceTabID: tabID,
-                sourceWorkspaceID: workspaceID,
-                sourceSelectionRevision: workspaceID.map {
-                    targetWindow.workspaceManager.selectionRevisionForMCP(
-                        workspaceID: $0,
-                        tabID: tabID
-                    )
-                } ?? 0,
-                sourceAgentSessionID: owner.agentSessionID,
-                sourceAgentRunID: owner.runID,
-                promptText: tabSnapshot.promptText,
-                selection: tabSnapshot.selection,
-                lookupContext: lookupContext,
-                reviewGitContext: reviewGitContext,
-                provenance: .direct
-            )
-            let packaging = try await reviewPackaging(
-                mode: modeRaw,
-                conversationTabID: tabID,
-                conversationWorkspaceID: workspaceID,
-                owner: owner,
-                direct: directPackaging
-            )
-            tabContext = OracleViewModel.OracleSendTabContext(
-                tabID: tabID,
-                workspaceID: workspaceID,
-                origin: .askOracle,
-                agentModeSessionID: owner.agentSessionID,
-                agentModeRunID: owner.runID,
-                packaging: packaging
-            )
-        }
+        let owner = await resolveAgentOracleOwner(tabID: tabID, targetWindow: targetWindow, tabContext: ownContext)
+        let tabContext = try await oracleSendTabContext(
+            from: ownContext,
+            owner: owner,
+            origin: .askOracle,
+            mode: modeRaw
+        )
 
         let destination = try oracleExportDestination(exportResponse, window: targetWindow, context: tabContext)
 
@@ -614,24 +564,9 @@ struct MCPOracleToolService {
             try await requireTargetWindow().mcpServer.validateStoredFileToolAuthority(authority, for: context)
             return authority.lookupContext
         }
-        return try await requiredOracleLookupContext(source: context.fileToolLookupSource)
-    }
-
-    private func oraclePackagingLookupContext(owner: AgentOracleOwner) async throws -> WorkspaceLookupContext {
-        try await requiredOracleLookupContext(
-            source: AgentWorkspaceLookupContextSource(
-                activeAgentSessionID: owner.agentSessionID,
-                worktreeBindingState: owner.worktreeBindingState
-            )
-        )
-    }
-
-    private func requiredOracleLookupContext(
-        source: AgentWorkspaceLookupContextSource
-    ) async throws -> WorkspaceLookupContext {
         do {
             return try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
-                source: source,
+                source: context.fileToolLookupSource,
                 store: promptVM.workspaceFileContextStore
             )
         } catch {
