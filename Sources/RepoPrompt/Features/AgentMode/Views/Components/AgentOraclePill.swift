@@ -501,6 +501,7 @@ struct AgentOraclePill: View {
             let name: String
             let model: String
             let status: String
+            let answeringSince: Date?
         }
 
         var lanes: [Lane] {
@@ -515,15 +516,21 @@ struct AgentOraclePill: View {
                       chat.sharesOracleGroup(with: anchor) else { return nil }
                 let outcome = oracle.latestOracleLaneOutcome(for: chat)
                 let model = outcome?.answerMessageID.flatMap { oracle.oracleAnswerModel($0, in: chat) }
-                let status: String = if let answering = oracle.answeringOracleLanes[group.groupID] {
-                    answering.contains(chat.id) ? "answering" : "Settled · awaiting group"
+                let answering = oracle.answeringOracleLanes[group.groupID]
+                let isAnswering = answering?.contains(chat.id) == true
+                let status: String = if answering != nil {
+                    isAnswering ? "answering" : "Settled · awaiting group"
                 } else if let outcome {
                     outcome.status == .failed ? "failed" + (outcome.message.map { ": \($0)" } ?? "") : outcome.status.rawValue
                 } else {
                     "No result saved"
                 }
                 let label = model ?? AIModel.fromModelName(member.modelRaw)?.displayName ?? member.modelRaw
-                return Lane(id: chat.id, name: OracleRosterContract.displayLabel(laneIndex: index), model: label, status: status)
+                return Lane(
+                    id: chat.id, name: OracleRosterContract.displayLabel(laneIndex: index), model: label, status: status,
+                    // The empty answer is added when the request begins.
+                    answeringSince: isAnswering ? oracle.activeQueryId(for: chat.id).flatMap { oracle.getChatMessage(withId: $0)?.timestamp } : nil
+                )
             }
         }
 
@@ -537,7 +544,14 @@ struct AgentOraclePill: View {
                         HStack {
                             Text(lane.name).fixedSize()
                             Text(lane.model).truncationMode(.middle).frame(maxWidth: .infinity, alignment: .leading)
-                            Text(lane.status).frame(maxWidth: .infinity, alignment: .trailing)
+                            Group {
+                                if let since = lane.answeringSince {
+                                    AnsweringTimeText(label: lane.status, since: since)
+                                } else {
+                                    Text(lane.status)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                         .lineLimit(1)
                         .contentShape(Rectangle())

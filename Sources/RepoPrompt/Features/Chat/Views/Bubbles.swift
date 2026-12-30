@@ -854,11 +854,16 @@ private struct MessageBubbleContent: View {
         // Render a zero-size Color.clear placeholder when the reasoning button is hidden to prevent layout shifts.
         if shouldShowReasoningButton {
             let binding = viewModel.bindingForReasoningContent(of: message.id)
-            ReasoningButton(
-                reasoningContent: binding,
-                isStreaming: isStreamingWithEmptyContent,
-                externalUpdateTick: viewModel.reasoningUpdateTick
-            )
+            HStack(spacing: 6) {
+                ReasoningButton(
+                    reasoningContent: binding,
+                    isStreaming: isStreamingWithEmptyContent,
+                    externalUpdateTick: viewModel.reasoningUpdateTick
+                )
+                if isStreamingWithEmptyContent {
+                    answeringTime
+                }
+            }
         } else {
             Color.clear
                 .frame(width: 0, height: 0)
@@ -887,10 +892,19 @@ private struct MessageBubbleContent: View {
     }
 
     private var loadingView: some View {
-        ProgressView()
-            .progressViewStyle(CircularProgressViewStyle())
-            .scaleEffect(0.7)
-            .frame(height: 20)
+        HStack(spacing: 6) {
+            ProgressView()
+                .progressViewStyle(CircularProgressViewStyle())
+                .scaleEffect(0.7)
+                .frame(height: 20)
+            answeringTime
+        }
+    }
+
+    private var answeringTime: some View {
+        AnsweringTimeText(since: message.timestamp)
+            .font(fontPreset.captionFont)
+            .foregroundStyle(.secondary)
     }
 
     private var debugContent: some View {

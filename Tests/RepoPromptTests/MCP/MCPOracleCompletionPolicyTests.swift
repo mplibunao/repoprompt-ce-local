@@ -2943,6 +2943,32 @@ import XCTest
             XCTAssertEqual(failed.oracleLaneOutcome?.status, .failed)
         }
 
+        func testAnsweringLaneRowGivesTheTimeSinceItsRequestBegan() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-time")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            let call = turns.run(group)
+            let queryID = try await turns.packaged(ids[0])
+            let began = try XCTUnwrap(oracle.getChatMessage(withId: queryID)?.timestamp)
+            try await turns.answer(ids[1], "Fast")
+            try await turns.wait(until: "The second lane is done") { oracle.answeringOracleLanes[group.groupID] == [ids[0]] }
+
+            let rows = AgentOraclePill.LaneButtons(
+                oracle: oracle, anchorID: ids[0], tabID: fixture.tabID, agentID: nil, runID: nil, select: { _ in }
+            ).lanes
+            XCTAssertEqual(rows.map(\.status), ["answering", "Settled · awaiting group"])
+            let since = try XCTUnwrap(rows[0].answeringSince)
+            let later = began.addingTimeInterval(252)
+            XCTAssertEqual(AnsweringTimeText.text(label: rows[0].status, since: since, now: later), "answering · 4:12")
+            XCTAssertNil(rows[1].answeringSince)
+
+            try await turns.answer(ids[0], "Slow")
+            _ = try await oracle.settleOracleGroup(call.value)
+        }
+
         func testOnlyAReplyWithoutTextBesideAToolRequestFailsItsLane() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-tool-request")
             addTeardownBlock { await fixture.cleanup() }
