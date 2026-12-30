@@ -752,12 +752,20 @@ private struct ReasoningPopover: View {
     }
 
     private var popoverContent: some View {
-        TextKitView(
-            text: $reasoningContent,
-            isEditable: false,
-            isSpellCheckEnabled: false,
-            externalUpdateTick: externalUpdateTick
-        )
+        Group {
+            if reasoningContent.isEmpty {
+                Text("The model is thinking. Its reasoning will appear here when the first text arrives.")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            } else {
+                TextKitView(
+                    text: $reasoningContent,
+                    isEditable: false,
+                    isSpellCheckEnabled: false,
+                    externalUpdateTick: externalUpdateTick
+                )
+            }
+        }
         .frame(width: fontPreset.scaledClamped(500, max: 660), height: fontPreset.scaledClamped(300, max: 440))
         .padding()
     }
@@ -861,7 +869,8 @@ private struct MessageBubbleContent: View {
         !message.isUser &&
             (
                 !message.reasoningContent.isEmpty ||
-                    !viewModel.ephemeralState.reasoningContent(for: message.id).isEmpty
+                    !viewModel.ephemeralState.reasoningContent(for: message.id).isEmpty ||
+                    (message.hasStartedReasoning && isStreamingWithEmptyContent)
             )
     }
 

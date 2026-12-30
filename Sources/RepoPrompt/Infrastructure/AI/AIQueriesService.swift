@@ -33,6 +33,7 @@ public struct ChatStreamOutput {
     public let terminalOutcome: ChatStreamTerminalOutcome?
     public let cleanupHandle: ProviderConversationCleanupHandle?
     public let isTransportActivity: Bool
+    public let startsReasoning: Bool
 
     public var isFinal: Bool {
         terminalOutcome == .completed
@@ -44,7 +45,8 @@ public struct ChatStreamOutput {
         tokens: ChatTokenInfo,
         terminalOutcome: ChatStreamTerminalOutcome? = nil,
         cleanupHandle: ProviderConversationCleanupHandle? = nil,
-        isTransportActivity: Bool = false
+        isTransportActivity: Bool = false,
+        startsReasoning: Bool = false
     ) {
         self.text = text
         self.reasoning = reasoning
@@ -52,6 +54,7 @@ public struct ChatStreamOutput {
         self.terminalOutcome = terminalOutcome
         self.cleanupHandle = cleanupHandle
         self.isTransportActivity = isTransportActivity
+        self.startsReasoning = startsReasoning
     }
 }
 
@@ -369,12 +372,14 @@ public class AIQueriesService {
 
     static func transportActivityOutput(for result: AIStreamResult) -> ChatStreamOutput? {
         // Provider status reports transport progress rather than assistant content.
-        guard result.type == AIStreamResult.transportActivityType || result.type == "status" else { return nil }
+        let startsReasoning = result.type == AIStreamResult.reasoningStartedType
+        guard startsReasoning || result.type == AIStreamResult.transportActivityType || result.type == "status" else { return nil }
         return ChatStreamOutput(
             text: "",
             reasoning: nil,
             tokens: ChatTokenInfo(),
-            isTransportActivity: true
+            isTransportActivity: true,
+            startsReasoning: startsReasoning
         )
     }
 
@@ -526,7 +531,10 @@ public class AIQueriesService {
                                     cost: result.cost
                                 )
                                 shouldYield = shouldYield || yieldReasoning
-                                if shouldEagerlyFlushReasoning, Self.isLikelyReasoningSummaryChunk(reasoning) {
+                                // Claude Code's answer arrives whole, so thinking held back here would stay hidden until then.
+                                if model.providerType == .claudeCode ||
+                                    (shouldEagerlyFlushReasoning && Self.isLikelyReasoningSummaryChunk(reasoning))
+                                {
                                     shouldYield = true
                                 }
                             }

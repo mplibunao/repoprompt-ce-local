@@ -40,9 +40,10 @@ struct ProviderTransportActivityThrottle {
 /// Streams a buffered completion, with the activity it reports while it is pending.
 ///
 /// The completion starts on the consumer's first pull and receives a reporter that any thread may
-/// call. Each report the throttle lets through yields a `transport_activity` result. Settlement
-/// closes the reporter before it yields anything else, so every activity result precedes the
-/// completion's `content` and terminal result, or its error, and later reports are ignored. An
+/// call. Each activity report the throttle lets through yields a `transport_activity` result, and each
+/// reasoning result is yielded as it is. Settlement closes the reporter before it yields anything
+/// else, so every reported result precedes the completion's `content` and terminal result, or its
+/// error, and later reports are ignored. An
 /// `.incomplete` outcome ends with `AIStreamResult.incompleteType` and its reason instead of
 /// `message_stop`.
 ///
@@ -51,8 +52,20 @@ struct ProviderTransportActivityThrottle {
 /// pull gets `CancellationError`. One cancelled before its first pull starts nothing, and its
 /// stream may end without an error. Only one task may consume the stream.
 enum ProviderPendingCompletionStream {
-    typealias ReportActivity = @Sendable () -> Void
-    typealias Complete = @Sendable (_ reportActivity: @escaping ReportActivity) async throws -> AICompletionResult
+    struct Reporter: Sendable {
+        fileprivate let output: PendingCompletionOutput
+
+        /// Data arrived.
+        func callAsFunction() {
+            output.reportActivity()
+        }
+
+        func reasoning(_ result: AIStreamResult) {
+            output.reportReasoning(result)
+        }
+    }
+
+    typealias Complete = @Sendable (_ report: Reporter) async throws -> AICompletionResult
 
     static func make(complete: @escaping Complete) -> AsyncThrowingStream<AIStreamResult, Error> {
         let iterator = PendingCompletionIterator(complete: complete)
@@ -133,7 +146,7 @@ private final class PendingCompletionIterator: @unchecked Sendable {
         let complete = complete
         let producer = Task {
             do {
-                let completion = try await complete { output.reportActivity() }
+                let completion = try await complete(.init(output: output))
                 output.settle(with: completion)
             } catch {
                 output.fail(with: error)
@@ -160,9 +173,20 @@ private final class PendingCompletionOutput: @unchecked Sendable {
     func reportActivity() {
         lock.withLock {
             guard activityOpen, throttle.shouldEmit(at: .now) else { return }
-            if case .terminated = continuation.yield(ProviderTransportActivity.result()) {
-                activityOpen = false
-            }
+            yieldWhileOpen(ProviderTransportActivity.result())
+        }
+    }
+
+    func reportReasoning(_ result: AIStreamResult) {
+        lock.withLock {
+            guard activityOpen else { return }
+            yieldWhileOpen(result)
+        }
+    }
+
+    private func yieldWhileOpen(_ result: AIStreamResult) {
+        if case .terminated = continuation.yield(result) {
+            activityOpen = false
         }
     }
 

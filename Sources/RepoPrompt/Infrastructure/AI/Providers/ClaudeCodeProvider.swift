@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 struct ClaudeCodeCLIModelSelection: Equatable {
     let modelArgument: String?
@@ -145,20 +146,20 @@ final class ClaudeCodeProvider: AIProvider {
         self.maxRetries = resolvedRetries
     }
 
-    /// The reply arrives whole when the CLI exits. Until then the stream reports the child's stdout
-    /// receipts as transport activity, which renews a Context Builder follow-up's inactivity budget
-    /// while a long reply is generated.
+    /// The reply arrives whole when the CLI exits. Until then the stream reports the model's thinking,
+    /// and the child's stdout receipts as transport activity, which renews a Context Builder
+    /// follow-up's inactivity budget while a long reply is generated.
     func streamMessage(_ aiMessage: AIMessage, model: AIModel, maxTokens: Int? = nil) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
-        ProviderPendingCompletionStream.make { reportActivity in
-            try await self.completeMessage(aiMessage, model: model, reportActivity: reportActivity)
+        ProviderPendingCompletionStream.make { report in
+            try await self.completeMessage(aiMessage, model: model, report: report)
         }
     }
 
     func completeMessage(_ aiMessage: AIMessage, model: AIModel, maxTokens: Int? = nil) async throws -> AICompletionResult {
-        try await completeMessage(aiMessage, model: model, reportActivity: nil)
+        try await completeMessage(aiMessage, model: model, report: nil)
     }
 
-    /// `reportActivity` runs for each stdout chunk of each attempt's child, and at no other time:
+    /// `report` runs for each stdout chunk of each attempt's child, and at no other time:
     /// waiting for the runner, preparing the launch, and backing off before a retry prove nothing
     /// about a running child.
     ///
@@ -167,7 +168,7 @@ final class ClaudeCodeProvider: AIProvider {
     private func completeMessage(
         _ aiMessage: AIMessage,
         model: AIModel,
-        reportActivity: ProviderPendingCompletionStream.ReportActivity?
+        report: ProviderPendingCompletionStream.Reporter?
     ) async throws -> AICompletionResult {
         try Task.checkCancellation()
         let nativePromptMode = ClaudeAgentToolPreferences.agentModePromptDelivery()
@@ -189,15 +190,22 @@ final class ClaudeCodeProvider: AIProvider {
         options.verbose = true
         // Without partial messages the CLI prints nothing while it generates a text block, so stdout
         // can stay silent for longer than the inactivity budget. The codec validates their lines and
-        // takes no answer text from them.
+        // takes only thinking from them, no answer text.
         let args = options.toTokens() + ["--include-partial-messages"]
-        let onStdoutChunk: (@Sendable (Data) -> Void)? = reportActivity.map { report in { @Sendable _ in report() } }
 
         var attempt = 0
         var delay = initialBackoff
 
         while true {
             try Task.checkCancellation()
+            // One per attempt, because a failed child can leave an unfinished line.
+            let thinking = OSAllocatedUnfairLock(initialState: StreamJSONThinking())
+            let onStdoutChunk: (@Sendable (Data) -> Void)? = report.map { report in
+                { @Sendable chunk in
+                    report()
+                    thinking.withLock { $0.read(chunk) }.forEach(report.reasoning)
+                }
+            }
             let result: CLIProcessRunner.Result
             do {
                 result = try await runner.run(
@@ -595,7 +603,7 @@ final class ClaudeCodeProvider: AIProvider {
                 // After a refusal fallback or an unusable response, the CLI prints a new attempt that
                 // names the messages it replaces. Those messages were already printed.
                 scan.removeAnswerParts(event["supersedes"])
-                let text = topLevelAssistantText(in: event)
+                let text = topLevelAssistantContent("text", in: event)
                 if !text.isEmpty {
                     scan.answerParts.append((event["uuid"] as? String, text))
                 }
@@ -608,18 +616,61 @@ final class ClaudeCodeProvider: AIProvider {
         return scan
     }
 
-    /// Text blocks of an assistant event. Subagent events (a non-null `parent_tool_use_id`) are not part
-    /// of the reply, and thinking and tool-use blocks are not answer text.
-    private static func topLevelAssistantText(in event: [String: Any]) -> String {
-        if let parent = event["parent_tool_use_id"], !(parent is NSNull) {
-            return ""
+    /// Finds the thinking in a stream-json run while the CLI is printing it.
+    ///
+    /// A block's start comes before its text. The text comes in deltas, which can be empty, and once
+    /// more in the finished block's `assistant` event. That event counts only if no delta had text.
+    private struct StreamJSONThinking {
+        private var unfinishedLine = Data()
+        private var blockHasText = false
+        private var hasText = false
+
+        mutating func read(_ chunk: Data) -> [AIStreamResult] {
+            unfinishedLine.append(chunk)
+            guard let end = unfinishedLine.lastIndex(of: 0x0A) else { return [] }
+            let lines = unfinishedLine[..<end].split(separator: 0x0A)
+            unfinishedLine = Data(unfinishedLine[end...].dropFirst())
+            return lines.compactMap { line in
+                ((try? JSONSerialization.jsonObject(with: line)) as? [String: Any]).flatMap { result(for: $0) }
+            }
         }
-        guard let message = event["message"] as? [String: Any],
+
+        private mutating func result(for event: [String: Any]) -> AIStreamResult? {
+            guard isTopLevel(event) else { return nil }
+            let text: String
+            if let part = event["event"] as? [String: Any] {
+                if (part["content_block"] as? [String: Any])?["type"] as? String == "thinking" {
+                    blockHasText = false
+                    return AIStreamResult(type: AIStreamResult.reasoningStartedType, text: nil)
+                }
+                text = (part["delta"] as? [String: Any])?["thinking"] as? String ?? ""
+            } else if event["type"] as? String == "assistant" {
+                text = blockHasText ? "" : topLevelAssistantContent("thinking", in: event)
+                blockHasText = false
+            } else {
+                return nil
+            }
+            guard !text.isEmpty else { return nil }
+            let separator = hasText && !blockHasText ? "\n\n" : ""
+            hasText = true
+            blockHasText = event["event"] != nil
+            return AIStreamResult(type: "reasoning", text: nil, reasoning: separator + text)
+        }
+    }
+
+    /// Subagent events (a non-null `parent_tool_use_id`) are not part of the reply.
+    private static func isTopLevel(_ event: [String: Any]) -> Bool {
+        event["parent_tool_use_id"].map { $0 is NSNull } ?? true
+    }
+
+    /// The text of an assistant event's blocks of one type, `text` or `thinking`.
+    private static func topLevelAssistantContent(_ type: String, in event: [String: Any]) -> String {
+        guard isTopLevel(event), let message = event["message"] as? [String: Any],
               let content = message["content"] as? [Any]
         else { return "" }
         var text = ""
-        for case let block as [String: Any] in content where (block["type"] as? String) == "text" {
-            if let blockText = block["text"] as? String {
+        for case let block as [String: Any] in content where (block["type"] as? String) == type {
+            if let blockText = block[type] as? String {
                 text += blockText
             }
         }

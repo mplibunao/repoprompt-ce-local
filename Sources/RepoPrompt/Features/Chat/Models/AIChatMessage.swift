@@ -20,6 +20,8 @@ struct AIChatMessage: Identifiable, Equatable {
     let sequenceIndex: Int
     private(set) var isFinalized: Bool = false
     private(set) var reasoningContent: String = ""
+    /// The model has started to think, which can be before any of its text arrives.
+    private(set) var hasStartedReasoning = false
 
     /// The user's selected file paths at the time this message was created.
     private(set) var allowedFilePaths: [String] = []
@@ -80,6 +82,11 @@ struct AIChatMessage: Identifiable, Equatable {
 
     mutating func updateReasoningContent(_ newReasoning: String) {
         reasoningContent = newReasoning
+        revisionCount += 1
+    }
+
+    mutating func startReasoning() {
+        hasStartedReasoning = true
         revisionCount += 1
     }
 
