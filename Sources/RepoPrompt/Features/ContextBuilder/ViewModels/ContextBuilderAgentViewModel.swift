@@ -2620,6 +2620,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 AgentLogEntry(timestamp: Date(), type: .system, message: "Cancelled by user")
             )
         case let .failed(message):
+            if record.agentKind == .codexExec {
+                promptManager.apiSettingsViewModel?.checksCodexBeforeNextRun = true
+            }
             session.appendLogEntry(
                 AgentLogEntry(timestamp: Date(), type: .error, message: message)
             )

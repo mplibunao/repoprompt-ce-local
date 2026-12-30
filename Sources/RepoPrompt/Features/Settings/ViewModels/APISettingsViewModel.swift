@@ -558,7 +558,8 @@ public class APISettingsViewModel: ObservableObject {
 
     /// The same for a run that is about to start. An agent that isn't ready is checked once more, because
     /// one that was slow at launch would otherwise stay unavailable. After `limit` the run fails, but the
-    /// check goes on, so the next run can use its result.
+    /// check goes on, so the next run can use its result. A Codex that is checked because its last run failed
+    /// still counts as ready. For it, the run starts after `limit`, and the result counts for the next one.
     func contextBuilderProblemAfterCheck(
         with selection: AgentModelCatalog.NormalizedAgentSelection,
         limit: Duration = APISettingsViewModel.contextBuilderCheckLimit
@@ -599,8 +600,13 @@ public class APISettingsViewModel: ObservableObject {
         }
     }
 
+    /// The last Context Builder run on Codex failed. Its sign-in can end while the app is open, so the next
+    /// run checks it again. Until then it still counts as ready, because no check has failed.
+    var checksCodexBeforeNextRun = false
+
     private func checkContextBuilderAgent(_ agent: AgentProviderKind) async {
-        guard !AgentModelCatalog.isAgentAvailable(agent, availability: contextBuilderRestorationAvailabilityContext) else { return }
+        let checksAgain = agent == .codexExec && checksCodexBeforeNextRun
+        guard checksAgain || !AgentModelCatalog.isAgentAvailable(agent, availability: contextBuilderRestorationAvailabilityContext) else { return }
         let isConnected = contextBuilderProviderIsConnected(agent)
         let passed: Bool
         switch agent {
@@ -608,6 +614,10 @@ public class APISettingsViewModel: ObservableObject {
             passed = await probeCachedClaudeCodeConnection(ifNeeded: isConnected, verifyBinaryForCompatibleBackends: false)
         case .codexExec:
             passed = await probeCachedCodexConnection(ifNeeded: isConnected)
+            checksCodexBeforeNextRun = false
+            if checksAgain, !passed {
+                setContextBuilderProviderVerified(agent, verified: false)
+            }
         case .openCode:
             passed = await probeCachedOpenCodeConnection(ifNeeded: isConnected)
         case .cursor:
@@ -1440,7 +1450,7 @@ public class APISettingsViewModel: ObservableObject {
     private func probeCachedCodexConnection(ifNeeded: Bool) async -> Bool {
         guard ifNeeded else { return false }
         let publicationToken = codexSessionFence.capturePublicationToken()
-        let refreshResult = await codexManagedAuthRecovery.refreshManagedAccount()
+        let refreshResult = await codexManagedAuthRecovery.checkManagedAccount()
         guard codexSessionFence.allowsAuthenticationPublication(publicationToken) else { return false }
         switch refreshResult {
         case let .recovered(account):

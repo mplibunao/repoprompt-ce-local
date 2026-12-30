@@ -867,6 +867,10 @@ import XCTest
                 return .recovered(account: nil)
             }
 
+            func checkManagedAccount() async -> CodexManagedAuthRefreshResult {
+                await refreshManagedAccount()
+            }
+
             func managedAccountSnapshot() async -> CodexManagedAccount? {
                 nil
             }

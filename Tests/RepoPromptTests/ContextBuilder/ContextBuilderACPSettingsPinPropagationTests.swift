@@ -84,6 +84,89 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
         XCTAssertNil(setup.viewModel.selectionProblem)
     }
 
+    /// Codex runs as long as its current token works, also when it can't get a new one. A call is refused
+    /// only when that token doesn't work either.
+    func testCallRunsOnCodexWhoseSignInCannotBeRefreshed() async throws {
+        let signedIn = try await makeSetup(CodexManagedAuthRecoveryService { UnrefreshableCodex(tokenWorks: true) })
+        let authority = try await resolveAuthority(signedIn.viewModel, signedIn.window, signedIn.tabID)
+        XCTAssertEqual(authority.agentKind, .codexExec)
+
+        let signedOut = try await makeSetup(CodexManagedAuthRecoveryService { UnrefreshableCodex(tokenWorks: false) })
+        do {
+            let authority = try await resolveAuthority(signedOut.viewModel, signedOut.window, signedOut.tabID)
+            XCTFail("The call was resolved to \(authority.agentKind)")
+        } catch {
+            XCTAssertEqual(error as? ContextBuilderSelectionProblem, .checkFailed(.codexExec))
+        }
+    }
+
+    /// Codex passed its check, and then its sign-in ended while the app was open. The run fails, so the next
+    /// call checks Codex again and says what's wrong. The failed run alone isn't shown as a failed check.
+    func testACallAfterAFailedRunChecksCodexAgain() async throws {
+        let codex = CodexCheck()
+        let setup = try await makeSetup(codex, codexIsReady: true)
+        _ = try await failureOfRun(setup)
+        XCTAssertEqual(setup.started.agents, [.codexExec])
+        XCTAssertEqual(codex.count, 0)
+        XCTAssertNil(setup.viewModel.selectionProblem)
+
+        do {
+            let authority = try await resolveAuthority(setup.viewModel, setup.window, setup.tabID)
+            XCTFail("The call was resolved to \(authority.agentKind)")
+        } catch {
+            XCTAssertEqual(error as? ContextBuilderSelectionProblem, .checkFailed(.codexExec))
+        }
+
+        codex.passes = true
+        for _ in 1 ... 2 {
+            let authority = try await resolveAuthority(setup.viewModel, setup.window, setup.tabID)
+            XCTAssertEqual(authority.agentKind, .codexExec)
+        }
+        XCTAssertEqual(codex.count, 2, "Codex isn't checked again after it has passed")
+    }
+
+    /// A run that Codex refused needs to know whether a refresh works. A check that is still running can't
+    /// tell it.
+    func testARefreshDoesNotTakeTheResultOfARunningCheck() async {
+        let gate = StartupTestHeldGate()
+        let service = CodexManagedAuthRecoveryService { UnrefreshableCodex(tokenWorks: true, checkGate: gate) }
+        let check = Task { await service.checkManagedAccount() }
+        let checkRuns = await startupTestWaitBounded { gate.isWaiting }
+        XCTAssertTrue(checkRuns)
+
+        let refresh = Task { await service.refreshManagedAccount() }
+        var refreshed: CodexManagedAuthRefreshResult?
+        Task { refreshed = await refresh.value }
+        let refreshEnded = await startupTestWaitBounded { refreshed != nil }
+        XCTAssertTrue(refreshEnded, "The refresh waits for the check")
+        gate.release()
+
+        let results = await (check: check.value, refresh: refresh.value)
+        XCTAssertEqual(results.check, .recovered(account: CodexManagedAccount(accountType: "chatgpt")))
+        XCTAssertEqual(results.refresh, .requiresUserLogin(message: CodexManagedAuthRecoveryClassifier.manualLoginGuidanceMessage))
+    }
+
+    /// A login waits for a running check to end. The account that the check finds isn't the new sign-in, so
+    /// the login still opens the browser.
+    func testALoginOpensTheBrowserAfterARunningCheck() async {
+        let gate = StartupTestHeldGate()
+        let browser = Browser()
+        let service = CodexManagedAuthRecoveryService { UnrefreshableCodex(tokenWorks: true, checkGate: gate) }
+        let check = Task { await service.checkManagedAccount() }
+        let checkRuns = await startupTestWaitBounded { gate.isWaiting }
+        XCTAssertTrue(checkRuns)
+
+        let login = Task { await service.startManagedChatgptLogin { browser.pages.append($0) } }
+        let opensDuringTheCheck = await startupTestWaitBounded(seconds: 0.3) { !browser.pages.isEmpty }
+        XCTAssertFalse(opensDuringTheCheck)
+        gate.release()
+
+        let result = await login.value
+        XCTAssertEqual(browser.pages, [UnrefreshableCodex.loginPage])
+        guard case .authenticated = result else { return XCTFail("\(result)") }
+        _ = await check.value
+    }
+
     /// The Run button follows the same rule: the run fails with the reason and launches no agent, not
     /// even the stand-in that this test has for one.
     func testRunButtonStartsNoOtherAgent() async throws {
@@ -278,10 +361,14 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
         var gate: StartupTestHeldGate?
         private(set) var count = 0
 
-        func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
+        func checkManagedAccount() async -> CodexManagedAuthRefreshResult {
             count += 1
             await gate?.wait()
             return passes ? .recovered(account: nil) : .requiresUserLogin(message: "")
+        }
+
+        func refreshManagedAccount() async -> CodexManagedAuthRefreshResult {
+            .requiresUserLogin(message: "unused")
         }
 
         func managedAccountSnapshot() async -> CodexManagedAccount? {
@@ -302,6 +389,45 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
 
         func logoutManagedAccount() async -> CodexManagedAuthLogoutResult {
             .signedOut
+        }
+    }
+
+    @MainActor
+    private final class Browser {
+        var pages: [URL] = []
+    }
+
+    /// Codex with a sign-in that can't be refreshed any more. Asked for a refresh, it answers as if nobody
+    /// were signed in, even while its current token still works. A login gives it a new sign-in.
+    private actor UnrefreshableCodex: CodexManagedAuthRPCClient {
+        static let loginPage = URL(string: "https://login.invalid")!
+        private let tokenWorks: Bool
+        private let checkGate: StartupTestHeldGate?
+        private var hasNewSignIn = false
+
+        init(tokenWorks: Bool, checkGate: StartupTestHeldGate? = nil) {
+            self.tokenWorks = tokenWorks
+            self.checkGate = checkGate
+        }
+
+        func request(method: String, params: [String: Any]?, timeout _: TimeInterval?) async throws -> [String: Any] {
+            if method == "account/login/start" {
+                hasNewSignIn = true
+                return ["type": "chatgpt", "loginId": "login", "authUrl": Self.loginPage.absoluteString]
+            }
+            let asksForRefresh = params?["refreshToken"] as? Bool == true
+            if !asksForRefresh {
+                await checkGate?.wait()
+            }
+            let isSignedIn = hasNewSignIn || (tokenWorks && !asksForRefresh)
+            return ["account": isSignedIn ? ["type": "chatgpt"] : NSNull() as Any, "requiresOpenaiAuth": true]
+        }
+
+        func updateDefaultRequestTimeout(_: TimeInterval?) async {}
+        func startIfNeeded() async throws {}
+        func stop() async {}
+        func subscribeNotifications() async -> AsyncStream<CodexAppServerClient.Notification> {
+            AsyncStream { $0.finish() }
         }
     }
 
@@ -338,7 +464,7 @@ final class ContextBuilderACPSettingsPinPropagationTests: XCTestCase {
 
     /// Codex is connected and, unless `codexIsReady`, hasn't passed its check at launch.
     private func makeSetup(
-        _ codex: CodexCheck,
+        _ codex: any CodexManagedAuthRecovering,
         codexIsChosen: Bool = true,
         codexIsReady: Bool = false,
         claudeWorks: Bool = true,
