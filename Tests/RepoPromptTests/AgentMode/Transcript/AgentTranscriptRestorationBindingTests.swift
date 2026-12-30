@@ -775,6 +775,22 @@
             return directory.appendingPathComponent("AgentSessions", isDirectory: true).appendingPathComponent(fixture.savedFileURL.lastPathComponent)
         }
 
+        /// Opening a tab saves the workspace, which asks for a save of the open chat. A Delete right after it must
+        /// not take that save for a change to the chat.
+        func testANewChatCanBeDeletedRightAfterItOpens() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                _ = try await loadSavedChat(fixture)
+                let newTabID = await fixture.viewModel.createAndActivateSessionTab()
+                let tabID = try XCTUnwrap(newTabID)
+                fixture.viewModel.storeEditorDraftText(for: tabID, "Not sent yet")
+
+                let report = await fixture.prompt.closeComposeTab(tabID)
+
+                XCTAssertEqual(report.rejections.map(\.message), [], "Delete must wait for the queued save")
+                XCTAssertEqual(report.removedComposeTabIDs, [tabID])
+            }
+        }
+
         func testAChatWhoseShownCopyIsDeletedOpensTheOtherCopyInAnotherWindow() async throws {
             try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
                 let primary = try registerOriginalFolder(fixture)

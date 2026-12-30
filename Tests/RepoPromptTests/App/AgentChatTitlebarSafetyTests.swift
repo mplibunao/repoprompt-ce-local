@@ -480,6 +480,42 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         }
     }
 
+    func testCloseShortcutArchivesOnlyTheTabThatStillShowsTheChat() async throws {
+        try await withFixture { fixture in
+            let previous = try fixture.addPreviousTab()
+            let prompt = fixture.window.promptManager
+            let finished = expectation(description: "Cmd-W archived the tab")
+            let token = prompt.addComposeTabsDidRemoveListener { _, _, reason, _ in
+                if reason == .stash {
+                    finished.fulfill()
+                }
+                return []
+            }
+            defer { prompt.removeComposeTabsDidRemoveListener(token) }
+
+            fixture.window.closeActiveComposeTabFromShortcut()
+            await fulfillment(of: [finished], timeout: 5)
+            XCTAssertNotNil(fixture.tab(previous), "Cmd-W must keep the previous tab open")
+            XCTAssertEqual(fixture.window.workspaceManager.activeWorkspace?.stashedTabs.map(\.tab.id), [fixture.tabAID])
+        }
+    }
+
+    func testTitlebarDeleteLeavesThePreviousTabOpen() async throws {
+        try await withFixture { fixture in
+            let previous = try fixture.addPreviousTab()
+            let target = try XCTUnwrap(fixture.window.agentChatTitleClusterMenuSnapshot()?.target)
+            var deleted: [UUID] = []
+            fixture.viewModel.test_setAgentSessionDeleter { id, _ in deleted.append(id) }
+
+            await fixture.window.promptManager.closeComposeTab(target.tabID, isMutationContextCurrent: {
+                fixture.window.agentChatTitleClusterMenuTargetIsValid(target)
+            })
+            XCTAssertNotNil(fixture.tab(previous), "Title bar Delete must keep the previous tab open")
+            XCTAssertNil(fixture.tab(target.tabID))
+            XCTAssertEqual(deleted, [fixture.sessionAID])
+        }
+    }
+
     func testGuardedCloseCommitsTabRemovalAfterListenerCleanupInvalidatesTarget() async throws {
         try await withFixture { fixture in
             let target = try XCTUnwrap(fixture.window.agentChatTitleClusterMenuSnapshot()?.target)
@@ -603,6 +639,25 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         let tabBID: UUID
         let sessionAID: UUID
         let sessionA: AgentModeViewModel.TabSession
+
+        @MainActor
+        func addPreviousTab() throws -> UUID {
+            let previous = ComposeTabState(name: "Previous")
+            let manager = window.workspaceManager
+            let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspaceID })
+            manager.workspaces[index].composeTabs.append(previous)
+            let workspace = manager.workspaces[index]
+            window.promptManager.loadComposeTabsFromWorkspace(workspace)
+            let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspaceID, activationEpoch: 1)
+            let entry = AgentSessionIndexEntry(
+                id: sessionAID, tabID: previous.id, name: "Previous", lastUserMessageAt: Date(), savedAt: Date(),
+                lastRunStateRaw: nil, itemCount: 1, agentKindRaw: nil, agentModelRaw: nil, agentReasoningEffortRaw: nil,
+                autoEditEnabled: false, parentSessionID: nil, hasUnknownConversationContent: false, isMCPOriginated: false,
+                worktreeBindingSummaries: [], activeWorktreeMergeSummaries: []
+            )
+            viewModel.test_installSessionIndexSnapshot([sessionAID: entry], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+            return previous.id
+        }
 
         @MainActor
         func tab(_ id: UUID) -> ComposeTabState? {

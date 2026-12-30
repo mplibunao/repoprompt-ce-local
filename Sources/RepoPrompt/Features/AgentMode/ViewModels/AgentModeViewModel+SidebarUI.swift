@@ -186,34 +186,26 @@ extension AgentModeViewModel {
 
         let workspaceID = targets.workspaceID
         var pendingRows = presentationTargets.map { (row: $0, sessionID: targets.sessionIDs[$0] ?? nil) }
-        var cascadeChanged = false
+        var resolved: PromptViewModel.AgentSessionCascadePlan?
         let onCascadeResolved: @MainActor (PromptViewModel.AgentSessionCascadePlan) -> Void = { plan in
-            if let confirmed = targets.confirmedCascade, plan != confirmed {
-                cascadeChanged = true
-            }
-            for (tabID, sessionIDs) in plan.composeSessionIDs {
-                for id in sessionIDs {
-                    pendingRows.append((.active(tabID: tabID), id))
-                }
-            }
-            for target in plan.archivedTargets {
-                let row = AgentSidebarSelectionIdentity.archived(stashedTabID: target.stashedTabID, tabID: target.tabID)
-                pendingRows.append((row, plan.stashedSessionIDs[target.stashedTabID]))
-            }
+            resolved = plan
         }
         let contextIsCurrent: @MainActor () -> Bool = { [weak self] in
-            guard !cascadeChanged, let self, let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID,
+            if let resolved, let confirmed = targets.confirmedCascade, resolved != confirmed {
+                return false
+            }
+            guard let self, let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID,
                   ui.sessionSidebar.isCurrentBulkAction(token: token, workspaceID: workspaceID)
             else { return false }
             return pendingRows.allSatisfy { row, sessionID in
-                guard self.sidebarRowIsCurrent(row, workspaceID: workspaceID, sessionID: sessionID) else { return false }
-                guard action == .delete || action == .stash, let sessionID else { return true }
-                let ownsChat: (ComposeTabState) -> Bool = { self.authoritativeSessionID(for: $0) == sessionID }
-                let explicit = switch row {
-                case let .active(id): workspace.composeTabs.contains { $0.id == id && ownsChat($0) }
-                case let .archived(id, _): workspace.stashedTabs.contains { $0.id == id && ownsChat($0.tab) }
+                if action == .delete || action == .stash, case let .active(id) = row,
+                   let tab = workspace.composeTabs.first(where: { $0.id == id }), self.authoritativeSessionID(for: tab) == nil
+                {
+                    // The plan excludes indexed chats that moved to another tab. Preflight rechecks it.
+                    guard let resolved else { return true }
+                    return resolved.composeChats[id]?.id == sessionID
                 }
-                return explicit || (!workspace.composeTabs.contains(where: ownsChat) && !workspace.stashedTabs.contains { ownsChat($0.tab) })
+                return self.sidebarRowIsCurrent(row, workspaceID: workspaceID, sessionID: sessionID)
             }
         }
         let onProjectionRemovalCommitted: PromptViewModel.ComposeTabsProjectionRemovalCallback = { [weak self] tabIDs in

@@ -250,11 +250,34 @@ class PromptViewModel: ObservableObject {
         let contextRejected: Bool
     }
 
+    struct RemovalChat: Equatable {
+        let id: UUID
+        var detachedChildren: Set<UUID> = []
+
+        var sessionIDs: Set<UUID> {
+            detachedChildren.union([id])
+        }
+    }
+
     struct AgentSessionCascadePlan: Equatable {
-        var composeTabIDs: Set<UUID> = []
-        var archivedTargets: Set<ArchivedTabMutationTarget> = []
-        var composeSessionIDs: [UUID: Set<UUID>] = [:]
-        var stashedSessionIDs: [UUID: UUID] = [:]
+        var composeChats: [UUID: RemovalChat] = [:]
+        var archivedChats: [ArchivedTabMutationTarget: RemovalChat] = [:]
+        var hasConflictingBinding = false
+
+        var composeTabIDs: Set<UUID> {
+            Set(composeChats.keys)
+        }
+
+        var archivedTargets: Set<ArchivedTabMutationTarget> {
+            Set(archivedChats.keys)
+        }
+
+        /// When a chat has both copies, delete its file only after the archived copy leaves too.
+        var composeChatsForCleanup: [UUID: RemovalChat] {
+            guard !archivedChats.isEmpty else { return composeChats }
+            let archivedIDs = Set(archivedChats.values.map(\.id))
+            return composeChats.filter { !archivedIDs.contains($0.value.id) }
+        }
     }
 
     struct ArchivedTabMutationTarget: Hashable {
@@ -273,7 +296,7 @@ class PromptViewModel: ObservableObject {
     }
 
     enum ComposeTabRemovalDecision: Equatable {
-        case proceed(sessionIDsByTabID: [UUID: UUID])
+        case proceed
         case abort(ComposeTabRemovalFailure)
     }
 
@@ -298,7 +321,7 @@ class PromptViewModel: ObservableObject {
     typealias ComposeTabsProjectionRemovalCallback = @MainActor (_ actualRemovedTabIDs: Set<UUID>) -> Void
     typealias ComposeTabsDidRemoveListener = @MainActor @Sendable (
         _ tabIDs: Set<UUID>,
-        _ sessionIDsByTabID: [UUID: UUID],
+        _ chatsByTabID: [UUID: RemovalChat],
         _ reason: ComposeTabRemovalReason,
         _ workspaceID: UUID
     ) async -> [ComposeTabPostRemovalIssue]
@@ -307,18 +330,17 @@ class PromptViewModel: ObservableObject {
         _ reason: ComposeTabRemovalReason,
         _ workspaceID: UUID
     ) async -> ComposeTabRemovalDecision
-    typealias ComposeTabCascadeResolver = @Sendable (_ tabIDs: Set<UUID>, _ reason: ComposeTabRemovalReason) async -> AgentSessionCascadePlan
-    typealias StashedTabCascadeResolver = @Sendable (_ stashedTabIDs: Set<UUID>) async -> AgentSessionCascadePlan
+    enum ChatRemovalSource { case tabs, sidebar }
+
     typealias AgentSessionCascadeSnapshotResolver = @MainActor (
         _ composeTabIDs: Set<UUID>,
         _ archivedTargets: Set<ArchivedTabMutationTarget>,
-        _ reason: ComposeTabRemovalReason
+        _ reason: ComposeTabRemovalReason,
+        _ source: ChatRemovalSource
     ) -> AgentSessionCascadePlan
     private var composeTabsWillCloseListeners: [UUID: ComposeTabsWillCloseListener] = [:]
     private var composeTabsDidRemoveListeners: [UUID: ComposeTabsDidRemoveListener] = [:]
     private var composeTabsRemovalPreflight: (token: UUID, hook: ComposeTabsRemovalHook)?
-    var composeTabCascadeResolver: ComposeTabCascadeResolver?
-    var stashedTabCascadeResolver: StashedTabCascadeResolver?
     var agentSessionCascadeSnapshotResolver: AgentSessionCascadeSnapshotResolver?
 
     // MARK: - UI State Properties
@@ -2716,20 +2738,20 @@ class PromptViewModel: ObservableObject {
         reason: ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> ComposeTabRemovalDecision {
-        guard let hook = composeTabsRemovalPreflight?.hook else { return .proceed(sessionIDsByTabID: [:]) }
+        guard let hook = composeTabsRemovalPreflight?.hook else { return .proceed }
         return await hook(tabIDs, reason, workspaceID)
     }
 
     @MainActor
     private func notifyComposeTabsDidRemove(
         _ tabIDs: Set<UUID>,
-        sessionIDsByTabID: [UUID: UUID],
+        chatsByTabID: [UUID: RemovalChat],
         reason: ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> [ComposeTabPostRemovalIssue] {
         var issues: [ComposeTabPostRemovalIssue] = []
         for listener in Array(composeTabsDidRemoveListeners.values) {
-            await issues.append(contentsOf: listener(tabIDs, sessionIDsByTabID, reason, workspaceID))
+            await issues.append(contentsOf: listener(tabIDs, chatsByTabID, reason, workspaceID))
         }
         return issues.sorted { $0.tabID.uuidString < $1.tabID.uuidString }
     }
@@ -2763,7 +2785,7 @@ class PromptViewModel: ObservableObject {
     @MainActor
     private func runPostProjectionComposeTabCleanup(
         _ tabIDs: Set<UUID>,
-        sessionIDsByTabID: [UUID: UUID],
+        chatsByTabID: [UUID: RemovalChat],
         worktreeScopedTabIDs: Set<UUID>,
         reason: ComposeTabRemovalReason,
         workspaceID: UUID
@@ -2774,7 +2796,7 @@ class PromptViewModel: ObservableObject {
         await notifyComposeTabsWillClose(tabIDs, reason: reason)
         await cleanupMCPStateForClosingTabs(tabIDs)
         let issues = await notifyComposeTabsDidRemove(
-            tabIDs, sessionIDsByTabID: sessionIDsByTabID, reason: reason, workspaceID: workspaceID
+            tabIDs, chatsByTabID: chatsByTabID, reason: reason, workspaceID: workspaceID
         )
         await releaseTabWorktreeScopes(worktreeScopedTabIDs, keepingActiveWorkspaceTabs: true)
         #if DEBUG
@@ -4004,67 +4026,28 @@ class PromptViewModel: ObservableObject {
                 message: "A requested active chat is no longer available."
             )])
         }
-        var resolvedComposeTabIDs = composeTabIDs
-        var allArchivedTargets = archivedTargets
-        if !composeTabIDs.isEmpty, let composeTabCascadeResolver {
-            let cascadePlan = await composeTabCascadeResolver(composeTabIDs, .close)
-            onCascadeResolved?(cascadePlan)
-            resolvedComposeTabIDs.formUnion(cascadePlan.composeTabIDs)
-            allArchivedTargets.formUnion(cascadePlan.archivedTargets)
-            guard archivedTargetsAreCurrent(allArchivedTargets) else {
-                return ComposeTabMutationReport(rejections: [ComposeTabMutationRejection(
-                    kind: .close,
-                    reason: .mutationContextChanged,
-                    tabID: nil,
-                    message: "The workspace or cascade targets changed during cascade resolution."
-                )])
-            }
-        }
-        if !archivedTargets.isEmpty, let stashedTabCascadeResolver {
-            let cascadePlan = await stashedTabCascadeResolver(Set(archivedTargets.map(\.stashedTabID)))
-            onCascadeResolved?(cascadePlan)
-            resolvedComposeTabIDs.formUnion(cascadePlan.composeTabIDs)
-            allArchivedTargets.formUnion(cascadePlan.archivedTargets)
-            guard archivedTargetsAreCurrent(allArchivedTargets) else {
-                return ComposeTabMutationReport(rejections: [ComposeTabMutationRejection(
-                    kind: .deleteStashed,
-                    reason: .mutationContextChanged,
-                    tabID: nil,
-                    message: "The workspace or cascade targets changed during cascade resolution."
-                )])
-            }
-        }
-
-        let currentRequestedComposeTabIDs = composeTabIDs.intersection(
-            Set(manager.activeWorkspace?.composeTabs.map(\.id) ?? [])
-        )
-        guard currentRequestedComposeTabIDs == initiallyPresentComposeTabIDs else {
+        let plan = agentSessionCascadeSnapshotResolver?(composeTabIDs, archivedTargets, .close, .sidebar) ?? .init()
+        onCascadeResolved?(plan)
+        let resolvedComposeTabIDs = composeTabIDs.union(plan.composeTabIDs)
+        let allArchivedTargets = archivedTargets.union(plan.archivedTargets)
+        guard !plan.hasConflictingBinding, archivedTargetsAreCurrent(allArchivedTargets) else {
             return ComposeTabMutationReport(rejections: [ComposeTabMutationRejection(
                 kind: .close,
                 reason: .mutationContextChanged,
                 tabID: nil,
-                message: "The requested active tab targets changed during cascade resolution."
+                message: "The workspace or related chats changed before deletion."
             )])
-        }
-
-        let expectedComposeTabIDs = resolvedComposeTabIDs
-        let expectedArchivedTargets = allArchivedTargets
-        let cascadeIsCurrentAfterPreflight: @MainActor () -> Bool = {
-            guard mutationContextIsCurrent(),
-                  let agentSessionCascadeSnapshotResolver = self.agentSessionCascadeSnapshotResolver
-            else { return false }
-            let freshCascadePlan = agentSessionCascadeSnapshotResolver(composeTabIDs, archivedTargets, .close)
-            return composeTabIDs.union(freshCascadePlan.composeTabIDs) == expectedComposeTabIDs
-                && archivedTargets.union(freshCascadePlan.archivedTargets) == expectedArchivedTargets
         }
 
         var report = ComposeTabMutationReport()
         if !resolvedComposeTabIDs.isEmpty {
             await report.merge(removeComposeTabs(
                 withIDs: resolvedComposeTabIDs,
-                expandCascade: false,
+                resolvedCascade: plan,
                 isMutationContextCurrent: mutationContextIsCurrent,
-                postPreflightValidation: cascadeIsCurrentAfterPreflight,
+                postPreflightValidation: {
+                    self.agentSessionCascadeSnapshotResolver?(composeTabIDs, archivedTargets, .close, .sidebar) == plan
+                },
                 onProjectionRemovalCommitted: onProjectionRemovalCommitted
             ))
         }
@@ -4072,6 +4055,7 @@ class PromptViewModel: ObservableObject {
             if mutationContextIsCurrent() {
                 await report.merge(deleteResolvedStashedTabs(
                     targets: allArchivedTargets,
+                    plan: plan,
                     isMutationContextCurrent: mutationContextIsCurrent,
                     onProjectionRemovalCommitted: onProjectionRemovalCommitted
                 ))
@@ -4097,6 +4081,7 @@ class PromptViewModel: ObservableObject {
         await removeComposeTabs(
             withIDs: ids,
             reason: .stash,
+            source: .sidebar,
             onCascadeResolved: onCascadeResolved,
             isMutationContextCurrent: isMutationContextCurrent,
             onProjectionRemovalCommitted: onProjectionRemovalCommitted
@@ -4153,7 +4138,9 @@ class PromptViewModel: ObservableObject {
         withIDs ids: Set<UUID>,
         preferredActiveID: UUID? = nil,
         reason: ComposeTabRemovalReason = .close,
+        source: ChatRemovalSource = .tabs,
         expandCascade: Bool = true,
+        resolvedCascade: AgentSessionCascadePlan? = nil,
         onCascadeResolved: (@MainActor (AgentSessionCascadePlan) -> Void)? = nil,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil,
         postPreflightValidation: (@MainActor () -> Bool)? = nil,
@@ -4162,6 +4149,9 @@ class PromptViewModel: ObservableObject {
         guard !ids.isEmpty else {
             return ComposeTabMutationReport(noOpReasons: [reason])
         }
+        // A workspace save just before this command has queued a save of the open chat. Let it start
+        // first. During the save below, it would make that save count as out of date and refuse the command.
+        await Task.yield()
         guard
             let manager = workspaceManager,
             let workspace = manager.activeWorkspace,
@@ -4205,19 +4195,17 @@ class PromptViewModel: ObservableObject {
                 message: "A requested active chat is no longer available."
             )
         }
-        var resolvedIDs = ids
-        var archivedTargetsToDelete: Set<ArchivedTabMutationTarget> = []
-        if expandCascade, let composeTabCascadeResolver {
-            let cascadePlan = await composeTabCascadeResolver(ids, reason)
-            onCascadeResolved?(cascadePlan)
-            guard mutationContextIsCurrent() else {
-                return rejection(.mutationContextChanged, message: "The workspace or selection changed during cascade resolution.")
-            }
-            resolvedIDs.formUnion(cascadePlan.composeTabIDs)
-            if reason == .close {
-                archivedTargetsToDelete.formUnion(cascadePlan.archivedTargets)
-            }
+        func resolve() -> AgentSessionCascadePlan {
+            guard expandCascade else { return .init() }
+            return agentSessionCascadeSnapshotResolver?(ids, [], reason, source) ?? .init()
         }
+        let plan = resolvedCascade ?? resolve()
+        onCascadeResolved?(plan)
+        guard !plan.hasConflictingBinding else {
+            return rejection(.mutationContextChanged, message: "A related chat belongs to a different tab.")
+        }
+        let resolvedIDs = ids.union(plan.composeTabIDs)
+        let archivedTargetsToDelete = plan.archivedTargets
         let currentRequestedIDs = ids.intersection(Set(manager.workspaces[index].composeTabs.map(\.id)))
         guard currentRequestedIDs == initiallyPresentRequestedIDs else {
             return rejection(
@@ -4246,9 +4234,10 @@ class PromptViewModel: ObservableObject {
         let tabsBeingClosed = resolvedIDs.intersection(Set(tabs.map(\.id)))
         guard !tabsBeingClosed.isEmpty else {
             report.noOpReasons.insert(reason)
-            if reason == .close, expandCascade, !archivedTargetsToDelete.isEmpty {
+            if reason == .close, resolvedCascade == nil, !archivedTargetsToDelete.isEmpty {
                 await report.merge(deleteResolvedStashedTabs(
                     targets: archivedTargetsToDelete,
+                    plan: plan,
                     isMutationContextCurrent: mutationContextIsCurrent,
                     onProjectionRemovalCommitted: onProjectionRemovalCommitted
                 ))
@@ -4260,14 +4249,13 @@ class PromptViewModel: ObservableObject {
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed before preflight.")
         }
-        let sessionIDsByTabID: [UUID: UUID]
         switch await runComposeTabsRemovalPreflight(
             tabsBeingClosed,
             reason: reason,
             workspaceID: workspace.id
         ) {
-        case let .proceed(ids):
-            sessionIDsByTabID = ids
+        case .proceed:
+            break
         case let .abort(failure):
             logComposeTabRemovalAbort(failure)
             return ComposeTabMutationReport(rejections: [ComposeTabMutationRejection(
@@ -4280,29 +4268,9 @@ class PromptViewModel: ObservableObject {
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed during preflight.")
         }
-        if expandCascade, composeTabCascadeResolver != nil {
-            guard let agentSessionCascadeSnapshotResolver else {
-                return rejection(.mutationContextChanged, message: "Related chat verification is unavailable.")
-            }
-            let freshCascadePlan = agentSessionCascadeSnapshotResolver(ids, [], reason)
-            let freshResolvedIDs = ids.union(freshCascadePlan.composeTabIDs)
-            let freshArchivedTargets = reason == .close ? freshCascadePlan.archivedTargets : []
-            guard freshResolvedIDs == resolvedIDs,
-                  freshArchivedTargets == archivedTargetsToDelete
-            else {
-                return rejection(
-                    .mutationContextChanged,
-                    message: "The related chat set changed during required persistence."
-                )
-            }
-        }
-        if let postPreflightValidation {
-            guard postPreflightValidation() else {
-                return rejection(
-                    .mutationContextChanged,
-                    message: "The related chat set changed during required persistence."
-                )
-            }
+        let unchanged = postPreflightValidation?() ?? (resolve() == plan)
+        guard unchanged else {
+            return rejection(.mutationContextChanged, message: "The related chats changed during required persistence.")
         }
         guard mutationContextIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or selection changed after cascade verification.")
@@ -4345,9 +4313,10 @@ class PromptViewModel: ObservableObject {
         tabs.removeAll { resolvedIDs.contains($0.id) }
         guard tabs.count != originalCount else {
             report.noOpReasons.insert(reason)
-            if reason == .close, expandCascade, !archivedTargetsToDelete.isEmpty {
+            if reason == .close, resolvedCascade == nil, !archivedTargetsToDelete.isEmpty {
                 await report.merge(deleteResolvedStashedTabs(
                     targets: archivedTargetsToDelete,
+                    plan: plan,
                     isMutationContextCurrent: mutationContextIsCurrent,
                     onProjectionRemovalCommitted: onProjectionRemovalCommitted
                 ))
@@ -4381,15 +4350,16 @@ class PromptViewModel: ObservableObject {
             manager.pollAndSaveState()
             await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
                 tabsBeingClosed,
-                sessionIDsByTabID: sessionIDsByTabID,
+                chatsByTabID: plan.composeChatsForCleanup,
                 worktreeScopedTabIDs: worktreeScopedTabIDs,
                 reason: reason,
                 workspaceID: workspace.id
             ))
-            if reason == .close, expandCascade, !archivedTargetsToDelete.isEmpty {
+            if reason == .close, resolvedCascade == nil, !archivedTargetsToDelete.isEmpty {
                 await report.merge(deleteResolvedStashedTabs(
                     targets: archivedTargetsToDelete,
-                    isMutationContextCurrent: mutationContextIsCurrent,
+                    plan: plan,
+                    isMutationContextCurrent: mutationOwnerIsCurrent,
                     onProjectionRemovalCommitted: onProjectionRemovalCommitted
                 ))
             }
@@ -4440,15 +4410,16 @@ class PromptViewModel: ObservableObject {
         manager.pollAndSaveState()
         await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
             tabsBeingClosed,
-            sessionIDsByTabID: sessionIDsByTabID,
+            chatsByTabID: plan.composeChatsForCleanup,
             worktreeScopedTabIDs: worktreeScopedTabIDs,
             reason: reason,
             workspaceID: workspace.id
         ))
-        if reason == .close, expandCascade, !archivedTargetsToDelete.isEmpty {
+        if reason == .close, resolvedCascade == nil, !archivedTargetsToDelete.isEmpty {
             await report.merge(deleteResolvedStashedTabs(
                 targets: archivedTargetsToDelete,
-                isMutationContextCurrent: mutationContextIsCurrent,
+                plan: plan,
+                isMutationContextCurrent: mutationOwnerIsCurrent,
                 onProjectionRemovalCommitted: onProjectionRemovalCommitted
             ))
         }
@@ -4604,8 +4575,9 @@ class PromptViewModel: ObservableObject {
         _ id: UUID,
         isMutationContextCurrent: (@MainActor () -> Bool)? = nil
     ) async -> ComposeTabMutationReport {
-        await stashComposeTabs(
+        await removeComposeTabs(
             withIDs: [id],
+            reason: .stash,
             isMutationContextCurrent: isMutationContextCurrent
         )
     }
@@ -4706,6 +4678,7 @@ class PromptViewModel: ObservableObject {
     @MainActor
     private func deleteResolvedStashedTabs(
         targets: Set<ArchivedTabMutationTarget>,
+        plan: AgentSessionCascadePlan,
         isMutationContextCurrent: (@MainActor () -> Bool)?,
         onProjectionRemovalCommitted: ComposeTabsProjectionRemovalCallback? = nil
     ) async -> ComposeTabMutationReport {
@@ -4756,14 +4729,13 @@ class PromptViewModel: ObservableObject {
         }
         let stashedTabsToDelete = currentStashedTabs.filter { stashedTabIDs.contains($0.id) }
         let tabIDs = Set(stashedTabsToDelete.map(\.tab.id))
-        let sessionIDsByTabID: [UUID: UUID]
         switch await runComposeTabsRemovalPreflight(
             tabIDs,
             reason: .deleteStashed,
             workspaceID: workspace.id
         ) {
-        case let .proceed(ids):
-            sessionIDsByTabID = ids
+        case .proceed:
+            break
         case let .abort(failure):
             logComposeTabRemovalAbort(failure)
             report.rejections.append(ComposeTabMutationRejection(
@@ -4784,18 +4756,9 @@ class PromptViewModel: ObservableObject {
             report.merge(contextRejection("A targeted archived chat changed during preflight."))
             return report
         }
-        if stashedTabCascadeResolver != nil {
-            guard let agentSessionCascadeSnapshotResolver else {
-                report.merge(contextRejection("Related chat verification is unavailable."))
-                return report
-            }
-            let freshCascadePlan = agentSessionCascadeSnapshotResolver([], targets, .deleteStashed)
-            guard freshCascadePlan.composeTabIDs.isEmpty,
-                  targets.union(freshCascadePlan.archivedTargets) == targets
-            else {
-                report.merge(contextRejection("The related chat set changed during required persistence."))
-                return report
-            }
+        let fresh = agentSessionCascadeSnapshotResolver?([], targets, .deleteStashed, .sidebar) ?? .init()
+        guard !fresh.hasConflictingBinding, fresh.composeChats.isEmpty, fresh.archivedChats == plan.archivedChats else {
+            return contextRejection("The related chats changed during required persistence.")
         }
         manager.workspaces[index].stashedTabs = freshStashedTabs.filter { !stashedTabIDs.contains($0.id) }
         loadComposeTabsFromWorkspace(manager.workspaces[index])
@@ -4805,7 +4768,7 @@ class PromptViewModel: ObservableObject {
         report.removedStashedTabIDs.formUnion(stashedTabsToDelete.map(\.id))
         await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
             tabIDs,
-            sessionIDsByTabID: sessionIDsByTabID,
+            chatsByTabID: Dictionary(plan.archivedChats.map { ($0.key.tabID, $0.value) }, uniquingKeysWith: { first, _ in first }),
             worktreeScopedTabIDs: Set(stashedTabsToDelete.lazy.filter { $0.tab.worktreeScope != nil }.map(\.tab.id)),
             reason: .deleteStashed,
             workspaceID: workspace.id

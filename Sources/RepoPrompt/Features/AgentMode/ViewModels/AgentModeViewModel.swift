@@ -1094,7 +1094,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         ) {
             self.promptManager = promptManager
             self.workspaceManager = workspaceManager
-            installPromptManagerCascadeResolvers(promptManager)
+            installPromptManagerCascadeResolver(promptManager)
             installAgentSessionLifecycleProjectionAuthority()
         }
 
@@ -1381,13 +1381,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             sessionIndexStore.setSessionIndex(entries)
             sessionIndexStore.rebuildSessionSortDatesFromIndex()
             sessionIndexStore.setSessionListCacheReadyDirectly(true)
-        }
-
-        func test_sessionTreeCascadePlan(
-            forComposeTabIDs tabIDs: Set<UUID>,
-            reason: PromptViewModel.ComposeTabRemovalReason
-        ) -> PromptViewModel.AgentSessionCascadePlan {
-            sessionTreeCascadePlan(forComposeTabIDs: tabIDs, reason: reason)
         }
 
         func test_flushPendingUIRefresh() {
@@ -3512,7 +3505,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func setupObservers() {
         guard let promptManager else { return }
-        installPromptManagerCascadeResolvers(promptManager)
+        installPromptManagerCascadeResolver(promptManager)
         installAgentSessionLifecycleProjectionAuthority()
 
         // Observe post-storage tab changes. This notification does not replay the current value;
@@ -3532,7 +3525,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // Required persistence is the only vetoable removal phase.
         listeners.addToken(
             promptManager.setComposeTabsRemovalPreflight { [weak self] tabIDs, reason, workspaceID in
-                guard let self else { return .proceed(sessionIDsByTabID: [:]) }
+                guard let self else { return .proceed }
                 return await preflightComposeTabsRemoval(tabIDs, reason: reason, workspaceID: workspaceID)
             }
         ) { [weak promptManager] token in
@@ -3547,10 +3540,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             promptManager?.removeComposeTabsWillCloseListener(token)
         }
         listeners.addToken(
-            promptManager.addComposeTabsDidRemoveListener { [weak self] tabIDs, sessionIDsByTabID, reason, workspaceID in
+            promptManager.addComposeTabsDidRemoveListener { [weak self] tabIDs, chatsByTabID, reason, workspaceID in
                 guard let self else { return [] }
                 return await handleComposeTabsDidRemove(
-                    tabIDs, sessionIDsByTabID: sessionIDsByTabID, reason: reason, workspaceID: workspaceID
+                    tabIDs, chatsByTabID: chatsByTabID, reason: reason, workspaceID: workspaceID
                 )
             }
         ) { [weak promptManager] token in
@@ -3930,27 +3923,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private func installPromptManagerCascadeResolvers(_ promptManager: PromptViewModel) {
-        promptManager.composeTabCascadeResolver = { [weak self] tabIDs, reason in
+    private func installPromptManagerCascadeResolver(_ promptManager: PromptViewModel) {
+        promptManager.agentSessionCascadeSnapshotResolver = { [weak self] composeTabIDs, archivedTargets, reason, source in
             guard let self else { return .init() }
-            return await MainActor.run {
-                self.sessionTreeCascadePlan(forComposeTabIDs: tabIDs, reason: reason)
-            }
-        }
-        promptManager.stashedTabCascadeResolver = { [weak self] stashedTabIDs in
-            guard let self else { return .init() }
-            return await MainActor.run {
-                self.sessionTreeCascadePlan(forComposeTabIDs: [], stashedTabIDs: stashedTabIDs, reason: .close)
-            }
-        }
-        promptManager.agentSessionCascadeSnapshotResolver = makeAgentSessionCascadeSnapshotResolver()
-    }
-
-    private func makeAgentSessionCascadeSnapshotResolver() -> PromptViewModel.AgentSessionCascadeSnapshotResolver {
-        { [weak self] composeTabIDs, archivedTargets, reason in
-            guard let self else { return .init() }
+            // Only a sidebar row identifies a chat when its tab has no link.
+            let roots = source == .tabs ? composeTabIDs.filter { self.hasLinkedAgentSession(for: $0) } : composeTabIDs
             return sessionTreeCascadePlan(
-                forComposeTabIDs: composeTabIDs, stashedTabIDs: Set(archivedTargets.map(\.stashedTabID)), reason: reason
+                forComposeTabIDs: roots, stashedTabIDs: Set(archivedTargets.map(\.stashedTabID)), reason: reason
             )
         }
     }
@@ -4001,76 +3980,62 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         stashedTabIDs: Set<UUID> = [],
         reason: PromptViewModel.ComposeTabRemovalReason
     ) -> PromptViewModel.AgentSessionCascadePlan {
-        let rootSessionIDs = sessionTreeRootSessionIDs(composeTabIDs: tabIDs, stashedTabIDs: stashedTabIDs)
-        guard !rootSessionIDs.isEmpty else {
-            return .init()
+        let nodes = sessionTreeNodes(removing: reason)
+        let archive = Dictionary(uniqueKeysWithValues: (workspaceManager?.activeWorkspace?.stashedTabs ?? []).map {
+            ($0.id, PromptViewModel.ArchivedTabMutationTarget(stashedTabID: $0.id, tabID: $0.tab.id))
+        })
+        var children: [UUID: [UUID]] = [:]
+        var stack: [(id: UUID, owner: UUID)] = []
+        for (id, node) in nodes {
+            if !node.composeTabIDs.isDisjoint(with: tabIDs) || !node.stashedTabIDs.isDisjoint(with: stashedTabIDs) {
+                stack.append((id, id))
+            }
+            if let parent = node.parentSessionID {
+                children[parent, default: []].append(id)
+            }
         }
-        let nodes = sessionTreeNodes()
-        let descendantSessionIDs = descendantSessionTreeIDs(startingWith: rootSessionIDs, nodes: nodes)
+
+        // An older child can still belong to the thread after its tab starts showing another chat.
+        // Delete its file with the nearest ancestor that still has a tab.
+        var chats: [UUID: PromptViewModel.RemovalChat] = [:]
+        var visited: Set<UUID> = []
+        while let (id, parent) = stack.popLast() {
+            guard visited.insert(id).inserted, let node = nodes[id] else { continue }
+            let attached = !node.composeTabIDs.isEmpty || !node.stashedTabIDs.isEmpty
+            let owner = attached ? id : parent
+            if attached {
+                chats[id] = .init(id: id)
+            } else if reason != .stash, ownerValidatedSessionIndex[id] != nil {
+                chats[owner]?.detachedChildren.insert(id)
+            }
+            for child in children[id] ?? [] {
+                stack.append((child, owner))
+            }
+        }
+
         var plan = PromptViewModel.AgentSessionCascadePlan()
-        for sessionID in descendantSessionIDs {
-            guard let node = nodes[sessionID] else { continue }
-            // A tab can occur under more than one saved chat. Keep every claim for the command to check.
-            for tabID in node.composeTabIDs where !tabIDs.contains(tabID) {
-                plan.composeSessionIDs[tabID, default: []].insert(sessionID)
+        for (id, chat) in chats {
+            guard let node = nodes[id] else { continue }
+            if node.hasConflictingBinding {
+                plan.hasConflictingBinding = true
+            }
+            for tabID in node.composeTabIDs {
+                plan.composeChats[tabID] = chat
             }
             if reason != .stash {
-                for id in node.stashedTabIDs where !stashedTabIDs.contains(id) {
-                    plan.stashedSessionIDs[id] = sessionID
+                for target in node.stashedTabIDs.compactMap({ archive[$0] }) {
+                    plan.archivedChats[target] = chat
                 }
             }
         }
-        plan.composeTabIDs = Set(plan.composeSessionIDs.keys)
-        plan.archivedTargets = archivedMutationTargets(for: Set(plan.stashedSessionIDs.keys))
         return plan
     }
 
-    private func archivedMutationTargets(
-        for stashedTabIDs: Set<UUID>
-    ) -> Set<PromptViewModel.ArchivedTabMutationTarget> {
-        let stashedTabs = workspaceManager?.activeWorkspace?.stashedTabs ?? []
-        return Set(stashedTabs.compactMap { stashedTab -> PromptViewModel.ArchivedTabMutationTarget? in
-            guard stashedTabIDs.contains(stashedTab.id) else { return nil }
-            return .init(stashedTabID: stashedTab.id, tabID: stashedTab.tab.id)
-        })
-    }
-
-    private func sessionTreeRootSessionIDs(
-        composeTabIDs: Set<UUID>,
-        stashedTabIDs: Set<UUID>
-    ) -> Set<UUID> {
+    private func sessionTreeNodes(removing reason: PromptViewModel.ComposeTabRemovalReason? = nil) -> [UUID: SessionTreeNode] {
         let currentWorkspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
-        let composeTabsByID = Dictionary(
-            uniqueKeysWithValues: (promptManager?.currentComposeTabs ?? currentWorkspace?.composeTabs ?? [])
-                .map { ($0.id, $0) }
-        )
-        let stashedTabsByID = Dictionary(
-            uniqueKeysWithValues: (currentWorkspace?.stashedTabs ?? [])
-                .map { ($0.id, $0) }
-        )
-        var rootSessionIDs: Set<UUID> = []
-        for tabID in composeTabIDs {
-            let composeTab = composeTabsByID[tabID]
-            if let sessionID = composeTab.flatMap({ authoritativeSessionID(for: $0) })
-                ?? preferredSidebarEntry(for: tabID, tabName: composeTab?.name)?.id
-            {
-                rootSessionIDs.insert(sessionID)
-            }
-        }
-        for stashedTabID in stashedTabIDs {
-            guard let stashedTab = stashedTabsByID[stashedTabID] else { continue }
-            if let sessionID = authoritativeSessionID(for: stashedTab.tab)
-                ?? preferredSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name)?.id
-            {
-                rootSessionIDs.insert(sessionID)
-            }
-        }
-        return rootSessionIDs
-    }
-
-    private func sessionTreeNodes() -> [UUID: SessionTreeNode] {
-        let currentWorkspace = workspaceManager?.activeWorkspace ?? lastKnownWorkspaceSnapshot
-        let composeTabs = promptManager?.currentComposeTabs ?? currentWorkspace?.composeTabs ?? []
+        let composeTabs = reason == nil
+            ? (promptManager?.currentComposeTabs ?? currentWorkspace?.composeTabs ?? [])
+            : (currentWorkspace?.composeTabs ?? [])
         let stashedTabs = currentWorkspace?.stashedTabs ?? []
         let validComposeTabIDs = Set(composeTabs.map(\.id))
         let validStashedTabIDs = Set(stashedTabs.map(\.tab.id))
@@ -4118,42 +4083,46 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             merge(
                 sessionID: sessionID,
-                parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID : nil,
-                composeTabID: session.tabID
+                parentSessionID: session.hasLoadedPersistedState ? session.parentSessionID : nil
             )
         }
         for entry in ownerValidatedSessionIndex.values {
             guard validComposeTabIDs.contains(entry.tabID) || validStashedTabIDs.contains(entry.tabID) else {
                 continue
             }
-            if let explicitSessionID = explicitSessionIDByTabID[entry.tabID],
-               explicitSessionID != entry.id
-            {
-                continue
+            if reason == nil {
+                if let explicit = explicitSessionIDByTabID[entry.tabID], explicit != entry.id {
+                    continue
+                }
+                if let other = explicitTabIDBySessionID[entry.id], other != entry.tabID {
+                    continue
+                }
             }
-            if let explicitTabID = explicitTabIDBySessionID[entry.id],
-               explicitTabID != entry.tabID
-            {
-                continue
-            }
-            merge(
-                sessionID: entry.id,
-                parentSessionID: entry.parentSessionID,
-                composeTabID: validComposeTabIDs.contains(entry.tabID) ? entry.tabID : nil
-            )
+            merge(sessionID: entry.id, parentSessionID: entry.parentSessionID)
         }
+        let entries = AgentModeSidebarSessionBuilder.sidebarEntryMap(
+            for: composeTabs,
+            tabNameByID: [:],
+            explicitSessionIDByTabID: explicitSessionIDByTabID.filter { validComposeTabIDs.contains($0.key) },
+            indexEntriesBySessionID: ownerValidatedSessionIndex
+        )
         for tab in composeTabs {
-            if let sessionID = explicitSessionIDByTabID[tab.id]
-                ?? preferredSidebarEntry(for: tab.id, tabName: tab.name)?.id
-            {
+            if let sessionID = explicitSessionIDByTabID[tab.id] ?? entries[tab.id]?.id {
                 merge(sessionID: sessionID, parentSessionID: nil, composeTabID: tab.id)
+                if let stored = tab.activeAgentSessionID, stored != sessionID {
+                    nodes[sessionID]?.hasConflictingBinding = true
+                }
+                if explicitSessionIDByTabID[tab.id] == nil, explicitTabIDBySessionID[sessionID] != nil {
+                    nodes[sessionID]?.hasConflictingBinding = true
+                }
             }
         }
         for stashedTab in stashedTabs {
-            if let sessionID = explicitSessionIDByTabID[stashedTab.tab.id]
-                ?? preferredSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name)?.id
-            {
+            if let sessionID = archivedSessionID(for: stashedTab.tab) {
                 merge(sessionID: sessionID, parentSessionID: nil, stashedTabID: stashedTab.id)
+                if reason != .stash, stashedTab.tab.activeAgentSessionID == nil, explicitTabIDBySessionID[sessionID] != nil {
+                    nodes[sessionID]?.hasConflictingBinding = true
+                }
             }
         }
         return nodes
@@ -11496,20 +11465,23 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return .complete
     }
 
+    private func hasChatBinding(_ sessionID: UUID, in workspaceID: UUID? = nil) -> Bool {
+        if sessions.values.contains(where: { $0.activeAgentSessionID == sessionID }) {
+            return true
+        }
+        let workspaces = workspaceManager?.workspaces ?? lastKnownWorkspaceSnapshot.map { [$0] } ?? []
+        return workspaces.contains { workspace in
+            guard workspaceID == nil || workspace.id == workspaceID else { return false }
+            return workspace.composeTabs.contains { $0.activeAgentSessionID == sessionID }
+                || workspace.stashedTabs.contains { $0.tab.activeAgentSessionID == sessionID }
+        }
+    }
+
     private func provisionalArtifactsHaveSuccessor(
         _ pending: PendingMCPSessionTargetDiscard,
         sessionID: UUID
     ) -> Bool {
-        if sessions.values.contains(where: { $0.activeAgentSessionID == sessionID }) {
-            return true
-        }
-        let workspaces = workspaceManager?.workspaces
-            ?? lastKnownWorkspaceSnapshot.map { [$0] }
-            ?? []
-        if workspaces.contains(where: { workspace in
-            workspace.composeTabs.contains(where: { $0.activeAgentSessionID == sessionID })
-                || workspace.stashedTabs.contains(where: { $0.tab.activeAgentSessionID == sessionID })
-        }) {
+        if hasChatBinding(sessionID) {
             return true
         }
         if let currentIndexEntry = ownerValidatedSessionIndex[sessionID] {
@@ -11536,6 +11508,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         sessions.removeValue(forKey: target.tabID)
         tabsWithActiveAgentRun.remove(target.tabID)
         mcpControlledTabIDs.remove(target.tabID)
+        guard target.origin != .createdForSessionResume else { return }
         await promptManager?.closeComposeTab(target.tabID)
     }
 
@@ -16110,18 +16083,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 message: "A target session changed after required persistence completed."
             ))
         }
-        // After the tabs leave the workspace, looking up a tab can find an older chat.
-        var sessionIDsByTabID: [UUID: UUID] = [:]
-        if reason == .deleteStashed {
-            for stash in workspaceManager?.activeWorkspace?.stashedTabs ?? [] where tabIDs.contains(stash.tab.id) {
-                sessionIDsByTabID[stash.tab.id] = archivedSessionID(for: stash.tab)
-            }
-        } else {
-            for tabID in tabIDs {
-                sessionIDsByTabID[tabID] = boundSessionID(for: tabID)
-            }
-        }
-        return .proceed(sessionIDsByTabID: sessionIDsByTabID)
+        return .proceed
     }
 
     /// The archive removes the tab's MCP routing before it drops the chat. A Codex start that waits for
@@ -16137,7 +16099,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     func handleComposeTabsDidRemove(
         _ tabIDs: Set<UUID>,
-        sessionIDsByTabID: [UUID: UUID] = [:],
+        chatsByTabID: [UUID: PromptViewModel.RemovalChat] = [:],
         reason: PromptViewModel.ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> [PromptViewModel.ComposeTabPostRemovalIssue] {
@@ -16153,11 +16115,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             var failures: [UUID: Error] = [:]
             var visited: Set<UUID> = []
             for tabID in orderedTabIDs where removedTabIDs.contains(tabID) {
-                guard let id = sessionIDsByTabID[tabID], visited.insert(id).inserted else { continue }
-                do {
-                    try await agentSessionDeleter(id, workspace)
-                } catch {
-                    failures[tabID] = error
+                guard let chat = chatsByTabID[tabID] else { continue }
+                for id in chat.sessionIDs where visited.insert(id).inserted {
+                    guard !hasChatBinding(id, in: workspaceID) else {
+                        issues.append(.init(tabID: tabID, reason: reason, message: "The chat was recreated before durable cleanup."))
+                        continue
+                    }
+                    do {
+                        try await agentSessionDeleter(id, workspace)
+                    } catch {
+                        failures[tabID] = error
+                    }
                 }
             }
             return failures
@@ -16290,7 +16258,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             #endif
             let capturedSession = capturedSessionsByTabID[tabID] ?? nil
-            let boundID = sessionIDsByTabID[tabID] ?? capturedSession?.activeAgentSessionID
+            let boundID = chatsByTabID[tabID]?.id ?? capturedSession?.activeAgentSessionID
             if let session = capturedSession {
                 if sessions[tabID] == nil {
                     removePendingUIRefresh(for: tabID)
@@ -16343,7 +16311,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                workspaceManager == nil || workspaceManager?.activeWorkspaceID == workspaceID,
                tabCleanupIsStillOwned
             {
-                if let id = sessionIDsByTabID[tabID] {
+                for id in chatsByTabID[tabID]?.sessionIDs ?? [] where !hasChatBinding(id, in: workspaceID) {
                     removeSessionIndex(sessionID: id)
                 }
                 tabDraftText.removeValue(forKey: tabID)

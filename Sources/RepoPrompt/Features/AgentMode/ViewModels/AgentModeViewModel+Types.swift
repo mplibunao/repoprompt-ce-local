@@ -1007,6 +1007,7 @@ extension AgentModeViewModel {
         var parentSessionID: UUID?
         var composeTabIDs: Set<UUID> = []
         var stashedTabIDs: Set<UUID> = []
+        var hasConflictingBinding = false
     }
 
     struct AgentExecutionWorktreeSelection: Equatable, Identifiable {

@@ -686,7 +686,7 @@ extension AgentModeViewModel {
             pinTabIDs: [],
             unpinTabIDs: [],
             sessionIDs: sessionIDs,
-            confirmedCascade: resolve([], archived, .close)
+            confirmedCascade: resolve([], archived, .close, .sidebar)
         ))
     }
 
