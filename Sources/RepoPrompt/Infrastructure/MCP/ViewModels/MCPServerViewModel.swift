@@ -1820,10 +1820,6 @@ final class MCPServerViewModel: ObservableObject {
                 maximumSeedCount: maximumSeedCount
             )
         },
-        boundTabID: { [weak self] connectionID in
-            guard let self, let connectionID else { return nil }
-            return boundTabID(forConnection: connectionID)
-        },
         mapFileManagerErrorToMCP: { [weak self] error, action, path in
             guard let self else { return MCPError.internalError("Window deallocated while mapping file manager error") }
             return await mapFileManagerErrorToMCP(error, action: action, path: path)
@@ -1877,6 +1873,10 @@ final class MCPServerViewModel: ObservableObject {
         resolveFileToolLookupContext: { [weak self] metadata in
             guard let self else { return .visibleWorkspace }
             return await resolveFileToolLookupContext(from: metadata)
+        },
+        lookupContext: { [weak self] tab in
+            guard let self else { return AgentWorkspaceLookupContextResolver.failClosedLookupContext }
+            return await lookupContext(for: tab)
         },
         requiredFileToolLookupContext: { [weak self] metadata in
             guard let self else {
@@ -2006,6 +2006,10 @@ final class MCPServerViewModel: ObservableObject {
             guard let self else { return MCPServerViewModel.AddStoredSelectionResult(selection: existing, invalidPaths: [], resolvedMap: [:], mutated: false, codemapUnavailable: []) }
             return await addStoredSelectionPaths(existing: existing, paths: paths, rawPaths: rawPaths, mode: mode, lookupRootScope: lookupRootScope)
         },
+        selectCreatedFile: { [weak self] path, tab, connectionID, lookupContext in
+            guard let self else { return nil }
+            return await selectCreatedFile(path, in: tab, connectionID: connectionID, lookupContext: lookupContext)
+        },
         removeStoredSelectionPaths: { [weak self] existing, paths, rawPaths, mode, lookupRootScope in
             guard let self else { return (existing, [], [:], false) }
             return await removeStoredSelectionPaths(existing: existing, paths: paths, rawPaths: rawPaths, mode: mode, lookupRootScope: lookupRootScope)
@@ -2090,13 +2094,14 @@ final class MCPServerViewModel: ObservableObject {
                 lookupContext: lookupContext
             )
         },
-        enqueueReadFileAutoSelection: { [weak self] reply, requestedPath, absolutePhysicalPath, metadata, authority in
+        enqueueReadFileAutoSelection: { [weak self] reply, requestedPath, absolutePhysicalPath, metadata, tab, authority in
             guard let self else { throw MCPError.internalError("Window deallocated while enqueuing read_file auto-selection") }
             return try await enqueueReadFileAutoSelection(
                 reply: reply,
                 requestedPath: requestedPath,
                 absolutePhysicalPath: absolutePhysicalPath,
                 metadata: metadata,
+                tab: tab,
                 authority: authority
             )
         },
@@ -2104,7 +2109,7 @@ final class MCPServerViewModel: ObservableObject {
             guard let self else { throw MCPError.internalError("Window deallocated while draining read_file auto-selection") }
             return try await drainReadFileAutoSelection(metadata: metadata, requirement: requirement)
         },
-        enqueueFileSearchAutoSelection: { [weak self] mode, contextLines, reply, resolvedPhysicalPaths, metadata, authority in
+        enqueueFileSearchAutoSelection: { [weak self] mode, contextLines, reply, resolvedPhysicalPaths, metadata, tab, authority in
             guard let self else { throw MCPError.internalError("Window deallocated while enqueuing file_search auto-selection") }
             return try await enqueueFileSearchAutoSelection(
                 mode: mode,
@@ -2112,6 +2117,7 @@ final class MCPServerViewModel: ObservableObject {
                 reply: reply,
                 resolvedPhysicalPaths: resolvedPhysicalPaths,
                 metadata: metadata,
+                tab: tab,
                 authority: authority
             )
         },
@@ -2171,11 +2177,12 @@ final class MCPServerViewModel: ObservableObject {
             guard let self else { return "" }
             return await buildTabClipboardContent(cfg: cfg, context: context)
         },
-        writePromptExportFile: { [weak self] path, content, lookupRootScope, mutationRootMappings in
+        writePromptExportFile: { [weak self] path, content, selectedPaths, lookupRootScope, mutationRootMappings in
             guard let self else { throw MCPError.internalError("Window deallocated while exporting prompt") }
             return try await writePromptExportFile(
                 path: path,
                 content: content,
+                selectedPaths: selectedPaths,
                 lookupRootScope: lookupRootScope,
                 mutationRootMappings: mutationRootMappings
             )
@@ -2218,7 +2225,7 @@ final class MCPServerViewModel: ObservableObject {
         execution: windowToolExecutionCapabilities
     )
     @MainActor
-    private lazy var gitToolProvider = MCPGitToolProvider(
+    lazy var gitToolProvider = MCPGitToolProvider(
         runtime: windowToolRuntime,
         context: windowToolContextCapabilities,
         selection: windowToolSelectionCapabilities
@@ -4478,6 +4485,7 @@ final class MCPServerViewModel: ObservableObject {
         } else {
             await service.currentRequestConnectionID()
         }
+        try requireBoundTab(of: ServerNetworkManager.currentExplicitWindowRoutingHint)
         let requiresBoundAgentSessionContext = switch intent {
         case .setStatus, .shareThoughts, .waitForInstruction, .askUser:
             true
@@ -4700,8 +4708,15 @@ final class MCPServerViewModel: ObservableObject {
         } else {
             .unknown
         }
+        let clientName: String? = if let connectionID {
+            await ServerNetworkManager.shared.clientIdentifier(forConnection: connectionID)
+        } else {
+            await service.currentRequestClientName()
+        }
 
+        // From this check until the tab is read, nothing waits, so the binding can't change in between.
         let explicitHint = try explicitContextBuilderHint(args: args, targetWindow: targetWindow)
+        try targetWindow.mcpServer.requireBoundTab(of: ServerNetworkManager.currentExplicitWindowRoutingHint)
         let existingBinding = connectionID.flatMap { existingTabContextBindingAcrossWindows(for: $0) }
         if let existingBinding,
            existingBinding.windowID != targetWindow.windowID
@@ -4716,12 +4731,6 @@ final class MCPServerViewModel: ObservableObject {
         }
         if purpose == .agentModeRun, explicitHint != nil {
             throw MCPError.invalidParams("Agent Mode context_builder cannot replace the invoking run-scoped tab context with an explicit context_id. Retry without an explicit context override.")
-        }
-
-        let clientName: String? = if let connectionID {
-            await ServerNetworkManager.shared.clientIdentifier(forConnection: connectionID)
-        } else {
-            await service.currentRequestClientName()
         }
 
         // Stage 1 chooses the invoking tab. Only here may an outside caller with no hint and no
@@ -5077,6 +5086,7 @@ final class MCPServerViewModel: ObservableObject {
         requestedPath: String,
         absolutePhysicalPath: String,
         metadata: RequestMetadata,
+        tab: TabContextSnapshot,
         authority: FrozenFileToolAuthority
     ) async throws -> Bool {
         #if DEBUG || EDIT_FLOW_PERF
@@ -5096,19 +5106,6 @@ final class MCPServerViewModel: ObservableObject {
             capturedPurpose
         } else {
             await ServerNetworkManager.shared.runPurpose(for: connectionID)
-        }
-        do {
-            _ = try resolveTabContextSnapshot(
-                from: metadata,
-                toolName: "enqueueReadFileAutoSelection"
-            )
-        } catch {
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.ReadFile.AutoSelect.eligibilityResolution,
-                eligibilityResolution,
-                EditFlowPerf.Dimensions(outcome: "invalidContext")
-            )
-            throw error
         }
         let hasVirtualContext = true
         let shouldApply = AutoSliceSelection.shouldApply(
@@ -5157,14 +5154,7 @@ final class MCPServerViewModel: ObservableObject {
             intent: intent,
             resolvedPaths: [absolutePhysicalPath]
         )
-        let currentResolvedContext = try resolveTabContextSnapshot(
-            from: metadata,
-            toolName: "enqueueReadFileAutoSelection"
-        )
-        // Auto-selection batches persist through the connection's stored binding. A run-free
-        // hint has none, so the read succeeds without mutating the hinted tab's selection.
-        guard !currentResolvedContext.isRunFreeHint else { return false }
-        let key = try readFileAutoSelectionContextKey(resolvedContext: currentResolvedContext, metadata: metadata)
+        guard let key = readFileAutoSelectionContextKey(forReadOf: tab, connectionID: connectionID) else { return false }
         guard readFileAutoSelectionCoordinator.enqueue(
             intent: intent,
             authority: authority,
@@ -6022,6 +6012,7 @@ final class MCPServerViewModel: ObservableObject {
         reply: ToolResultDTOs.SearchResultDTO,
         resolvedPhysicalPaths: [String],
         metadata: RequestMetadata,
+        tab: TabContextSnapshot,
         authority: FrozenFileToolAuthority
     ) async throws -> Bool {
         let shapeEligibility = EditFlowPerf.begin(
@@ -6064,20 +6055,6 @@ final class MCPServerViewModel: ObservableObject {
         } else {
             await ServerNetworkManager.shared.runPurpose(for: connectionID)
         }
-        let resolvedContext: ResolvedTabContextSnapshot
-        do {
-            resolvedContext = try resolveTabContextSnapshot(
-                from: metadata,
-                toolName: "enqueueFileSearchAutoSelection"
-            )
-        } catch {
-            EditFlowPerf.end(
-                EditFlowPerf.Stage.Search.AutoSelect.agentEligibility,
-                agentEligibility,
-                EditFlowPerf.Dimensions(outcome: "invalidContext")
-            )
-            throw error
-        }
         let shouldApply = AutoSliceSelection.shouldApply(
             purpose: purpose,
             hasVirtualContext: true
@@ -6109,7 +6086,14 @@ final class MCPServerViewModel: ObservableObject {
             intent: intent,
             resolvedPaths: resolvedPhysicalPaths
         )
-        let key = try readFileAutoSelectionContextKey(resolvedContext: resolvedContext, metadata: metadata)
+        guard let key = readFileAutoSelectionContextKey(forReadOf: tab, connectionID: connectionID) else {
+            EditFlowPerf.end(
+                EditFlowPerf.Stage.Search.AutoSelect.mutation,
+                mutation,
+                EditFlowPerf.Dimensions(outcome: "skippedOtherTab")
+            )
+            return false
+        }
         let accepted = readFileAutoSelectionCoordinator.enqueue(
             intent: intent,
             authority: authority,
@@ -7280,7 +7264,7 @@ final class MCPServerViewModel: ObservableObject {
         try await requireWorkspaceForTool(MCPWindowToolName.fileActions)
         try Task.checkCancellation()
         let metadata = await captureRequestMetadata()
-        var (resolvedContext, lookupContext) = try await resolveMutationFileToolContext(
+        let (resolvedContext, lookupContext) = try await resolveMutationFileToolContext(
             from: metadata,
             toolName: MCPWindowToolName.fileActions
         )
@@ -7299,7 +7283,6 @@ final class MCPServerViewModel: ObservableObject {
         try Task.checkCancellation()
         let effectivePath = lookupContext.translateInputPath(path)
         let effectiveNewPath = newPath.map { lookupContext.translateInputPath($0) }
-        let shouldSelectCreatedFileInActiveUI = false
         let store = promptVM.workspaceFileContextStore
         let mutationRootMappings = await lookupContext.domainMutationPhysicalRootMappings(store: store)
         MCPToolExecutionHandlerPhaseContext.report(.fileActionsPreMutationChecks, transition: .completed)
@@ -7318,6 +7301,7 @@ final class MCPServerViewModel: ObservableObject {
         MCPToolExecutionHandlerPhaseContext.report(.fileActionsCatalogEligibility, transition: .completed)
         try Task.checkCancellation()
 
+        var createdPath: String?
         do {
             MCPToolExecutionHandlerPhaseContext.report(.fileActionsMutationIO)
             switch action.lowercased() {
@@ -7326,11 +7310,11 @@ final class MCPServerViewModel: ObservableObject {
                     throw MCPError.invalidParams("content is required for create action")
                 }
                 let policy = (ifExists ?? "error").lowercased()
-                try await writeFile(
+                createdPath = try await writeFile(
                     path: effectivePath,
                     content: content,
                     overwrite: policy == "overwrite",
-                    addToSelection: shouldSelectCreatedFileInActiveUI,
+                    selectedPaths: resolvedContext.snapshot.selection.selectedPaths,
                     lookupRootScope: lookupContext.rootScope,
                     mutationRootMappings: mutationRootMappings
                 )
@@ -7396,35 +7380,10 @@ final class MCPServerViewModel: ObservableObject {
         }
         if action.lowercased() == "create" {
             MCPToolExecutionHandlerPhaseContext.report(.fileActionsPostMutationSelection)
-            let baseSelection = resolvedContext.snapshot.selection
-            let addResult = await addStoredSelectionPaths(
-                existing: baseSelection,
-                paths: [effectivePath],
-                rawPaths: [path],
-                mode: "full",
-                lookupRootScope: lookupContext.rootScope
-            )
-            let requestedSelection = addResult.selection
-            if requestedSelection != baseSelection {
-                resolvedContext.snapshot.selection = requestedSelection
-                let verification = await persistResolvedTabContextSnapshot(resolvedContext, metadata: metadata, mutated: true, operationLookup: lookupContext)
-                do {
-                    _ = try MCPSelectionToolProvider.requireCanonicalSelection(
-                        verification,
-                        requested: requestedSelection,
-                        tabID: resolvedContext.snapshot.tabID,
-                        operation: "file_actions create selection update",
-                        recovery: "Retry manage_selection for the same context_id."
-                    )
-                } catch is CancellationError {
-                    acknowledgementWarnings.append(
-                        "The created path selection update was cancelled and was not confirmed."
-                    )
-                } catch {
-                    acknowledgementWarnings.append(
-                        "The file was created, but its selection was not confirmed. \(error)"
-                    )
-                }
+            if let warning = await selectCreatedFile(
+                createdPath, in: resolvedContext.snapshot, connectionID: metadata.connectionID, lookupContext: lookupContext
+            ) {
+                acknowledgementWarnings.append(warning)
             }
             MCPToolExecutionHandlerPhaseContext.report(.fileActionsPostMutationSelection, transition: .completed)
         }
@@ -7438,35 +7397,29 @@ final class MCPServerViewModel: ObservableObject {
 
     /// Creates a **new** file, with optional overwrite behavior.
     /// - Parameter overwrite: when true and a file already exists, its content will be replaced.
+    /// - Returns: The path that was written, or `nil` if the workspace has no such file.
     private func writeFile(
         path: String,
         content: String,
         overwrite: Bool = false,
-        addToSelection: Bool = true,
+        selectedPaths: [String],
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
         mutationRootMappings: [DomainMutationPhysicalRootMapping] = []
-    ) async throws {
+    ) async throws -> String? {
         do {
             let store = promptVM.workspaceFileContextStore
             let mutationService = WorkspaceFileMutationService(store: store)
-            let target: WorkspaceFileEditHost.Target = if let existing = await mutationService.exactExistingFile(
-                path,
-                rootScope: lookupRootScope
-            ) {
-                .existing(existing)
-            } else {
-                .create(path: path)
-            }
+            let existing = await mutationService.exactExistingFile(path, rootScope: lookupRootScope)
             let host = WorkspaceFileEditHost(
                 store: store,
-                target: target,
-                selectionCoordinator: selectionCoordinator,
+                target: existing.map { .existing($0) } ?? .create(path: path),
                 lookupRootScope: lookupRootScope,
                 createPathResolutionPolicy: .literalPreferredIfStronger,
-                selectCreatedFiles: addToSelection,
+                selectedPaths: selectedPaths,
                 mutationRootMappings: mutationRootMappings
             )
             try await host.writeText(path: path, content: content, overwrite: overwrite)
+            return existing?.standardizedFullPath ?? host.createdPath
         } catch is CancellationError {
             throw CancellationError()
         } catch let fmErr as FileManagerError {
@@ -7635,6 +7588,7 @@ final class MCPServerViewModel: ObservableObject {
     private func writePromptExportFile(
         path rawPath: String,
         content: String,
+        selectedPaths: [String],
         lookupRootScope: WorkspaceLookupRootScope,
         mutationRootMappings: [DomainMutationPhysicalRootMapping]
     ) async throws -> String {
@@ -7672,7 +7626,7 @@ final class MCPServerViewModel: ObservableObject {
                 path: resolvedPath,
                 content: content,
                 overwrite: false,
-                addToSelection: false,
+                selectedPaths: selectedPaths,
                 lookupRootScope: lookupRootScope,
                 mutationRootMappings: mutationRootMappings
             )

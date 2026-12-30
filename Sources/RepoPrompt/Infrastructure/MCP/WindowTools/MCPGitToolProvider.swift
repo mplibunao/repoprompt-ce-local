@@ -369,6 +369,16 @@ final class MCPGitToolProvider {
         args: [String: Value],
         sideEffects: MCPDomainReadSideEffectEmitter
     ) async throws -> Value {
+        let namesTab = ServerNetworkManager.currentTabContextHint?.isFromWindowRoute == false
+        if appContext == nil, !namesTab, let tab = try? await dependencies.context.resolveTabContextSnapshot(
+            dependencies.context.captureRequestMetadata(), MCPWindowToolName.git
+        ).snapshot {
+            // Nothing has kept a tab for this call, so it names the one that it finds now. A later binding can't replace that.
+            let hint = MCPServerViewModel.TabContextHint(tabID: tab.tabID, workspaceID: tab.workspaceID, windowID: tab.windowID)
+            return try await ServerNetworkManager.$currentTabContextHint.withValue(hint) {
+                try await executeDomainRead(context: context, appContext: nil, args: args, sideEffects: sideEffects)
+            }
+        }
         let connectionID = context.connectionID
         let invocationID = UUID()
         do {
@@ -384,7 +394,7 @@ final class MCPGitToolProvider {
                 toolName: MCPWindowToolName.git
             )
             try Task.checkCancellation()
-            if let stagedAdvertisement = await takeStagedAdvertisement(invocationID: invocationID) {
+            if let stagedAdvertisement = await takeStagedAdvertisement(invocationID: invocationID), appContext != nil || namesTab {
                 try await sideEffects.submitAndWait(
                     effectClass: .gitArtifacts,
                     fingerprint: "git_artifact_advertisement"
@@ -492,6 +502,15 @@ final class MCPGitToolProvider {
             appContext.metadata
         } else {
             await dependencies.context.captureRequestMetadata()
+        }
+        // The tab that artifacts are recorded for. The connection can be bound to another one before they are written.
+        let artifactTabID: UUID? = if let appContext {
+            appContext.resolvedTabContext.snapshot.tabID
+        } else if metadata.isForOneTab {
+            // Also says why the tab can't be used. The lookup below would only find no repository.
+            try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.git).snapshot.tabID
+        } else {
+            nil
         }
         let scopeRaw = args["scope"]?.stringValue ?? "all"
         let hasExplicitPathspecs = !(args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -740,6 +759,7 @@ final class MCPGitToolProvider {
             var expectedAdvertisementSelectionRevision: UInt64?
             if !readyCandidates.isEmpty {
                 do {
+                    guard appContext != nil || metadata.isForOneTab else { throw MCPError.internalError("the call has no tab") }
                     let resultBox = GitArtifactCommitResultBox()
                     let candidatesToCommit = readyCandidates
                     let sourceSelection = sourceSelectionForArtifactCommit
@@ -1199,8 +1219,6 @@ final class MCPGitToolProvider {
 
                 // Multi-root artifact diff
                 if isMultiRepo {
-                    let tabID = dependencies.context.boundTabID(connectionID)
-
                     // Group selection paths by repo
                     let pathsByRepo = usesSelectedScope ? groupAbsolutePathsByRepo(paths: allSelectedAbsolutePaths, repos: repos) : [:]
                     let outcomes = await BoundedOrderedConcurrentMap.map(
@@ -1260,7 +1278,7 @@ final class MCPGitToolProvider {
                                 contextLines: contextLines,
                                 detectRenames: detectRenames,
                                 snapshotIDOverride: snapshotIDOverride,
-                                tabID: tabID
+                                tabID: artifactTabID
                             )
                             let snapshotID = manifest.snapshotID
                             let snapshotDirURL = store.snapshotDir(
@@ -1358,7 +1376,6 @@ final class MCPGitToolProvider {
                 let normalizedResult = await requestContext.normalizeCompareSpec(compare.spec, at: repoURL)
                 let artifactDiffWarning = normalizedResult.warning
 
-                let tabID = dependencies.context.boundTabID(connectionID)
                 let manifest = try await publisher.publish(
                     workspaceDirectory: workspaceDirectory,
                     repo: primaryRepo,
@@ -1372,7 +1389,7 @@ final class MCPGitToolProvider {
                     contextLines: contextLines,
                     detectRenames: detectRenames,
                     snapshotIDOverride: snapshotIDOverride,
-                    tabID: tabID
+                    tabID: artifactTabID
                 )
 
                 let snapshotID = manifest.snapshotID

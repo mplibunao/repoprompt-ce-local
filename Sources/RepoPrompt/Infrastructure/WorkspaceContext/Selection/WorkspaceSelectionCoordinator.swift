@@ -665,26 +665,6 @@ final class WorkspaceSelectionCoordinator {
     }
 
     @discardableResult
-    func addPathsToActiveSelection(
-        paths: [String],
-        mode: String = "full",
-        rootScope: WorkspaceLookupRootScope = .visibleWorkspace
-    ) async -> WorkspaceAddSelectionResult {
-        let current = activeSelectionSnapshot(flushPendingUI: true).selection
-        let result = await mutationService.addPaths(
-            existing: current,
-            paths: paths,
-            rawPaths: paths,
-            mode: mode,
-            rootScope: rootScope
-        )
-        if result.mutated {
-            _ = await persistActiveSelection(result.selection, source: .runtimeMutation)
-        }
-        return result
-    }
-
-    @discardableResult
     func removePathsFromActiveSelection(
         paths: [String],
         mode: String = "full",

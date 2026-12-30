@@ -675,6 +675,20 @@ extension MCPServerViewModel {
         )
     }
 
+    /// The key for adding the files of a read to the selection of `tab`, which the read resolved. `nil` if the
+    /// connection isn't bound to that tab any more, or never was: the files belong to no other tab's selection. The
+    /// generation isn't compared, because a tab's first read can load its worktree, which starts a new one.
+    @MainActor
+    func readFileAutoSelectionContextKey(
+        forReadOf tab: TabContextSnapshot,
+        connectionID: UUID
+    ) -> MCPReadFileAutoSelectionCoordinator.ContextKey? {
+        guard let bound = tabContextByConnectionID[connectionID], Self.isSameTab(bound, tab), bound.runID == tab.runID else {
+            return nil
+        }
+        return readFileAutoSelectionContextKey(connectionID: connectionID, context: bound)
+    }
+
     @MainActor
     private func activateReadFileAutoSelection(_ context: inout TabContextSnapshot) {
         nextReadFileAutoSelectionBindingGeneration &+= 1
@@ -748,9 +762,10 @@ extension MCPServerViewModel {
 
     @MainActor
     private func beginMirroringForConnection(_ connectionID: UUID, context: TabContextSnapshot) {
-        if tabContextCancellablesByConnectionID[connectionID] != nil {
-            return
-        }
+        // A call can name a tab without binding it. A mirror of that tab would stay for a later binding.
+        guard tabContextCancellablesByConnectionID[connectionID] == nil,
+              tabContextByConnectionID[connectionID]?.tabID == context.tabID
+        else { return }
 
         guard let manager = workspaceManager else {
             tabContextLog("beginMirroring skipped - no workspace manager connectionID=\(connectionID)")
@@ -788,7 +803,7 @@ extension MCPServerViewModel {
                     // worktree selection. The visible compose-tab snapshot can lag or be
                     // intentionally empty for hidden worktree runs; importing it would erase
                     // the source selection used by run-scoped tools.
-                    guard var bound = self.tabContextByConnectionID[connectionID] else { return }
+                    guard var bound = self.tabContextByConnectionID[connectionID], bound.tabID == context.tabID else { return }
                     let mirrorResult = MCPTabContextSelectionMirrorPolicy.reconcileIncomingSnapshotSelection(
                         boundSelection: bound.selection,
                         incomingSnapshotSelection: snapshot.selection,
@@ -1615,6 +1630,22 @@ extension MCPServerViewModel {
             self.tabContextHint = tabContextHint
             self.explicitWindowRoutingHint = explicitWindowRoutingHint
         }
+
+        /// Whether the call is for one particular tab: its run's, the one it names, or the one its connection was
+        /// bound to when it arrived. If that tab can't be used, nothing else in the window may stand in for it.
+        var isForOneTab: Bool {
+            runPurpose == .agentModeRun || explicitWindowRoutingHint?.boundTab != nil
+                || tabContextHint.map { !$0.isFromWindowRoute } ?? false
+        }
+
+        /// The same request for whichever tab the connection is bound to now. For a call that moved its connection
+        /// itself, as `oracle_send` does for a `chat_id`.
+        var followingTheConnection: Self {
+            Self(
+                connectionID: connectionID, clientName: clientName, windowID: windowID,
+                runPurpose: runPurpose, tabContextHint: tabContextHint
+            )
+        }
     }
 
     @MainActor
@@ -1663,15 +1694,20 @@ extension MCPServerViewModel {
         toolName: String = "unknown",
         startMirroring: Bool = true
     ) throws -> TabContextResolution {
-        try resolveTabContext(
-            connectionID: metadata.connectionID,
-            clientName: metadata.clientName,
-            providedWindowID: metadata.windowID,
-            explicitHint: explicitHint ?? metadata.tabContextHint,
-            toolName: toolName,
-            runPurpose: metadata.runPurpose,
-            startMirroring: startMirroring
-        )
+        let resolution = Result {
+            try resolveTabContext(
+                connectionID: metadata.connectionID,
+                clientName: metadata.clientName,
+                providedWindowID: metadata.windowID,
+                explicitHint: explicitHint ?? metadata.tabContextHint,
+                toolName: toolName,
+                runPurpose: metadata.runPurpose,
+                startMirroring: startMirroring
+            )
+        }
+        // Checked afterwards, because a run's connection can take its binding over while it resolves.
+        try requireBoundTab(of: metadata.explicitWindowRoutingHint)
+        return try resolution.get()
     }
 
     struct ResolvedTabContextSnapshot {
@@ -1985,6 +2021,39 @@ extension MCPServerViewModel {
         return verification
     }
 
+    /// Adds a file that a tool created to the newest selection of the call's own tab, whichever tab the window shows. `path` is
+    /// the one that the write returned. A file that is already selected keeps its entry, also if that has only some of its lines.
+    /// Returns a warning if the tab doesn't have the file then.
+    @MainActor
+    func selectCreatedFile(
+        _ path: String?,
+        in tab: TabContextSnapshot,
+        connectionID: UUID?,
+        lookupContext: WorkspaceLookupContext
+    ) async -> String? {
+        let warning = "The file was created, but it could not be selected. Select it with manage_selection for the same context_id."
+        guard let path, let workspaceID = tab.workspaceID, let selectionCoordinator else { return warning }
+        let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tab.tabID)
+        let mirrorsToUI = tab.worktreeBindings.isEmpty
+        let added = lookupContext.logicalizeSelection(StoredSelection(selectedPaths: [path])).selectedPaths
+        // The file tree can't show a worktree's files, so its pending changes must not replace the selection of such a tab.
+        _ = selectionCoordinator.selectionSnapshot(for: identity, flushPendingUIIfActive: mirrorsToUI)
+        await selectionCoordinator.transformSelection(for: identity, source: .mcpTabContext, mirrorToUIIfActive: mirrorsToUI) {
+            let latest = lookupContext.logicalizeSelection($0)
+            guard !added.allSatisfy(latest.selectedPaths.contains) else { return latest }
+            return mutatePreResolvedFullFilePaths(base: latest, absolutePaths: added, mode: .add)
+        }
+        guard let selection = selectionCoordinator.selectionSnapshot(for: identity, flushPendingUIIfActive: false)?.selection,
+              added.allSatisfy(selection.selectedPaths.contains) else { return warning }
+        if let connectionID, var bound = tabContextByConnectionID[connectionID], Self.isSameTab(bound, tab), bound.runID == tab.runID {
+            bound.selection = selection
+            bound.selectionRevision = workspaceManager?.selectionRevisionForMCP(workspaceID: workspaceID, tabID: tab.tabID)
+                ?? bound.selectionRevision
+            tabContextByConnectionID[connectionID] = bound
+        }
+        return nil
+    }
+
     @MainActor
     private func synchronizeBoundTabContextAfterVerifiedAutoReset(
         resolvedContext: ResolvedTabContextSnapshot,
@@ -2052,6 +2121,10 @@ extension MCPServerViewModel {
         publicationRevoked: () -> Bool
     ) async -> ReadFileAutoSelectionAuthoritativeResult? {
         guard isReadFileAutoSelectionContextCurrent(contextKey) else { return nil }
+        // The connection can be bound to another tab while the selection waits to be written.
+        func isRevoked() -> Bool {
+            publicationRevoked() || !isReadFileAutoSelectionContextCurrent(contextKey)
+        }
 
         #if DEBUG
             if let handler = readFileAutoSelectionPersistenceWillResolveHandlerForTesting {
@@ -2104,7 +2177,7 @@ extension MCPServerViewModel {
                     selectionCoordinator: selectionCoordinator,
                     mirrorToUIIfActive: false,
                     expectedCurrentSelection: expectedBaseSelection,
-                    publicationRevoked: publicationRevoked
+                    publicationRevoked: isRevoked
                 )
             }
             guard let refreshedTarget = currentReadFileAutoSelectionTab(for: contextKey) else { return nil }
@@ -2115,7 +2188,7 @@ extension MCPServerViewModel {
                 updatedTab.lastModified = Date()
                 let stored = await EditFlowPerf.measure(EditFlowPerf.Stage.ReadFile.AutoSelect.canonicalStoredCommit) {
                     // Checked beside the write: the measurement may suspend before running this closure.
-                    guard !publicationRevoked() else { return false }
+                    guard !isRevoked() else { return false }
                     _ = refreshedTarget.manager.updateComposeTabStoredOnly(
                         updatedTab,
                         inWorkspaceID: refreshedTarget.identity.workspaceID
@@ -2575,7 +2648,7 @@ extension MCPServerViewModel {
 
         let baseScope = Self.resolveFileToolLookupRootScope(purpose: purpose, resolvedContext: resolved)
         guard let resolved else {
-            if purpose == .agentModeRun {
+            if metadata.isForOneTab {
                 return try unavailableFileToolLookupContext(rootCatalogSnapshot: rootCatalogSnapshot)
             }
             return WorkspaceLookupContext(rootScope: baseScope, bindingProjection: nil)
@@ -3360,6 +3433,7 @@ extension MCPServerViewModel {
                     "agent_run.start received an explicit window route that does not match its authorized connection, tool, effective window, or target window."
                 )
             }
+            try requireBoundTab(of: explicitWindowRoutingHint)
             hasValidatedExplicitWindowRoute = true
         } else {
             hasValidatedExplicitWindowRoute = false
@@ -3528,9 +3602,11 @@ extension MCPServerViewModel {
     }
 
     private nonisolated static func agentModeRoutingRecoveryMessage(toolName: String) -> String {
-        "RepoPrompt could not route \(toolName) to the active Agent Mode run. " +
-            "Retry the tool call once. If it fails again, tell the user the RepoPrompt connection failed and ask them to restart this Agent Mode run."
+        "RepoPrompt could not route \(toolName) to the active Agent Mode run. " + runRetryGuidance
     }
+
+    private nonisolated static let runRetryGuidance =
+        "Retry the tool call once. If it fails again, tell the user the RepoPrompt connection failed and ask them to restart this run."
 
     /// Whether a hint names a different context than the one this connection is bound to. A window
     /// route's tab never conflicts: the dispatcher passes no such tab for a binding that existed when
@@ -3725,7 +3801,8 @@ extension MCPServerViewModel {
             connectionID: connectionID,
             clientName: service.currentRequestClientName(),
             windowID: service.currentRequestWindowID(),
-            tabContextHint: ServerNetworkManager.currentTabContextHint
+            tabContextHint: ServerNetworkManager.currentTabContextHint,
+            explicitWindowRoutingHint: service.currentRequestExplicitWindowRoutingHint()
         )
         let purpose = await ServerNetworkManager.shared.runPurpose(for: connectionID)
 
@@ -3738,9 +3815,9 @@ extension MCPServerViewModel {
                 throw MCPError.invalidParams(Self.tabContextRoutingErrorMessage(toolName: toolName, runPurpose: purpose))
             }
             presentationWindowByConnection[connectionID] = context.windowID
-            beginMirroringForConnection(connectionID, context: context)
             return (connectionID, context)
         } catch {
+            try requireBoundTab(of: metadata.explicitWindowRoutingHint)
             if purpose == .agentModeRun {
                 throw MCPError.invalidParams(Self.tabContextRoutingErrorMessage(
                     toolName: toolName,
@@ -3872,9 +3949,8 @@ extension MCPServerViewModel {
             throw MCPError.internalError("Canonical Git artifact selection verification failed")
         }
 
-        // The legacy path always mirrors the connection (contextForCurrentRequest registers it),
-        // so a missing entry means the tab moved. A captured domain read never registered a
-        // mirror, so absence is expected there; a present-but-moved mirror stays a hard failure.
+        // Only a captured domain read may have no entry. An entry for another tab is always an error,
+        // because the connection has moved.
         if var latest = tabContextByConnectionID[connectionID] {
             guard latest.tabID == context.tabID,
                   latest.windowID == context.windowID,
@@ -4637,59 +4713,45 @@ extension MCPServerViewModel {
         mutation: (inout TabContextSnapshot) -> Void
     ) async throws -> TabContextSnapshot {
         let (connectionID, resolved) = try await contextForCurrentRequest(toolName: toolName)
-        // A call routed by a one-shot context hint resolves without a snapshot on the connection, and
-        // resolving it started a compose-tab mirror.
-        let routedByHint = tabContextByConnectionID[connectionID] == nil
         #if DEBUG
             if let debugBeforeTabContextMutationCommitForTesting {
                 await debugBeforeTabContextMutationCommitForTesting()
             }
             await MCPStuckToolScenarioRegistry.shared.holdIfArmed(windowID: resolved.windowID, hook: .prompt)
         #endif
-        let latest: TabContextSnapshot?
-        let latestOnResolvedTab: TabContextSnapshot?
+        // A tab gone before the commit fails as not applied; the protected-mutation layer reports a close during the commit as indeterminate.
+        if resolved.runID == nil, !composeTabExists(resolved) {
+            throw Self.boundTabUnavailable(toolName: toolName)
+        }
+        try await MCPDomainMutationCommitContext.willCommit()
+        // The commit suspends, and meanwhile the compose-tab mirror, read-file auto-selection, and
+        // file-tool authority can update this connection's snapshot of the tab, and the connection can
+        // bind another tab. The mutation applies to the resolved tab, carrying the connection's latest
+        // snapshot while it still holds that tab. A run binding installed on the tab during the commit
+        // belongs to the run, so an ordinary call doesn't carry it.
+        let latestOnResolvedTab = tabContextByConnectionID[connectionID].flatMap { snapshot in
+            Self.isSameTab(snapshot, resolved) && (resolved.runID != nil || snapshot.runID == nil) ? snapshot : nil
+        }
         var context: TabContextSnapshot
-        do {
-            // A tab gone before the commit fails as not applied; the protected-mutation layer reports a close during the commit as indeterminate.
-            if resolved.runID == nil, !composeTabExists(resolved) {
-                throw Self.boundTabUnavailable(toolName: toolName)
-            }
-            try await MCPDomainMutationCommitContext.willCommit()
-            // The commit suspends, and meanwhile the compose-tab mirror, read-file auto-selection, and
-            // file-tool authority can update this connection's snapshot of the tab, and the connection can
-            // bind another tab. The mutation applies to the resolved tab, carrying the connection's latest
-            // snapshot while it still holds that tab. A run binding installed on the tab during the commit
-            // belongs to the run, so an ordinary call doesn't carry it.
-            latest = tabContextByConnectionID[connectionID]
-            latestOnResolvedTab = latest.flatMap { snapshot in
-                Self.isSameTab(snapshot, resolved) && (resolved.runID != nil || snapshot.runID == nil) ? snapshot : nil
-            }
-            if resolved.runID == nil {
-                // Another connection's change to the tab is stored without reaching this connection's
-                // snapshot, so an ordinary call starts from the tab's current prompt. Nothing is written yet,
-                // so a tab closed or moved during the commit fails the call with nothing to undo.
-                context = try refreshingPromptText(in: latestOnResolvedTab ?? resolved, toolName: toolName)
-            } else if let latestOnResolvedTab {
-                context = latestOnResolvedTab
-            } else {
-                // The connection holds no snapshot of this tab: a one-shot context hint routed the call, or
-                // the connection moved to another tab while the commit ran. Publish to the resolved tab,
-                // starting from its current prompt, which is the editor's unsaved text when the tab is
-                // active. A newer binding stays as it is.
-                context = resolved
-                context.promptText = workspaceManager?.collectMCPTabContextComposeSnapshot(
-                    tabID: resolved.tabID,
-                    workspaceID: resolved.workspaceID,
-                    captureActiveUIState: true,
-                    flushPendingUISelection: false
-                )?.snapshot.promptText ?? resolved.promptText
-            }
-        } catch {
-            // Nothing was published, so a hinted call ends the mirror its resolution started.
-            if routedByHint {
-                endHintedMirror(connectionID: connectionID)
-            }
-            throw error
+        if resolved.runID == nil {
+            // Another connection's change to the tab is stored without reaching this connection's
+            // snapshot, so an ordinary call starts from the tab's current prompt. Nothing is written yet,
+            // so a tab closed or moved during the commit fails the call with nothing to undo.
+            context = try refreshingPromptText(in: latestOnResolvedTab ?? resolved, toolName: toolName)
+        } else if let latestOnResolvedTab {
+            context = latestOnResolvedTab
+        } else {
+            // The connection holds no snapshot of this tab: a one-shot context hint routed the call, or
+            // the connection moved to another tab while the commit ran. Publish to the resolved tab,
+            // starting from its current prompt, which is the editor's unsaved text when the tab is
+            // active. A newer binding stays as it is.
+            context = resolved
+            context.promptText = workspaceManager?.collectMCPTabContextComposeSnapshot(
+                tabID: resolved.tabID,
+                workspaceID: resolved.workspaceID,
+                captureActiveUIState: true,
+                flushPendingUISelection: false
+            )?.snapshot.promptText ?? resolved.promptText
         }
         // Nothing from here to the snapshot write suspends or throws.
         let previousPrompt = context.promptText
@@ -4708,17 +4770,6 @@ extension MCPServerViewModel {
         }
         if latestOnResolvedTab != nil {
             tabContextByConnectionID[connectionID] = context
-        } else if routedByHint {
-            if latest == nil, !Task.isCancelled {
-                // Record the hinted snapshot, as before the commit could suspend. The connection's next
-                // resolution releases it and ends the hint's mirror.
-                tabContextByConnectionID[connectionID] = context
-            } else {
-                // A cancelled call may belong to a connection torn down during the commit. A binding
-                // installed meanwhile already holds the connection's snapshot. Either way the call doesn't
-                // record one.
-                endHintedMirror(connectionID: connectionID)
-            }
         }
         if toolName == MCPWindowToolName.prompt {
             commitPromptContextToUI(context)
@@ -4754,6 +4805,36 @@ extension MCPServerViewModel {
         return refreshed
     }
 
+    /// The tab that a connection is bound to in this window, by a client or by its agent's run.
+    @MainActor
+    func authoritativeTab(forConnection connectionID: UUID) -> MCPExplicitWindowRoutingHint.BoundTab? {
+        let binding = connectionBindingSnapshot(forConnection: connectionID)
+        guard let tabID = binding.tabID, binding.explicitlyBound || binding.runID != nil else { return nil }
+        return .init(id: tabID, belongsToRun: binding.runID != nil)
+    }
+
+    /// Refuses a call that names only this window, if the connection isn't bound any more to the tab it was bound
+    /// to when the call arrived. The call was for that tab, and no other tab may stand in for it. A `route` without
+    /// such a tab passes.
+    @MainActor
+    func requireBoundTab(of route: MCPExplicitWindowRoutingHint?) throws {
+        guard let route, let boundTab = route.boundTab,
+              authoritativeTab(forConnection: route.connectionID)?.id != boundTab.id
+        else { return }
+        throw Self.boundTabChanged(boundTab, toolName: route.toolName)
+    }
+
+    nonisolated static func boundTabChanged(_ boundTab: MCPExplicitWindowRoutingHint.BoundTab, toolName: String) -> MCPError {
+        .invalidParams(
+            "Retryable bound_tab_changed: This \(toolName) call named no tab, so it was for tab "
+                + "\(boundTab.id), which this connection was bound to when the call arrived. That tab is closed or no "
+                + "longer bound to this connection, so the call was refused. "
+                + (boundTab.belongsToRun
+                    ? runRetryGuidance
+                    : #"Call bind_context with {"op":"bind","context_id":"\#(boundTab.id)"}, and retry only if that succeeds."#)
+        )
+    }
+
     private static func boundTabUnavailable(toolName: String) -> MCPError {
         MCPError.invalidParams("The bound tab is no longer available for \(toolName)")
     }
@@ -4767,18 +4848,6 @@ extension MCPServerViewModel {
 
     private static func isSameTab(_ lhs: TabContextSnapshot, _ rhs: TabContextSnapshot) -> Bool {
         lhs.tabID == rhs.tabID && lhs.windowID == rhs.windowID && lhs.workspaceID == rhs.workspaceID
-    }
-
-    /// Ends the compose-tab mirror that resolving a one-shot context hint started, for a hinted call that
-    /// doesn't record a snapshot on the connection. A release or a new binding ends the connection's mirror
-    /// only when it replaces a snapshot, so nothing else ends this one. A binding installed while the call
-    /// ran kept the hint's mirror instead of starting its own. The mirror restarts on that binding's tab.
-    @MainActor
-    private func endHintedMirror(connectionID: UUID) {
-        endMirroringForConnection(connectionID)
-        if let binding = tabContextByConnectionID[connectionID] {
-            beginMirroringForConnection(connectionID, context: binding)
-        }
     }
 
     @MainActor
@@ -5230,6 +5299,7 @@ extension MCPServerViewModel {
                 // Only connection teardown arrives here without a run. Any tool call registers its
                 // connection with the routing coordinator, bound to a tab in this window or not.
                 publishDomainRoutingRelease(connectionID: connectionID)
+                presentationWindowByConnection.removeValue(forKey: connectionID)
             }
         }
 

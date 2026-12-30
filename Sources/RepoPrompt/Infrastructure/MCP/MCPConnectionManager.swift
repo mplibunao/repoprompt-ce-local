@@ -98,6 +98,15 @@ struct MCPExplicitWindowRoutingHint: @unchecked Sendable, Equatable {
     let windowStateIdentity: ObjectIdentifier
     let serverViewModelIdentity: ObjectIdentifier
     let provenance: Provenance
+    /// Set only if the call names no tab: the tab that the connection was bound to in this window when the call
+    /// arrived. The call is for that tab, not for the one that the window shows.
+    let boundTab: BoundTab?
+
+    struct BoundTab: Equatable {
+        let id: UUID
+        /// An agent's run made the binding. A run can't call `bind_context`.
+        let belongsToRun: Bool
+    }
 }
 
 /// ---------------------------------------------------------------------
@@ -2299,11 +2308,15 @@ actor ServerNetworkManager {
     static var currentRawJSON = false
     @TaskLocal
     static var currentExplicitWindowRoutingHint: MCPExplicitWindowRoutingHint?
+    /// For `manage_workspaces`, which no window owns: the connection's own tab in each window when the call arrived.
+    @TaskLocal
+    static var currentRecordedTabs: [Int: MCPExplicitWindowRoutingHint.BoundTab] = [:]
 
     nonisolated static func explicitWindowRoutingHint(
         connectionID: UUID,
         toolName: String,
         explicitWindowID: Int?,
+        boundTab: MCPExplicitWindowRoutingHint.BoundTab?,
         authorization: ToolDispatchAuthorization?
     ) -> MCPExplicitWindowRoutingHint? {
         guard let explicitWindowID,
@@ -2320,7 +2333,8 @@ actor ServerNetworkManager {
             windowID: explicitWindowID,
             windowStateIdentity: windowIdentity.windowStateIdentity,
             serverViewModelIdentity: windowIdentity.serverViewModelIdentity,
-            provenance: .hiddenWindowArgument
+            provenance: .hiddenWindowArgument,
+            boundTab: boundTab
         )
     }
 
@@ -7159,20 +7173,21 @@ actor ServerNetworkManager {
                     }
                 }
             },
-            collectActiveMatchForWindowID: { windowID in
+            collectActiveMatchForWindowID: { connectionID, windowID in
                 await MainActor.run {
                     guard let window = WindowStatesManager.shared.allWindows.first(where: { $0.windowID == windowID }),
                           let workspace = window.workspaceManager.activeWorkspace,
                           let tab = workspace.composeTabs.first(where: { $0.id == workspace.activeComposeTabID })
                           ?? workspace.composeTabs.first
                     else { return nil }
-                    return MCPContextBindingMatch(
+                    let match = MCPContextBindingMatch(
                         windowID: window.windowID,
                         tabID: tab.id,
                         workspaceID: workspace.id,
                         workspaceName: workspace.name,
                         repoPaths: workspace.repoPaths
                     )
+                    return (match, window.mcpServer.authoritativeTab(forConnection: connectionID))
                 }
             },
             existingWindowIDForConnection: { [self] connectionID in
@@ -12139,6 +12154,12 @@ actor ServerNetworkManager {
             }
 
             var dispatchTabContextHint: MCPServerViewModel.TabContextHint?
+            var windowRouteBoundTab: MCPExplicitWindowRoutingHint.BoundTab?
+            let recordedTabs = toolName != MCPGlobalToolName.manageWorkspaces ? [:] : await MainActor.run {
+                Dictionary(uniqueKeysWithValues: WindowStatesManager.shared.allWindows.compactMap { window in
+                    window.mcpServer.authoritativeTab(forConnection: connectionID).map { (window.windowID, $0) }
+                })
+            }
             var preResolvedWindowID: Int?
             do {
                 let logicalContextState = EditFlowPerf.begin(
@@ -12170,19 +12191,10 @@ actor ServerNetworkManager {
                             // whichever one that window shows, which the caller never asked for. A
                             // connection holding an authoritative tab binding in that window keeps
                             // its bound tab, so the shown tab is not passed on as a tab hint there.
-                            let routedWindowID = logicalBinding.windowID
                             let tabCameFromWindowRoute = extractedContextID == nil && extractedTabID == nil
                                 && extractedWindowID != nil
-                            let boundTabOwnsWindowRoute = tabCameFromWindowRoute
-                                ? await MainActor.run {
-                                    guard let window = WindowStatesManager.shared.window(withID: routedWindowID) else {
-                                        return false
-                                    }
-                                    let binding = window.mcpServer.connectionBindingSnapshot(forConnection: connectionID)
-                                    return binding.explicitlyBound || binding.runID != nil
-                                }
-                                : false
-                            if !boundTabOwnsWindowRoute {
+                            windowRouteBoundTab = logicalBinding.boundTab
+                            if windowRouteBoundTab == nil {
                                 dispatchTabContextHint = MCPServerViewModel.TabContextHint(
                                     tabID: logicalBinding.logicalContext.tabID,
                                     workspaceID: logicalBinding.logicalContext.workspaceID,
@@ -12195,7 +12207,7 @@ actor ServerNetworkManager {
                             if !isAgentRun, Self.shouldPersistResolvedLogicalContextWindowMapping(for: toolName) {
                                 await setConnectionWindowMapping(connectionID, windowID: logicalBinding.windowID)
                             }
-                            if boundTabOwnsWindowRoute {
+                            if windowRouteBoundTab != nil {
                                 connectionLog(
                                     "Tool call: window route kept the connection's bound tab; shown context_id=\(logicalBinding.logicalContext.tabID) in window=\(logicalBinding.windowID) was not passed as a tab hint"
                                 )
@@ -12358,6 +12370,7 @@ actor ServerNetworkManager {
             let capturedPreResolvedWindowID = preResolvedWindowID
             let capturedArguments = dispatchArguments
             let capturedArgsForFormatter = argsForFormatter
+            let capturedWindowRouteBoundTab = windowRouteBoundTab
             let promptExportMutationObservation: ProtectedMutationSettlementObservation? = if isPromptExport {
                 ProtectedMutationSettlementObservation(operationID: resolvedOperationID)
             } else {
@@ -14191,6 +14204,7 @@ actor ServerNetworkManager {
                                             connectionID: connectionID,
                                             toolName: toolName,
                                             explicitWindowID: capturedWindowID,
+                                            boundTab: capturedWindowRouteBoundTab,
                                             authorization: dispatchAuthorization
                                         )
                                         do {
@@ -14376,7 +14390,9 @@ actor ServerNetworkManager {
                                                 EditFlowPerf.Stage.MCPToolCall.dispatch,
                                                 EditFlowPerf.Dimensions(toolName: toolName)
                                             ) {
-                                                try await dispatchResolvedProvider(resolvedOperation)
+                                                try await Self.$currentRecordedTabs.withValue(recordedTabs) {
+                                                    try await dispatchResolvedProvider(resolvedOperation)
+                                                }
                                             }
                                             releaseResourceAdmissionLeases(outcome: "provider_success")
                                             let permitPostDispatchEnvelopeState = EditFlowPerf.begin(

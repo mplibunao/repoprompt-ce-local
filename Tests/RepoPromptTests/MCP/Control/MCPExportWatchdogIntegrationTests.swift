@@ -274,63 +274,6 @@ import XCTest
             }
         }
 
-        func testHintedPromptChangeDoesNotMirrorItsTabIntoALaterBinding() async throws {
-            try await MCPSharedServerTestLease.shared.withLease { lease in
-                let fixture = try await PersistentMCPTestFixture.make(
-                    lease: lease,
-                    domainRuntime: AppDomainRuntimeComposition.shared.runtime
-                )
-                let endpoint = try fixture.endpointA()
-                let context = fixture.contextA
-                let server = context.window.mcpServer
-                let manager = context.window.workspaceManager
-                let otherTabID = UUID()
-                do {
-                    let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == context.workspaceID })
-                    manager.workspaces[workspaceIndex].composeTabs.append(ComposeTabState(id: otherTabID, name: "Other"))
-                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint, bindTab: false)
-                    XCTAssertEqual(manager.workspace(withID: context.workspaceID)?.activeComposeTabID, context.tabID)
-
-                    // A hinted prompt change on tab A, then a binding to the other tab and a change there.
-                    let hinted = try await endpoint.callTool(
-                        name: MCPWindowToolName.prompt,
-                        arguments: ["op": "set", "text": "hinted text", "context_id": context.tabID.uuidString]
-                    )
-                    XCTAssertFalse(hinted.rawJSON.contains("\"isError\":true"), hinted.rawJSON)
-                    let bind = try await endpoint.callTool(
-                        name: "bind_context",
-                        arguments: ["op": "bind", "context_id": otherTabID.uuidString]
-                    )
-                    let bindText = try Self.toolResultText(bind)
-                    XCTAssertFalse(bindText.contains("Error:"), bindText)
-                    let bound = try await endpoint.callTool(
-                        name: MCPWindowToolName.prompt,
-                        arguments: ["op": "set", "text": "other tab text"]
-                    )
-                    XCTAssertFalse(bound.rawJSON.contains("\"isError\":true"), bound.rawJSON)
-                    XCTAssertEqual(server.tabContextByConnectionID[endpoint.connectionID]?.tabID, otherTabID)
-
-                    let watched = await Self.editActiveTabAndWaitForItsMirrors(
-                        manager: manager,
-                        editor: context.window.promptManager,
-                        tabID: context.tabID,
-                        text: "edited in tab A"
-                    )
-                    XCTAssertTrue(watched)
-                    let binding = server.tabContextByConnectionID[endpoint.connectionID]
-                    XCTAssertEqual(binding?.tabID, otherTabID)
-                    XCTAssertEqual(binding?.promptText, "other tab text")
-                    XCTAssertEqual(binding?.tabName, "Other")
-
-                    await fixture.cleanup()
-                    try await fixture.assertCleanedUp()
-                } catch {
-                    await fixture.cleanup()
-                    throw error
-                }
-            }
-        }
-
         func testHintedPromptChangeRevokedBeforeCommitDoesNotMirrorIntoABindingMadeWhileItWaited() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(
@@ -1824,6 +1767,365 @@ import XCTest
                     }
                     await fixture.cleanup()
                     throw error
+                }
+            }
+        }
+
+        /// A call that names only a window is for the tab that its connection was bound to when it arrived. For a fork, that
+        /// also holds if the window is named with `window_id` or not at all. When that binding goes away or changes before the
+        /// tool uses the tab, the call is refused and names the tab, and no other tab stands in for it.
+        func testACallIsRefusedWhenItsBoundTabChangesBeforeItsToolUsesIt() async throws {
+            let provider = ContextBuilderRoutedReplyProvider(reply: "Discovery ran.")
+            try await withLeasedFixture(contextBuilderProviderFactory: { _, _, _, _ in provider }) { fixture, endpoint in
+                let context = fixture.contextA
+                let server = context.window.mcpServer
+                let manager = context.window.workspaceManager
+                let windowID = context.window.windowID
+                let connectionID = endpoint.connectionID
+                let domainHost = AppDomainRuntimeComposition.shared.runtime.domainHost
+                let boundTabID = UUID()
+                let otherTabID = UUID()
+                var askedTabs: [UUID?] = []
+
+                @MainActor
+                func restore() async {
+                    await domainHost.debugSetBeforeProviderActivationForTesting(nil)
+                    server.setOracleChatSendOverrideForTesting(nil)
+                    _ = await server.setWindowToolsEnabled(false)
+                }
+
+                do {
+                    try Self.appendBackgroundTab(boundTabID, to: context)
+                    try Self.appendBackgroundTab(otherTabID, to: context)
+                    let toolsEnabled = await server.setWindowToolsEnabled(true)
+                    XCTAssertTrue(toolsEnabled)
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint, bindTab: false)
+                    Self.prepareSyntheticContextBuilderRun(context, receipts: ContextBuilderCommitReceipts())
+                    server.setOracleChatSendOverrideForTesting { _, _, tabContext, _ in
+                        askedTabs.append(tabContext?.tabID)
+                        return ["chat_id": .string("bound-tab"), "response": .string("ok")]
+                    }
+                    let tabCount = manager.workspace(withID: context.workspaceID)?.composeTabs.count
+                    let windowCalls: [(tool: String, arguments: [String: Any])] = [
+                        (MCPWindowToolName.prompt, ["op": "set", "text": "Changed"]),
+                        (MCPWindowToolName.oracleSend, ["message": "Ask", "new_chat": true]),
+                        (MCPWindowToolName.manageSelection, ["op": "add", "paths": [context.fileURL.path]]),
+                        (MCPWindowToolName.readFile, ["path": context.fileURL.path]),
+                        (MCPWindowToolName.git, ["op": "status"]),
+                        (MCPWindowToolName.manageWorktree, ["op": "list"]),
+                        (MCPWindowToolName.manageWorktree, ["op": "status", "operation_id": "none", "session_id": UUID().uuidString]),
+                        (MCPWindowToolName.manageWorktree, ["op": "unbind", "all": true, "session_id": UUID().uuidString]),
+                        (MCPWindowToolName.oracleUtils, ["op": "sessions", "scope": "tab"]),
+                        (MCPWindowToolName.contextBuilder, ["instructions": "Check this."])
+                    ]
+                    let fork: [String: Any] = ["action": "create_tab", "mode": "fork", "bind": false]
+                    var calls = windowCalls.map { (tool: $0.tool, arguments: $0.arguments.merging(["_windowID": windowID]) { $1 }) }
+                    for window in [["_windowID": windowID], ["window_id": windowID], [:]] {
+                        calls.append((MCPGlobalToolName.manageWorkspaces, fork.merging(window) { $1 }))
+                    }
+                    for rebinds in [true, false] {
+                        for (tool, arguments) in calls {
+                            let label = "\(tool) \(arguments), \(rebinds ? "bound to another tab" : "binding gone")"
+                            try await Self.bindTab(boundTabID, endpoint: endpoint, context: context)
+                            await domainHost.debugSetBeforeProviderActivationForTesting { hookedConnectionID, hookedTool, _ in
+                                guard hookedConnectionID == connectionID, hookedTool == tool else { return }
+                                await MainActor.run {
+                                    guard rebinds else {
+                                        return server.removeTabContext(forConnectionID: connectionID, clientName: nil, windowID: windowID)
+                                    }
+                                    try? server.bindTabForConnection(
+                                        connectionID: connectionID, clientName: nil, tabID: otherTabID,
+                                        workspaceID: context.workspaceID, windowID: windowID
+                                    )
+                                }
+                            }
+                            let response = try await endpoint.callTool(
+                                name: tool, arguments: arguments, timeoutSeconds: 30
+                            )
+                            await domainHost.debugSetBeforeProviderActivationForTesting(nil)
+                            let text = try Self.toolResultText(response)
+                            XCTAssertTrue(text.contains("Retryable bound_tab_changed"), "\(label): \(text)")
+                            XCTAssertTrue(
+                                text.contains(#"bind_context with {"op":"bind","context_id":"\#(boundTabID.uuidString)"}"#), "\(label): \(text)"
+                            )
+                        }
+                    }
+                    XCTAssertEqual(askedTabs, [])
+                    XCTAssertEqual(provider.userMessages, [])
+                    XCTAssertEqual(manager.workspace(withID: context.workspaceID)?.composeTabs.count, tabCount)
+                    for tabID in [boundTabID, otherTabID] {
+                        XCTAssertEqual(manager.composeTab(with: tabID)?.promptText, "")
+                        XCTAssertEqual(manager.composeTab(with: tabID)?.selection.selectedPaths, [])
+                    }
+
+                    // The same calls use the bound tab while it stays bound.
+                    try await Self.bindTab(boundTabID, endpoint: endpoint, context: context)
+                    for (tool, arguments) in calls.prefix(2) {
+                        let response = try await endpoint.callTool(name: tool, arguments: arguments)
+                        XCTAssertFalse(response.rawJSON.contains("\"isError\":true"), "\(tool): \(response.rawJSON)")
+                    }
+                    XCTAssertEqual(manager.composeTab(with: boundTabID)?.promptText, "Changed")
+                    XCTAssertEqual(askedTabs, [boundTabID])
+
+                    // The chats listed for a tab are its own, and a new file is selected there. The shown tab isn't used.
+                    let shownSelection = manager.composeTab(with: context.tabID)?.selection
+                    let listed = try await endpoint.callTool(
+                        name: MCPWindowToolName.oracleUtils,
+                        arguments: ["op": "sessions", "scope": "tab", "_windowID": windowID, "_rawJSON": true]
+                    )
+                    XCTAssertEqual(try Self.toolResultObject(listed)["context_id"] as? String, boundTabID.uuidString, listed.rawJSON)
+                    let file = context.rootURL.appendingPathComponent("Created.swift")
+                    let created = try await endpoint.callTool(
+                        name: MCPWindowToolName.applyEdits,
+                        arguments: ["path": file.path, "rewrite": "let created = true\n", "on_missing": "create", "_windowID": windowID]
+                    )
+                    XCTAssertEqual(try? String(contentsOf: file, encoding: .utf8), "let created = true\n", created.rawJSON)
+                    XCTAssertEqual(manager.composeTab(with: boundTabID)?.selection.selectedPaths, [file.path], created.rawJSON)
+                    XCTAssertEqual(manager.composeTab(with: context.tabID)?.selection, shownSelection)
+                    await restore()
+                } catch {
+                    await restore()
+                    throw error
+                }
+            }
+        }
+
+        /// A new file joins whatever its tab has selected by then, under the path that it was written to. A path that only ends
+        /// like an existing file's doesn't select that file. An overwritten file keeps the lines of it that are selected. If the
+        /// tab is closed by then, the file is still written, and the answer says that it couldn't be selected.
+        func testACreatedFileJoinsTheNewestSelectionOfItsTab() async throws {
+            try await withLeasedFixture { fixture, endpoint in
+                let context = fixture.contextA
+                let manager = context.window.workspaceManager
+                let root = context.rootURL
+                let tabID = UUID()
+                try Self.appendBackgroundTab(tabID, to: context)
+                let toolsEnabled = await context.window.mcpServer.setWindowToolsEnabled(true)
+                XCTAssertTrue(toolsEnabled)
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint, bindTab: false)
+                try await Self.bindTab(tabID, endpoint: endpoint, context: context)
+                defer { MCPToolExecutionHandlerPhaseContext.setTestSink(nil) }
+                let existing = root.appendingPathComponent("Sources/Leaf/New.swift").path
+                _ = try await endpoint.callTool(
+                    name: MCPWindowToolName.fileActions, arguments: ["action": "create", "path": existing, "content": "let old = true\n"]
+                )
+                let shownSelection = manager.composeTab(with: context.tabID)?.selection
+
+                @MainActor
+                func select(_ paths: [String], slices: [String: [LineRange]] = [:]) {
+                    guard var tab = manager.composeTab(with: tabID) else { return }
+                    tab.selection = StoredSelection(selectedPaths: paths, slices: slices)
+                    manager.updateComposeTabStoredOnly(tab)
+                }
+                func afterWrite(at phase: MCPToolExecutionHandlerPhase, _ change: @escaping @MainActor @Sendable () -> Void) {
+                    MCPToolExecutionHandlerPhaseContext.setTestSink { snapshot in
+                        guard snapshot.phase == phase, snapshot.transition == .started else { return }
+                        MCPToolExecutionHandlerPhaseContext.setTestSink(nil)
+                        let changeOnMain: @Sendable () -> Void = { MainActor.assumeIsolated { change() } }
+                        Thread.isMainThread ? changeOnMain() : DispatchQueue.main.sync(execute: changeOnMain)
+                    }
+                }
+                func files() -> Set<String> {
+                    let paths = FileManager.default.enumerator(atPath: root.path)?.compactMap { $0 as? String } ?? []
+                    return Set(paths.filter { $0.hasSuffix("New.swift") }.map { root.appendingPathComponent($0).path })
+                }
+                let calls: [(tool: String, phase: MCPToolExecutionHandlerPhase, arguments: [String: Any])] = [
+                    (
+                        MCPWindowToolName.applyEdits, .applyEditsPostWriteFreshness,
+                        ["path": "Blue/Sources/Leaf/New.swift", "rewrite": "let new = true\n", "on_missing": "create"]
+                    ),
+                    (
+                        MCPWindowToolName.fileActions, .fileActionsPostMutationSelection,
+                        ["action": "create", "path": "Green/Sources/Leaf/New.swift", "content": "let new = true\n"]
+                    )
+                ]
+                for (tool, phase, arguments) in calls {
+                    select([context.fileURL.path])
+                    let before = files()
+                    afterWrite(at: phase) { select([context.fileURL.path, "/also/selected.swift"]) }
+                    let response = try await endpoint.callTool(name: tool, arguments: arguments)
+                    let created = files().subtracting(before)
+                    XCTAssertEqual(created.count, 1, "\(tool): \(response.rawJSON)")
+                    XCTAssertEqual(
+                        manager.composeTab(with: tabID)?.selection.selectedPaths,
+                        [context.fileURL.path, "/also/selected.swift"] + created, "\(tool): \(response.rawJSON)"
+                    )
+                    XCTAssertFalse(try Self.toolResultText(response).contains("could not be selected"), response.rawJSON)
+                }
+
+                let lines = root.appendingPathComponent("Lines.txt")
+                func overwrite(lastLine: String) async throws -> PersistentMCPTestRPCResponse {
+                    try await endpoint.callTool(name: MCPWindowToolName.fileActions, arguments: [
+                        "action": "create", "path": lines.path, "content": "one\ntwo\nthree\nfour\n\(lastLine)\n", "if_exists": "overwrite"
+                    ])
+                }
+                _ = try await overwrite(lastLine: "five")
+                for (lastLine, slices) in [("six", [lines.path: [LineRange(start: 2, end: 3)]]), ("seven", [:])] {
+                    select([context.fileURL.path] + slices.keys, slices: slices)
+                    let response = try await overwrite(lastLine: lastLine)
+                    XCTAssertEqual(try String(contentsOf: lines, encoding: .utf8), "one\ntwo\nthree\nfour\n\(lastLine)\n", response.rawJSON)
+                    XCTAssertEqual(
+                        manager.composeTab(with: tabID)?.selection,
+                        StoredSelection(selectedPaths: [context.fileURL.path, lines.path], slices: slices), "\(lastLine): \(response.rawJSON)"
+                    )
+                }
+
+                let last = root.appendingPathComponent("Last.swift")
+                afterWrite(at: .applyEditsPostWriteFreshness) {
+                    for index in manager.workspaces.indices {
+                        manager.workspaces[index].composeTabs.removeAll { $0.id == tabID }
+                    }
+                }
+                let response = try await endpoint.callTool(
+                    name: MCPWindowToolName.applyEdits, arguments: ["path": last.path, "rewrite": "let last = true\n", "on_missing": "create"]
+                )
+                XCTAssertNil(manager.composeTab(with: tabID))
+                XCTAssertTrue(FileManager.default.fileExists(atPath: last.path), response.rawJSON)
+                XCTAssertTrue(try Self.toolResultText(response).contains("could not be selected"), response.rawJSON)
+                XCTAssertEqual(manager.composeTab(with: context.tabID)?.selection, shownSelection)
+            }
+        }
+
+        /// A diff is generated for one tab, so a fork of that tab doesn't copy it, and the answer says so.
+        func testAForkLeavesOutTheGeneratedDiffsOfItsSource() async throws {
+            try await withLeasedFixture { fixture, endpoint in
+                let context = fixture.contextA
+                let manager = context.window.workspaceManager
+                let sourceID = UUID()
+                try Self.appendBackgroundTab(sourceID, to: context)
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                let workspace = try XCTUnwrap(manager.workspace(withID: context.workspaceID))
+                let diff = manager.gitDataDirectory(for: workspace).appendingPathComponent("repo/all.diff").path
+                let file = context.fileURL.path
+                for diffs in [[diff], []] {
+                    var source = try XCTUnwrap(manager.composeTab(with: sourceID))
+                    source.selection = StoredSelection(
+                        selectedPaths: [file] + diffs, slices: Dictionary(uniqueKeysWithValues: diffs.map { ($0, []) })
+                    )
+                    manager.updateComposeTabStoredOnly(source)
+                    let known = Set(manager.workspace(withID: context.workspaceID)?.composeTabs.map(\.id) ?? [])
+                    let response = try await endpoint.callTool(
+                        name: MCPGlobalToolName.manageWorkspaces,
+                        arguments: [
+                            "action": "create_tab", "mode": "fork", "source_tab": sourceID.uuidString, "bind": false,
+                            "window_id": context.window.windowID, "_rawJSON": diffs.isEmpty
+                        ]
+                    )
+                    let fork = try XCTUnwrap(
+                        manager.workspace(withID: context.workspaceID)?.composeTabs.first { !known.contains($0.id) }, response.rawJSON
+                    )
+                    XCTAssertEqual(fork.selection, StoredSelection(selectedPaths: [file]))
+                    XCTAssertEqual(manager.composeTab(with: sourceID)?.selection, source.selection)
+                    let text = try Self.toolResultText(response)
+                    XCTAssertTrue(text.contains("the source tab's generated diffs"), text)
+                    XCTAssertEqual(text.contains("\"not_copied\""), diffs.isEmpty, text)
+                }
+            }
+        }
+
+        /// The files of a diff are deleted with the tab that they belong to, so that has to be the tab the diff was made for. A call
+        /// whose tab nothing has kept stays with the tab that it finds first, or with none.
+        func testTheFilesOfADiffBelongToTheTabItWasMadeFor() async throws {
+            try await withLeasedFixture { fixture, endpoint in
+                let context = fixture.contextA
+                let server = context.window.mcpServer
+                let manager = context.window.workspaceManager
+                let namedTabID = UUID()
+                let laterTabID = UUID()
+                try Self.appendBackgroundTab(namedTabID, to: context)
+                try Self.appendBackgroundTab(laterTabID, to: context)
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint, bindTab: false)
+                let git = try ReviewGitRepositoryFixture()
+                try git.initializeRepository(at: context.rootURL)
+                try git.runGit(["add", "-A"], at: context.rootURL)
+                try git.commit("Initial commit", at: context.rootURL)
+                try git.write("let changed = true\n", to: context.fileURL.lastPathComponent, at: context.rootURL)
+
+                let response = try await endpoint.callTool(
+                    name: MCPWindowToolName.git,
+                    arguments: ["op": "diff", "artifacts": true, "context_id": namedTabID.uuidString],
+                    timeoutSeconds: 30
+                )
+                let workspace = try XCTUnwrap(manager.workspace(withID: context.workspaceID))
+                let directory = manager.workspaceDirectory(for: workspace)
+                let store = GitDiffSnapshotStore()
+                func diffTabs() throws -> Set<UUID?> {
+                    try Set(store.listRepoKeys(workspaceDirectory: directory).flatMap {
+                        try store.listSnapshotEntries(workspaceDirectory: directory, repoKey: $0).map(\.manifest.tabID)
+                    })
+                }
+                XCTAssertEqual(try diffTabs(), [namedTabID], response.rawJSON)
+
+                // The window shows a tab, or that tab is closed. The connection is bound to another one before the diff is selected.
+                let bindsFirst = MCPDomainReadSideEffectEmitter { _, _, _, _, operation in
+                    try await MainActor.run {
+                        try server.bindTabForConnection(
+                            connectionID: endpoint.connectionID, clientName: nil, tabID: laterTabID,
+                            workspaceID: context.workspaceID, windowID: context.window.windowID
+                        )
+                    }
+                    try await operation()
+                }
+                for (number, shownTabID) in [context.tabID, UUID()].enumerated() {
+                    try git.write("let changed = \(number)\n", to: context.fileURL.lastPathComponent, at: context.rootURL)
+                    let hint = MCPServerViewModel.TabContextHint(
+                        tabID: shownTabID, workspaceID: context.workspaceID, windowID: context.window.windowID, isFromWindowRoute: true
+                    )
+                    try await ServerNetworkManager.$currentConnectionID.withValue(endpoint.connectionID) {
+                        try await ServerNetworkManager.$currentTabContextHint.withValue(hint) {
+                            _ = try await server.gitToolProvider.executeDomainRead(
+                                context: .init(handle: nil, connectionID: endpoint.connectionID), appContext: nil,
+                                args: ["op": .string("diff"), "artifacts": .bool(true)], sideEffects: bindsFirst
+                            )
+                        }
+                    }
+                    XCTAssertEqual(try diffTabs(), number == 0 ? [namedTabID, context.tabID] : [namedTabID, context.tabID, nil])
+                    XCTAssertEqual(manager.composeTab(with: laterTabID)?.selection.selectedPaths, [], "shown tab \(number)")
+                    server.removeTabContext(forConnectionID: endpoint.connectionID, clientName: nil, windowID: context.window.windowID)
+                }
+            }
+        }
+
+        /// A read adds its file to the selection of the tab it was for. When its connection moves to another tab
+        /// meanwhile, the read still answers, and neither tab's selection changes.
+        func testAReadSelectsItsFileOnlyInTheTabItWasFor() async throws {
+            try await withLeasedFixture { fixture, endpoint in
+                let context = fixture.contextA
+                let server = context.window.mcpServer
+                let manager = context.window.workspaceManager
+                let readTabID = UUID()
+                let otherTabID = UUID()
+                try Self.appendBackgroundTab(readTabID, to: context)
+                try Self.appendBackgroundTab(otherTabID, to: context)
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint, bindTab: false)
+                defer { MCPToolExecutionHandlerPhaseContext.setTestSink(nil) }
+
+                for moves in [true, false] {
+                    try await Self.bindTab(readTabID, endpoint: endpoint, context: context)
+                    if moves {
+                        MCPToolExecutionHandlerPhaseContext.setTestSink { snapshot in
+                            guard snapshot.phase == .readFileAutoSelection, snapshot.transition == .started else { return }
+                            MCPToolExecutionHandlerPhaseContext.setTestSink(nil)
+                            MainActor.assumeIsolated {
+                                try? server.bindTabForConnection(
+                                    connectionID: endpoint.connectionID, clientName: nil, tabID: otherTabID,
+                                    workspaceID: context.workspaceID, windowID: context.window.windowID
+                                )
+                            }
+                        }
+                    }
+                    let response = try await endpoint.callTool(
+                        name: MCPWindowToolName.readFile, arguments: ["path": context.fileURL.path]
+                    )
+                    let text = try Self.toolResultText(response)
+                    XCTAssertTrue(text.contains(context.sentinel), "moves \(moves): \(text)")
+                    XCTAssertEqual(
+                        server.tabContextByConnectionID[endpoint.connectionID]?.tabID, moves ? otherTabID : readTabID
+                    )
+                    XCTAssertEqual(
+                        manager.composeTab(with: readTabID)?.selection.selectedPaths, moves ? [] : [context.fileURL.path]
+                    )
+                    XCTAssertEqual(manager.composeTab(with: otherTabID)?.selection.selectedPaths, [], "moves \(moves)")
                 }
             }
         }

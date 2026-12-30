@@ -189,6 +189,16 @@ struct StoredSelection: Codable, Equatable, Hashable {
             && slices == other.slices && codemapAutoEnabled == other.codemapAutoEnabled
     }
 
+    /// The selection without the files in `folder`.
+    func leavingOut(filesIn folder: URL) -> StoredSelection {
+        let root = StandardizedPath.absolute(folder.path)
+        let isKept = { (path: String) in !StandardizedPath.isDescendant(StandardizedPath.absolute(path), of: root) }
+        return StoredSelection(
+            selectedPaths: selectedPaths.filter(isKept), manualCodemapPaths: manualCodemapPaths,
+            slices: slices.filter { isKept($0.key) }, codemapAutoEnabled: codemapAutoEnabled
+        )
+    }
+
     var isEmptyForSelectedFileTree: Bool {
         selectedPaths.isEmpty && manualCodemapPaths.isEmpty && slices.isEmpty
     }

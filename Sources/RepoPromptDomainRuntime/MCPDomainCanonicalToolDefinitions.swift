@@ -1136,7 +1136,10 @@ package enum MCPDomainCanonicalToolDefinitions {
             schema["properties"] = .object(properties)
             return MCPDomainToolDefinition(
                 name: definition.name,
-                description: definition.description,
+                description: definition.description.replacingOccurrences(
+                    of: "select the active copy preset for the bound tab",
+                    with: "select the workspace's active copy preset, for all of its tabs; requires an explicitly bound tab and isn't available to runs"
+                ),
                 inputSchema: .object(schema),
                 annotations: definition.annotations,
                 isEnabledByDefault: definition.isEnabledByDefault
@@ -1480,7 +1483,7 @@ package enum MCPBindContextPropertyDescriptions {
 /// override and the app-side raw Tool registration both publish.
 package enum MCPManageWorkspacesPropertyDescriptions {
     package static let openInNewWindow = "When true: 'switch' reuses a window already showing the workspace, or opens one if none does; 'create' opens a new window. Returns window_id and sets this connection's window; existing tab bindings stay unchanged."
-    package static let mode = "For 'create_tab': blank starts with empty context; fork copies the source context and its worktree scope."
+    package static let mode = "For 'create_tab': blank starts with empty context; fork copies the source context and its worktree scope, but not its generated diffs."
     package static let worktree = "For 'create_tab': existing worktree selector: @main, @id:<id>, @branch:<branch>, branch or worktree name, or absolute worktree path. Scopes the new tab's file tools, Context Builder, and Oracle follow-ups without creating an Agent session or workspace."
     package static let worktreeID = "For 'create_tab': existing worktree ID, as an alternative to worktree."
     package static let worktreeRepoRoot = "For 'create_tab': name or absolute path of the loaded Git root to scope. Required when several loaded Git roots are available."

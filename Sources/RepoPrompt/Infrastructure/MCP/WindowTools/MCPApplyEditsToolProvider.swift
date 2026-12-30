@@ -210,10 +210,9 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
             let host = WorkspaceFileEditHost(
                 store: store,
                 target: target,
-                selectionCoordinator: dependencies.context.selectionCoordinator,
                 lookupRootScope: lookupContext.rootScope,
                 createPathResolutionPolicy: .canonicalAliasFirst,
-                selectCreatedFiles: true,
+                selectedPaths: resolvedContext.snapshot.selection.selectedPaths,
                 mutationRootMappings: mutationRootMappings
             )
             let service = ApplyEditsService(engine: .default, host: host)
@@ -316,6 +315,9 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                         rootScope: lookupContext.rootScope
                     )
                     let persistedResult = previewResult.withFileMetadata(created: !preview.exists, overwritten: false)
+                    let selectionWarning = preview.exists ? nil : await dependencies.selection.selectCreatedFile(
+                        host.createdPath, resolvedContext.snapshot, metadata.connectionID, lookupContext
+                    )
                     #if DEBUG
                         MCPApplyEditsRebaseProbeRecorder.recordApplyEditsOutcome(
                             connectionID: metadata.connectionID,
@@ -330,6 +332,7 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                     return editSummary(
                         from: persistedResult,
                         path: displayPath,
+                        noteOverride: selectionWarning,
                         reviewStatus: "accepted",
                         requiresUserApproval: true,
                         operationID: operationID,
@@ -400,9 +403,13 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                     outcome: "success"
                 )
             #endif
+            let selectionWarning = !result.fileCreated ? nil : await dependencies.selection.selectCreatedFile(
+                host.createdPath, resolvedContext.snapshot, metadata.connectionID, lookupContext
+            )
             return editSummary(
                 from: result,
                 path: displayPath,
+                noteOverride: selectionWarning,
                 operationID: operationID,
                 freshness: freshness
             )

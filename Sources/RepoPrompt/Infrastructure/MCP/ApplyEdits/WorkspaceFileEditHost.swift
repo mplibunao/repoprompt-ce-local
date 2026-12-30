@@ -1,4 +1,5 @@
 import Foundation
+import os
 import RepoPromptDomainRuntime
 import RepoPromptShared
 
@@ -10,29 +11,33 @@ struct WorkspaceFileEditHost: FileEditHost {
 
     let mutationService: WorkspaceFileMutationService
     let target: Target
-    let selectionCoordinator: WorkspaceSelectionCoordinator?
     let lookupRootScope: WorkspaceLookupRootScope
     let createPathResolutionPolicy: WorkspaceFileCreatePathResolutionPolicy
-    let selectCreatedFiles: Bool
+    /// The files selected in the call's own tab. A relative path of a new file prefers their folder.
+    let selectedPaths: [String]
     let mutationRootMappings: [DomainMutationPhysicalRootMapping]
     let previewReadTimeout: Duration
+    private let created = OSAllocatedUnfairLock<String?>(initialState: nil)
+
+    /// The path of the file that this host created, or `nil` if the workspace has no such file.
+    var createdPath: String? {
+        created.withLock { $0 }
+    }
 
     init(
         store: WorkspaceFileContextStore,
         target: Target,
-        selectionCoordinator: WorkspaceSelectionCoordinator? = nil,
         lookupRootScope: WorkspaceLookupRootScope = .visibleWorkspace,
         createPathResolutionPolicy: WorkspaceFileCreatePathResolutionPolicy = .literalPreferredIfStronger,
-        selectCreatedFiles: Bool = true,
+        selectedPaths: [String] = [],
         mutationRootMappings: [DomainMutationPhysicalRootMapping] = [],
         previewReadTimeout: Duration = MCPTimeoutPolicy.boundedToolExecutionDeadline
     ) {
         mutationService = WorkspaceFileMutationService(store: store)
         self.target = target
-        self.selectionCoordinator = selectionCoordinator
         self.lookupRootScope = lookupRootScope
         self.createPathResolutionPolicy = createPathResolutionPolicy
-        self.selectCreatedFiles = selectCreatedFiles
+        self.selectedPaths = selectedPaths
         self.mutationRootMappings = mutationRootMappings
         self.previewReadTimeout = previewReadTimeout
     }
@@ -96,28 +101,16 @@ struct WorkspaceFileEditHost: FileEditHost {
 
         case let .create(path):
             try Task.checkCancellation()
-            let writeResult = try await mutationService.createFileWithPostcondition(
+            let result = try await mutationService.createFileWithPostcondition(
                 userPath: path,
                 content: content,
                 rootScope: lookupRootScope,
-                selectedFileFullPaths: (path as NSString).expandingTildeInPath.hasPrefix("/") ? [] : selectedFileFullPaths(),
+                selectedFileFullPaths: (path as NSString).expandingTildeInPath.hasPrefix("/")
+                    ? [] : Set(StoredSelectionPathNormalization.standardizedPaths(selectedPaths)),
                 pathResolutionPolicy: createPathResolutionPolicy,
                 mutationRootMappings: mutationRootMappings
             )
-            if selectCreatedFiles, let selectionCoordinator, let created = writeResult.materializedFile {
-                _ = await selectionCoordinator.addPathsToActiveSelection(
-                    paths: [created.standardizedFullPath],
-                    mode: "full",
-                    rootScope: lookupRootScope
-                )
-            }
+            created.withLock { $0 = result.materializedFile?.standardizedFullPath }
         }
-    }
-
-    @MainActor
-    private func selectedFileFullPaths() -> Set<String> {
-        guard let selectionCoordinator else { return [] }
-        let snapshot = selectionCoordinator.activeSelectionSnapshot(flushPendingUI: true)
-        return Set(StoredSelectionPathNormalization.standardizedPaths(snapshot.selection.selectedPaths))
     }
 }
