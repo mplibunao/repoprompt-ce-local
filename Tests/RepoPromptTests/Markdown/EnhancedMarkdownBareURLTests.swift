@@ -364,22 +364,15 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
         }
     }
 
-    func testFrozenBlockKeepsTheSameSpacingAsTheWholeReply() {
+    func testFrozenBlockKeepsTheSameSpacingAsTheWholeReply() throws {
         func render(_ source: String, frozen: Bool = false) -> CodeBlockTextView {
             var compiler = EnhancedMarkdownCompiler()
             compiler.fontSize = 13
             compiler.hasStreamingTail = frozen
-            let text = compiler.attributedString(from: Document(parsing: source))
-            let view = CodeBlockTextView()
-            view.textContainerInset = .zero
-            view.textContainer?.widthTracksTextView = false
-            view.textContainer?.lineFragmentPadding = 0
-            AttributedTextView(attributedString: text, isEditable: false, allowsTextSelection: true)
-                .updateTextView(view, coordinator: MarkdownTextViewCoordinator(), presentationVisible: true)
-            return view
+            return Self.textView(showing: compiler.attributedString(from: Document(parsing: source)))
         }
 
-        func check(_ name: String, _ block: String, then next: String = "Next paragraph.", maximumExtraHeight: CGFloat = 0) {
+        func check(_ name: String, _ block: String, then next: String = "Next paragraph.") throws {
             let prefix = block + "\n\n"
             let frozen = render(prefix, frozen: true)
             let tail = render(next)
@@ -387,29 +380,28 @@ final class MarkdownPresentationUpdateTests: XCTestCase {
 
             XCTAssertTrue(frozen.string + tail.string == whole.string, "Spacing after \(name)")
             for width: CGFloat in [640, 320] {
-                let height = frozen.measuredHeight(constrainedTo: width) + tail.measuredHeight(constrainedTo: width)
-                let expected = whole.measuredHeight(constrainedTo: width)
-                XCTAssertTrue(
-                    (0 ... maximumExtraHeight).contains(height - expected),
-                    "\(name) at \(width) pt measured \(height) pt split and \(expected) pt whole"
-                )
+                // The tail's view starts where the frozen view ends.
+                let tailTop = frozen.measuredHeight(constrainedTo: width)
+                _ = whole.measuredHeight(constrainedTo: width)
+                let layoutManager = try XCTUnwrap(whole.layoutManager)
+                let firstTailGlyph = layoutManager.glyphIndexForCharacter(at: (frozen.string as NSString).length)
+                let expected = layoutManager.lineFragmentRect(forGlyphAt: firstTailGlyph, effectiveRange: nil).minY
+                XCTAssertEqual(tailTop, expected, accuracy: 0.01, "First line after \(name) at \(width) pt")
             }
         }
 
         let table = "| A | B |\n| --- | --- |\n| x | y |"
         let list = "- First\n- Second"
-        check("paragraph", "First paragraph.")
-        check("wrapped paragraph", String(repeating: "The same words wrap at a narrower width. ", count: 2))
-        check("heading", "# Heading")
-        check("unordered list", list)
-        check("ordered list", "1. First\n2. Second")
-        check("fenced code", "~~~\nx\n~~~")
-        check("table", table)
-        check("plain text table", table + String(repeating: "\n| x | y |", count: 301))
-        check("paragraph before a list", "First paragraph.", then: list)
-
-        // Each view reserves two extra points when both contain a native table.
-        check("tables on both sides", table, then: "Next paragraph.\n\n" + table, maximumExtraHeight: 2)
+        try check("paragraph", "First paragraph.")
+        try check("wrapped paragraph", String(repeating: "The same words wrap at a narrower width. ", count: 2))
+        try check("heading", "# Heading")
+        try check("unordered list", list)
+        try check("ordered list", "1. First\n2. Second")
+        try check("fenced code", "~~~\nx\n~~~")
+        try check("table", table)
+        try check("plain text table", table + String(repeating: "\n| x | y |", count: 301))
+        try check("paragraph before a list", "First paragraph.", then: list)
+        try check("tables on both sides", table, then: "Next paragraph.\n\n" + table)
     }
 
     #if DEBUG

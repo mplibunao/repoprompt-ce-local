@@ -10,6 +10,7 @@
 | 6. Measure the break once | Implemented | Second builder | `fix(markdown): count the line at a streaming split once` |
 | 7. Keep a byte order mark inside the reply | Implemented | Second builder | `fix(markdown): skip splits before a byte order mark` |
 | 8. Measure a reply at the width it was asked for | Implemented | Third builder | `fix(markdown): measure a reply at its new width` |
+| 9. Keep the line after a table in place when the reply finishes | Implemented | Third builder | `fix(markdown): keep the line after a split table in place` |
 
 ## 1. Search and fences
 
@@ -34,7 +35,7 @@ The first replacement check compared the entire previous reply and saved it agai
 
 ## 6. Height at the split
 
-With 13 pt text and a width of 640 pt, AppKit measured two paragraphs at 50 pt together. The separate views totaled 36 pt without the break and 68 pt with it. The stack adds 0 pt between them. The compiler now marks the final break of the frozen part. Its text view leaves the empty line after the break and the usual bottom margin to the tail. The test compares the text and total height of each split with the whole reply at widths of 640 and 320 pt.
+With 13 pt text and a width of 640 pt, AppKit measured two paragraphs at 50 pt together. The separate views totaled 36 pt without the break and 68 pt with it. The stack adds 0 pt between them. The compiler now marks the final break of the frozen part. Its text view leaves the empty line after the break and the usual bottom margin to the tail.
 
 ## 7. Byte order mark
 
@@ -48,7 +49,13 @@ SwiftUI asks the text view for its height at a new width before it changes the v
 
 This isn't part of the split. A finished reply is one view, and build 89 has the same code. It's fixed here because nobody can read the covered lines, and the fix is a flag that skips the override during a measurement. Upstream PR 2043 (`8f17b4ae3`) added the same flag. The new test places a view at 640 pt and asks for its height at 320 and 900 pt. Each must equal the height of a view that was never placed.
 
+## 9. First line after the split
+
+When a table ended the frozen part, the line after it moved up by 2.5 pt as the reply finished. The frozen view rounded its height up and added 2 pt of the margin that a view with a table gets. The whole reply adds both at its end. The frozen view now reports the exact position of the bottom of its last line. The spacing test compares that height with where the next line starts in the whole reply, at widths of 640 and 320 pt.
+
 ## Limits
+
+When the only table is above the split, the streaming reply is up to 2.5 pt shorter than the finished one, because the tail's view adds the smaller margin for plain text. A reader who follows the end sees the text move by that much once, when the reply finishes.
 
 A first block longer than 32 KiB never splits, even after it closes. If the second paragraph has no following blank line within that window, the resolver also skips the break before it. With no other break the app compiles the whole reply again on each update it displays.
 
@@ -57,3 +64,5 @@ In separate runs of a debug test build five hours apart, we also measured a fres
 ## Checks
 
 The initial debug run passed 40 tests across `MarkdownPresentationUpdateTests`, `EnhancedMarkdownBareURLTests` and `AgentTranscriptRowBoundaryTests`, plus formatting, lint, guardrails and the RepoPrompt build. The fence, block and reveal tests failed against `ef8b04ac3`. Review replaced the extra hosted growth check with a regression test for an emoji at the search limit. The hosted tests measure installed text and signals. I didn't check scrolling in the app.
+
+After items 8 and 9, the same three suites passed with 44 tests, and formatting, lint and the RepoPrompt build passed. Without the flag of item 8, the new test failed at both widths. With the old rounding and margin of item 9, the spacing test failed in all four cases that have a native table above the split. An off-screen window with the text view, its SwiftUI wrapper and the 22,000-character reply showed the 108 pt loss on build 89's code and no loss with the flag. That window didn't change its width when it was minimized, so the live round has to repeat the minimize step in the app.
