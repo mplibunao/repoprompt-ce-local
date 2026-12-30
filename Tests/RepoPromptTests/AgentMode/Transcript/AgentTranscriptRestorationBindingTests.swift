@@ -1724,6 +1724,46 @@
             }
         }
 
+        /// Cmd-W and the menu of the chat's title show why a chat isn't stashed, and nothing when it is.
+        func testStashingFromTheWindowShowsWhyItIsRefused() async throws {
+            for usesMenu in [true, false] {
+                let label = usesMenu ? "title menu" : "Cmd-W"
+                try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true) { fixture in
+                    let window = fixture.window
+                    _ = try await activateSelectedTabAndFailLoad(fixture)
+                    window.setAgentTitlebarAccessoryVisible(true) {}
+                    // Cmd-W does nothing to the only tab.
+                    let manager = window.workspaceManager
+                    let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                    manager.workspaces[index].composeTabs.append(ComposeTabState(name: "Other"))
+                    fixture.prompt.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                        manager.workspaces[index].composeTabs,
+                        activeComposeTabID: fixture.tabID
+                    )
+                    var warnings: [String] = []
+                    window.test_warningObserver = { warnings.append($1) }
+                    var finished = 0
+                    window.test_stashDidFinish = { finished += 1 }
+                    @MainActor func stash() throws {
+                        guard usesMenu else { return window.closeActiveComposeTabFromShortcut() }
+                        let target = try XCTUnwrap(window.agentChatTitleClusterMenuSnapshot()?.target, label)
+                        window.agentChatTitleClusterMenuActions().stash(target)
+                    }
+
+                    fixture.viewModel.storeEditorDraftText(for: fixture.tabID, "Typed after the failed load")
+                    try stash()
+                    try await waitUntil("the command was refused (\(label))") { finished == 1 }
+                    XCTAssertEqual(warnings, [AgentModeViewModel.TabSession.savedChatLoadFailedMessage], label)
+
+                    fixture.viewModel.storeEditorDraftText(for: fixture.tabID, "")
+                    try stash()
+                    try await waitUntil("the command has finished (\(label))") { finished == 2 }
+                    XCTAssertEqual(window.workspaceManager.activeWorkspace?.stashedTabs.map(\.tab.id), [fixture.tabID], label)
+                    XCTAssertEqual(warnings.count, 1, label)
+                }
+            }
+        }
+
         // MARK: - Archive list
 
         /// A new chat has no rows, so only an unsent message tells the archive to list it, as it lists a
