@@ -4679,21 +4679,31 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return nil
     }
 
-    /// Saves until the file has everything, also what was typed during a save. Returns false if that
-    /// fails. The chat then stays here and can be used again.
-    private func saveBeforeLettingGo(_ session: TabSession) async -> Bool {
+    /// Saves until the file has everything, also what was typed or streamed during a save. Returns false
+    /// if that fails. The chat then stays here and can be used again.
+    /// A running chat can change during every save. With `maxSaves`, a save that a change put off is
+    /// tried again too, and this gives up after that many.
+    private func saveBeforeLettingGo(_ session: TabSession, maxSaves: Int? = nil) async -> Bool {
+        var saves = 0
         while session.window === self {
+            flushStreamedText(session)
             if let sessionID = session.activeAgentSessionID, saveInFlightSessionIDs.contains(sessionID) {
                 await waitForInFlightSave(sessionID: sessionID)
                 continue
             }
             session.saveDebounceTask?.cancel()
+            saves += 1
             switch await saveSession(for: session.tabID) {
-            case .saved where session.needsSave:
-                continue
+            case .saved where session.needsSave || !session.pendingAssistantDelta.isEmpty:
+                break
             case .saved, .notRequired:
                 return true
             case .deferred, .failed:
+                if maxSaves == nil {
+                    return false
+                }
+            }
+            if let maxSaves, saves >= maxSaves {
                 return false
             }
         }
@@ -14991,7 +15001,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func resolvedSessionDisplayName(for tabID: UUID) -> String {
         let workspace = chatWorkspace(for: tabID, session: sessions[tabID])
+        // An archived chat can be written once more after its tab has moved to the archive.
         let tab = workspace?.composeTabs.first { $0.id == tabID }
+            ?? workspace?.stashedTabs.first { $0.tab.id == tabID }?.tab
         return normalizedSessionTitle(tab?.name ?? workspaceManager?.composeTabName(with: tabID))
     }
 
@@ -16094,7 +16106,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ))
             }
         }
-        guard flushedSessionClaims.allSatisfy({ removalPreflightSessionClaim(for: $0.tabID) == $0 }) else {
+        guard flushedSessionClaims.allSatisfy({ claim in
+            let current = removalPreflightSessionClaim(for: claim.tabID)
+            return reason == .stash ? current.hasSameMessages(as: claim) : current == claim
+        }) else {
             return .abort(.init(
                 stage: .requiredSessionFlush,
                 tabID: nil,
@@ -16192,14 +16207,50 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let capturedBoundSessionIDByTabID = Dictionary(
             uniqueKeysWithValues: orderedRuntimeCleanupTabIDs.map { ($0, boundSessionID(for: $0)) }
         )
+        // During a save, the tab can have been restored, or another window can have taken the chat.
+        func isStillStashed(_ tabID: UUID, _ session: TabSession) -> Bool {
+            let boundID = capturedBoundSessionIDByTabID[tabID] ?? nil
+            guard sessions[tabID] === session, boundID == nil || boundSessionID(for: tabID) == boundID else { return false }
+            guard let workspaceManager else { return true }
+            return workspaceManager.activeWorkspaceID == workspaceID
+                && workspaceManager.activeWorkspace?.composeTabs.contains { $0.id == tabID } == false
+        }
+        var keptTabIDs: Set<UUID> = []
         for tabID in orderedRuntimeCleanupTabIDs {
             if let capturedSession = capturedSessionsByTabID[tabID] ?? nil,
                sessions[tabID] === capturedSession
             {
                 if reason == .stash {
-                    writeBeforeDrop(capturedSession)
+                    runService.returnWaitingMessages(session: capturedSession, beforeDrop: true)
+                    let isSaved = await saveBeforeLettingGo(capturedSession, maxSaves: 3)
+                    guard isStillStashed(tabID, capturedSession) else {
+                        keptTabIDs.insert(tabID)
+                        continue
+                    }
+                    if isSaved {
+                        writeBeforeDrop(capturedSession)
+                    } else {
+                        // The run has already lost its connection to the tab, so the chat comes back without it.
+                        let wasRunning = capturedSession.runState.isActive
+                        await endRuntime(of: capturedSession)
+                        await cleanupMCPRunRoutingIfPresent(
+                            boundSessionID: capturedBoundSessionIDByTabID[tabID] ?? nil,
+                            liveSession: capturedSession,
+                            reason: "compose_tab_restored"
+                        )
+                        // It doesn't come back if it was deleted from the archive meanwhile.
+                        if await promptManager?.restoreStashedComposeTab(containingTabID: tabID) != nil {
+                            configureMCPStateObservation(for: capturedSession)
+                            keptTabIDs.insert(tabID)
+                            let message = "The chat couldn't be saved, so it's still open." + (wasRunning ? " Its run was stopped." : "")
+                            issues.append(.init(tabID: tabID, reason: reason, message: message))
+                            continue
+                        }
+                    }
                 }
-                sessions.removeValue(forKey: tabID)
+                if sessions[tabID] === capturedSession {
+                    sessions.removeValue(forKey: tabID)
+                }
                 // A chat whose file couldn't take the text keeps it with the tab until the app quits.
                 if reason == .stash, capturedSession.needsSave {
                     tabDraftText[tabID] = capturedSession.draftText
@@ -16210,9 +16261,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // Drop any sidebar attention / observed run-state for tabs that are
         // going away so we don't leave dangling entries referring to dead IDs.
         if workspaceManager == nil || workspaceManager?.activeWorkspaceID == workspaceID {
-            cleanupSidebarRunAttention(tabIDs: runtimeCleanupTabIDs)
+            cleanupSidebarRunAttention(tabIDs: runtimeCleanupTabIDs.subtracting(keptTabIDs))
         }
-        for tabID in orderedRuntimeCleanupTabIDs {
+        for tabID in orderedRuntimeCleanupTabIDs where !keptTabIDs.contains(tabID) {
             #if DEBUG
                 if let test_composeTabRemovalTeardownObserver {
                     await test_composeTabRemovalTeardownObserver(tabID)
@@ -16955,7 +17006,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         capturedSession.saveDebounceTask?.cancel()
         switch await saveSession(for: tabID) {
         case .saved:
-            guard !capturedSession.needsSave else {
+            // Every save of the workspace asks for one of this chat too, and that can come during this
+            // one. An archive goes on then: it writes a chat that needs a save again when it drops it.
+            let isSaved = waitsForLoadOfEditedChat
+                ? capturedSession.unsentMessage == capturedSession.savedUnsentMessage
+                : !capturedSession.needsSave
+            guard isSaved else {
                 return .failure(.init(
                     operation: .save,
                     tabID: tabID,

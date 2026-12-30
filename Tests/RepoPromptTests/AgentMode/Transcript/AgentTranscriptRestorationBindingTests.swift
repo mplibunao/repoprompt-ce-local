@@ -1758,6 +1758,272 @@
             }
         }
 
+        /// The app saves the chat on screen with every save of the workspace, and it changes settings of
+        /// a chat by itself. Neither stops an archive that is saving the chats, and the files get both.
+        func testArchivingGoesOnWhenTheAppSavesOrConfiguresTheChatsMeanwhile() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let first = try await loadSavedChat(fixture).session
+                let newTabID = await viewModel.createAndActivateSessionTab()
+                let second = try await viewModel.ensureSessionReady(tabID: XCTUnwrap(newTabID))
+                viewModel.renameSession(tabID: first.tabID, to: "Renamed")
+                viewModel.storeEditorDraftText(for: second.tabID, "Not sent yet")
+                var isStashing = true
+                var changes = 0
+                var files: [UUID: AgentSession] = [:]
+                viewModel.test_setAgentSessionSaver { [weak viewModel] chat, workspace, itemCount in
+                    // The archive's first saves meet another save and a new setting.
+                    if let viewModel, isStashing, changes < 4 {
+                        try await viewModel.flushSave(for: XCTUnwrap(chat.composeTabID))
+                        changes += 1
+                        for session in [first, second] {
+                            session.selectedReasoningEffortRaw = "changed \(changes)"
+                            session.isDirty = true
+                        }
+                    }
+                    let url = try await AgentSessionDataService.shared.saveAgentSession(
+                        chat,
+                        for: workspace,
+                        preparation: .alreadyCanonicalTranscript,
+                        trustedCanonicalItemCount: itemCount
+                    )
+                    files[chat.id] = try JSONDecoder().decode(AgentSession.self, from: Data(contentsOf: url))
+                    return url
+                }
+
+                let report = await fixture.prompt.stashComposeTabs(withIDs: [first.tabID, second.tabID])
+                isStashing = false
+
+                XCTAssertEqual(report.rejections, [])
+                XCTAssertEqual(report.removedComposeTabIDs, [first.tabID, second.tabID])
+                try await waitUntil("both files hold the last setting") {
+                    files.count == 2 && files.values.allSatisfy { $0.agentReasoningEffort == "changed \(changes)" }
+                }
+                XCTAssertEqual(files.values.compactMap(\.unsentMessage?.text), ["Not sent yet"])
+                XCTAssertEqual(try savedChat(fixture).name, "Renamed")
+            }
+        }
+
+        /// A setting changes while the archive saves the chat, and the reply goes on. Then the last save fails,
+        /// or more of the reply comes with each of three saves. The chat stays open with everything, and its
+        /// run ends. The window says why, the list keeps the old setting if no save got the new one, and a
+        /// new run can use the tab.
+        func testAChatStaysOpenIfTheArchiveCannotSaveAllOfIt() async throws {
+            for replyGoesOn in [false, true] {
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let label = "the reply goes on: \(replyGoesOn)"
+                    let viewModel = fixture.viewModel
+                    let window = fixture.window
+                    let tabID = fixture.tabID
+                    let session = try await loadSavedChat(fixture).session
+                    let recorder = StartupTestClaudeRecorder()
+                    session.selectedAgent = .claudeCode
+                    session.claudeController = recorder.makeRuntime(runID: UUID())
+                    if replyGoesOn {
+                        session.runState = .running
+                    }
+                    let manager = window.workspaceManager
+                    addOtherTab(to: fixture)
+                    viewModel.storeEditorDraftText(for: tabID, "Typed")
+                    var saves = 0
+                    var reply = ""
+                    var hasFinished = false
+                    viewModel.test_setAgentSessionSaver { chat, workspace, itemCount in
+                        saves += 1
+                        if saves == 1 {
+                            session.selectedReasoningEffortRaw = "changed"
+                            session.isDirty = true
+                        } else if !replyGoesOn {
+                            throw CocoaError(.fileWriteOutOfSpace)
+                        }
+                        if saves == 1 || session.runState == .running, saves <= 8 {
+                            reply += "\(saves)"
+                            session.pendingAssistantDelta += "\(saves)"
+                        }
+                        return try await AgentSessionDataService.shared.saveAgentSession(
+                            chat, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: itemCount
+                        )
+                    }
+                    window.setAgentTitlebarAccessoryVisible(true) {}
+                    var warnings: [String] = []
+                    window.test_warningObserver = { warnings.append($1) }
+                    window.test_stashDidFinish = { hasFinished = true }
+
+                    window.closeActiveComposeTabFromShortcut()
+                    try await waitUntil("the command has finished (\(label))") { hasFinished }
+
+                    XCTAssertEqual(reply, replyGoesOn ? "1234" : "1", "The first save and three more. \(label)")
+                    let stopped = replyGoesOn ? " Its run was stopped." : ""
+                    XCTAssertEqual(warnings, ["The chat couldn't be saved, so it's still open." + stopped], label)
+                    XCTAssertFalse(session.runState.isActive, label)
+                    XCTAssertEqual(recorder.shutdownsStarted, 1, label)
+                    XCTAssertTrue(viewModel.sessions[tabID] === session, label)
+                    XCTAssertTrue(session.isSavedChatLoaded, label)
+                    let shown = session.items.filter { $0.kind == .assistant }.map(\.text).joined()
+                    XCTAssertEqual(shown + session.pendingAssistantDelta, reply, label)
+                    let workspace = try XCTUnwrap(manager.activeWorkspace)
+                    XCTAssertTrue(workspace.composeTabs.contains { $0.id == tabID }, label)
+                    XCTAssertEqual(workspace.stashedTabs.map(\.tab.id), [], label)
+                    if !replyGoesOn {
+                        XCTAssertNotEqual(viewModel.ownerValidatedSessionIndex[fixture.sessionID]?.agentReasoningEffortRaw, "changed")
+                    }
+                    try await assertANewRunCanUseTheTab(of: session, in: window)
+                }
+            }
+        }
+
+        /// The connection of a new run can name the chat and ask a question in its tab.
+        private func assertANewRunCanUseTheTab(of session: AgentModeViewModel.TabSession, in window: WindowState) async throws {
+            let server = window.mcpServer
+            let connectionID = UUID()
+            session.runState = .running
+            XCTAssertTrue(window.promptManager.renameComposeTab(session.tabID, to: "T2"))
+            try server.installTabContext(
+                clientID: connectionID.uuidString,
+                clientName: nil,
+                windowID: window.windowID,
+                snapshot: XCTUnwrap(window.workspaceManager.composeTab(with: session.tabID)),
+                runID: UUID()
+            )
+            await ServerNetworkManager.shared.setRunPurpose(.agentModeRun, for: connectionID)
+            let tools = await server.windowMCPTools
+            let setStatus = try XCTUnwrap(tools.first { $0.name == MCPWindowToolName.setStatus })
+            let askUser = try XCTUnwrap(tools.first { $0.name == MCPWindowToolName.askUser })
+
+            let status = try await ServerNetworkManager.$currentConnectionID.withValue(connectionID) {
+                try await setStatus(["session_name": "Named by a new run"])
+            }
+            XCTAssertEqual(status.objectValue?["session_name"], "Named by a new run")
+            let question = Task {
+                try await ServerNetworkManager.$currentConnectionID.withValue(connectionID) {
+                    try await askUser(["question": "Which one?"])
+                }
+            }
+            try await waitUntil("the chat shows the question") { session.pendingAskUser != nil }
+            question.cancel()
+            _ = try? await question.value
+            session.runState = .completed
+            server.purgeClosedTabContext(tabID: session.tabID)
+            await ServerNetworkManager.shared.setRunPurpose(.unknown, for: connectionID)
+        }
+
+        /// The archived tab disappears while the stash still saves its chat, and the save fails. The chat ends
+        /// with its run, and nothing says that it's still open.
+        func testAChatDeletedDuringTheArchivesFailedSaveIsDropped() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let manager = fixture.window.workspaceManager
+                let tabID = fixture.tabID
+                let session = try await loadSavedChat(fixture).session
+                let recorder = StartupTestClaudeRecorder()
+                session.selectedAgent = .claudeCode
+                session.claudeController = recorder.makeRuntime(runID: UUID())
+                session.runState = .running
+                addOtherTab(to: fixture)
+                viewModel.storeEditorDraftText(for: tabID, "Typed")
+                let lastSave = PreparationGate()
+                defer { lastSave.open() }
+                var saves = 0
+                viewModel.test_setAgentSessionSaver { chat, workspace, itemCount in
+                    saves += 1
+                    guard saves == 1 else {
+                        await lastSave.enterAndWait()
+                        throw CocoaError(.fileWriteOutOfSpace)
+                    }
+                    session.selectedReasoningEffortRaw = "changed"
+                    session.isDirty = true
+                    return try await AgentSessionDataService.shared.saveAgentSession(
+                        chat, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: itemCount
+                    )
+                }
+                let archive = Task { await fixture.prompt.stashTab(tabID) }
+                try await waitUntil("the archive saves the chat once more") { lastSave.entryCount == 1 }
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                manager.workspaces[index].stashedTabs.removeAll { $0.tab.id == tabID }
+
+                lastSave.open()
+                let report = await archive.value
+
+                XCTAssertEqual(report.cleanupIssues.map(\.message), [])
+                XCTAssertNil(viewModel.sessions[tabID])
+                XCTAssertFalse(session.runState.isActive)
+                XCTAssertEqual(recorder.shutdownsStarted, 1)
+            }
+        }
+
+        /// I restore a chat from the archive while the stash still saves it, and a run starts. The stash leaves
+        /// the chat and its run alone.
+        func testAChatRestoredDuringTheArchivesLastSaveKeepsItsRun() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let manager = fixture.window.workspaceManager
+                let tabID = fixture.tabID
+                let session = try await loadSavedChat(fixture).session
+                addOtherTab(to: fixture)
+                viewModel.storeEditorDraftText(for: tabID, "Typed")
+                let lastSave = PreparationGate()
+                defer { lastSave.open() }
+                var saves = 0
+                viewModel.test_setAgentSessionSaver { chat, workspace, itemCount in
+                    saves += 1
+                    if saves == 1 {
+                        session.selectedReasoningEffortRaw = "changed"
+                        session.isDirty = true
+                    } else {
+                        await lastSave.enterAndWait()
+                    }
+                    return try await AgentSessionDataService.shared.saveAgentSession(
+                        chat, for: workspace, preparation: .alreadyCanonicalTranscript, trustedCanonicalItemCount: itemCount
+                    )
+                }
+                let archive = Task { await fixture.prompt.stashTab(tabID) }
+                try await waitUntil("the archive saves the chat once more") { lastSave.entryCount == 1 }
+                let archivedTab = try XCTUnwrap(manager.activeWorkspace?.stashedTabs.first { $0.tab.id == tabID })
+                await fixture.prompt.unstashTab(archivedTab.id)
+                let recorder = StartupTestClaudeRecorder()
+                session.selectedAgent = .claudeCode
+                session.claudeController = recorder.makeRuntime(runID: UUID())
+                session.runState = .running
+
+                lastSave.open()
+                let report = await archive.value
+
+                XCTAssertTrue(report.cleanupIssues.isEmpty, "\(report.cleanupIssues)")
+                XCTAssertTrue(viewModel.sessions[tabID] === session)
+                XCTAssertEqual(session.runState, .running)
+                XCTAssertEqual(recorder.shutdownsStarted, 0)
+                XCTAssertNotNil(manager.composeTab(with: tabID))
+                session.runState = .completed
+            }
+        }
+
+        /// The end of a running reply waits a moment before it joins the rows. A stash that goes on
+        /// although the app saved the chat again has to write it too.
+        func testArchivingARunningChatKeepsTheBufferedReply() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let messageID = try await sendMessageThatIsNotSaved(fixture)
+                let session = try XCTUnwrap(viewModel.sessions[fixture.tabID])
+                session.selectedAgent = .claudeCode
+                let writes = PreparationGate()
+                defer { writes.open() }
+                holdSaves(of: viewModel, at: writes)
+                let archive = Task { await fixture.prompt.stashTab(fixture.tabID) }
+                try await waitUntil("the archive saves the chat") { writes.entryCount == 1 }
+                session.pendingAssistantDelta = "Still buffered"
+                await viewModel.flushSave(for: fixture.tabID)
+                writes.open()
+
+                let report = await archive.value
+
+                XCTAssertEqual(report.rejections, [])
+                await AgentSavedChats.shared.waitForAllWrites()
+                let onDisk = try savedChat(fixture)
+                XCTAssertEqual(try userMessages(in: onDisk), [fixture.savedRowID, messageID])
+                XCTAssertEqual(try replies(in: onDisk), ["Still buffered"])
+            }
+        }
+
         // MARK: - Archive list
 
         /// A new chat has no rows, so only an unsent message tells the archive to list it, as it lists a
@@ -1819,6 +2085,43 @@
                     XCTAssertEqual(second.agentModeViewModel.mergeDraftForEditor(tabID: tabID, editorText: nil), "Not sent yet")
                     XCTAssertTrue(reopened.items.isEmpty, "Nothing was sent.")
                 }
+            }
+        }
+
+        /// If the app saves or configures a new chat during the archive's save, the chat is written once more
+        /// when it's dropped. The archive lists it at once then too, with the last setting.
+        func testArchiveListsANewChatThatChangedDuringItsSave() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                _ = try await loadSavedChat(fixture)
+                let newTabID = await viewModel.createAndActivateSessionTab()
+                let session = try await viewModel.ensureSessionReady(tabID: XCTUnwrap(newTabID))
+                viewModel.storeEditorDraftText(for: session.tabID, "Not sent yet")
+                var isStashing = true
+                var changes = 0
+                viewModel.test_setAgentSessionSaver { [weak viewModel] chat, workspace, itemCount in
+                    if let viewModel, isStashing, changes < 2 {
+                        changes += 1
+                        await viewModel.flushSave(for: session.tabID)
+                        session.selectedReasoningEffortRaw = UUID().uuidString
+                        session.isDirty = true
+                    }
+                    return try await AgentSessionDataService.shared.saveAgentSession(
+                        chat,
+                        for: workspace,
+                        preparation: .alreadyCanonicalTranscript,
+                        trustedCanonicalItemCount: itemCount
+                    )
+                }
+
+                let report = await fixture.prompt.stashTab(session.tabID)
+                isStashing = false
+
+                XCTAssertEqual(report.removedComposeTabIDs, [session.tabID], "Precondition: the chat was archived.")
+                let archived = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace).stashedTabs
+                XCTAssertEqual(viewModel.filteredArchivedSessionTabs(archived).map(\.tab.id), [session.tabID])
+                let entries = viewModel.ownerValidatedSessionIndex.values.filter { $0.tabID == session.tabID }
+                XCTAssertEqual(entries.map(\.agentReasoningEffortRaw), [session.selectedReasoningEffortRaw])
             }
         }
 
@@ -2769,6 +3072,35 @@
             }
         }
 
+        /// Window 2 takes the chat while window 1 stashes it. The stash writes the chat once more when it
+        /// drops it, and window 2 reads the chat only after that, so the text it adds stays in the file.
+        func testAStashNeverReplacesTextOfTheWindowThatTakesTheChat() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let tabID = fixture.tabID
+                let viewModel = fixture.viewModel
+                _ = try await loadSavedChat(fixture)
+                viewModel.renameSession(tabID: tabID, to: "Renamed")
+                let writes = PreparationGate()
+                defer { writes.open() }
+                holdSaves(of: viewModel, at: writes)
+                await withSecondWindow(fixture) { second in
+                    let model = second.agentModeViewModel
+                    let archive = Task { await fixture.prompt.stashTab(tabID) }
+                    try await waitUntil("window 1 saves the chat") { writes.entryCount == 1 }
+                    let take = Task { await model.ensureSessionReady(tabID: tabID) }
+                    await viewModel.flushSave(for: tabID)
+                    writes.open()
+                    let other = await take.value
+                    XCTAssertTrue(other.isSavedChatLoaded)
+                    model.storeEditorDraftText(for: tabID, "Typed in window 2")
+                    await model.flushSave(for: tabID)
+                    _ = await archive.value
+                    await AgentSavedChats.shared.waitForAllWrites()
+                    XCTAssertEqual(try savedChat(fixture).unsentMessage?.text, "Typed in window 2")
+                }
+            }
+        }
+
         /// Claude's background work can start a turn by itself, so it keeps the chat in its window. After
         /// that, its process ends before the other window reads the chat, and the conversation that it only
         /// names while it ends goes along.
@@ -3281,6 +3613,19 @@
         }
 
         /// Makes every save wait at `gate` before it writes.
+        /// A second tab, so that archiving the first one doesn't have to add a new one.
+        private func addOtherTab(to fixture: SavedTabFixture) {
+            let manager = fixture.window.workspaceManager
+            guard let index = manager.workspaces.firstIndex(where: { $0.id == fixture.workspace.id }) else {
+                return XCTFail("The window doesn't have the fixture's workspace.")
+            }
+            manager.workspaces[index].composeTabs.append(ComposeTabState(name: "Other"))
+            fixture.prompt.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                manager.workspaces[index].composeTabs,
+                activeComposeTabID: fixture.tabID
+            )
+        }
+
         private func holdSaves(of viewModel: AgentModeViewModel, at gate: PreparationGate) {
             viewModel.test_setAgentSessionSaver { chat, workspace, itemCount in
                 await gate.enterAndWait()

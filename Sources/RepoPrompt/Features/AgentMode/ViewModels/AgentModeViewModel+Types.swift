@@ -139,6 +139,15 @@ extension AgentModeViewModel {
         let persistenceMutationGeneration: UInt64
         let unsentMessage: AgentUnsentMessage?
         let saveRequestGeneration: UInt64
+
+        /// Whether it's still the same chat with the same messages. Its settings can differ.
+        func hasSameMessages(as other: Self) -> Bool {
+            sessionIdentity == other.sessionIdentity
+                && binding == other.binding
+                && bindingTransitionGeneration == other.bindingTransitionGeneration
+                && sourceItemsRevision == other.sourceItemsRevision
+                && unsentMessage == other.unsentMessage
+        }
     }
 
     struct SessionSaveCommitToken: Equatable {

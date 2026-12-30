@@ -1140,8 +1140,8 @@ class WindowState: ObservableObject {
     /// Stashes the chat, or shows why the app refuses to.
     private func stashChat(_ tabID: UUID, isMutationContextCurrent: (@MainActor () -> Bool)? = nil) async {
         let report = await promptManager.stashTab(tabID, isMutationContextCurrent: isMutationContextCurrent)
-        if let refusal = report.rejections.first {
-            showWarning("Chat Not Stashed", refusal.message)
+        if let reason = report.rejections.first?.message ?? report.cleanupIssues.first?.message {
+            showWarning("Chat Not Stashed", reason)
         }
         #if DEBUG
             test_stashDidFinish?()
