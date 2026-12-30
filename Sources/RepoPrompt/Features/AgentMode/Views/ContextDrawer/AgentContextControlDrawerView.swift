@@ -154,7 +154,7 @@ struct AgentContextControlDrawerView: View {
             }
             updateBlankingTargetsIfNeeded(reloadsFiles: true)
         }
-        // Tagging a file writes the tab without sending a selection event.
+        // The app can store the file view in the tab without sending a selection event.
         .onReceive(runtimeVM.$snapshot.map(\.selectionSummary).removeDuplicates().dropFirst()) { _ in
             if isPresented {
                 selectionChangeRevision &+= 1

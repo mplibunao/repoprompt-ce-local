@@ -1636,7 +1636,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         store: fileManager.workspaceFileContextStore,
         searchService: workspaceSearchService
     )
-    private weak var selectionCoordinator: WorkspaceSelectionCoordinator?
+    private(set) weak var selectionCoordinator: WorkspaceSelectionCoordinator?
 
     #if DEBUG
         private var workspacePersistenceOutcomeOverrideForTesting: WorkspacePersistenceOutcome?

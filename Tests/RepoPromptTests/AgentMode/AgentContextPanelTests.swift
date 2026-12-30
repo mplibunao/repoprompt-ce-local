@@ -283,6 +283,28 @@ import XCTest
             isListHeld = false
         }
 
+        /// A pick in the composer's `@` list and the send both add their files like this. The app often stores what the file
+        /// view shows, also while it sends the message.
+        func testAFileTaggedInAMessageStaysInTheTabAndShowsInTheOpenPanel() async throws {
+            let stage = try await makeStage()
+            let (window, files, tab) = (stage.window, stage.files, stage.workspace.composeTabs[0])
+            let identity = WorkspaceSelectionIdentity(workspaceID: stage.workspace.id, tabID: tab.id)
+            let part = StoredSelection(selectedPaths: [files[0]], slices: [files[0]: [LineRange(start: 1, end: 1)]])
+            let list = AgentSelectedFilesModelCoordinator()
+            _ = openPanel(of: window, browseModel: makeBrowseModel(for: window), list: list)
+            _ = await window.selectionCoordinator.persistSelection(part, for: identity, source: .mcpTabContext)
+            try await waitUntil("the part in the panel") { list.model?.source.selection == part && !list.isLoading }
+
+            await window.agentModeViewModel.promoteSelectionPathsToFullContext(tabID: tab.id, rawPaths: ["2.txt"])
+            await window.workspaceFilesViewModel.waitForPendingPresentationTasks()
+            window.selectionCoordinator.flushPendingUISelectionToActiveTab()
+
+            let stored = window.workspaceManager.composeTab(for: identity)?.selection
+            XCTAssertEqual(Set(stored?.selectedPaths ?? []), Set(files), "the tab after storing the file view")
+            XCTAssertEqual(stored?.slices, part.slices)
+            try await waitUntil("both files in the panel") { list.rowSplit.rows.count == 2 && !list.isLoading }
+        }
+
         // MARK: - Helpers
 
         /// Lets the windows save in turn until a whole round changes nothing. A window can save once more shortly after a

@@ -241,6 +241,12 @@
             _ = try await fixture.prompt.workspaceFileContextStore.loadRoot(path: root.path)
             fixture.prompt.loadComposeTabsFromWorkspace(fixture.manager.workspaces[0])
             fixture.viewModel.promptManager = fixture.prompt
+            let coordinator = WorkspaceSelectionCoordinator(
+                workspaceManager: fixture.manager,
+                store: fixture.prompt.workspaceFileContextStore
+            )
+            fixture.manager.attachSelectionCoordinator(coordinator)
+            defer { withExtendedLifetime(coordinator) {} }
             fixture.viewModel.syncRuntimeMetricsUIState()
 
             await fixture.viewModel.promoteSelectionPathsToFullContext(

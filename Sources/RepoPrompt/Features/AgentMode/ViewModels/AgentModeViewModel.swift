@@ -19343,9 +19343,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         tabID: UUID,
         rawPaths: [String]
     ) async {
+        // Another workspace can be open once the paths are resolved, and a copy of this one has the same tab IDs.
         guard !rawPaths.isEmpty,
               let promptManager,
-              let workspaceManager
+              let workspaceManager,
+              let workspaceID = workspaceManager.activeWorkspaceID
         else {
             return
         }
@@ -19362,15 +19364,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if promptManager.activeComposeTabID == tabID {
             workspaceManager.publishActiveComposeTabSnapshot(commitToMemory: true)
         }
-        guard var tab = workspaceManager.composeTab(with: tabID) else { return }
-        let updatedSelection = Self.selectionByPromotingPathsToFullSelection(
-            tab.selection,
-            paths: resolvedPaths,
-            lookupContext: lookupContext
-        )
-        guard updatedSelection != tab.selection else { return }
-        tab.selection = updatedSelection
-        workspaceManager.updateComposeTabStoredOnly(tab)
+        // The file view has to take the files too. The app stores what it shows before each token count, and the tab
+        // would lose them again.
+        await workspaceManager.selectionCoordinator?.transformSelection(
+            for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+        ) { selection in
+            Self.selectionByPromotingPathsToFullSelection(selection, paths: resolvedPaths, lookupContext: lookupContext)
+        }
         if tabID == currentTabID {
             syncRuntimeMetricsUIState()
         }
