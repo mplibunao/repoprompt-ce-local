@@ -40,6 +40,10 @@ A question can go to several Oracles at once. Each of them answers in its own ch
 - Known and left: for a group in another window, the list can't say which lanes have ended, and the Oracle pill shows no time.
 - Known and left: the list has only saved chats. During a group's first request, a lane that is still answering can be missing from it.
 
+- Decision: this change goes on top of the one for #141, because both add lines at the same places in `OracleViewModel+Groups.swift`. Both sides stay. The outcomes are read before the chats get their new run. Source: request.
+- Finding: the change for #141 forgets a window's last turn of a group once every chat has it saved. Only the ended status in the Oracle pill depends on that turn. The list, the mark in the chat, the line in the reply and the time don't use it. Source: own review.
+- Known and left: if an agent in one window reads a lane's chat before another window has saved the group, the mark can be missing under a cut-off text there. #742 has the cause.
+
 ## 4. The warning in the Context Builder panel
 
 - Finding: the run's settings are cleared when the discovery ends, but the MCP call keeps the tab until its plan is done. The panel still drew its label for the call, but the settings were gone. According to the code, the warning appears in every plan step that an MCP call starts. I saw it once in the app.
@@ -49,6 +53,7 @@ A question can go to several Oracles at once. Each of them answers in its own ch
 
 - Evidence: all 295 app tests in 14 suites pass, among them six new ones. The app and `repoprompt-mcp` build, and lint passes.
 - Evidence: twelve parts of the change were switched off, one at a time, and each time the test for that part failed. Without the status in the list, a stopped, a failed and an answered lane all read "2 msgs". Without the check for other windows, the list gives the stop of the request before. Without the check for the finished block, the thinking arrives twice.
+- Evidence: on top of the change for #141, all 344 tests in 17 suites pass, the app and `repoprompt-mcp` build, and lint passes. An agent's next run that continues a stopped group by its chat ID gets the line about the stop. Without that line, the test fails for `oracle_send` and for `ask_oracle`. The other eleven parts weren't switched off again, because their code didn't change.
 - The streams in the tests for item 1 are made up. One has the order of events from the recording. The other has the thinking only in the finished block, which the recording doesn't have.
 - The test for another window adds the group to the running groups that all windows share. It doesn't open a second window.
 - The blank line between two attempts and the chip for a `redacted_thinking` block have no test.
