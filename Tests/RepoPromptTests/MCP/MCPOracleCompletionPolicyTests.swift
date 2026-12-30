@@ -1498,40 +1498,28 @@ import XCTest
             addTeardownBlock { await fixture.cleanup() }
             let oracle = fixture.window.oracleViewModel
             let (agentID, runID) = (UUID(), UUID())
-            func change(_ message: StoredMessage, in chat: ChatSession) async {
-                oracle.updateMessage(withId: message.id) { $0.updateContent("New text") }
-                oracle.autosaveChatHistory(for: chat.id)
-                await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
-            }
-            func nextQuestionsChat() async throws -> UUID? {
-                try await oracle.oracleContinuation(
-                    nil, tabID: fixture.tabID, activateInUI: false, agentModeSessionID: agentID, agentModeRunID: runID,
-                    runIsCurrent: { true }
-                )?.id
-            }
-
             let older = try await openOldChat(in: fixture, agentID: agentID, runID: runID)
             // The popover pins the chat it shows.
             oracle.pinSession(older.id)
             defer { oracle.unpinSession(older.id) }
             let newer = try await openOldChat(in: fixture, agentID: agentID, runID: runID)
-            await change(newer.messages[1], in: newer)
+            await change(newer.messages[1], of: newer, in: fixture)
             // While a chat of the user is in front, the agent's question goes to the agent's newest chat.
             let front = try await openOldChat(in: fixture)
             await oracle.removeMessage(older.messages[1].id, from: older.id)
             await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
-            var next = try await nextQuestionsChat()
+            var next = try await nextQuestionsChat(in: fixture, agentID: agentID, runID: runID)
             XCTAssertEqual(next, newer.id, "After the delete")
 
             await oracle.loadSessionsFromWorkspace()
             await oracle.switchToSession(older.id)
             XCTAssertEqual(oracle.messages.map(\.content), ["Question"])
             await oracle.switchToSession(front.id)
-            next = try await nextQuestionsChat()
+            next = try await nextQuestionsChat(in: fixture, agentID: agentID, runID: runID)
             XCTAssertEqual(next, newer.id, "After the chat was opened again")
 
-            await change(older.messages[0], in: older)
-            next = try await nextQuestionsChat()
+            await change(older.messages[0], of: older, in: fixture)
+            next = try await nextQuestionsChat(in: fixture, agentID: agentID, runID: runID)
             XCTAssertEqual(next, older.id, "After a change to a message")
         }
 
@@ -3240,6 +3228,80 @@ import XCTest
             XCTAssertNil(saved.oracleLaneOutcome)
         }
 
+        func testDeletingAnAnswerDuringAGroupsLastSaveDoesNotRedirectTheNextQuestion() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-remove-keeps-place")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let (agentID, runID) = (UUID(), UUID())
+            let other = try await openOldChat(in: fixture, agentID: agentID, runID: runID)
+            oracle.pinSession(other.id)
+            defer { oracle.unpinSession(other.id) }
+            let group = await turns.newGroup()
+            let call = turns.run(group)
+            for member in group.members {
+                try await turns.answer(member.chatID, "Answered")
+            }
+            let turn = try await call.value
+            for index in oracle.sessions.indices where oracle.sessions[index].oracleGroup == group {
+                oracle.sessions[index].agentModeSessionID = agentID
+                oracle.sessions[index].agentModeRunID = runID
+            }
+            // While a chat of the user is in front, the agent's question goes to the agent's newest chat.
+            let front = try await openOldChat(in: fixture)
+
+            let last = group.members[1].chatID
+            var expected: [Date] = []
+            let result = await oracle.settleOracleGroup(turn, saveSession: { chat in
+                let url = try await oracle.autosaveSession(chat)
+                guard chat.id == last, expected.isEmpty, let answerID = chat.oracleLaneOutcome?.answerMessageID else { return url }
+                // This save ended the group's turn, so its time counts, and the later saves don't change it.
+                expected = try await [chat.savedAt, oracle.chatData.loadChatSession(from: url).savedAt]
+                await oracle.removeMessage(answerID, from: last)
+                await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                // The agent's other chat gets a newer answer before the group's chat is saved again without its status.
+                await self.change(other.messages[1], of: other, in: fixture)
+                return url
+            })
+            XCTAssertEqual(result.warnings.map(\.message), ["No result saved for Oracle 2."])
+            let saved = try await turns.readChat(last)
+            XCTAssertEqual(saved.messages.map(\.rawText), ["Question"])
+            XCTAssertNil(saved.oracleLaneOutcome)
+            let row = try XCTUnwrap(oracle.sessions.first { $0.id == last })
+            XCTAssertEqual([row.savedAt, saved.savedAt], expected, "The times in the window and in the file")
+
+            for step in ["after the save", "after a reload"] {
+                let next = try await nextQuestionsChat(in: fixture, agentID: agentID, runID: runID)
+                XCTAssertEqual(next, other.id, step)
+                await oracle.loadSessionsFromWorkspace()
+                await oracle.switchToSession(front.id)
+            }
+        }
+
+        func testAQuestionSentDuringATimeoutsSavesMovesTheChat() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "timeout-question")
+            addTeardownBlock { await fixture.cleanup() }
+            // Holds the answers, so that only the questions change the chat.
+            _ = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let chat = try await openOldChat(in: fixture)
+            var times: [Date] = []
+            try await oracle.persistContextBuilderTimeoutResponse(
+                "Partial answer", queryID: chat.messages[1].id, sessionID: chat.id,
+                saveSession: { session in
+                    times.append(session.savedAt)
+                    let sent = await oracle.sendMessage("Question \(times.count)", sessionID: chat.id, overrideModel: fixture.model)
+                    XCTAssertNotNil(sent)
+                    return try await oracle.autosaveSession(session)
+                }
+            )
+            let row = try XCTUnwrap(oracle.sessions.first { $0.id == chat.id })
+            XCTAssertEqual(row.messages.filter(\.isUser).map(\.rawText), ["Question", "Question 1", "Question 2"])
+            times.append(row.savedAt)
+            XCTAssertEqual(times.count, 3)
+            XCTAssertTrue(zip(times, times.dropFirst()).allSatisfy(<), "The times of the first save, the second save and the row: \(times)")
+        }
+
         func testGroupsLastSaveMovesItsPlaceAndKeepsADeletedQuestionDeleted() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-remove-question")
             addTeardownBlock { await fixture.cleanup() }
@@ -3271,6 +3333,53 @@ import XCTest
             // The popover lists a group at the time of its first chat, and the last answer can come from another one.
             XCTAssertGreaterThan(row.savedAt, answered.savedAt)
             XCTAssertGreaterThan(saved.savedAt, answered.savedAt)
+        }
+
+        func testAGroupsLastSaveClearsOnlyTheMarkOfAnEarlierSave() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-save-marks")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let (first, second) = (group.members[0].chatID, group.members[1].chatID)
+            let call = turns.run(group)
+            for member in group.members {
+                try await turns.answer(member.chatID, "Answered")
+            }
+            let turn = try await call.value
+            // The save after a timeout in the first chat fails.
+            do {
+                try await oracle.persistContextBuilderTimeoutResponse(
+                    "Partial answer", queryID: XCTUnwrap(turn.queryIDs[first]), sessionID: first,
+                    saveSession: { _ in throw CocoaError(.fileWriteOutOfSpace) }
+                )
+                XCTFail("Expected the failed save to throw")
+            } catch let error as CocoaError {
+                XCTAssertEqual(error.code, .fileWriteOutOfSpace)
+            }
+            let questionID = try XCTUnwrap(oracle.messagesSnapshot(for: second).first?.id)
+            let result = await oracle.settleOracleGroup(turn, saveSession: { chat in
+                let url = try await oracle.autosaveSession(chat)
+                guard chat.id == second else { return url }
+                // The second chat is edited during its last save, and the save of the edit fails.
+                let folder = url.deletingLastPathComponent().path
+                try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder)
+                defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+                oracle.updateMessage(withId: questionID) { $0.updateContent("Edited question") }
+                oracle.autosaveChatHistory(for: second)
+                await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                return url
+            })
+            XCTAssertEqual(result.warnings, [])
+
+            // Only a chat that doesn't count as unsaved takes a turn from another window.
+            for id in [first, second] {
+                var saved = try await turns.readChat(id)
+                saved.messages.append(StoredMessage(isUser: true, rawText: "From another window", sequenceIndex: 2))
+                oracle.refreshOracleChat(saved)
+            }
+            XCTAssertEqual(oracle.messagesSnapshot(for: first).map(\.content), ["Question", "Partial answer", "From another window"])
+            XCTAssertEqual(oracle.messagesSnapshot(for: second).map(\.content), ["Edited question", "Answered"])
         }
 
         func testGroupReportsARefusedSaveWithoutLosingTheAnswer() async throws {
@@ -4486,6 +4595,24 @@ import XCTest
             await oracle.switchToSession(chat.id)
             XCTAssertEqual(oracle.messages.map(\.content), ["Question", "Answer"])
             return chat
+        }
+
+        /// Changes a message, saves its chat and waits for the save.
+        private func change(_ message: StoredMessage, of chat: ChatSession, in fixture: MCPOracleCompletionPolicyFixture) async {
+            let oracle = fixture.window.oracleViewModel
+            oracle.updateMessage(withId: message.id) { $0.updateContent("New text") }
+            oracle.autosaveChatHistory(for: chat.id)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+        }
+
+        /// The chat that the agent's next question goes to if it names none.
+        private func nextQuestionsChat(
+            in fixture: MCPOracleCompletionPolicyFixture, agentID: UUID, runID: UUID
+        ) async throws -> UUID? {
+            try await fixture.window.oracleViewModel.oracleContinuation(
+                nil, tabID: fixture.tabID, activateInUI: false, agentModeSessionID: agentID, agentModeRunID: runID,
+                runIsCurrent: { true }
+            )?.id
         }
 
         /// Holds the queue that writes the chat files until the semaphore is signalled, for ten seconds at most.

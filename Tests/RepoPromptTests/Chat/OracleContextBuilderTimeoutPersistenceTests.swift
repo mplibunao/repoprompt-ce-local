@@ -73,6 +73,7 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
             updated.messages.first(where: { $0.id == seeded.answerID })?.rawText,
             "partial answer"
         )
+        try await assertShowsATurnFromAnotherWindow(updated, in: fixture)
     }
 
     func testRemovingTheAnswerWhileAutosavesDrainThrows() async throws {
@@ -109,7 +110,7 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
         let seeded = try await fixture.seedFinalizedExchange()
-        var removed = false
+        var firstSave: [Date] = []
 
         do {
             try await fixture.oracleViewModel.persistContextBuilderTimeoutResponse(
@@ -117,14 +118,16 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
                 queryID: seeded.answerID,
                 sessionID: seeded.session.id,
                 saveSession: { session in
-                    // The user removes the answer once, while the first save is suspended. That save
-                    // still has the answer, which is the state the guard must detect. The awaited
-                    // repair that follows must not be disturbed again.
-                    if !removed {
-                        removed = true
+                    let chatData = fixture.oracleViewModel.chatData
+                    let url = try await chatData.saveChatSession(session, for: fixture.workspace)
+                    // The user removes the answer once, after the first save has written it and before
+                    // that save returns, which is the state the guard must detect. The awaited repair
+                    // that follows must not be disturbed again.
+                    if firstSave.isEmpty {
+                        firstSave = try await [session.savedAt, chatData.loadChatSession(from: url).savedAt]
                         await fixture.oracleViewModel.removeMessage(seeded.answerID, from: seeded.session.id)
                     }
-                    return try await fixture.oracleViewModel.chatData.saveChatSession(session, for: fixture.workspace)
+                    return url
                 }
             )
             XCTFail("Expected missingExactQuery once the answer was removed during the save")
@@ -136,13 +139,45 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
         XCTAssertFalse(live.messages.contains(where: { $0.rawText.contains("partial answer") }))
         let onDisk = try await fixture.oracleViewModel.chatData.loadChatSession(from: XCTUnwrap(live.fileURL))
         XCTAssertEqual(onDisk.messages.map(\.rawText), ["question"])
+        XCTAssertEqual([live.savedAt, onDisk.savedAt], firstSave, "The times in the window and in the file")
+        try await assertShowsATurnFromAnotherWindow(live, in: fixture)
+    }
+
+    func testRemovingTheQuestionWhileSavingKeepsTheChatsTime() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let seeded = try await fixture.seedFinalizedExchange()
+        let questionID = try XCTUnwrap(seeded.session.messages.first?.id)
+        var firstSave: [Date] = []
+
+        try await oracle.persistContextBuilderTimeoutResponse(
+            "partial answer",
+            queryID: seeded.answerID,
+            sessionID: seeded.session.id,
+            saveSession: { session in
+                let url = try await oracle.chatData.saveChatSession(session, for: fixture.workspace)
+                if firstSave.isEmpty {
+                    firstSave = try await [session.savedAt, oracle.chatData.loadChatSession(from: url).savedAt]
+                    await oracle.removeMessage(questionID, from: seeded.session.id)
+                }
+                return url
+            }
+        )
+
+        let live = try XCTUnwrap(oracle.sessions.first { $0.id == seeded.session.id })
+        let onDisk = try await oracle.chatData.loadChatSession(from: XCTUnwrap(live.fileURL))
+        XCTAssertEqual(onDisk.messages.map(\.rawText), ["partial answer"])
+        XCTAssertEqual([live.savedAt, onDisk.savedAt], firstSave, "The times in the window and in the file")
     }
 
     func testATurnAddedWhileSavingSurvivesInTheTranscript() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
         let seeded = try await fixture.seedFinalizedExchange()
-        let extendedURL = try seeded.session.addingTurn(afterAnswer: seeded.answerID).replaceFile()
+        var extended = seeded.session.addingTurn(afterAnswer: seeded.answerID)
+        extended.savedAt = .distantFuture
+        let extendedURL = try extended.replaceFile()
         var turnLanded = false
 
         try await fixture.oracleViewModel.persistContextBuilderTimeoutResponse(
@@ -164,12 +199,100 @@ final class OracleContextBuilderTimeoutPersistenceTests: XCTestCase {
         let live = try XCTUnwrap(fixture.oracleViewModel.sessions.first(where: { $0.id == seeded.session.id }))
         XCTAssertEqual(live.messages.count, 3)
         XCTAssertTrue(live.messages.contains(where: { $0.rawText == "follow-up question" }))
+        XCTAssertEqual(live.savedAt, .distantFuture, "The save doesn't take the later turn's time back")
 
         // The corrective save is awaited, so the file already carries the added turn.
         let onDisk = try await fixture.oracleViewModel.chatData.loadChatSession(from: XCTUnwrap(live.fileURL))
         XCTAssertEqual(onDisk.messages.count, 3)
         XCTAssertTrue(onDisk.messages.contains(where: { $0.rawText == "follow-up question" }))
         XCTAssertTrue(onDisk.messages.contains(where: { $0.rawText == "partial answer" }))
+        try await assertShowsATurnFromAnotherWindow(live, in: fixture)
+    }
+
+    func testAnEditSavedDuringTheFirstSaveDoesNotLeaveTheChatUnsaved() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let seeded = try await fixture.seedFinalizedExchange()
+        let questionID = try XCTUnwrap(seeded.session.messages.first?.id)
+
+        try await oracle.persistContextBuilderTimeoutResponse(
+            "partial answer",
+            queryID: seeded.answerID,
+            sessionID: seeded.session.id,
+            saveSession: { session in
+                oracle.updateMessage(withId: questionID) { $0.updateContent("edited question") }
+                oracle.autosaveChatHistory(for: seeded.session.id)
+                return try await oracle.chatData.saveChatSession(session, for: fixture.workspace)
+            }
+        )
+        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+
+        let live = try XCTUnwrap(oracle.sessions.first { $0.id == seeded.session.id })
+        let onDisk = try await oracle.chatData.loadChatSession(from: XCTUnwrap(live.fileURL))
+        XCTAssertEqual(onDisk.messages.map(\.rawText), ["edited question", "partial answer"])
+        try await assertShowsATurnFromAnotherWindow(live, in: fixture)
+    }
+
+    func testAnEditDuringTheRepairStaysUnsavedIfItsOwnSaveFails() async throws {
+        let fixture = try await makeFixture()
+        defer { fixture.cleanup() }
+        let oracle = fixture.oracleViewModel
+        let seeded = try await fixture.seedFinalizedExchange()
+        let chatID = seeded.session.id
+        let questionID = try XCTUnwrap(seeded.session.messages.first?.id)
+        let url = try XCTUnwrap(seeded.session.fileURL)
+        let folder = url.deletingLastPathComponent().path
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder) }
+        var saveCount = 0
+
+        do {
+            try await oracle.persistContextBuilderTimeoutResponse(
+                "partial answer",
+                queryID: seeded.answerID,
+                sessionID: chatID,
+                saveSession: { session in
+                    saveCount += 1
+                    if saveCount == 1 {
+                        await oracle.removeMessage(seeded.answerID, from: chatID)
+                    }
+                    let url = try await oracle.chatData.saveChatSession(session, for: fixture.workspace)
+                    if saveCount == 2 {
+                        oracle.updateMessage(withId: questionID) { $0.updateContent("edited question") }
+                        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder)
+                        oracle.autosaveChatHistory(for: chatID)
+                        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+                        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder)
+                    }
+                    return url
+                }
+            )
+            XCTFail("Expected missingExactQuery once the answer was removed during the save")
+        } catch let error as OracleContextBuilderCompletionError {
+            XCTAssertEqual(error, .missingExactQuery)
+        }
+        XCTAssertEqual(saveCount, 2)
+        let outdated = try await oracle.chatData.loadChatSession(from: url)
+        XCTAssertEqual(outdated.messages.map(\.rawText), ["question"])
+
+        oracle.refreshOracleChat(outdated)
+        XCTAssertEqual(oracle.messagesSnapshot(for: chatID).map(\.content), ["edited question"])
+        oracle.autosaveChatHistory(for: chatID)
+        await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+        let saved = try await oracle.chatData.loadChatSession(from: url)
+        XCTAssertEqual(saved.messages.map(\.rawText), ["edited question"])
+    }
+
+    /// A chat that counts as unsaved would keep its own messages.
+    private func assertShowsATurnFromAnotherWindow(_ chat: ChatSession, in fixture: Fixture, line: UInt = #line) async throws {
+        let oracle = fixture.oracleViewModel
+        let url = try XCTUnwrap(chat.fileURL)
+        let otherWindow = ChatDataService()
+        var copy = try await otherWindow.loadChatSession(from: url)
+        copy.messages.append(StoredMessage(isUser: true, rawText: "from another window", sequenceIndex: copy.messages.count))
+        _ = try await otherWindow.saveChatSession(copy, for: fixture.workspace)
+        try await oracle.refreshOracleChat(oracle.chatData.loadChatSession(from: url))
+        XCTAssertEqual(oracle.messagesSnapshot(for: chat.id).last?.content, "from another window", line: line)
     }
 
     func testDeletingTheChatDuringTheCorrectiveSaveThrows() async throws {
