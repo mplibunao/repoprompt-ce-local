@@ -58,7 +58,7 @@ final class OracleGroupReplyTests: XCTestCase {
     func testContextBuilderContinuesFromTheFailedPrimaryAndExportsEveryLane() async throws {
         let reply = try makeReply(makeGroup(answers: [nil, "Other answer", "Last answer"]))
         let arguments = #"{"chat_id":"a","message":"<message>"}"#
-        for (mode, tool) in [("plan", "oracle_send"), ("review", "ask_oracle, from this same run")] {
+        for (mode, tool) in [("plan", "oracle_send"), ("review", "ask_oracle, from this same agent session in this tab")] {
             let result = contextPayload(reply, prompt: "Task", type: mode, managed: mode == "review")
             let hint = "Continue this \(mode) conversation with all 3 Oracles using \(tool): \(arguments)"
             let value = try await result.deliveredValue(exportResponse: true, requireOwnership: {}) { exportMode, id, file in

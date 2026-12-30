@@ -142,7 +142,7 @@ enum AgentOraclePillLogic {
     static func primaryChat(for chat: ChatSession?, in sessions: [ChatSession]) -> ChatSession? {
         guard let group = chat?.oracleGroup else { return chat }
         return group.members.lazy.compactMap { member in
-            sessions.first { $0.id == member.chatID && $0.oracleGroup == group && $0.agentModeRunID == chat?.agentModeRunID }
+            sessions.first { $0.id == member.chatID && $0.oracleGroup == group }
         }.first ?? chat
     }
 
@@ -509,7 +509,7 @@ struct AgentOraclePill: View {
                   AgentOraclePillLogic.isGroupAnchor(anchor, agentID: agentID, runID: runID),
                   let group = anchor.oracleGroup,
                   let workspaceID = oracle.workspaceManager.activeWorkspaceID, anchor.workspaceID == workspaceID else { return [] }
-            // History can belong to an earlier run. Every sibling must match that run exactly.
+            // Another window can save a newer run for some of a group's chats, so siblings only have to match the session.
             return group.members.enumerated().compactMap { index, member in
                 guard let chat = oracle.sessions.first(where: { $0.id == member.chatID }),
                       chat.sharesOracleGroup(with: anchor) else { return nil }

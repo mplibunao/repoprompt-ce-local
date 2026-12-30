@@ -22,9 +22,11 @@ extension OracleViewModel {
         let activate = shouldActivateOracleChat(tabContext)
         let chatID = args["chat_id"]?.stringValue
         let newChat = args["new_chat"]?.boolValue == true
+        let isNamed = chatID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
         let candidate = newChat ? nil : try await oracleContinuation(
             chatID, tabID: tabID, activateInUI: activate,
-            agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID
+            agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID,
+            runIsCurrent: tabContext?.runIsCurrent ?? { false }
         )
         let requested = try OracleRosterContract.parseAdditionalOracles(args["additional_oracles"])
         let start = candidate == nil || (candidate?.oracleGroup == nil && chatID == nil && liveMessageCount(for: candidate?.id) == 0)
@@ -39,16 +41,21 @@ extension OracleViewModel {
                 )
             }
             guard saved.members.contains(where: { $0.chatID == candidate.id }) else { throw Self.oracleGroupUnavailable }
-            let primary = try await prepareOracleGroup(saved, tabContext: tabContext, activateInUI: activate)
+            let chats = try await prepareOracleGroup(saved, tabContext: tabContext, activateInUI: activate, isNamed: isNamed)
+            let primary = chats[0]
             group = saved
-            if activate, currentSessionID == primary.id, let tabID {
-                workspaceManager.setActiveChatSessionID(primary.id, forTabID: tabID)
-            } else {
-                await activateResolvedChatSession(primary, resolvedTabID: tabID, activateInUI: activate)
-            }
+            await activateResolvedChatSession(primary, resolvedTabID: tabID, activateInUI: activate)
+            // The caller is checked against every member before any member changes.
+            let rows = sessions.filter { row in chats.contains { $0.id == row.id } }
             guard workspaceManager.activeWorkspaceID == primary.workspaceID,
                   !activate || (currentSessionID == primary.id && promptViewModel.activeComposeTabID == tabID),
-                  tabID.map({ workspaceManager.activeChatSessionID(forTabID: $0) == primary.id }) ?? true
+                  tabID.map({ workspaceManager.activeChatSessionID(forTabID: $0) == primary.id }) ?? true,
+                  (chats + rows).allSatisfy({
+                      Self.sessionMatchesOracleOwnerForExplicitContinuation(
+                          $0, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID,
+                          runIsCurrent: isNamed && tabContext?.runIsCurrent() ?? false
+                      )
+                  })
             else {
                 releaseOracleGroup(group, unload: false)
                 throw Self.oracleGroupUnavailable
@@ -84,6 +91,13 @@ extension OracleViewModel {
         guard !MCPToolCallStop.isRequested else {
             releaseOracleGroup(group)
             throw CancellationError()
+        }
+        // Nothing refuses the question any more, so the chats of an earlier run now belong to this one.
+        for member in group.members {
+            applyOracleOwnerIfNeeded(
+                sessionID: member.chatID, tabID: tabID,
+                agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID
+            )
         }
         // The caller can stop waiting without cancelling the task that saves the answers.
         let (replies, sender) = AsyncThrowingStream<OracleGroupResult, Error>.makeStream()
@@ -173,8 +187,11 @@ extension OracleViewModel {
         "One of this conversation's Oracle chats is missing or can't be used here, so it can't continue. Its saved chats have not been changed. Set new_chat: true to start again."
     )
 
+    /// `isNamed` says that the caller gave a chat ID. Only then can the group come from an earlier run of the session.
     @discardableResult
-    func prepareOracleGroup(_ group: OracleGroupMembership, tabContext: OracleSendTabContext?, activateInUI: Bool) async throws -> ChatSession {
+    func prepareOracleGroup(
+        _ group: OracleGroupMembership, tabContext: OracleSendTabContext?, activateInUI: Bool, isNamed: Bool = false
+    ) async throws -> [ChatSession] {
         let tabID = tabContext?.tabID ?? promptViewModel.activeComposeTabID
         let ids = Set(group.members.map(\.chatID))
         guard let workspace = workspaceManager.activeWorkspace,
@@ -204,7 +221,8 @@ extension OracleViewModel {
                 chat.oracleGroup == group && chat.workspaceID == workspace.id &&
                     Self.sessionBelongsToResolvedTab(chat, tabID: tabID) &&
                     Self.sessionMatchesOracleOwnerForExplicitContinuation(
-                        chat, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID
+                        chat, agentModeSessionID: tabContext?.agentModeSessionID, agentModeRunID: tabContext?.agentModeRunID,
+                        runIsCurrent: isNamed && tabContext?.runIsCurrent() ?? false
                     )
             }
             let tab = tabID.flatMap { workspaceManager.composeTab(with: $0) }
@@ -219,10 +237,11 @@ extension OracleViewModel {
                   })
             else { throw Self.oracleGroupUnavailable }
             guard !chats.contains(where: { isSessionStreaming($0.id) }) else { throw Self.oracleGroupBusy }
+            guard !MCPToolCallStop.isRequested else { throw CancellationError() }
             for chat in chats {
                 refreshOracleChat(chat)
             }
-            return chats[0]
+            return chats
         } catch {
             releaseOracleGroup(group, unload: false)
             throw error
@@ -380,6 +399,15 @@ extension OracleViewModel {
             return latest == outcome.turnID ? outcome : nil
         }
         return allLanesSaved(outcome.turnID, for: session, group: group) ? outcome : nil
+    }
+
+    /// Forgets this window's last turn of the chat's group. The turn that all of the group's chats then have in common decides
+    /// which status shows. A turn that is running, or that some chat lacks, stays.
+    func retireSavedOracleTurn(of chat: ChatSession) {
+        guard let group = chat.validOracleGroup, let turn = latestOracleTurnIDs[group.groupID],
+              answeringOracleLanes[group.groupID] == nil, !Self.runningOracleGroupIDs.contains(group.groupID),
+              allLanesSaved(turn, for: chat, group: group) else { return }
+        latestOracleTurnIDs[group.groupID] = nil
     }
 
     func allLanesSaved(_ turnID: UUID, for anchor: ChatSession, group: OracleGroupMembership) -> Bool {

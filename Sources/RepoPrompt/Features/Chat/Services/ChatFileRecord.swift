@@ -8,6 +8,8 @@ final class ChatFileRecord: Equatable, Sendable {
         /// A hash of each message, or `nil` while the chat is only listed.
         var messages: [UUID: Int]?
         var removedIDs: Set<UUID> = []
+        /// Runs that a chat with unsaved changes took over from its file.
+        var readRunIDs: Set<UUID?> = []
         var details: (name: String, tabID: UUID?, agentSessionID: UUID?, agentRunID: UUID?, laneOutcome: OracleLaneOutcome?)?
     }
 
@@ -20,6 +22,17 @@ final class ChatFileRecord: Equatable, Sendable {
 
     func markRemoved(_ ids: Set<UUID>) {
         state.withLock { $0.removedIDs.formUnion(ids) }
+    }
+
+    /// A run read from the file is not a local change, so a save leaves the run that the file has by then.
+    func markRead(runID: UUID?) {
+        state.withLock { _ = $0.readRunIDs.insert(runID) }
+    }
+
+    /// Whether these are the messages that this window last read or saved.
+    func holds(_ messages: [StoredMessage]) -> Bool {
+        let hashes = Dictionary(messages.map { ($0.id, Self.contentHash($0)) }) { $1 }
+        return state.withLock { $0.messages == hashes }
     }
 
     /// Records this window's version, even where the file keeps another window's. With the other name or text in the
@@ -47,7 +60,8 @@ final class ChatFileRecord: Equatable, Sendable {
         merged.name = chat.name == known.details?.name ? saved.name : chat.name
         merged.composeTabID = chat.composeTabID == known.details?.tabID ? saved.composeTabID : chat.composeTabID
         merged.agentModeSessionID = chat.agentModeSessionID == known.details?.agentSessionID ? saved.agentModeSessionID : chat.agentModeSessionID
-        merged.agentModeRunID = chat.agentModeRunID == known.details?.agentRunID ? saved.agentModeRunID : chat.agentModeRunID
+        let isReadRun = chat.agentModeRunID == known.details?.agentRunID || known.readRunIDs.contains(chat.agentModeRunID)
+        merged.agentModeRunID = isReadRun ? saved.agentModeRunID : chat.agentModeRunID
         guard !onlyDetails else { return merged }
         merged.oracleLaneOutcome = chat.oracleLaneOutcome == known.details?.laneOutcome ? saved.oracleLaneOutcome : chat.oracleLaneOutcome
 

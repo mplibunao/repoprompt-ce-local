@@ -415,6 +415,8 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertTrue(choice.actionPolicy(currentSessionID: sibling.id).allowsMutatingActions)
         XCTAssertNil(pill.resolvedPresentation(sibling, for: request, expected: initial, currentGeneration: 3))
         oracle.sessions[1].agentModeRunID = UUID()
+        XCTAssertEqual(pill.presentedSession(for: choice)?.id, sibling.id, "A new run that continues the group leaves it open")
+        oracle.sessions[1].agentModeSessionID = UUID()
         XCTAssertNil(pill.resolvedPresentation(oracle.sessions[1], for: request, expected: initial, currentGeneration: 2))
         XCTAssertNil(pill.presentedSession(for: choice))
     }
@@ -582,7 +584,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertFalse(choice.actionPolicy(currentSessionID: selected.id).allowsMutatingActions)
     }
 
-    func testPillCountsTheLatestRosterButOffersOnlyLanesFromTheSameRunAndGroup() async throws {
+    func testPillCountsTheLatestRosterButOffersOnlyLanesFromTheSameSessionAndGroup() async throws {
         let fixture = try await makeFixture()
         defer { fixture.cleanup() }
         let oracle = fixture.oracleViewModel
@@ -590,7 +592,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         let buttons = pill.laneButtons(for: group.members[0].chatID)
         let original = oracle.sessions[1]
         XCTAssertEqual(buttons.lanes.map(\.id), group.members.map(\.chatID))
-        for field in [\ChatSession.workspaceID, \.composeTabID, \.agentModeSessionID, \.agentModeRunID] {
+        for field in [\ChatSession.workspaceID, \.composeTabID, \.agentModeSessionID] {
             oracle.sessions[1] = original
             oracle.sessions[1][keyPath: field] = UUID()
             XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1", "Oracle 3"], "\(field)")
@@ -615,7 +617,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
 
         oracle.sessions[0].agentModeSessionID = original.agentModeSessionID
         oracle.sessions[0].agentModeRunID = nil
-        XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1"])
+        XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1", "Oracle 3"])
         oracle.sessions[0].agentModeSessionID = nil
         oracle.sessions[2].agentModeRunID = nil
         XCTAssertEqual(buttons.lanes.map(\.name), ["Oracle 1"])
@@ -650,14 +652,39 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(oracle.latestOracleTurnIDs[group.groupID], turn)
 
         let otherWriter = ChatDataService()
-        let newer = UUID()
-        for var chat in chats {
-            chat.oracleLaneOutcome = .init(turnID: newer, status: .completed, message: nil, answerMessageID: nil)
-            _ = try await otherWriter.saveChatSession(chat, for: fixture.workspace)
+        func answerInAnotherWindow() async throws -> UUID {
+            let turn = UUID()
+            for index in chats.indices {
+                chats[index].oracleLaneOutcome = .init(turnID: turn, status: .completed, message: nil, answerMessageID: nil)
+                chats[index].messages.append(StoredMessage(
+                    isUser: false, rawText: "\(turn) \(index)", sequenceIndex: chats[index].messages.count
+                ))
+                _ = try await otherWriter.saveChatSession(chats[index], for: fixture.workspace)
+            }
+            return turn
         }
+        func shownTurns() -> [UUID?] {
+            chats.map { chat in oracle.sessions.first { $0.id == chat.id }.flatMap(oracle.latestOracleLaneOutcome)?.turnID }
+        }
+        var newer = try await answerInAnotherWindow()
         await oracle.loadSessionsFromWorkspace()
-        let primary = try XCTUnwrap(oracle.sessions.first { $0.id == chats[0].id })
-        XCTAssertEqual(oracle.latestOracleLaneOutcome(for: primary)?.turnID, newer)
+        XCTAssertEqual(shownTurns(), [newer, newer, newer])
+
+        // An agent can read each chat by its ID instead. The first one is loaded or only listed.
+        for isLoaded in [true, false] {
+            oracle.latestOracleTurnIDs[group.groupID] = newer
+            if isLoaded {
+                await oracle.ensureSessionMessagesLoaded(chats[0].id)
+            }
+            newer = try await answerInAnotherWindow()
+            for (index, chat) in chats.enumerated() {
+                let log = try await oracle.tool_oracleChatLog(args: ["chat_id": .string(chat.id.uuidString)], tabID: fixture.tabID)
+                XCTAssertEqual(log["messages"]?.arrayValue?.last?.objectValue?["text"]?.stringValue, "\(newer) \(index)", "loaded: \(isLoaded)")
+            }
+            XCTAssertEqual(shownTurns(), [newer, newer, newer], "loaded: \(isLoaded)")
+            await oracle.loadSessionsFromWorkspace()
+            XCTAssertEqual(shownTurns(), [newer, newer, newer], "loaded: \(isLoaded)")
+        }
     }
 
     func testRestartRequiresAgreementAndUsesTheAnswerModelRatherThanALaterMessage() async throws {
@@ -834,7 +861,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(oracle.sessions.filter(\.isListStub).filter { $0.oracleGroup == group }.count, 2)
 
         await oracle.loadSessionsFromWorkspace()
-        chats[0].agentModeRunID = UUID()
+        chats[0].agentModeSessionID = UUID()
         _ = try await oracle.chatData.saveChatSession(chats[0], for: fixture.workspace)
         _ = await oracle.resolveExactSessionForPopover(chatID: linked.id.uuidString, workspaceID: fixture.workspace.id, tabID: fixture.tabID)
         XCTAssertFalse(oracle.sessions.contains { $0.id == chats[0].id })

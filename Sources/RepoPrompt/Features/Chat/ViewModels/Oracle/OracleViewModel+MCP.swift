@@ -130,6 +130,7 @@ extension OracleViewModel {
         let origin: OracleSendOrigin
         let agentModeSessionID: UUID?
         let agentModeRunID: UUID?
+        let runIsCurrent: @MainActor () -> Bool
         let packaging: OracleSendPackagingContext
 
         init(
@@ -138,6 +139,7 @@ extension OracleViewModel {
             origin: OracleSendOrigin = .compatibility,
             agentModeSessionID: UUID? = nil,
             agentModeRunID: UUID? = nil,
+            runIsCurrent: @escaping @MainActor () -> Bool = { false },
             packaging: OracleSendPackagingContext
         ) {
             self.tabID = tabID
@@ -145,6 +147,7 @@ extension OracleViewModel {
             self.origin = origin
             self.agentModeSessionID = agentModeSessionID
             self.agentModeRunID = agentModeRunID
+            self.runIsCurrent = runIsCurrent
             self.packaging = packaging
         }
     }
@@ -558,14 +561,27 @@ extension OracleViewModel {
         if let uuid = UUID(uuidString: raw) {
             return sessions.first { $0.id == uuid }
         }
-        // 2️⃣ shortID
-        return sessions.first { $0.shortID == raw }
+        // 2️⃣ shortID, unless two chats share it
+        let matches = sessions.filter { $0.shortID == raw }
+        return matches.count == 1 ? matches[0] : nil
     }
 
     static func oracleChatNotLoaded(_ id: String) -> ChatToolError {
         .internalError(
             "The saved Oracle chat '\(id)' could not be loaded. Its saved file has not been changed. Try again, or set new_chat: true to start a new chat."
         )
+    }
+
+    private static func oracleChatIDIsAmbiguous(_ id: String) -> ChatToolError {
+        .invalidParams("Chat ID '\(id)' matches more than one chat in this tab, so nothing was read or sent. Use the chat's full ID. If you don't have it, start a new chat.")
+    }
+
+    private static func oracleChatSearchFailed(_ id: String) -> ChatToolError {
+        .invalidParams("The saved chats could not be searched for chat ID '\(id)', so nothing was read or sent. Use the chat's full ID. If you don't have it, start a new chat.")
+    }
+
+    private static func oracleChatIsInAnotherRun(_ id: String) -> ChatToolError {
+        .invalidParams("Chat '\(id)' now belongs to another run of this session, so nothing was read or sent. Omit chat_id and set new_chat: true for a new conversation, or pass this chat's ID to continue it.")
     }
 
     enum ExplicitContinuationLookup {
@@ -576,41 +592,61 @@ extension OracleViewModel {
     }
 
     @MainActor
-    func resolveSessionForExplicitContinuation(
+    private func resolveSessionForExplicitContinuation(
         id rawID: String,
         tabID: UUID?,
-        lookup: ExplicitContinuationLookup = .precheck
+        lookup: ExplicitContinuationLookup
     ) async throws -> ChatSession? {
-        if let loaded = resolveSession(id: rawID) {
-            return loaded
+        let fullID = UUID(uuidString: rawID)
+        let listed = sessions.filter { fullID == nil ? $0.shortID == rawID : $0.id == fullID }
+        let inTab = listed.filter { Self.sessionBelongsToResolvedTab($0, tabID: tabID) }
+        guard inTab.count <= 1 else { throw Self.oracleChatIDIsAmbiguous(rawID) }
+        if fullID != nil, let chat = listed.first {
+            return chat
         }
+        // Another chat with the same short ID can be saved without being listed.
         guard let tabID,
               let candidate = workspaceManager.storedBindingCandidate(forContextID: tabID),
               let workspace = workspaceManager.workspaces.first(where: { $0.id == candidate.workspaceID }),
               let shownWorkspaceID = workspaceManager.activeWorkspaceID,
               shownWorkspaceID == workspace.id || lookup == .backgroundSend
         else {
-            return nil
+            return inTab.first ?? listed.first
         }
 
         let generation = workspaceChatSessionLoadGeneration
         let binding = workspaceManager.activeChatSessionID(forTabID: tabID)
-        let persisted: ChatSession?
+        let saved: ChatSessionLookupResult
         do {
-            persisted = try await chatData.findSession(for: workspace, id: rawID, composeTabID: tabID)
+            // For a listed chat, only the ID of the saved one counts. If its messages can't be read, its load says so.
+            saved = try await chatData.findSessionResult(for: workspace, id: rawID, composeTabID: tabID, stub: !inTab.isEmpty)
+        } catch where !inTab.isEmpty {
+            print("Warning: Failed to search the saved Oracle chats: \(error)")
+            throw Self.oracleChatSearchFailed(rawID)
         } catch {
             print("Warning: Failed to load the requested Oracle chat: \(error)")
             throw Self.oracleChatNotLoaded(rawID)
         }
         try Task.checkCancellation()
+        let persisted: ChatSession?
+        switch saved {
+        case .notFound: persisted = nil
+        case let .unique(chat): persisted = chat
+        case .ambiguous: throw Self.oracleChatIDIsAmbiguous(rawID)
+        }
         guard generation == workspaceChatSessionLoadGeneration, workspaceManager.activeWorkspaceID == shownWorkspaceID,
               workspaceManager.storedBindingCandidate(forContextID: tabID)?.workspaceID == workspace.id,
-              lookup == .log || workspaceManager.activeChatSessionID(forTabID: tabID) == binding,
+              lookup == .log || !inTab.isEmpty || workspaceManager.activeChatSessionID(forTabID: tabID) == binding,
               lookup != .foregroundSend || promptViewModel.activeComposeTabID == tabID
         else {
             throw ChatToolError.internalError("Chat context changed during lookup")
         }
-        guard let persisted, oracleChatStillExists(persisted),
+        if let chat = inTab.first {
+            guard persisted == nil || persisted?.id == chat.id else { throw Self.oracleChatIDIsAmbiguous(rawID) }
+            return sessions.first { $0.id == chat.id }
+        }
+        guard let persisted else { return listed.first }
+        guard oracleChatStillExists(persisted),
               shownWorkspaceID == workspace.id || persisted.oracleGroup == nil else { return nil }
 
         if let current = sessions.first(where: { $0.id == persisted.id }) {
@@ -622,6 +658,88 @@ extension OracleViewModel {
             return current
         }
         return persisted
+    }
+
+    /// The chat that a caller named. An agent gets the same refusal for a chat that isn't its own as for one that doesn't exist.
+    @MainActor
+    func namedOracleChat(
+        _ id: String,
+        tabID: UUID?,
+        lookup: ExplicitContinuationLookup,
+        agentModeSessionID: UUID?,
+        agentModeRunID: UUID?,
+        runIsCurrent: @MainActor () -> Bool
+    ) async throws -> ChatSession {
+        try await requireNamedOracleChat(
+            resolveSessionForExplicitContinuation(id: id, tabID: tabID, lookup: lookup), id: id, tabID: tabID,
+            agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: runIsCurrent
+        )
+    }
+
+    /// Checks `found` against the caller as both are now. A chat that is loaded needs this again, because its file can
+    /// name a newer run, and the caller's run can end during the load.
+    @MainActor
+    private func requireNamedOracleChat(
+        _ found: ChatSession?,
+        id: String,
+        tabID: UUID?,
+        agentModeSessionID: UUID?,
+        agentModeRunID: UUID?,
+        runIsCurrent: @MainActor () -> Bool
+    ) throws -> ChatSession {
+        let isOwn = found.map {
+            Self.sessionMatchesOracleOwnerForExplicitContinuation(
+                $0, agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: runIsCurrent()
+            )
+        } ?? false
+        let isAgent = agentModeSessionID != nil || agentModeRunID != nil
+        guard let found, isOwn || !isAgent else {
+            throw ChatToolError.invalidParams("Chat with ID '\(id)' not found")
+        }
+        guard Self.sessionBelongsToResolvedTab(found, tabID: tabID) else {
+            throw ChatToolError.invalidParams("Chat with ID '\(id)' belongs to a different tab")
+        }
+        guard isOwn else {
+            throw ChatToolError.invalidParams("Chat with ID '\(id)' belongs to a different Agent Mode owner")
+        }
+        return found
+    }
+
+    /// The chat with the messages and the run of its file, or `nil` if it can't be loaded.
+    @MainActor
+    private func loadedOracleChat(_ chat: ChatSession) async throws -> ChatSession? {
+        // A saved chat can be only listed while its messages are still in memory. A load would keep those, however old they are.
+        let fresh = chat.isListStub && messagesSnapshot(for: chat.id).isEmpty ? chat : try await refreshedFromFile(chat)
+        return fresh.isListStub ? await ensureSessionLoadedForBackground(fresh) : fresh
+    }
+
+    /// Another window can have continued a chat that is loaded here. This brings in the messages and the run of its file.
+    /// Unsaved changes and live messages stay. A file that can't be read is refused, because no answer could be saved to it.
+    @MainActor
+    private func refreshedFromFile(_ chat: ChatSession) async throws -> ChatSession {
+        guard sessions.contains(where: { $0.id == chat.id }),
+              let workspace = workspaceManager.activeWorkspace, workspace.id == chat.workspaceID, let url = chat.fileURL else { return chat }
+        let file: ChatSession
+        do {
+            file = try await chatData.loadChatSession(id: chat.id, for: workspace, source: url)
+        } catch {
+            guard oracleChatStillExists(chat) else { return chat }
+            throw Self.oracleChatNotLoaded(chat.shortID)
+        }
+        guard workspaceManager.activeWorkspaceID == workspace.id,
+              let row = sessions.first(where: { $0.id == chat.id }), row.fileURL == url,
+              let newer = try? row.fileRecord.merge(row, into: file, onlyDetails: true), newer.oracleGroup == row.oracleGroup,
+              newer.composeTabID == row.composeTabID, newer.agentModeSessionID == row.agentModeSessionID
+        else { throw ChatToolError.internalError("Oracle chat '\(chat.shortID)' changed while it was loading. Try again.") }
+        if !isSessionStreaming(row.id), newer.messages != row.messages || newer.agentModeRunID != row.agentModeRunID {
+            refreshOracleChat(newer)
+        }
+        // Unsaved changes or an answer in progress can put the refresh off. The chat's run is still the one in its file.
+        if let index = sessions.firstIndex(where: { $0.id == chat.id }), sessions[index].agentModeRunID != newer.agentModeRunID {
+            sessions[index].fileRecord.markRead(runID: newer.agentModeRunID)
+            sessions[index].agentModeRunID = newer.agentModeRunID
+        }
+        return sessions.first { $0.id == chat.id } ?? row
     }
 
     @MainActor
@@ -818,12 +936,18 @@ extension OracleViewModel {
         return true
     }
 
+    /// An agent's current run may use every chat of its session. The session comes from the tab, so a run
+    /// that isn't the session's current one may use only its own chats.
     static func sessionMatchesOracleOwnerForExplicitContinuation(
         _ session: ChatSession,
         agentModeSessionID: UUID?,
-        agentModeRunID: UUID?
+        agentModeRunID: UUID?,
+        runIsCurrent: Bool = false
     ) -> Bool {
-        sessionMatchesOracleOwner(
+        if runIsCurrent, let agentModeSessionID, session.agentModeSessionID == agentModeSessionID {
+            return true
+        }
+        return sessionMatchesOracleOwner(
             session,
             agentModeSessionID: agentModeSessionID,
             agentModeRunID: agentModeRunID,
@@ -886,13 +1010,14 @@ extension OracleViewModel {
             .sorted { $0.savedAt > $1.savedAt }
     }
 
+    /// A continued chat belongs to the run that continues it, so that run's next question stays there.
     @MainActor
-    private func applyOracleOwnerIfNeeded(
+    func applyOracleOwnerIfNeeded(
         sessionID: UUID,
         tabID: UUID?,
         agentModeSessionID: UUID?,
         agentModeRunID: UUID?
-    ) async {
+    ) {
         guard agentModeSessionID != nil || agentModeRunID != nil, let index = sessions.firstIndex(where: { $0.id == sessionID }) else { return }
 
         var changed = false
@@ -904,7 +1029,7 @@ extension OracleViewModel {
             sessions[index].agentModeSessionID = agentModeSessionID
             changed = true
         }
-        if sessions[index].agentModeRunID == nil, let agentModeRunID {
+        if let agentModeRunID, sessions[index].agentModeRunID != agentModeRunID {
             sessions[index].agentModeRunID = agentModeRunID
             changed = true
         }
@@ -920,7 +1045,12 @@ extension OracleViewModel {
         activateInUI: Bool
     ) async {
         if activateInUI {
-            await switchToSession(session.id)
+            if currentSessionID == session.id, let resolvedTabID {
+                // The window shows the chat already, but the tab's active chat can be another one.
+                workspaceManager.setActiveChatSessionID(session.id, forTabID: resolvedTabID)
+            } else {
+                await switchToSession(session.id)
+            }
             return
         }
 
@@ -939,26 +1069,14 @@ extension OracleViewModel {
         tabID resolvedTabID: UUID?,
         activateInUI: Bool,
         agentModeSessionID: UUID?,
-        agentModeRunID: UUID?
+        agentModeRunID: UUID?,
+        runIsCurrent: @MainActor () -> Bool
     ) async throws -> ChatSession? {
         if let idString = idString?.trimmingCharacters(in: .whitespacesAndNewlines), !idString.isEmpty {
-            guard let existing = try await resolveSessionForExplicitContinuation(
-                id: idString, tabID: resolvedTabID, lookup: activateInUI ? .foregroundSend : .backgroundSend
-            ) else {
-                throw ChatToolError.invalidParams("Chat with ID '\(idString)' not found")
-            }
-            guard Self.sessionBelongsToResolvedTab(existing, tabID: resolvedTabID) else {
-                throw ChatToolError.invalidParams("Chat with ID '\(idString)' belongs to a different tab")
-            }
-            guard Self.sessionMatchesOracleOwnerForExplicitContinuation(
-                existing,
-                agentModeSessionID: agentModeSessionID,
-                agentModeRunID: agentModeRunID
-            ) else {
-                throw ChatToolError.invalidParams("Chat with ID '\(idString)' belongs to a different Agent Mode owner")
-            }
-
-            return existing
+            return try await namedOracleChat(
+                idString, tabID: resolvedTabID, lookup: activateInUI ? .foregroundSend : .backgroundSend,
+                agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: runIsCurrent
+            )
         }
 
         func eligible(_ session: ChatSession, allowUnownedLegacy: Bool = true) -> Bool {
@@ -1022,7 +1140,8 @@ extension OracleViewModel {
         tabID: UUID? = nil,
         activateInUI: Bool = true,
         agentModeSessionID: UUID? = nil,
-        agentModeRunID: UUID? = nil
+        agentModeRunID: UUID? = nil,
+        runIsCurrent: @MainActor () -> Bool = { false }
     ) async throws -> UUID {
         let resolvedTabID = tabID ?? promptViewModel.activeComposeTabID
 
@@ -1040,13 +1159,14 @@ extension OracleViewModel {
 
         if let candidate = try await oracleContinuation(
             idString, tabID: resolvedTabID, activateInUI: activateInUI,
-            agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID
+            agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: runIsCurrent
         ) {
             guard candidate.oracleGroup == nil else { throw Self.oracleGroupBusy }
+            let namedID = idString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if candidate.isListStub {
                 let activeTab = promptViewModel.activeComposeTabID
                 let binding = resolvedTabID.flatMap { workspaceManager.activeChatSessionID(forTabID: $0) }
-                guard await ensureSessionLoadedForBackground(candidate) != nil else {
+                guard try await loadedOracleChat(candidate) != nil else {
                     throw Self.oracleChatNotLoaded(candidate.shortID)
                 }
                 let tab = resolvedTabID.flatMap { workspaceManager.composeTab(with: $0) }
@@ -1057,8 +1177,24 @@ extension OracleViewModel {
                 }
             } else if !sessions.contains(where: { $0.id == candidate.id }) {
                 refreshOracleChat(candidate)
+            } else {
+                let activeTab = promptViewModel.activeComposeTabID
+                _ = try await refreshedFromFile(candidate)
+                guard !activateInUI || promptViewModel.activeComposeTabID == activeTab else {
+                    throw ChatToolError.internalError("Chat context changed while loading '\(candidate.shortID)'")
+                }
             }
-            await applyOracleOwnerIfNeeded(
+            guard !MCPToolCallStop.isRequested else { throw CancellationError() }
+            let row = sessions.first { $0.id == candidate.id } ?? candidate
+            if !namedID.isEmpty {
+                _ = try requireNamedOracleChat(
+                    row, id: namedID, tabID: resolvedTabID,
+                    agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: runIsCurrent
+                )
+            } else if row.agentModeSessionID != candidate.agentModeSessionID || row.agentModeRunID != candidate.agentModeRunID {
+                throw Self.oracleChatIsInAnotherRun(candidate.shortID)
+            }
+            applyOracleOwnerIfNeeded(
                 sessionID: candidate.id,
                 tabID: resolvedTabID,
                 agentModeSessionID: agentModeSessionID,
@@ -1197,7 +1333,8 @@ extension OracleViewModel {
                 tabID: tabID,
                 activateInUI: shouldActivate,
                 agentModeSessionID: tabContext?.agentModeSessionID,
-                agentModeRunID: tabContext?.agentModeRunID
+                agentModeRunID: tabContext?.agentModeRunID,
+                runIsCurrent: tabContext?.runIsCurrent ?? { false }
             )
             guard !MCPToolCallStop.isRequested else { throw CancellationError() }
         }
@@ -1413,7 +1550,8 @@ extension OracleViewModel {
         args: [String: Value],
         tabID: UUID,
         agentModeSessionID: UUID? = nil,
-        agentModeRunID: UUID? = nil
+        agentModeRunID: UUID? = nil,
+        runIsCurrent: @MainActor () -> Bool = { false }
     ) async throws -> [String: Value] {
         let chatIDIn = args["chat_id"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedChatID = (chatIDIn?.isEmpty == false) ? chatIDIn : nil
@@ -1426,25 +1564,17 @@ extension OracleViewModel {
 
         let resolvedSession: ChatSession
         if let normalizedChatID {
-            guard let found = try await resolveSessionForExplicitContinuation(id: normalizedChatID, tabID: tabID, lookup: .log) else {
-                throw ChatToolError.invalidParams("Chat with ID '\(normalizedChatID)' not found")
+            let found = try await namedOracleChat(
+                normalizedChatID, tabID: tabID, lookup: .log,
+                agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: runIsCurrent
+            )
+            guard let loaded = try await loadedOracleChat(found) else {
+                throw Self.oracleChatNotLoaded(found.shortID)
             }
-            guard found.composeTabID == tabID else {
-                throw ChatToolError.invalidParams(
-                    "Chat with ID '\(normalizedChatID)' belongs to a different tab. oracle_utils op='log' can only read chats from the current tab during agent mode."
-                )
-            }
-            guard Self.sessionMatchesOracleOwnerForExplicitContinuation(
-                found,
-                agentModeSessionID: agentModeSessionID,
-                agentModeRunID: agentModeRunID
-            ) else {
-                throw ChatToolError.invalidParams("Chat with ID '\(normalizedChatID)' belongs to a different Agent Mode owner")
-            }
-            guard let loaded = found.isListStub ? await ensureSessionLoadedForBackground(found) : found else {
-                throw ChatToolError.internalError("Failed to load chat session '\(normalizedChatID)'")
-            }
-            resolvedSession = loaded
+            resolvedSession = try requireNamedOracleChat(
+                loaded, id: normalizedChatID, tabID: tabID,
+                agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: runIsCurrent
+            )
         } else {
             guard let preferredSession = Self.preferredOracleLogSession(
                 forTabID: tabID,
@@ -1455,8 +1585,11 @@ extension OracleViewModel {
             ) else {
                 throw ChatToolError.invalidParams("No chats found in the current tab")
             }
-            guard let loaded = await ensureSessionLoadedForBackground(preferredSession) else {
-                throw ChatToolError.internalError("Failed to load the preferred chat for the current tab")
+            guard let loaded = try await loadedOracleChat(preferredSession) else {
+                throw Self.oracleChatNotLoaded(preferredSession.shortID)
+            }
+            guard loaded.agentModeSessionID == preferredSession.agentModeSessionID, loaded.agentModeRunID == preferredSession.agentModeRunID else {
+                throw Self.oracleChatIsInAnotherRun(loaded.shortID)
             }
             resolvedSession = loaded
         }

@@ -89,7 +89,7 @@ struct ContextBuilderToolResult: Codable {
         let tool = managed ? "ask_oracle" : "oracle_send"
         let arguments = "{\"chat_id\":\"\(reply.shortId)\",\"message\":\"<message>\"}"
         if let count = reply.oracleGroup?.oracleCount, count > 1 {
-            let scope = managed ? ", from this same run" : ""
+            let scope = managed ? ", from this same agent session in this tab" : ""
             return "Continue this \(mode) conversation with all \(count) Oracles using \(tool)\(scope): \(arguments)"
         }
         let hint = "Continue this \(mode) conversation with \(tool): \(arguments)"

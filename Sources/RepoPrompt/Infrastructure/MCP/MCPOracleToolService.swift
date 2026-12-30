@@ -109,7 +109,8 @@ struct MCPOracleToolService {
             args: args,
             tabID: tabID,
             agentModeSessionID: owner.agentSessionID,
-            agentModeRunID: owner.runID
+            agentModeRunID: owner.runID,
+            runIsCurrent: owner.runIsCurrent
         )
         return .object(result)
     }
@@ -132,24 +133,13 @@ struct MCPOracleToolService {
         let targetWindow = try requireTargetWindow()
 
         let ownContext = try await requireAgentRunTabContext(askOracleToolName)
-        let tabID = ownContext.tabID
+        let owner = await resolveAgentOracleOwner(tabID: ownContext.tabID, targetWindow: targetWindow, tabContext: ownContext)
         if let normalizedChatID {
-            guard let session = try await oracleVM.resolveSessionForExplicitContinuation(id: normalizedChatID, tabID: tabID) else {
-                throw MCPError.invalidParams("Chat with ID '\(normalizedChatID)' not found")
-            }
-            guard let sessionTabID = session.composeTabID else {
-                throw MCPError.invalidParams(
-                    "Chat with ID '\(normalizedChatID)' is not bound to a compose tab. Use a chat_id from the current tab."
-                )
-            }
-            guard sessionTabID == tabID else {
-                throw MCPError.invalidParams(
-                    "Chat with ID '\(normalizedChatID)' belongs to a different tab. ask_oracle can only continue chats from the current tab."
-                )
-            }
+            _ = try await oracleVM.namedOracleChat(
+                normalizedChatID, tabID: ownContext.tabID, lookup: .precheck,
+                agentModeSessionID: owner.agentSessionID, agentModeRunID: owner.runID, runIsCurrent: owner.runIsCurrent
+            )
         }
-
-        let owner = await resolveAgentOracleOwner(tabID: tabID, targetWindow: targetWindow, tabContext: ownContext)
         let tabContext = try await oracleSendTabContext(
             from: ownContext,
             owner: owner,
@@ -521,6 +511,8 @@ struct MCPOracleToolService {
     private struct AgentOracleOwner {
         let agentSessionID: UUID?
         let runID: UUID?
+        /// Whether the caller's own run is the one that the session is running, at the time of the question.
+        var runIsCurrent: @MainActor () -> Bool = { false }
         let worktreeBindingState: AgentSessionWorktreeBindingState
     }
 
@@ -552,6 +544,11 @@ struct MCPOracleToolService {
         return AgentOracleOwner(
             agentSessionID: storedSessionID,
             runID: tabContext?.runID ?? hydratedSession.runID,
+            runIsCurrent: { [weak agentModeViewModel] in
+                guard let runID = tabContext?.runID else { return false }
+                let session = agentModeViewModel?.session(for: tabID, createIfNeeded: false)
+                return session?.activeAgentSessionID == storedSessionID && session?.runID == runID
+            },
             worktreeBindingState: agentModeViewModel.worktreeBindingState(
                 forAgentSessionID: storedSessionID,
                 tabID: tabID
@@ -618,6 +615,7 @@ struct MCPOracleToolService {
             origin: origin,
             agentModeSessionID: owner.agentSessionID,
             agentModeRunID: owner.runID,
+            runIsCurrent: owner.runIsCurrent,
             packaging: packaging
         )
     }
