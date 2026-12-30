@@ -22,7 +22,7 @@ A question can go to several Oracles at once. Each of them answers in its own ch
 - Decision: the switch `ClaudeReasoningExtractionFeature` stays off. It keeps Claude's thinking out of Agent Mode, and an Oracle doesn't read it. Source: my own choice.
 - Decision: a `redacted_thinking` block starts the chip too, and the popover doesn't promise text, because some blocks have none. If the provider retries, a blank line separates the thinking of the two attempts. Source: review findings.
 - Known and left: if the CLI replaces or retracts an attempt, its thinking stays in the chip. A later event that repeated an earlier thinking block would show it twice, which the recording doesn't have. Source: review findings.
-- Known and left: each piece of the thinking updates the chat at once, up to 21 times in half a second in the recording. The cost on a long think wasn't measured. Source: review finding.
+- Known and left: each piece of the thinking updates the chat at once, up to 24 times in half a second in the recording. The cost on a long think wasn't measured. Source: review finding.
 - Evidence: Claude Code 2.1.358 with the provider's output flags and one small prompt. `claude-fable-5-2` at `high` opened the block after 3.0 seconds and sent text from 4.5 to 17.7 seconds. `claude-opus-5-6` opened it after 2.1 seconds, sent three empty events, and sent text from 5.9 to 6.4 seconds. A large prompt wasn't recorded.
 
 ## 2. Show the time
