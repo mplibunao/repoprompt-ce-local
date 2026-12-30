@@ -991,6 +991,8 @@ final class AgentTabSession: ObservableObject {
 
     /// The unsent message the chat's file holds.
     var savedUnsentMessage: AgentUnsentMessage?
+    /// The model in the chat's file, if there is a file and it names one.
+    var savedModelRaw: String?
     var attachmentsPendingProviderConsumptionCleanup: [AgentImageAttachment] = []
     var attachmentTurnState: AgentModeViewModel.AttachmentTurnState = .idle
 
@@ -1603,6 +1605,7 @@ final class AgentTabSession: ObservableObject {
         if binding == nil || binding != persistentSessionBindingIdentity {
             persistedSourceFileURL = nil
             savedUnsentMessage = nil
+            savedModelRaw = nil
         }
         let oldSessionID = activeAgentSessionID
         persistentSessionBindingIdentity = binding

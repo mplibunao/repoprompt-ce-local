@@ -117,44 +117,30 @@ extension AgentModeViewModel {
         providerPreferenceDidChange(.claude, bumpProviderBindingRevision: false)
     }
 
+    /// Sets the effort of the chat on screen, as part of its model ID. New chats on the model start
+    /// with it, and other chats keep theirs. An MCP-controlled tab keeps the ID its controller chose;
+    /// activation sets the control context before the tab joins `mcpControlledTabIDs`, so both are
+    /// checked.
     func setClaudeEffortLevel(_ level: ClaudeCodeEffortLevel) {
-        if let activeSession, activeSession.selectedAgent.usesClaudeTooling {
+        if let session = activeSession, session.selectedAgent.usesClaudeTooling {
             providerBindingService.setClaudeEffortLevel(
                 level,
-                forModelRaw: activeSession.selectedModelRaw,
-                agentKind: activeSession.selectedAgent
+                forModelRaw: session.selectedModelRaw,
+                agentKind: session.selectedAgent
             )
+            if session.mcpControlContext == nil, !isMCPControlled(tabID: session.tabID) {
+                let base = ClaudeModelSpecifier(raw: session.selectedModelRaw).modelRawWithoutEffort
+                let picked = ClaudeModelSpecifier.encodedRaw(baseModelRaw: base, effort: level)
+                // A click on the effort that is shown is a pick too. An older chat's file can still lack it.
+                if picked == session.selectedModelRaw, session.canBeSaved, session.persistedSourceFileURL != nil, session.savedModelRaw != picked {
+                    savePick(in: session)
+                }
+                selectModel(rawModel: picked)
+            }
         } else {
             providerBindingService.setClaudeEffortLevel(level)
         }
         providerPreferenceDidChange(.claude, bumpProviderBindingRevision: false)
-        // The model change already scheduled that tab's live update.
-        let retargetedTabID = dropClaudeEffortSuffixForComposerChoice()
-        for session in sessions.values where session.runState.isActive && session.tabID != retargetedTabID {
-            claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
-                for: session,
-                reason: "claude_effort_changed"
-            )
-        }
-    }
-
-    /// An effort suffix wins over the stored preference at launch, so a tab holding one, such as a
-    /// handoff's destination, would keep its old effort after the user picks another. The composer
-    /// selects bare Claude models, so the suffix is dropped and the preference just stored applies.
-    /// An MCP-controlled tab keeps the ID its controller chose; activation sets the control context
-    /// before the tab joins `mcpControlledTabIDs`, so both are checked. Returns the tab it changed.
-    private func dropClaudeEffortSuffixForComposerChoice() -> UUID? {
-        guard let session = activeSession,
-              session.selectedAgent == .claudeCode,
-              session.mcpControlContext == nil,
-              !isMCPControlled(tabID: session.tabID)
-        else {
-            return nil
-        }
-        let specifier = ClaudeModelSpecifier(raw: session.selectedModelRaw)
-        guard specifier.explicitEffortLevel != nil else { return nil }
-        selectModel(rawModel: specifier.baseModel ?? AgentModel.defaultModel.rawValue)
-        return session.tabID
     }
 
     func providerPreferenceDidChange(

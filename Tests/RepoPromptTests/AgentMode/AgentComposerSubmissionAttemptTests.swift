@@ -125,6 +125,54 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         }
     }
 
+    /// A Compose tab stays open after its first send. Its next chat takes the last effort picked for the
+    /// Claude model, not the previous chat's. An effort picked in the tab goes to its next chat, also
+    /// after a refused send.
+    func testAComposeTabStartsItsNextChatAtTheLastClaudeEffort() async throws {
+        let keys = ["claudeCodeEffortLevel", "claudeCodeEffortLevelsByModelSlug"]
+        let values = keys.map { UserDefaults.standard.object(forKey: $0) }
+        addTeardownBlock { zip(keys, values).forEach { UserDefaults.standard.set($1, forKey: $0) } }
+        let window = try await makeWindow()
+        let viewModel = window.agentModeViewModel
+        viewModel.test_agentAvailabilityContextOverride = .init()
+        viewModel.test_setWorkspaceSwitchInFlight(false)
+        let sonnet = "claude-sonnet-5-6"
+        let sourceTabID = try XCTUnwrap(window.workspaceManager.activeWorkspace?.activeComposeTabID)
+        let sourceSession = viewModel.session(for: sourceTabID)
+        sourceSession.selectedAgent = .claudeCode
+        sourceSession.selectedModelRaw = "\(sonnet):high"
+        func modelOfTheNextChat(accepted: Bool = true) async throws -> String? {
+            var model: String?
+            viewModel.test_submitUserTurnResultOverride = { _, tabID, _ in
+                model = viewModel.session(for: tabID).selectedModelRaw
+                return accepted ? .submitted : .blocked(message: "refused")
+            }
+            defer { viewModel.test_submitUserTurnResultOverride = nil }
+            let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: sourceTabID, session: sourceSession))
+            XCTAssertEqual(target.route, .createAgentSessionFromSourceTab)
+            let result = await viewModel.submitUserTurnCreatingSessionIfNeeded(
+                text: "Look at this",
+                target: target,
+                createAndActivateSessionTab: { await viewModel.createAndActivateSessionTab() }
+            )
+            XCTAssertEqual(result.isAcceptedSubmission, accepted)
+            return model
+        }
+
+        let first = try await modelOfTheNextChat()
+        XCTAssertEqual(first, "\(sonnet):high")
+        viewModel.setClaudeEffortLevel(.low)
+        XCTAssertEqual(viewModel.selectedModelRaw, "\(sonnet):low", "Precondition: the pick is in the first chat")
+        let second = try await modelOfTheNextChat()
+        XCTAssertEqual(second, "\(sonnet):low")
+
+        sourceSession.selectedModelRaw = "\(sonnet):medium"
+        for accepted in [false, true] {
+            let next = try await modelOfTheNextChat(accepted: accepted)
+            XCTAssertEqual(next, "\(sonnet):medium", "accepted: \(accepted)")
+        }
+    }
+
     /// A first send copies the source tab's Auto Edit setting to the chat it opens. The approval store
     /// holds the copied setting for the new tab, and the global default doesn't change.
     func testFirstSendStoresTheCopiedAutoEditSettingForTheNewChat() async throws {

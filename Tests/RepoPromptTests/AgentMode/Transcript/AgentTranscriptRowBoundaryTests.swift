@@ -560,6 +560,33 @@
             XCTAssertEqual(persistentDestination.selectedReasoningEffortRaw, "persistent")
         }
 
+        /// The handoff's list normally has Claude's own default model without an effort. A chat that has an
+        /// effort on it still starts with that model, and not with the first one listed, and so does a handoff
+        /// that is refreshed while it's chosen. If the list has the default with that effort, that row is taken.
+        /// An ID of another provider that isn't listed still gives the first one, also if it ends like an effort.
+        func testAHandoffKeepsClaudesOwnDefaultModel() {
+            let rows: [(agent: AgentProviderKind, current: String?, preferred: String, listed: [String], expected: String)] = [
+                (.claudeCode, nil, "default:low", ["default", "opus"], "default"),
+                (.claudeCode, "default:low", "opus", ["default", "opus"], "default"),
+                (.claudeCode, nil, "default:low", ["default", "default:low", "opus"], "default:low"),
+                (.openCode, nil, "vendor/model:high", ["other", "vendor/model"], "other")
+            ]
+            for row in rows {
+                let options = row.listed.map {
+                    AgentModelOption(rawValue: $0, displayName: $0, description: nil, isPlaceholderDefault: $0 == "default", isProviderDefault: false)
+                }
+                let config = AgentHandoffConfig(
+                    itemID: UUID(), defaultDestinationAgent: row.agent, defaultModelRaw: row.preferred, defaultReasoningEffortRaw: nil,
+                    availableAgentsProvider: { [row.agent] }, modelOptionsProvider: { _ in options }, windowID: 0,
+                    buildPayloadForClipboard: { "" }, performHandoff: { _ in }
+                )
+                let model = AgentHandoffPopover.initialModelRaw(
+                    for: row.agent, preferredModelRaw: row.preferred, config: config, currentModelRaw: row.current
+                )
+                XCTAssertEqual(model, row.expected, "\(row)")
+            }
+        }
+
         /// Login callbacks take part in row equality only through their owner and revision: re-created
         /// callbacks keep the row equal, and a new owner or revision delivers the replacement.
         func testLoginCallbackReplacementRequiresOwnerOrRevisionChange() async throws {

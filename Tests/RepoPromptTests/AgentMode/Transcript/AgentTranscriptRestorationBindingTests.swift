@@ -1056,7 +1056,7 @@
                     "a model",
                     .init(agent: .claudeCode, model: "claude-opus-5-5"),
                     { viewModel, _ in viewModel.selectAgentAndModel(agent: .claudeCode, rawModel: "claude-opus-4-6") },
-                    .init(agent: .claudeCode, model: "claude-opus-4-6")
+                    .init(agent: .claudeCode, model: "claude-opus-4-6:high")
                 ),
                 (
                     "a model that left the list while the menu was open",
@@ -1071,12 +1071,6 @@
                     .init(agent: .codexExec, model: "gpt-5.4", effort: "high")
                 ),
                 (
-                    "a Claude effort, for a model ID that names another one",
-                    .init(agent: .claudeCode, model: "claude-sonnet-5-6:high"),
-                    { viewModel, _ in viewModel.setClaudeEffortLevel(.low) },
-                    .init(agent: .claudeCode, model: "claude-sonnet-5-6")
-                ),
-                (
                     "a model by an agent",
                     .init(agent: .claudeCode, model: "claude-opus-5-5"),
                     { viewModel, tabID in
@@ -1084,7 +1078,7 @@
                             tabID: tabID, agentRaw: "claudeCode", modelRaw: "claude-opus-4-6", reasoningEffortRaw: nil
                         )
                     },
-                    .init(agent: .claudeCode, model: "claude-opus-4-6")
+                    .init(agent: .claudeCode, model: "claude-opus-4-6:high")
                 ),
                 (
                     "an effort by an agent",
@@ -1103,6 +1097,13 @@
                         )
                     },
                     .init(agent: .claudeCode, model: "default")
+                ),
+                // Last, because a model without a pick of its own starts at the last effort of any Claude model.
+                (
+                    "a Claude effort, for a model ID that names another one",
+                    .init(agent: .claudeCode, model: "claude-sonnet-5-6:high"),
+                    { viewModel, _ in viewModel.setClaudeEffortLevel(.low) },
+                    .init(agent: .claudeCode, model: "claude-sonnet-5-6:low")
                 )
             ]
             try await withLightViewModel { viewModel, workspace in
@@ -1188,6 +1189,7 @@
                     try JSONEncoder().encode(chat).write(to: fixture.savedFileURL)
                     fixture.window.apiSettingsViewModel.isClaudeCodeConnected = true
                     _ = try await loadSavedChat(fixture)
+                    ClaudeAgentToolPreferences.setEffortLevel(.medium, forModelRaw: "claude-opus-4-6", agentKind: .claudeCode)
                     indexSavedChat(fixture.sessionID, tabID: fixture.tabID, name: "Saved session", in: viewModel)
 
                     _ = try await makeAgentManageService(fixture.window).execute(args: [
@@ -1199,8 +1201,138 @@
                     await viewModel.mcpDeactivateControlContext(sessionID: fixture.sessionID, cleanupSessionStore: true)
 
                     let saved = try savedChat(fixture)
-                    XCTAssertEqual(saved.agentModel, "claude-opus-4-6", label)
+                    XCTAssertEqual(saved.agentModel, "claude-opus-4-6:medium", label)
                     XCTAssertEqual(saved.isMCPOriginated, createdByAgent, label)
+                }
+            }
+        }
+
+        /// A Claude effort belongs to the chat it was picked in. Another chat on the same model keeps its
+        /// own, also while both run.
+        func testAClaudeEffortPickLeavesOtherChatsAlone() async throws {
+            try await withLightViewModel { viewModel, workspace in
+                let recorder = StartupTestClaudeRecorder()
+                let chats = (0 ..< 2).map { _ in
+                    showChat(in: viewModel, agent: .claudeCode, model: "claude-sonnet-5-6:high", effort: nil)
+                }
+                for chat in chats {
+                    chat.claudeController = recorder.makeRuntime(runID: UUID())
+                    chat.runState = .running
+                }
+
+                // The second pick gives a wrong setting for the first chat time to arrive.
+                for (count, effort) in [ClaudeCodeEffortLevel.medium, .low].enumerated() {
+                    viewModel.setClaudeEffortLevel(effort)
+                    try await waitUntil("the second chat's process gets the effort") {
+                        recorder.appliedModels.count { $0.runtime == 1 } > count
+                    }
+                }
+
+                XCTAssertEqual(chats.map(\.selectedModelRaw), ["claude-sonnet-5-6:high", "claude-sonnet-5-6:low"])
+                XCTAssertFalse(chats[0].needsSave)
+                XCTAssertEqual(recorder.appliedModels, [
+                    .init(runtime: 1, model: "claude-sonnet-5-6:medium"),
+                    .init(runtime: 1, model: "claude-sonnet-5-6:low")
+                ])
+
+                await viewModel.flushSave(for: chats[1].tabID)
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(
+                    id: XCTUnwrap(chats[1].activeAgentSessionID), for: workspace
+                )
+                XCTAssertEqual(saved?.agentModel, "claude-sonnet-5-6:low")
+                for (chat, effort) in zip(chats, [ClaudeCodeEffortLevel.high, .low]) {
+                    viewModel.test_setCurrentTabIDOverride(chat.tabID)
+                    viewModel.applySessionToBindings(chat)
+                    XCTAssertEqual(viewModel.makeComposerProps().providerControls?.claudeTools?.effortLevel, effort, "The menu's label")
+                    chat.runState = .completed
+                    chat.claudeController = nil
+                }
+            }
+        }
+
+        /// The last effort picked for a model is only a start value: for a new chat, and for a model that
+        /// is new to a chat. The model a chat has already keeps its effort.
+        func testNewChatsAndNewModelsStartAtTheLastClaudeEffort() async throws {
+            let sonnet = "claude-sonnet-5-6"
+            let opus = "claude-opus-5-5"
+            try await withLightViewModel { viewModel, _ in
+                let shown = showChat(in: viewModel, agent: .claudeCode, model: "\(sonnet):high", effort: nil)
+                for (model, effort) in [(sonnet, ClaudeCodeEffortLevel.low), (opus, .medium)] {
+                    viewModel.providerBindingService.setClaudeEffortLevel(effort, forModelRaw: model, agentKind: .claudeCode)
+                }
+                func configure(_ session: AgentModeViewModel.TabSession, _ model: String) async throws {
+                    try await viewModel.mcpConfigureSession(
+                        tabID: session.tabID, agentRaw: "claudeCode", modelRaw: model, reasoningEffortRaw: nil
+                    )
+                }
+
+                viewModel.selectAgentAndModel(agent: .claudeCode, rawModel: sonnet)
+                XCTAssertEqual(shown.selectedModelRaw, "\(sonnet):high", "The same model again, in the menu")
+                XCTAssertFalse(shown.needsSave)
+                try await configure(shown, sonnet)
+                XCTAssertEqual(shown.selectedModelRaw, "\(sonnet):high", "The same model again, by an agent")
+
+                let newChat = viewModel.session(for: UUID())
+                XCTAssertEqual(newChat.selectedModelRaw, "\(sonnet):low", "A new chat")
+                try await configure(newChat, opus)
+                XCTAssertEqual(newChat.selectedModelRaw, "\(opus):medium", "Another model, by an agent")
+                viewModel.selectAgentAndModel(agent: .claudeCode, rawModel: opus)
+                XCTAssertEqual(shown.selectedModelRaw, "\(opus):medium", "Another model, in the menu")
+            }
+        }
+
+        /// An agent can still choose Claude's own default model. An effort picked for it stays in that chat,
+        /// also when the agent names the model again.
+        func testAnEffortForClaudesOwnDefaultStaysInItsChat() async throws {
+            try await withLightViewModel { viewModel, _ in
+                let chat = showChat(in: viewModel, agent: .claudeCode, model: "default", effort: nil)
+                viewModel.setClaudeEffortLevel(.high)
+                viewModel.setClaudeEffortLevel(.low)
+                XCTAssertEqual(chat.selectedModelRaw, "default:low")
+
+                try await viewModel.mcpConfigureSession(
+                    tabID: chat.tabID, agentRaw: "claudeCode", modelRaw: "default", reasoningEffortRaw: nil
+                )
+                XCTAssertEqual(chat.selectedModelRaw, "default:low")
+                XCTAssertEqual(viewModel.session(for: UUID()).selectedModelRaw, "default", "A new chat")
+            }
+        }
+
+        /// A chat saved before chats had a Claude effort of their own takes the last one picked for its
+        /// model when it loads. Opening it doesn't save it. A click on the effort that is shown makes it the
+        /// chat's own, also in the file. A file without any model gets the default one the same way.
+        func testAChatSavedWithoutAClaudeEffortTakesTheLastPick() async throws {
+            restoreRememberedPicksAfterTest()
+            for (savedModel, model, effort, otherEffort) in [
+                ("claude-sonnet-5-6", "claude-sonnet-5-6", ClaudeCodeEffortLevel.low, ClaudeCodeEffortLevel.high),
+                (nil, "opus", .high, .low)
+            ] as [(String?, String, ClaudeCodeEffortLevel, ClaudeCodeEffortLevel)] {
+                func pickElsewhere(_ effort: ClaudeCodeEffortLevel) {
+                    ClaudeAgentToolPreferences.setEffortLevel(effort, forModelRaw: model, agentKind: .claudeCode)
+                }
+                let shown = "\(model):\(effort.rawValue)"
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    var saved = try savedChat(fixture)
+                    saved.agentKind = AgentProviderKind.claudeCode.rawValue
+                    saved.agentModel = savedModel
+                    try JSONEncoder().encode(saved).write(to: fixture.savedFileURL)
+                    pickElsewhere(effort)
+                    fixture.viewModel.test_agentAvailabilityContextOverride = .init()
+
+                    let session = try await loadSavedChat(fixture).session
+
+                    XCTAssertEqual(session.selectedModelRaw, shown)
+                    XCTAssertFalse(session.needsSave, shown)
+                    XCTAssertEqual(try savedChat(fixture).agentModel, savedModel)
+                    pickElsewhere(otherEffort)
+                    XCTAssertEqual(session.selectedModelRaw, shown)
+
+                    fixture.viewModel.setClaudeEffortLevel(effort)
+                    pickElsewhere(otherEffort)
+                    await fixture.viewModel.flushSave(for: fixture.tabID)
+                    XCTAssertEqual(try savedChat(fixture).agentModel, shown)
+                    fixture.viewModel.setClaudeEffortLevel(effort)
+                    XCTAssertFalse(session.needsSave, "\(shown): the file has the effort by now")
                 }
             }
         }
@@ -4411,7 +4543,8 @@
         private func restoreRememberedPicksAfterTest() {
             let keys = [
                 "agentMode.lastUsedAgent", "agentMode.lastUsedModelsByAgent",
-                "codexAgent.reasoning.lastUsedEffort", "codexAgent.reasoning.lastUsedEffortByModelSlug"
+                "codexAgent.reasoning.lastUsedEffort", "codexAgent.reasoning.lastUsedEffortByModelSlug",
+                "claudeCodeEffortLevel", "claudeCodeEffortLevelsByModelSlug"
             ]
             let values = keys.map { UserDefaults.standard.object(forKey: $0) }
             addTeardownBlock {

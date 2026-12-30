@@ -402,7 +402,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     /// Saves a provider, model, or effort that the user or an agent picked. When the app changes a
     /// chat's selection by itself, that alone doesn't rewrite the chat's file.
-    private func savePick(in session: TabSession) {
+    func savePick(in session: TabSession) {
         session.isDirty = true
         scheduleSave(for: session)
     }
@@ -1522,10 +1522,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func selectAgentAndModel(agent: AgentProviderKind, rawModel: String) {
+        let current = agent == selectedAgent ? selectedModelRaw : nil
         selectedAgent = agent
         // The chat can refuse another provider, and then that provider's model doesn't fit either.
         guard selectedAgent == agent else { return }
-        selectModel(rawModel: rawModel)
+        selectModel(rawModel: providerBindingService.modelRawWithEffort(rawModel, for: agent, current: current))
     }
 
     /// Model parameters stay as they are during a run, and until the chat has loaded, because the
@@ -1915,13 +1916,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard normalized.agent != selectedAgent || normalized.modelRaw.caseInsensitiveCompare(selectedModelRaw) != .orderedSame else {
             return
         }
+        let modelRaw = providerBindingService.modelRawWithEffort(normalized.modelRaw, for: normalized.agent)
         isRestoringState = true
         selectedAgent = normalized.agent
-        selectedModelRaw = normalized.modelRaw
+        selectedModelRaw = modelRaw
         isRestoringState = false
         if let session = activeSession {
             session.selectedAgent = normalized.agent
-            session.selectedModelRaw = normalized.modelRaw
+            session.selectedModelRaw = modelRaw
             codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
             scheduleSave(for: session.tabID)
         }
@@ -4940,6 +4942,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         } else {
             // A new chat takes the effort a run started without one would use, not the visible chat's.
             codexCoordinator.dropEffortScopedToOneChat(from: newSession)
+            dropClaudeEffort(from: newSession)
+            newSession.selectedModelRaw = providerBindingService.modelRawWithEffort(newSession.selectedModelRaw, for: selectedAgent)
         }
         if let draft = tabDraftText.removeValue(forKey: tabID) {
             newSession.draftText = draft
@@ -4947,6 +4951,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         newSession.editorTextInFile = editorTextOfDroppedTabs.removeValue(forKey: tabID)
         configureMCPStateObservation(for: newSession)
         return newSession
+    }
+
+    /// Leaves the model without an effort, so that it takes the last one picked.
+    private func dropClaudeEffort(from session: TabSession) {
+        guard session.selectedAgent.usesClaudeTooling else { return }
+        session.selectedModelRaw = ClaudeModelSpecifier(raw: session.selectedModelRaw).modelRawWithoutEffort
     }
 
     /// The workspace with the tab. After a switch, the editor can still store its text for a tab of
@@ -5244,7 +5254,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             modelRaw: indexEntry.agentModelRaw
         )
         session.selectedAgent = normalizedSelection.agent
-        session.selectedModelRaw = normalizedSelection.modelRaw
+        session.selectedModelRaw = providerBindingService.modelRawWithEffort(normalizedSelection.modelRaw, for: normalizedSelection.agent)
         session.selectedReasoningEffortRaw = indexEntry.agentReasoningEffortRaw
         session.acpModelParameterSelections = indexEntry.acpModelParameterSelections
         session.autoEditEnabled = indexEntry.autoEditEnabled
@@ -6428,6 +6438,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         codexCoordinator.restoreCodexSelection(from: agentSession, session: session)
         session.userAutoEditEnabled = autoEditEnabled
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
+        // A chat saved before chats had a Claude effort of their own gets one now. Its file gets it
+        // with the next save.
+        session.selectedModelRaw = providerBindingService.modelRawWithEffort(session.selectedModelRaw, for: session.selectedAgent)
+        session.savedModelRaw = agentSession.agentModel
 
         session.runState = payload.normalizedRunState
         session.providerSessionID = agentSession.providerSessionID
@@ -10213,7 +10227,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
         }
         session.selectedAgent = normalized.agent
-        session.selectedModelRaw = normalized.modelRaw
+        session.selectedModelRaw = providerBindingService.modelRawWithEffort(
+            normalized.modelRaw,
+            for: normalized.agent,
+            current: previousAgent == normalized.agent ? session.selectedModelRaw : nil
+        )
         if let reasoningEffortRaw {
             session.selectedReasoningEffortRaw = reasoningEffortRaw
         }
@@ -16831,6 +16849,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // A concurrent edit still needs the first save's destination.
             saveOwner(saveToken)?.persistedSourceFileURL = fileURL
             saveOwner(saveToken)?.savedUnsentMessage = agentSession.unsentMessage
+            saveOwner(saveToken)?.savedModelRaw = agentSession.agentModel
             guard saveOwner(saveToken)?.sourceItemsRevision == saveToken.sourceItemsRevision else {
                 requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
                 return .deferred("The session changed while persistence was committing.")
@@ -17332,6 +17351,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
             sourceSnapshot.applySessionSettings(to: destinationSession)
+            // After its first chat, the source tab has only a model until an effort is picked in it.
+            destinationSession.selectedModelRaw = providerBindingService.modelRawWithEffort(
+                destinationSession.selectedModelRaw,
+                for: destinationSession.selectedAgent
+            )
             if !pendingState.isEmpty {
                 installPendingUserTurnState(pendingState, on: destinationSession)
             }
@@ -17396,6 +17420,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             clearPendingUserTurnState(on: sourceSession)
             // The source tab stays open for the next chat, which must not start at this one's effort.
             codexCoordinator.dropEffortScopedToOneChat(from: sourceSession)
+            dropClaudeEffort(from: sourceSession)
             clearComposerDraftIfUnchanged(for: claim)
             return result
         }

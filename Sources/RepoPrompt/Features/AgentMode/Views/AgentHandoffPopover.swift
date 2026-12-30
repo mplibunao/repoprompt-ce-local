@@ -363,6 +363,13 @@ struct AgentHandoffPopover: View {
                     return match
                 }
             }
+            // Claude's own default is usually listed without an effort. If this effort isn't listed, the model is.
+            let model = ClaudeModelSpecifier(raw: raw)
+            if agent == .claudeCode, model.baseModel == nil, model.effortLevel != nil,
+               let match = option(matching: model.modelRawWithoutEffort, in: options)
+            {
+                return match.rawValue
+            }
         }
         return visibleModelOptions(options).first?.rawValue
             ?? options.first?.rawValue

@@ -272,6 +272,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             for malformed in ["claude-opus", "claude-opus-9-9:turbo", "gpt-9"] {
                 XCTAssertEqual(restored(malformed)[0], defaultRaw, malformed)
             }
+            XCTAssertEqual(restored("claude-sonnet-4-5:xhigh")[0], "claude-sonnet-4-5", "Only the effort goes")
         }
 
         try withStore(Self.olderAliasesJSON) {
@@ -633,7 +634,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             XCTAssertEqual(session.selectedModelRaw, encoded, "A new list alone keeps the saved ID")
 
             agentMode.setClaudeEffortLevel(.low)
-            XCTAssertEqual(session.selectedModelRaw, "claude-opus-9-1")
+            XCTAssertEqual(session.selectedModelRaw, "claude-opus-9-1:low")
             XCTAssertEqual(agentMode.ui.composer.props.providerControls?.claudeTools?.effortLevel, .low)
             // What the coordinator hands the controller for the tab's first launch.
             let controller = ClaudeNativeProcessSessionController(
@@ -685,8 +686,8 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         XCTAssertEqual(agentMode.selectedModelRaw, "claude-sonnet-5-6:high")
 
         agentMode.setClaudeEffortLevel(.low)
-        XCTAssertEqual(session.selectedModelRaw, "claude-sonnet-5-6")
-        XCTAssertEqual(lastUsedClaudeModels, ["claude-sonnet-5-6"])
+        XCTAssertEqual(session.selectedModelRaw, "claude-sonnet-5-6:low")
+        XCTAssertEqual(lastUsedClaudeModels, ["claude-sonnet-5-6:low"])
     }
 
     func testOnlyNativeClaudeSessionsFeedTheStore() throws {
