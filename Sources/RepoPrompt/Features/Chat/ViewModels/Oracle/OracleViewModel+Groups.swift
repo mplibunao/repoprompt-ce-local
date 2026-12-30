@@ -427,7 +427,8 @@ extension OracleViewModel {
             // Until the other window saves its answers, the files hold the outcomes of the request before.
             return Self.runningOracleGroupIDs.contains(group.groupID) ? "answering_in_another_window" : saved?.status.rawValue
         }
-        // Every lane has ended and the group is being saved. The rows already have what the files get.
+        // Every lane has ended and the group is being saved, one lane after the other. A row gets its outcome
+        // when its lane's save begins, and until that save ends, the file can hold the outcome of the request before.
         guard !answering.isEmpty else { return sessions.first { $0.id == chatID }?.oracleLaneOutcome?.status.rawValue }
         return answering.contains(chatID) ? "answering" : "awaiting_group"
     }
