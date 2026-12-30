@@ -313,10 +313,11 @@ extension AgentModeViewModel {
             )
         }
         if report.didMutateProjection, !report.rejections.isEmpty {
+            let count = report.removedComposeTabIDs.count
             return AgentSidebarBulkActionNotice(
                 severity: .warning,
                 title: partialTitle,
-                message: "Some chats changed, but some \(targetDescription) or related chats were rejected before mutation."
+                message: "Removed \(count) open \(count == 1 ? "tab" : "tabs"). The archived chats changed, so they weren’t deleted."
             )
         }
         if let rejection = report.rejections.first {

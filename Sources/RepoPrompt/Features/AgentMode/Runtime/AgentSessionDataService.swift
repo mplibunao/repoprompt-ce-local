@@ -1352,6 +1352,15 @@ actor AgentSessionDataService {
         return nil
     }
 
+    func deletionSources(for ids: Set<UUID>, in workspace: WorkspaceModel) throws -> [UUID: URL] {
+        let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL())
+        var files: [UUID: URL] = [:]
+        for id in ids {
+            files[id] = try location.selectedFiles(id: id)[id] ?? agentSessionFileURL(id: id, in: location.primary)
+        }
+        return files
+    }
+
     func deleteAgentSession(id: UUID, for workspace: WorkspaceModel, source: URL? = nil) async throws {
         let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL())
         let file = try location.selectedFiles(id: id)[id] ?? agentSessionFileURL(id: id, in: location.primary)

@@ -594,7 +594,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private let workspaceFileContextStore: WorkspaceFileContextStore?
     weak var workspaceManager: WorkspaceManagerViewModel?
     private weak var mcpServer: MCPServerViewModel?
-    private let dataService = AgentSessionDataService.shared
+    private var dataService = AgentSessionDataService.shared
     private var sidebarPrioritizedIndexBuilder: SidebarPrioritizedIndexBuilder = { request in
         try await AgentSessionDataService.shared.buildPrioritizedSidebarIndex(request)
     }
@@ -736,8 +736,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await AgentSessionDataService.shared.deleteAgentSessions(forComposeTabIDs: tabIDs, for: workspace)
     }
 
-    private var agentSessionDeleter: AgentSessionDeleter = { sessionID, workspace in
-        try await AgentSessionDataService.shared.deleteAgentSession(id: sessionID, for: workspace)
+    private func deleteSessionFile(_ id: UUID, in workspace: WorkspaceModel, source: URL? = nil) async throws {
+        #if DEBUG
+            if let test_agentSessionDeleter {
+                return try await test_agentSessionDeleter(id, workspace)
+            }
+        #endif
+        try await dataService.deleteAgentSession(id: id, for: workspace, source: source)
     }
 
     private enum NormalizedMCPSessionSelector {
@@ -956,8 +961,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
         }
 
+        private var test_agentSessionDeleter: AgentSessionDeleter?
+
         func test_setAgentSessionDeleter(_ deleter: @escaping AgentSessionDeleter) {
-            agentSessionDeleter = deleter
+            test_agentSessionDeleter = deleter
+        }
+
+        func test_setAgentSessionStore(_ store: AgentSessionDataService) {
+            dataService = store
         }
 
         func test_setComposeTabRemovalTeardownObserver(_ observer: @escaping @MainActor (UUID) async -> Void) {
@@ -3540,10 +3551,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             promptManager?.removeComposeTabsWillCloseListener(token)
         }
         listeners.addToken(
-            promptManager.addComposeTabsDidRemoveListener { [weak self] tabIDs, chatsByTabID, reason, workspaceID in
+            promptManager.addComposeTabsDidRemoveListener { [weak self] tabIDs, chatsByTabID, deletion, reason, workspaceID in
                 guard let self else { return [] }
                 return await handleComposeTabsDidRemove(
-                    tabIDs, chatsByTabID: chatsByTabID, reason: reason, workspaceID: workspaceID
+                    tabIDs, chatsByTabID: chatsByTabID, deletion: deletion, reason: reason, workspaceID: workspaceID
                 )
             }
         ) { [weak promptManager] token in
@@ -3924,12 +3935,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func installPromptManagerCascadeResolver(_ promptManager: PromptViewModel) {
+        promptManager.prepareChatDeletion = { [weak self] deletion, ids, workspace in
+            try await self?.prepareChatDeletion(deletion, ids: ids, workspace: workspace)
+        }
         promptManager.agentSessionCascadeSnapshotResolver = { [weak self] composeTabIDs, archivedTargets, reason, source in
             guard let self else { return .init() }
             // Only a sidebar row identifies a chat when its tab has no link.
             let roots = source == .tabs ? composeTabIDs.filter { self.hasLinkedAgentSession(for: $0) } : composeTabIDs
             return sessionTreeCascadePlan(
-                forComposeTabIDs: roots, stashedTabIDs: Set(archivedTargets.map(\.stashedTabID)), reason: reason
+                forComposeTabIDs: roots, stashedTabIDs: Set(archivedTargets.map(\.stashedTabID)), reason: reason, source: source
             )
         }
     }
@@ -3978,7 +3992,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private func sessionTreeCascadePlan(
         forComposeTabIDs tabIDs: Set<UUID>,
         stashedTabIDs: Set<UUID> = [],
-        reason: PromptViewModel.ComposeTabRemovalReason
+        reason: PromptViewModel.ComposeTabRemovalReason,
+        source: PromptViewModel.ChatRemovalSource
     ) -> PromptViewModel.AgentSessionCascadePlan {
         let nodes = sessionTreeNodes(removing: reason)
         let archive = Dictionary(uniqueKeysWithValues: (workspaceManager?.activeWorkspace?.stashedTabs ?? []).map {
@@ -3987,7 +4002,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var children: [UUID: [UUID]] = [:]
         var stack: [(id: UUID, owner: UUID)] = []
         for (id, node) in nodes {
-            if !node.composeTabIDs.isDisjoint(with: tabIDs) || !node.stashedTabIDs.isDisjoint(with: stashedTabIDs) {
+            // Keep the original roots. A child of a closed chat can still be in the archive.
+            if case let .afterClosing(closed) = source, closed.contains(id) || node.parentSessionID.map(closed.contains) == true {
+                stack.append((id, id))
+            } else if !node.composeTabIDs.isDisjoint(with: tabIDs) || !node.stashedTabIDs.isDisjoint(with: stashedTabIDs) {
                 stack.append((id, id))
             }
             if let parent = node.parentSessionID {
@@ -4087,10 +4105,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
         }
         for entry in ownerValidatedSessionIndex.values {
-            guard validComposeTabIDs.contains(entry.tabID) || validStashedTabIDs.contains(entry.tabID) else {
-                continue
-            }
             if reason == nil {
+                guard validComposeTabIDs.contains(entry.tabID) || validStashedTabIDs.contains(entry.tabID) else { continue }
                 if let explicit = explicitSessionIDByTabID[entry.tabID], explicit != entry.id {
                     continue
                 }
@@ -11398,7 +11414,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
         if bindingOnlyMCPSessionTargetRecoveryIDs.contains(recoveryID) {
             do {
-                try await agentSessionDeleter(sessionID, workspace)
+                try await deleteSessionFile(sessionID, in: workspace)
             } catch {
                 return .retainedForRetry
             }
@@ -11465,14 +11481,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return .complete
     }
 
-    private func hasChatBinding(_ sessionID: UUID, in workspaceID: UUID? = nil) -> Bool {
-        if sessions.values.contains(where: { $0.activeAgentSessionID == sessionID }) {
+    private func hasChatBinding(_ sessionID: UUID, in workspaceID: UUID? = nil, excluding target: UUID? = nil) -> Bool {
+        if sessions.values.contains(where: { $0.tabID != target && $0.activeAgentSessionID == sessionID }) {
             return true
         }
         let workspaces = workspaceManager?.workspaces ?? lastKnownWorkspaceSnapshot.map { [$0] } ?? []
         return workspaces.contains { workspace in
             guard workspaceID == nil || workspace.id == workspaceID else { return false }
-            return workspace.composeTabs.contains { $0.activeAgentSessionID == sessionID }
+            return workspace.composeTabs.contains { $0.id != target && $0.activeAgentSessionID == sessionID }
                 || workspace.stashedTabs.contains { $0.tab.activeAgentSessionID == sessionID }
         }
     }
@@ -15073,13 +15089,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         applyLocalSessionIndexRemoval(sessionID: sessionID)
     }
 
-    private func removeSessionIndex(forTabID tabID: UUID) {
-        let ids = ownerValidatedSessionIndex.values.filter { $0.tabID == tabID }.map(\.id)
-        for id in ids {
-            applyLocalSessionIndexRemoval(sessionID: id)
-        }
-    }
-
     var ownerValidatedSessionIndex: [UUID: AgentSessionIndexEntry] {
         sessionIndexStore.ownerValidatedSessionIndex
     }
@@ -16097,43 +16106,85 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    private func prepareChatDeletion(_ deletion: PromptViewModel.ChatDeletion, ids: Set<UUID>, workspace: WorkspaceModel) async throws {
+        guard !ids.isEmpty else { return }
+        // A first save can still be choosing the file. A loaded chat remembers the copy this window saw.
+        await savedChats.waitForAllWrites()
+        for session in sessions.values {
+            guard let id = session.activeAgentSessionID, ids.contains(id), let url = session.persistedSourceFileURL else { continue }
+            if let known = deletion.sources[id], known != url {
+                throw AgentSessionDataError.sessionDeleted(id)
+            }
+            deletion.sources[id] = url
+        }
+        let missing = ids.subtracting(deletion.sources.keys)
+        if !missing.isEmpty {
+            let sources = try await dataService.deletionSources(for: missing, in: workspace)
+            deletion.sources.merge(sources) { known, _ in known }
+        }
+    }
+
+    private func deleteConfirmedChat(
+        _ id: UUID,
+        tabID: UUID,
+        workspaceID: UUID,
+        deletion: PromptViewModel.ChatDeletion,
+        closingTab: UUID? = nil
+    ) async throws {
+        guard !deletion.deleted.contains(id) else { return }
+        guard let workspace = workspaceManager?.workspace(withID: workspaceID), let source = deletion.sources[id] else {
+            throw AgentSessionPersistenceFailure(operation: .delete, tabID: tabID, message: "The chat file is no longer available for cleanup.")
+        }
+        guard !hasChatBinding(id, in: workspaceID, excluding: closingTab) else {
+            throw AgentSessionPersistenceFailure(operation: .delete, tabID: tabID, message: "The chat was recreated before durable cleanup.")
+        }
+        try await deleteSessionFile(id, in: workspace, source: source)
+        deletion.deleted.insert(id)
+        if workspaceManager?.activeWorkspaceID == workspaceID, !hasChatBinding(id, in: workspaceID, excluding: closingTab) {
+            removeSessionIndex(sessionID: id)
+        }
+    }
+
     func handleComposeTabsDidRemove(
         _ tabIDs: Set<UUID>,
         chatsByTabID: [UUID: PromptViewModel.RemovalChat] = [:],
+        deletion: PromptViewModel.ChatDeletion? = nil,
         reason: PromptViewModel.ComposeTabRemovalReason,
         workspaceID: UUID
     ) async -> [PromptViewModel.ComposeTabPostRemovalIssue] {
-        if reason != .stash {
-            // A chat's first write can still be choosing its destination.
-            await savedChats.waitForAllWrites()
-        }
-        let removalWorkspace = workspaceManager?.workspaces.first(where: { $0.id == workspaceID })
+        let removalWorkspace = workspaceManager?.workspace(withID: workspaceID)
         var issues: [PromptViewModel.ComposeTabPostRemovalIssue] = []
         let orderedTabIDs = tabIDs.sorted(by: { $0.uuidString < $1.uuidString })
 
-        func deleteChats(for removedTabIDs: Set<UUID>, in workspace: WorkspaceModel) async -> [UUID: Error] {
-            var failures: [UUID: Error] = [:]
-            var visited: Set<UUID> = []
-            for tabID in orderedTabIDs where removedTabIDs.contains(tabID) {
+        func tabIsRemoved(_ tabID: UUID, from workspace: WorkspaceModel) -> Bool {
+            !workspace.composeTabs.contains { $0.id == tabID } && !workspace.stashedTabs.contains { stash in
+                guard stash.tab.id == tabID else { return false }
+                // A merge can leave a second archive entry with this tab ID and its own chat.
+                return reason != .deleteStashed || stash.tab.activeAgentSessionID == nil
+                    || stash.tab.activeAgentSessionID == chatsByTabID[tabID]?.id
+            }
+        }
+
+        func deleteChats() async {
+            guard reason != .stash, let deletion else { return }
+            for tabID in orderedTabIDs {
                 guard let chat = chatsByTabID[tabID] else { continue }
-                for id in chat.sessionIDs where visited.insert(id).inserted {
-                    guard !hasChatBinding(id, in: workspaceID) else {
+                for id in chat.sessionIDs {
+                    guard let current = workspaceManager?.workspace(withID: workspaceID),
+                          tabIsRemoved(tabID, from: current),
+                          workspaceManager?.activeWorkspaceID != workspaceID || sessions[tabID] == nil
+                    else {
                         issues.append(.init(tabID: tabID, reason: reason, message: "The chat was recreated before durable cleanup."))
                         continue
                     }
                     do {
-                        try await agentSessionDeleter(id, workspace)
+                        try await deleteConfirmedChat(id, tabID: tabID, workspaceID: workspaceID, deletion: deletion)
                     } catch {
-                        failures[tabID] = error
+                        let message = (error as? AgentSessionPersistenceFailure)?.message ?? error.localizedDescription
+                        issues.append(.init(tabID: tabID, reason: reason, message: message))
                     }
                 }
             }
-            return failures
-        }
-
-        func tabIsRemoved(_ tabID: UUID, from workspace: WorkspaceModel) -> Bool {
-            !workspace.composeTabs.contains(where: { $0.id == tabID })
-                && !workspace.stashedTabs.contains(where: { $0.tab.id == tabID })
         }
 
         let runtimeCleanupTabIDs: Set<UUID> = if workspaceManager == nil {
@@ -16161,31 +16212,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
 
         if workspaceManager != nil, workspaceManager?.activeWorkspaceID != workspaceID {
-            if reason != .stash {
-                if let removalWorkspace {
-                    let durableTabIDs = Set(tabIDs.filter { tabIsRemoved($0, from: removalWorkspace) })
-                    let reintroducedTabIDs = tabIDs.subtracting(durableTabIDs)
-                    issues.append(contentsOf: reintroducedTabIDs.map { tabID in
-                        .init(
-                            tabID: tabID,
-                            reason: reason,
-                            message: "The chat was recreated before durable cleanup."
-                        )
-                    })
-                    let failures = await deleteChats(for: durableTabIDs, in: removalWorkspace)
-                    issues.append(contentsOf: failures.map { tabID, failure in
-                        .init(tabID: tabID, reason: reason, message: failure.localizedDescription)
-                    })
-                } else {
-                    issues.append(contentsOf: orderedTabIDs.map { tabID in
-                        .init(
-                            tabID: tabID,
-                            reason: reason,
-                            message: "The owning workspace is no longer available for durable cleanup."
-                        )
-                    })
-                }
-            }
+            await deleteChats()
             return issues
         }
         let orderedRuntimeCleanupTabIDs = orderedTabIDs.filter(runtimeCleanupTabIDs.contains)
@@ -16311,9 +16338,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                workspaceManager == nil || workspaceManager?.activeWorkspaceID == workspaceID,
                tabCleanupIsStillOwned
             {
-                for id in chatsByTabID[tabID]?.sessionIDs ?? [] where !hasChatBinding(id, in: workspaceID) {
-                    removeSessionIndex(sessionID: id)
-                }
                 tabDraftText.removeValue(forKey: tabID)
                 if !ownerValidatedSessionIndex.values.contains(where: { $0.tabID == tabID }) {
                     sessionIndexStore.removeSortDate(forTabID: tabID)
@@ -16327,40 +16351,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 )
             #endif
         }
-        if reason != .stash {
-            let durableWorkspace = workspaceManager?.workspaces.first(where: { $0.id == workspaceID }) ?? removalWorkspace
-            if let durableWorkspace {
-                let durableTabIDs = Set(tabIDs.filter { tabID in
-                    tabIsRemoved(tabID, from: durableWorkspace) && sessions[tabID] == nil
-                })
-                let unsettledTabIDs = tabIDs.subtracting(durableTabIDs)
-                issues.append(contentsOf: unsettledTabIDs.map { tabID in
-                    .init(
-                        tabID: tabID,
-                        reason: reason,
-                        message: "The chat was recreated before durable cleanup."
-                    )
-                })
-                let failures = await deleteChats(for: durableTabIDs, in: durableWorkspace)
-                for tabID in failures.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
-                    guard let failure = failures[tabID] else { continue }
-                    print("[AgentModeVM] Failed to delete removed session data for \(tabID): \(failure)")
-                    issues.append(.init(
-                        tabID: tabID,
-                        reason: reason,
-                        message: failure.localizedDescription
-                    ))
-                }
-            } else {
-                issues.append(contentsOf: orderedTabIDs.map { tabID in
-                    .init(
-                        tabID: tabID,
-                        reason: reason,
-                        message: "The owning workspace is no longer available for durable cleanup."
-                    )
-                })
-            }
-        }
+        await deleteChats()
         #if DEBUG
             AgentTranscriptDebugInstrumentation.removeRefreshInputSignatures(for: tabIDs)
         #endif
@@ -22839,15 +22830,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #if DEBUG
             let deleteSessionStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
         #endif
-        let sessionID = boundSessionID(for: tabID)
+        let sessionID = explicitActiveSessionID(for: tabID)
         let liveSession = sessions[tabID]
+        let deletion = PromptViewModel.ChatDeletion()
         if let sessionID {
             liveSession?.saveDebounceTask?.cancel()
             liveSession?.saveDebounceTask = nil
             liveSession?.saveRequestGeneration &+= 1
             saveRequestedWhileInFlightSessionIDs.remove(sessionID)
             do {
-                try await dataService.deleteAgentSession(id: sessionID, for: workspace, source: liveSession?.persistedSourceFileURL)
+                try await prepareChatDeletion(deletion, ids: [sessionID], workspace: workspace)
+                guard sessions[tabID] === liveSession, explicitActiveSessionID(for: tabID) == sessionID else {
+                    throw AgentSessionDataError.sessionDeleted(sessionID)
+                }
+                try await deleteConfirmedChat(sessionID, tabID: tabID, workspaceID: workspace.id, deletion: deletion, closingTab: tabID)
             } catch {
                 if let liveSession {
                     liveSession.isDirty = true
@@ -22880,11 +22876,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             reason: "session_delete"
         )
         let workspaceID = workspace.id
-        if let sessionID {
-            removeSessionIndex(sessionID: sessionID)
-        } else {
-            removeSessionIndex(forTabID: tabID)
-        }
         tabDraftText.removeValue(forKey: tabID)
         sessions.removeValue(forKey: tabID)
         tabsWithActiveAgentRun.remove(tabID)
@@ -22892,7 +22883,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         sessionIndexStore.removeSortDate(forTabID: tabID)
         removePendingUIRefresh(for: tabID)
         // Only this session was approved for deletion, not those below it.
-        await promptManager?.closeComposeTab(tabID, expandCascade: false)
+        await promptManager?.closeComposeTab(tabID, expandCascade: false, isMutationContextCurrent: { [weak self] in
+            self?.workspaceManager?.activeWorkspaceID == workspaceID && self?.explicitActiveSessionID(for: tabID) == sessionID
+        })
         if let sessionID {
             await finalizeDeletedAgentSessionReferences(
                 sessionID: sessionID,

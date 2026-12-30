@@ -59,10 +59,6 @@ extension AgentModeViewModel {
         func entries(for tabID: UUID) -> [AgentSessionIndexEntry] {
             entriesByTabID[tabID] ?? []
         }
-
-        func hasEntries(for tabID: UUID) -> Bool {
-            entriesByTabID[tabID]?.isEmpty == false
-        }
     }
 
     private func sessionIndexEntryHasContent(_ entry: AgentSessionIndexEntry) -> Bool {
@@ -92,8 +88,10 @@ extension AgentModeViewModel {
         for stashedTab: StashedTab,
         lookup: ArchivedSidebarSessionLookup
     ) -> AgentSessionIndexEntry? {
-        lookup.explicitEntry(for: stashedTab.tab.activeAgentSessionID)
-            ?? preferredArchivedSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name, lookup: lookup)
+        if let id = stashedTab.tab.activeAgentSessionID {
+            return lookup.explicitEntry(for: id)
+        }
+        return preferredArchivedSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name, lookup: lookup)
     }
 
     private func archivedSidebarSearchFields(
@@ -138,16 +136,11 @@ extension AgentModeViewModel {
         for stashedTab: StashedTab,
         lookup: ArchivedSidebarSessionLookup
     ) -> Bool {
-        if let explicitEntry = lookup.explicitEntry(for: stashedTab.tab.activeAgentSessionID) {
-            return sessionIndexEntryHasContent(explicitEntry)
+        if let entry = archivedSidebarEntry(for: stashedTab, lookup: lookup) {
+            return sessionIndexEntryHasContent(entry)
         }
-        if let sessionID = stashedTab.tab.activeAgentSessionID, lookup.unreadableSessionIDs.contains(sessionID) {
-            return true
-        }
-        guard stashedTab.tab.activeAgentSessionID != nil || lookup.hasEntries(for: stashedTab.tab.id), let entry = preferredArchivedSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name, lookup: lookup) else {
-            return false
-        }
-        return sessionIndexEntryHasContent(entry)
+        guard let id = stashedTab.tab.activeAgentSessionID else { return false }
+        return lookup.unreadableSessionIDs.contains(id)
     }
 
     func archivedSessionDateInfo(for stashedTab: StashedTab) -> SidebarSessionDateInfo {
@@ -232,15 +225,15 @@ extension AgentModeViewModel {
             searchText: searchText,
             lookup: lookup
         )
+        let metadata = archivedSidebarSessionMetadata(for: filteredTabs, lookup: lookup)
         guard prepareSortedRows else {
             return ArchivedSidebarSessionTabsSnapshot(
                 filteredTabs: filteredTabs,
                 sortedTabs: [],
                 dateInfoByStashedTabID: [:],
-                sessionIDByStashedTabID: [:]
+                sessionIDByStashedTabID: metadata.sessionIDByStashedTabID
             )
         }
-        let metadata = archivedSidebarSessionMetadata(for: filteredTabs, lookup: lookup)
         let sortedTabs = sortedFilteredArchivedSessionTabs(
             filteredTabs,
             diagnosticInputStashedCount: stashedTabs.count,
@@ -668,16 +661,15 @@ extension AgentModeViewModel {
               let resolve = promptManager?.agentSessionCascadeSnapshotResolver
         else { return nil }
 
-        // A collapsed archive has no row metadata. Resolve the full filtered list only on Clear.
-        let ids = projection.archivedSessionIDByStashedTabID.isEmpty
-            ? archivedSidebarSessionMetadata(for: tabs, lookup: archivedSidebarSessionLookup()).sessionIDByStashedTabID
-            : projection.archivedSessionIDByStashedTabID
+        let ids = projection.archivedSessionIDByStashedTabID
         var archived: Set<PromptViewModel.ArchivedTabMutationTarget> = []
         var sessionIDs: [AgentSidebarSelectionIdentity: UUID?] = [:]
         for tab in tabs {
             archived.insert(.init(stashedTabID: tab.id, tabID: tab.tab.id))
             sessionIDs.updateValue(ids[tab.id], forKey: .archived(stashedTabID: tab.id, tabID: tab.tab.id))
         }
+        let cascade = resolve([], archived, .close, .sidebar)
+        guard archived.allSatisfy({ cascade.archivedChats[$0]?.id == ids[$0.stashedTabID] }) else { return nil }
         return SidebarDeleteConfirmation(targets: .init(
             workspaceID: workspaceID,
             activeDeleteTabIDs: [],
@@ -686,7 +678,7 @@ extension AgentModeViewModel {
             pinTabIDs: [],
             unpinTabIDs: [],
             sessionIDs: sessionIDs,
-            confirmedCascade: resolve([], archived, .close, .sidebar)
+            confirmedCascade: cascade
         ))
     }
 

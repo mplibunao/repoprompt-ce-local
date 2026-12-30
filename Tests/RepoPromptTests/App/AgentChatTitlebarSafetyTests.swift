@@ -485,7 +485,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             let previous = try fixture.addPreviousTab()
             let prompt = fixture.window.promptManager
             let finished = expectation(description: "Cmd-W archived the tab")
-            let token = prompt.addComposeTabsDidRemoveListener { _, _, reason, _ in
+            let token = prompt.addComposeTabsDidRemoveListener { _, _, _, reason, _ in
                 if reason == .stash {
                     finished.fulfill()
                 }

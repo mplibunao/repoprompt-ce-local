@@ -791,6 +791,55 @@
             }
         }
 
+        func testDeletingTwoLinksKeepsTheOtherCopy() async throws {
+            try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
+                let primary = try registerOriginalFolder(fixture)
+                try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fixture.savedFileBytes.write(to: primary)
+                let held = try await loadSavedChat(fixture)
+                XCTAssertEqual(held.session.persistedSourceFileURL, fixture.savedFileURL)
+                let manager = fixture.window.workspaceManager
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                let copy = StashedTab(tab: ComposeTabState(name: "Archived copy", activeAgentSessionID: fixture.sessionID))
+                manager.workspaces[index].stashedTabs = [copy]
+                fixture.prompt.loadComposeTabsFromWorkspace(manager.workspaces[index])
+
+                let report = await fixture.prompt.deleteComposeAndStashedTabs(
+                    composeTabIDs: [], archivedTargets: [.init(stashedTabID: copy.id, tabID: copy.tab.id)]
+                )
+
+                XCTAssertEqual(report.removedComposeTabIDs, [fixture.tabID])
+                XCTAssertEqual(report.removedStashedTabIDs, [copy.id])
+                XCTAssertTrue(report.cleanupIssues.isEmpty)
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
+                XCTAssertEqual(try? Data(contentsOf: primary), fixture.savedFileBytes, "Keep the other folder's copy")
+            }
+        }
+
+        func testSidebarDeleteKeepsACopyThatThisWindowHasNotRead() async throws {
+            try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
+                let primary = try registerOriginalFolder(fixture)
+                try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fixture.savedFileBytes.write(to: primary)
+                let held = try await loadSavedChat(fixture)
+                XCTAssertEqual(held.session.persistedSourceFileURL, fixture.savedFileURL)
+                try await AgentSessionDataService.shared.deleteAgentSession(id: fixture.sessionID, for: fixture.workspace)
+                let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: fixture.workspace.id, activationEpoch: 1)
+                let entry = try AgentSessionRestoreSupport.buildSidebarIndexEntry(
+                    from: JSONDecoder().decode(AgentSession.self, from: fixture.savedFileBytes), tabID: fixture.tabID, name: "Original"
+                )
+                fixture.viewModel.test_installSessionIndexSnapshot(
+                    [fixture.sessionID: entry], owner: owner, latestOwner: owner, activeWorkspace: fixture.workspace
+                )
+
+                let report = await fixture.prompt.deleteComposeAndStashedTabs(composeTabIDs: [fixture.tabID], archivedTargets: [])
+
+                XCTAssertEqual(report.cleanupIssues.map(\.tabID), [fixture.tabID])
+                XCTAssertEqual(fixture.viewModel.ownerValidatedSessionIndex[fixture.sessionID], entry, "A failed deletion must keep the index entry")
+                XCTAssertEqual(try? Data(contentsOf: primary), fixture.savedFileBytes, "Delete must spare the copy this window hasn't read")
+            }
+        }
+
         func testAChatWhoseShownCopyIsDeletedOpensTheOtherCopyInAnotherWindow() async throws {
             try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
                 let primary = try registerOriginalFolder(fixture)
