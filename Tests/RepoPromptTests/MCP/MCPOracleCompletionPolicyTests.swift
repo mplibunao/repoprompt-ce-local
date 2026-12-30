@@ -815,6 +815,151 @@ import XCTest
             }
         }
 
+        func testANewRunIsToldOnceAboutItsSessionsEarlierChat() async throws {
+            for extra in [[], [AIModel.openaiCustom(name: "extra").rawValue]] {
+                let label = "\(1 + extra.count) Oracles"
+                let (fixture, turns) = try await makeAnsweringOracles(for: MCPWindowToolName.askOracle)
+                let oracle = fixture.window.oracleViewModel
+                fixture.configureRoster(extra)
+                func ask(
+                    _ question: String, _ more: [String: Value] = [:], through tool: String = MCPWindowToolName.askOracle
+                ) async throws -> (chat: ChatSession, hint: String?) {
+                    let call = turns.call(more.merging(["message": .string(question)]) { $1 }, through: tool)
+                    let reply = try await turns.outcome(of: call).get().objectValue
+                    await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                    let chat = try oracle.resolveSession(id: XCTUnwrap(reply?["chat_id"]?.stringValue))
+                    return try (XCTUnwrap(chat, label), reply?["follow_up_hint"]?.stringValue)
+                }
+                func questions(in chat: ChatSession) async throws -> [String] {
+                    try await turns.readChat(chat.id).messages.filter(\.isUser).map(\.rawText)
+                }
+                func logError() async throws -> String {
+                    let outcome = try await turns.outcome(of: turns.call([:], through: MCPWindowToolName.oracleChatLog))
+                    guard case let .failure(error) = outcome else { return "no error" }
+                    return error.localizedDescription
+                }
+
+                let first = try await ask("First")
+                XCTAssertNil(first.hint, label)
+                await startNextRun(in: fixture)
+                let second = try await ask("Second")
+                XCTAssertEqual(
+                    second.hint,
+                    "This run started a new Oracle chat, which doesn't include your earlier conversation. You can continue your previous Oracle chat in this tab by setting `chat_id` to `\(first.chat.id)`.",
+                    label
+                )
+                var asked = try await questions(in: second.chat)
+                XCTAssertEqual(asked, ["Second"], label)
+                let continued = try await ask("Third", ["chat_id": .string(first.chat.id.uuidString)])
+                XCTAssertNil(continued.hint, label)
+                asked = try await questions(in: first.chat)
+                XCTAssertEqual(asked, ["First", "Third"], label)
+
+                await startNextRun(in: fixture)
+                if extra.isEmpty {
+                    // The run asked for this chat, although it's empty now.
+                    await oracle.ensureSessionMessagesLoaded(first.chat.id)
+                    for message in oracle.messagesSnapshot(for: first.chat.id) {
+                        await oracle.removeMessage(message.id, from: first.chat.id)
+                    }
+                    await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                    let named = try await ask("In the emptied chat", ["chat_id": .string(first.chat.id.uuidString)])
+                    XCTAssertNil(named.hint, label)
+                }
+                let deliberate = try await ask("Fourth", ["new_chat": .bool(true)])
+                XCTAssertNil(deliberate.hint, label)
+                // The run hasn't had its hint yet, so it would get one here if a chat that it already has counted as new.
+                let followUp = try await ask("Fifth")
+                XCTAssertEqual(followUp.chat.id, deliberate.chat.id, label)
+                XCTAssertNil(followUp.hint, label)
+
+                await startNextRun(in: fixture)
+                let told = try await logError()
+                XCTAssertEqual(
+                    told,
+                    "This run has no Oracle chat yet, and you can read or continue your previous Oracle chat in this tab by setting `chat_id` to `\(deliberate.chat.id)`.",
+                    label
+                )
+                let again = try await logError()
+                XCTAssertEqual(again, "No chats found in the current tab", label)
+                let afterLog = try await ask("Sixth")
+                XCTAssertNil(afterLog.hint, label)
+                asked = try await questions(in: afterLog.chat)
+                XCTAssertEqual(asked, ["Sixth"], label)
+
+                // Only ask_oracle gives the hint. oracle_send asks as the agent only on a connection of an agent's run.
+                await startNextRun(in: fixture)
+                await ServerNetworkManager.shared.setRunPurpose(.agentModeRun, for: fixture.connectionID)
+                let sent = try await ask("Seventh", through: MCPWindowToolName.oracleSend)
+                await ServerNetworkManager.shared.setRunPurpose(.unknown, for: fixture.connectionID)
+                XCTAssertNil(sent.hint, label)
+            }
+        }
+
+        func testANewRunIsToldOnlyAboutAChatThatItCanContinue() async throws {
+            let (fixture, turns) = try await makeAnsweringOracles(for: MCPWindowToolName.askOracle)
+            let oracle = fixture.window.oracleViewModel
+            let session = await fixture.window.agentModeViewModel.ensureSessionReady(tabID: fixture.tabID)
+            let owner = try XCTUnwrap(session.activeAgentSessionID)
+            func checkLog(_ label: String, says expected: String = "No chats found in the current tab") async throws {
+                let outcome = try await turns.outcome(of: turns.call([:], through: MCPWindowToolName.oracleChatLog))
+                XCTAssertThrowsError(try outcome.get(), label) { XCTAssertEqual($0.localizedDescription, expected, label) }
+            }
+            func group(of chats: [UUID]) -> OracleGroupMembership {
+                .init(groupID: UUID(), members: chats.map { .init(chatID: $0, modelRaw: "model") })
+            }
+            let running = group(of: [UUID(), UUID()])
+            oracle.pinOracleGroup(running)
+            defer { oracle.releaseOracleGroup(running) }
+            let cases: [(label: String, change: (inout ChatSession) -> Void)] = [
+                ("another session's chat", { $0.agentModeSessionID = UUID() }),
+                ("a fork that the agent hasn't continued", { $0.agentModeRunID = nil }),
+                ("a chat without an owner", { ($0.agentModeSessionID, $0.agentModeRunID) = (nil, nil) }),
+                ("a chat of another tab", { $0.composeTabID = UUID() }),
+                ("a chat of another workspace", { $0.workspaceID = UUID() }),
+                ("an empty chat", { $0.messages = [] }),
+                ("a chat without its file", { $0.fileURL = $0.fileURL?.appendingPathExtension("gone") }),
+                ("a group that lacks a chat", { $0.oracleGroup = group(of: [$0.id, UUID()]) })
+            ]
+            for (label, change) in cases {
+                _ = try await addSavedChat(label, ownedBy: owner, runID: UUID(), in: fixture)
+                change(&oracle.sessions[oracle.sessions.count - 1])
+                try await checkLog(label)
+            }
+            // Adds a group whose chats could all be continued.
+            func addChats(of group: OracleGroupMembership) async throws {
+                for member in group.members {
+                    _ = try await addSavedChat("Answer", id: member.chatID, ownedBy: owner, runID: UUID(), group: group, in: fixture)
+                }
+            }
+            try await addChats(of: running)
+            try await checkLog("a group that is answering")
+            let emptyFirst = group(of: [UUID(), UUID()])
+            try await addChats(of: emptyFirst)
+            let firstChat = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == emptyFirst.members[0].chatID })
+            oracle.sessions[firstChat].messages = []
+            try await checkLog("a group whose first chat is empty")
+
+            let held = OracleControlledStream()
+            oracle.setOraclePostPackagingTransportOverrideForTesting { _, _ in await held.makeStream() }
+            let answering = try await addSavedChat("a chat that is answering", ownedBy: owner, runID: UUID(), in: fixture)
+            await oracle.sendMessage("Question", sessionID: answering.id, overrideModel: fixture.model)
+            XCTAssertTrue(oracle.isSessionStreaming(answering.id))
+            try await checkLog("a chat that is answering")
+
+            let usable = try await addSavedChat("usable", ownedBy: owner, runID: UUID(), in: fixture)
+            oracle.sessions[oracle.sessions.count - 1].savedAt = .distantPast
+            await startAgentRun(UUID(), in: fixture)
+            try await checkLog("a caller whose run has ended")
+            await startAgentRun(fixture.runID, in: fixture)
+            try await checkLog(
+                "newer chats that it can't continue",
+                says: "This run has no Oracle chat yet, and you can read or continue your previous Oracle chat in this tab by setting `chat_id` to `\(usable.id)`."
+            )
+            await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+            await held.finish()
+        }
+
         /// Another window's agent continues a chat in a new run, so the file names a newer run than this window's row.
         func testAListedChatOpensWithTheNewerRunOfItsFileOrItsRow() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "newer-run")
@@ -4529,13 +4674,15 @@ import XCTest
 
         /// A saved chat of an agent session with one answer. The window's list has it loaded, without its messages, or not at all.
         private func addSavedChat(
-            _ answer: String, ownedBy sessionID: UUID, runID: UUID, shortID: String? = nil,
-            isListed: Bool = true, isLoaded: Bool = true, in fixture: MCPOracleCompletionPolicyFixture
+            _ answer: String, id: UUID = UUID(), ownedBy sessionID: UUID, runID: UUID, shortID: String? = nil,
+            group: OracleGroupMembership? = nil, isListed: Bool = true, isLoaded: Bool = true,
+            in fixture: MCPOracleCompletionPolicyFixture
         ) async throws -> ChatSession {
             let oracle = fixture.window.oracleViewModel
             var chat = ChatSession(
-                workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, agentModeSessionID: sessionID, agentModeRunID: runID,
-                messages: [StoredMessage(isUser: false, rawText: answer, sequenceIndex: 0)], shortID: shortID
+                id: id, workspaceID: fixture.workspaceID, composeTabID: fixture.tabID, agentModeSessionID: sessionID,
+                agentModeRunID: runID, messages: [StoredMessage(isUser: false, rawText: answer, sequenceIndex: 0)], shortID: shortID,
+                oracleGroup: group
             )
             chat.fileURL = try await oracle.autosaveSession(chat)
             if isListed {

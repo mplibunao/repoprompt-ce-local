@@ -34,6 +34,7 @@ extension OracleViewModel {
             throw MCPError.invalidParams("Use additional_oracles only for a new conversation. Omit it or set new_chat: true.")
         }
         let group: OracleGroupMembership
+        var startsChat = false
         if let candidate, let saved = candidate.oracleGroup {
             guard args["model"]?.stringValue == nil else {
                 throw ChatToolError.invalidParams(
@@ -82,6 +83,7 @@ extension OracleViewModel {
                 )
             case let .group(models):
                 guard !MCPToolCallStop.isRequested else { throw CancellationError() }
+                startsChat = !newChat
                 group = await createOracleGroupChats(
                     modelRaws: models, name: args["chat_name"]?.stringValue, tabContext: tabContext, activateInUI: activate
                 )
@@ -136,7 +138,7 @@ extension OracleViewModel {
         }
         var fields = OracleGroupMCPCodec.groupFields(result)
         fields["mode"] = .string(Self.oracleMode(args))
-        return oracleReply(fields, tabID: tabID, tabContext: tabContext)
+        return oracleReply(fields, tabID: tabID, tabContext: tabContext, startsChat: startsChat)
     }
 
     func oracleGroupProfile(workspaceID: UUID?) -> AgentModelsSettingsProfile {

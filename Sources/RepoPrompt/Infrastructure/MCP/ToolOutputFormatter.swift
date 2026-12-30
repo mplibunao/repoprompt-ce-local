@@ -2650,6 +2650,7 @@ extension ToolOutputFormatter {
         var errors: [String] = []
         var oracleExportPath: String?
         var oracleExportInstruction: String?
+        var followUpHint: String?
 
         switch value {
         case let .string(s):
@@ -2666,6 +2667,7 @@ extension ToolOutputFormatter {
             }
             oracleExportPath = obj["oracle_export_path"]?.stringValue
             oracleExportInstruction = obj["oracle_export_instruction"]?.stringValue
+            followUpHint = obj["follow_up_hint"]?.stringValue
             if response == nil, let res = obj["result"] {
                 if let s = res.stringValue {
                     response = s
@@ -2681,6 +2683,10 @@ extension ToolOutputFormatter {
 
         let text = askOracle(chatId: shortId, mode: mode, response: response, diffs: diffs)
         var blocks: [MCP.Tool.Content] = [.text(text)]
+        if let followUpHint {
+            // Some clients join the blocks without a separator.
+            blocks.append(.text("\n\n> 💡 \(followUpHint)"))
+        }
         if let handoffBlock = oracleExportBlock(path: oracleExportPath, instruction: oracleExportInstruction) {
             blocks.append(.text(handoffBlock))
         }

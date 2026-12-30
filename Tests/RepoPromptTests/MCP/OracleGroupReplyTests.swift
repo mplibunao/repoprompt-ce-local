@@ -25,6 +25,24 @@ final class OracleGroupReplyTests: XCTestCase {
         } catch CocoaError.fileWriteUnknown {}
     }
 
+    func testAReplyShowsItsHintOnce() throws {
+        let hint = "This run started a new Oracle chat."
+        func withHint(_ reply: ChatSendReply) throws -> Value {
+            var fields = try XCTUnwrap(reply.toMCPValue().objectValue)
+            fields["follow_up_hint"] = .string(hint)
+            return .object(fields)
+        }
+        let single = ChatSendReply(chatId: UUID(), shortId: "one", mode: "chat", response: "Answer", errors: nil)
+        try assertOnceInOrder(["Answer\n\n> 💡 \(hint)"], in: text("ask_oracle", withHint(single)))
+
+        let group = try withHint(makeReply(makeGroup()))
+        assertOnceInOrder(["Last answer", hint, "End of Oracle group:"], in: text("ask_oracle", group))
+        let export = OracleExportFile(path: path, instruction: AgentOracleExport.instruction(path: path, oracleLaneCount: 3))
+        let short = ToolOutputFormatter.shortenedOracleGroup(value: group, export: export)
+        XCTAssertEqual(short.objectValue?["follow_up_hint"]?.stringValue, hint)
+        assertOnceInOrder([export.instruction, "Lanes (3):", hint], in: text("ask_oracle", short))
+    }
+
     func testDirectRepliesAndExportKeepEveryLaneInOrder() throws {
         let group = try makeGroup()
         let reply = makeReply(group)
