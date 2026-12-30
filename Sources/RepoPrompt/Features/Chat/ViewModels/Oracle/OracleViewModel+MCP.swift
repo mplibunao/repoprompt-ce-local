@@ -1667,6 +1667,11 @@ extension OracleViewModel {
                 chatDict["oracle_group_id"] = .string(group.groupID.uuidString)
                 chatDict["lane_index"] = .int(index)
                 chatDict["oracle_count"] = .int(group.members.count)
+                if let answering = answeringOracleLanes[group.groupID] {
+                    chatDict["lane_status"] = .string(answering.contains(meta.id) ? "answering" : "awaiting_group")
+                } else if let outcome = meta.oracleLaneOutcome {
+                    chatDict["lane_status"] = .string(outcome.status.rawValue)
+                }
             }
             if let tabID = meta.composeTabID {
                 chatDict["context_id"] = .string(tabID.uuidString)

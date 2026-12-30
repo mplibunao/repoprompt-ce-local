@@ -845,6 +845,12 @@ private struct MessageBubbleContent: View {
             } else {
                 assistantContent
             }
+
+            if viewModel.isCutOffAnswer(message.id) {
+                Label("Stopped before it finished", systemImage: "stop.circle")
+                    .font(fontPreset.captionFont)
+                    .foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
     }

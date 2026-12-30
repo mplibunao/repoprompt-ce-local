@@ -92,6 +92,10 @@ extension OracleViewModel {
             releaseOracleGroup(group)
             throw CancellationError()
         }
+        // Sending the question clears these outcomes.
+        let stopped = group.members.enumerated().filter { _, member in
+            sessions.first { $0.id == member.chatID }?.oracleLaneOutcome?.status == .cancelled
+        }.map { OracleRosterContract.displayLabel(laneIndex: $0.offset) }
         // Nothing refuses the question any more, so the chats of an earlier run now belong to this one.
         for member in group.members {
             applyOracleOwnerIfNeeded(
@@ -115,7 +119,7 @@ extension OracleViewModel {
             }
         }
         var iterator = replies.makeAsyncIterator()
-        guard let result = try await iterator.next(), !Task.isCancelled else {
+        guard var result = try await iterator.next(), !Task.isCancelled else {
             if MCPToolCallStop.isRequested {
                 worker.cancel()
                 await worker.value
@@ -123,6 +127,13 @@ extension OracleViewModel {
             throw CancellationError()
         }
         guard !result.oracleResults.allSatisfy({ $0.status == .cancelled }) else { throw CancellationError() }
+        if !stopped.isEmpty {
+            result.warnings.append(.init(
+                code: "previous_answer_stopped",
+                message: "Stopped before finishing the group's previous request: \(stopped.joined(separator: ", ")). "
+                    + "This follow-up continued from a missing or cut-off answer there."
+            ))
+        }
         var fields = OracleGroupMCPCodec.groupFields(result)
         fields["mode"] = .string(Self.oracleMode(args))
         return oracleReply(fields, tabID: tabID, tabContext: tabContext)
@@ -408,6 +419,11 @@ extension OracleViewModel {
               answeringOracleLanes[group.groupID] == nil, !Self.runningOracleGroupIDs.contains(group.groupID),
               allLanesSaved(turn, for: chat, group: group) else { return }
         latestOracleTurnIDs[group.groupID] = nil
+    }
+
+    /// Whether this is the text a lane had written when its latest group request was stopped.
+    func isCutOffAnswer(_ messageID: UUID) -> Bool {
+        sessions.contains { $0.oracleLaneOutcome?.status == .cancelled && $0.oracleLaneOutcome?.answerMessageID == messageID }
     }
 
     func allLanesSaved(_ turnID: UUID, for anchor: ChatSession, group: OracleGroupMembership) -> Bool {

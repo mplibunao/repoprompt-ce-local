@@ -2316,6 +2316,13 @@ extension ToolOutputFormatter {
                 var markerText = markers.isEmpty ? "" : " [\(markers)]"
                 if let index = o["lane_index"]?.intValue, let count = o["oracle_count"]?.intValue {
                     markerText += " — lane \(index + 1) of \(count), a follow-up asks all \(count)"
+                    switch o["lane_status"]?.stringValue {
+                    case "answering": markerText += " — answering now"
+                    case "awaiting_group": markerText += " — ended, waiting for the other Oracles"
+                    case "cancelled": markerText += " — last group answer stopped, so it is missing or cut off"
+                    case "failed": markerText += " — last group answer failed"
+                    default: break
+                    }
                 }
                 out.append("• [\(id)] \(name)\(markerText) — \(msgs) msgs — \(filesPreviewText)\(contextPreview) — \(last)")
             }
