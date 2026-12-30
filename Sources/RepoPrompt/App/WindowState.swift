@@ -1177,6 +1177,26 @@ class WindowState: ObservableObject {
         }
     }
 
+    func deleteAgentChatFromTitlebar(target: AgentChatOptionsMenuTarget) async {
+        guard agentChatTitleClusterMenuTargetIsValid(target) else { return }
+        #if DEBUG
+            agentModeViewModel.debugBeginSidebarDeleteRequest(
+                tabID: target.tabID,
+                source: "WindowState.titlebarDelete",
+                reason: "titlebar_delete_confirmation"
+            )
+        #endif
+        let report = await promptManager.closeComposeTab(
+            target.tabID,
+            isMutationContextCurrent: { [weak self] in
+                self?.agentChatTitleClusterMenuTargetIsValid(target) == true
+            }
+        )
+        if let notice = agentModeViewModel.sidebarBulkActionNotice(for: report, action: .delete, origin: .command) {
+            agentModeViewModel.ui.sessionSidebar.showNotice(notice)
+        }
+    }
+
     private func confirmDeleteAgentChatFromTitlebar(target: AgentChatOptionsMenuTarget) {
         guard agentChatTitleClusterMenuTargetIsValid(target) else { return }
         let alert = NSAlert()
@@ -1192,20 +1212,7 @@ class WindowState: ObservableObject {
                   agentChatTitleClusterMenuTargetIsValid(target)
             else { return }
             Task { @MainActor [weak self] in
-                guard let self, agentChatTitleClusterMenuTargetIsValid(target) else { return }
-                #if DEBUG
-                    agentModeViewModel.debugBeginSidebarDeleteRequest(
-                        tabID: target.tabID,
-                        source: "WindowState.titlebarDelete",
-                        reason: "titlebar_delete_confirmation"
-                    )
-                #endif
-                await promptManager.closeComposeTab(
-                    target.tabID,
-                    isMutationContextCurrent: { [weak self] in
-                        self?.agentChatTitleClusterMenuTargetIsValid(target) == true
-                    }
-                )
+                await self?.deleteAgentChatFromTitlebar(target: target)
             }
         }
 

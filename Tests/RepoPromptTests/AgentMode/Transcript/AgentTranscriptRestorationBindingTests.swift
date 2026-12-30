@@ -816,6 +816,158 @@
             }
         }
 
+        func testMCPCleanupDeletesOneCopyOfEachRequestedChat() async throws {
+            try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
+                let primary = try registerOriginalFolder(fixture)
+                try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fixture.savedFileBytes.write(to: primary)
+                let held = try await loadSavedChat(fixture)
+                held.session.isMCPOriginated = true
+                let child = AgentSession(
+                    workspaceID: fixture.workspace.id, composeTabID: UUID(), name: "Child",
+                    parentSessionID: fixture.sessionID, isMCPOriginated: true
+                )
+                let tab = try ComposeTabState(id: XCTUnwrap(child.composeTabID), name: child.name, activeAgentSessionID: child.id)
+                let shown = fixture.savedFileURL.deletingLastPathComponent().appendingPathComponent("AgentSession-\(child.id.uuidString).json")
+                let hidden = primary.deletingLastPathComponent().appendingPathComponent(shown.lastPathComponent)
+                try JSONEncoder().encode(child).write(to: shown)
+                var copy = child
+                copy.name = "Earlier"
+                let before = try JSONEncoder().encode(copy)
+                try before.write(to: hidden)
+                let manager = fixture.window.workspaceManager
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                manager.workspaces[index].composeTabs.append(tab)
+                let workspace = manager.workspaces[index]
+                fixture.prompt.loadComposeTabsFromWorkspace(workspace)
+                let owner = AgentModeViewModel.SessionIndexOwner(workspaceID: workspace.id, activationEpoch: 1)
+                let entry = AgentSessionRestoreSupport.buildSidebarIndexEntry(from: child, tabID: tab.id, name: child.name)
+                fixture.viewModel.test_installSessionIndexSnapshot([child.id: entry], owner: owner, latestOwner: owner, activeWorkspace: workspace)
+
+                let reply = try await makeAgentManageService(fixture.window).execute(args: [
+                    "op": .string("cleanup_sessions"),
+                    "session_ids": .array([fixture.sessionID, child.id].map { .string($0.uuidString) })
+                ])
+
+                XCTAssertEqual(reply.objectValue?["deleted_count"]?.intValue, 2, "\(reply)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: shown.path))
+                XCTAssertEqual(try? Data(contentsOf: primary), fixture.savedFileBytes, "Keep the parent's other copy")
+                XCTAssertEqual(try? Data(contentsOf: hidden), before, "Keep the child's other copy")
+            }
+        }
+
+        func testMCPCleanupDeletesAnArchivedChat() async throws {
+            try await withSavedTabFixture(linksTab: false) { fixture in
+                var chat = try JSONDecoder().decode(AgentSession.self, from: fixture.savedFileBytes)
+                chat.isMCPOriginated = true
+                try JSONEncoder().encode(chat).write(to: fixture.savedFileURL)
+                let manager = fixture.window.workspaceManager
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                manager.workspaces[index].stashedTabs = [StashedTab(tab: ComposeTabState(name: "Archived", activeAgentSessionID: chat.id))]
+                fixture.prompt.loadComposeTabsFromWorkspace(manager.workspaces[index])
+
+                let reply = try await makeAgentManageService(fixture.window).execute(args: [
+                    "op": .string("cleanup_sessions"), "session_ids": .array([.string(chat.id.uuidString)])
+                ])
+
+                XCTAssertEqual(reply.objectValue?["deleted_count"]?.intValue, 1, "Delete the archived chat: \(reply)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
+                let archived = try XCTUnwrap(manager.workspaces[index].stashedTabs.first)
+                XCTAssertNil(archived.tab.activeAgentSessionID, "The archive must not link to a deleted chat")
+            }
+        }
+
+        /// The cleanup reads a chat's file first, also for a tab that hasn't loaded its chat. If that file goes away,
+        /// the copy in the other folder isn't the one it read.
+        func testMCPCleanupKeepsTheCopyThatReplacesTheFileItRead() async throws {
+            for hasUnloadedTab in [false, true] {
+                try await withSavedTabFixture(savedUnderPreviousName: true, linksTab: hasUnloadedTab) { fixture in
+                    let primary = try registerOriginalFolder(fixture)
+                    try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    var chat = try JSONDecoder().decode(AgentSession.self, from: fixture.savedFileBytes)
+                    chat.isMCPOriginated = true
+                    let bytes = try JSONEncoder().encode(chat)
+                    try bytes.write(to: fixture.savedFileURL)
+                    try bytes.write(to: primary)
+                    if hasUnloadedTab {
+                        let session = fixture.viewModel.session(for: fixture.tabID)
+                        XCTAssertEqual(session.activeAgentSessionID, chat.id, "Precondition: the tab has the chat.")
+                        XCTAssertFalse(session.hasLoadedPersistedState, "Precondition: the tab hasn't loaded it.")
+                    }
+                    let live = AgentManageMCPToolService.CleanupDependencies.live
+                    let service = makeAgentManageService(fixture.window, cleanupDependencies: .init(
+                        loadPersistedMetadata: { id, workspace in
+                            let read = try await live.loadPersistedMetadata(id, workspace)
+                            XCTAssertEqual(read?.source, fixture.savedFileURL)
+                            try FileManager.default.removeItem(at: fixture.savedFileURL)
+                            return read
+                        },
+                        loadPersistedSession: { id, workspace in
+                            let read = try await live.loadPersistedSession(id, workspace)
+                            if hasUnloadedTab {
+                                XCTAssertEqual(read?.fileURL, fixture.savedFileURL)
+                                try FileManager.default.removeItem(at: fixture.savedFileURL)
+                            }
+                            return read
+                        },
+                        finalizePersistedReferences: live.finalizePersistedReferences,
+                        checkCancellation: live.checkCancellation
+                    ))
+
+                    let reply = try await service.execute(args: [
+                        "op": .string("cleanup_sessions"), "session_ids": .array([.string(chat.id.uuidString)])
+                    ])
+
+                    XCTAssertEqual(reply.objectValue?["status"]?.stringValue, "partial")
+                    XCTAssertEqual(try? Data(contentsOf: primary), bytes, "Keep the copy it didn't read (unloaded tab \(hasUnloadedTab))")
+                }
+            }
+        }
+
+        func testMCPCleanupReportsARefusedCloseAfterFileDeletion() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let held = try await loadSavedChat(fixture)
+                held.session.isMCPOriginated = true
+                let token = fixture.prompt.setComposeTabsRemovalPreflight { _, _, _ in
+                    .abort(.init(stage: .requiredSessionFlush, tabID: fixture.tabID, message: "Save failed"))
+                }
+                defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
+
+                let reply = try await makeAgentManageService(fixture.window).execute(args: [
+                    "op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionID.uuidString)])
+                ])
+
+                XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
+                XCTAssertNotNil(fixture.window.workspaceManager.composeTab(with: fixture.tabID))
+                XCTAssertEqual(reply.objectValue?["status"]?.stringValue, "partial", "Report the incomplete close")
+                let result = try XCTUnwrap(reply.objectValue?["deleted_sessions"]?.arrayValue?.first?.objectValue)
+                XCTAssertEqual(result["local_cleanup_completed"]?.boolValue, false)
+                XCTAssertEqual(result["message"]?.stringValue, "The chat file was deleted. Save failed")
+            }
+        }
+
+        func testMCPCleanupChecksTheChatAfterPendingWrites() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let held = try await loadSavedChat(fixture)
+                held.session.isMCPOriginated = true
+                let generation = held.session.saveRequestGeneration
+                let write = AgentSavedChats.shared.write(sessionID: fixture.sessionID) {
+                    XCTAssertGreaterThan(held.session.saveRequestGeneration, generation)
+                    held.session.runState = .running
+                }
+                defer { held.session.runState = .idle }
+
+                let reply = try await makeAgentManageService(fixture.window).execute(args: [
+                    "op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionID.uuidString)])
+                ])
+                try await write.value
+
+                XCTAssertEqual(reply.objectValue?["skipped_sessions"]?.arrayValue?.first?.objectValue?["reason"]?.stringValue, "skipped_active")
+                XCTAssertEqual(try? Data(contentsOf: fixture.savedFileURL), fixture.savedFileBytes, "Keep the chat after its state changes")
+            }
+        }
+
         func testSidebarDeleteKeepsACopyThatThisWindowHasNotRead() async throws {
             try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
                 let primary = try registerOriginalFolder(fixture)
@@ -1785,8 +1937,6 @@
                             }
                             return session
                         },
-                        deleteOpenSession: live.deleteOpenSession,
-                        deletePersistedSession: live.deletePersistedSession,
                         finalizePersistedReferences: live.finalizePersistedReferences,
                         checkCancellation: live.checkCancellation
                     ))

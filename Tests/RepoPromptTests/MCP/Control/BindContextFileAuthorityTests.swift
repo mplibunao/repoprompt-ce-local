@@ -1379,6 +1379,20 @@ import XCTest
             }
             let rootsAfterLateLookup = await sourceOwnedRoots()
             XCTAssertNil(rootsAfterLateLookup, "A late lookup reinstalled the closed tab's worktree root")
+
+            let prompt = fixture.window.promptManager
+            let token = prompt.setComposeTabsRemovalPreflight { _, _, _ in
+                .abort(.init(stage: .requiredSessionFlush, tabID: forkTab.id, message: "Save failed"))
+            }
+            let refused = try await connection.client.callTool(name: "manage_workspaces", arguments: [
+                "action": .string("close_tab"),
+                "allow_active": .bool(true),
+                "tab": .string(forkTab.id.uuidString)
+            ])
+            prompt.removeComposeTabsRemovalPreflight(token)
+            XCTAssertTrue(refused.isError == true && toolText(refused).contains("Save failed"), "Report the refused close to the client")
+            XCTAssertNotNil(manager.composeTab(with: forkTab.id))
+
             do {
                 try await forkAuthority.validate(workspaceManager: manager, store: store)
             } catch {

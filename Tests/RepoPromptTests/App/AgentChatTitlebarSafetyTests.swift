@@ -500,6 +500,40 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
         }
     }
 
+    func testTitlebarDeleteReportsARefusedSave() async throws {
+        try await withFixture { fixture in
+            let target = try XCTUnwrap(fixture.window.agentChatTitleClusterMenuSnapshot()?.target)
+            let token = fixture.window.promptManager.setComposeTabsRemovalPreflight { _, _, _ in
+                .abort(.init(stage: .requiredSessionFlush, tabID: target.tabID, message: "Save failed"))
+            }
+            defer { fixture.window.promptManager.removeComposeTabsRemovalPreflight(token) }
+
+            await fixture.window.deleteAgentChatFromTitlebar(target: target)
+
+            XCTAssertNotNil(fixture.tab(target.tabID))
+            XCTAssertEqual(fixture.viewModel.ui.sessionSidebar.selectionState.notice?.message, "Save failed", "Show the title bar refusal")
+        }
+    }
+
+    func testCloseTabKeepsTheReplacementChat() async throws {
+        try await withFixture { fixture in
+            let tab = try XCTUnwrap(fixture.tab(fixture.tabAID))
+            let next = UUID()
+            XCTAssertTrue(fixture.window.workspaceManager.compareAndSetActiveAgentSessionID(
+                expected: tab.activeAgentSessionID, replacement: next, forTabID: tab.id, inWorkspaceID: fixture.workspaceID
+            ))
+            fixture.viewModel.test_setAgentSessionDeleter { _, _ in }
+            fixture.sessionA.testInstallPersistentSessionBinding(sessionID: next)
+            do {
+                try await WindowRoutingService.closeWorkspaceTab(
+                    in: fixture.window, workspaceID: fixture.workspaceID, tab: tab, sessionID: fixture.sessionAID
+                )
+                XCTFail("The close request should fail")
+            } catch is MCPError {}
+            XCTAssertNotNil(fixture.tab(tab.id), "Close must keep the original tab after its chat changes")
+        }
+    }
+
     func testTitlebarDeleteLeavesThePreviousTabOpen() async throws {
         try await withFixture { fixture in
             let previous = try fixture.addPreviousTab()
@@ -507,9 +541,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             var deleted: [UUID] = []
             fixture.viewModel.test_setAgentSessionDeleter { id, _ in deleted.append(id) }
 
-            await fixture.window.promptManager.closeComposeTab(target.tabID, isMutationContextCurrent: {
-                fixture.window.agentChatTitleClusterMenuTargetIsValid(target)
-            })
+            await fixture.window.deleteAgentChatFromTitlebar(target: target)
             XCTAssertNotNil(fixture.tab(previous), "Title bar Delete must keep the previous tab open")
             XCTAssertNil(fixture.tab(target.tabID))
             XCTAssertEqual(deleted, [fixture.sessionAID])

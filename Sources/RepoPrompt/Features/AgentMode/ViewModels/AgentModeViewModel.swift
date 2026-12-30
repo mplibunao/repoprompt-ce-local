@@ -11481,10 +11481,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return .complete
     }
 
-    private func hasChatBinding(_ sessionID: UUID, in workspaceID: UUID? = nil, excluding target: UUID? = nil) -> Bool {
+    private func hasChatBinding(
+        _ sessionID: UUID, in workspaceID: UUID? = nil, excluding target: UUID? = nil, countsLinks: Bool = true
+    ) -> Bool {
         if sessions.values.contains(where: { $0.tabID != target && $0.activeAgentSessionID == sessionID }) {
             return true
         }
+        guard countsLinks else { return false }
         let workspaces = workspaceManager?.workspaces ?? lastKnownWorkspaceSnapshot.map { [$0] } ?? []
         return workspaces.contains { workspace in
             guard workspaceID == nil || workspace.id == workspaceID else { return false }
@@ -16124,7 +16127,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    private func deleteConfirmedChat(
+    func deleteConfirmedChat(
         _ id: UUID,
         tabID: UUID,
         workspaceID: UUID,
@@ -16135,12 +16138,19 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard let workspace = workspaceManager?.workspace(withID: workspaceID), let source = deletion.sources[id] else {
             throw AgentSessionPersistenceFailure(operation: .delete, tabID: tabID, message: "The chat file is no longer available for cleanup.")
         }
-        guard !hasChatBinding(id, in: workspaceID, excluding: closingTab) else {
+        if let reason = deletion.skipReason?(id) {
+            throw PromptViewModel.ChatDeletion.Skipped(reason: reason)
+        }
+        // `cleanup_sessions` clears the links to the chats it deletes, for example those in the archive.
+        func isInUse() -> Bool {
+            hasChatBinding(id, in: workspaceID, excluding: closingTab, countsLinks: deletion.skipReason == nil)
+        }
+        guard !isInUse() else {
             throw AgentSessionPersistenceFailure(operation: .delete, tabID: tabID, message: "The chat was recreated before durable cleanup.")
         }
         try await deleteSessionFile(id, in: workspace, source: source)
         deletion.deleted.insert(id)
-        if workspaceManager?.activeWorkspaceID == workspaceID, !hasChatBinding(id, in: workspaceID, excluding: closingTab) {
+        if workspaceManager?.activeWorkspaceID == workspaceID, !isInUse() {
             removeSessionIndex(sessionID: id)
         }
     }
@@ -22825,14 +22835,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @discardableResult
     func deleteSession(
         tabID: UUID,
-        workspace: WorkspaceModel
+        workspace: WorkspaceModel,
+        deletion pendingDeletion: PromptViewModel.ChatDeletion? = nil
     ) async throws -> ProviderConversationCleanupOutcome? {
         #if DEBUG
             let deleteSessionStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
         #endif
+        let deletion = pendingDeletion ?? PromptViewModel.ChatDeletion()
         let sessionID = explicitActiveSessionID(for: tabID)
         let liveSession = sessions[tabID]
-        let deletion = PromptViewModel.ChatDeletion()
         if let sessionID {
             liveSession?.saveDebounceTask?.cancel()
             liveSession?.saveDebounceTask = nil
@@ -22845,7 +22856,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
                 try await deleteConfirmedChat(sessionID, tabID: tabID, workspaceID: workspace.id, deletion: deletion, closingTab: tabID)
             } catch {
-                if let liveSession {
+                if let liveSession, liveSession.isDirty || !(error is PromptViewModel.ChatDeletion.Skipped) {
                     liveSession.isDirty = true
                     scheduleSave(for: tabID)
                 }
@@ -22883,10 +22894,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         sessionIndexStore.removeSortDate(forTabID: tabID)
         removePendingUIRefresh(for: tabID)
         // Only this session was approved for deletion, not those below it.
-        await promptManager?.closeComposeTab(tabID, expandCascade: false, isMutationContextCurrent: { [weak self] in
+        let close = await promptManager?.closeComposeTab(tabID, expandCascade: false, isMutationContextCurrent: { [weak self] in
             self?.workspaceManager?.activeWorkspaceID == workspaceID && self?.explicitActiveSessionID(for: tabID) == sessionID
         })
         if let sessionID {
+            deletion.closeFailures[sessionID] = close?.closeFailure
             await finalizeDeletedAgentSessionReferences(
                 sessionID: sessionID,
                 workspaceID: workspaceID,

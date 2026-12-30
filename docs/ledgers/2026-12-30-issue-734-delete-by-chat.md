@@ -5,6 +5,7 @@
 | Keep earlier chats of the same tab and limit Clear to the original matches | Implemented | Chat deletion, part 1 | `fix(sidebar): delete chats by ID and keep Clear on the original matches` |
 | Remove only the tab that shows each related chat | Implemented | Chat deletion, part 2 | `fix(sidebar): remove only the tab that shows each related chat` |
 | Delete only the file a command identified, and check Clear before each step | Implemented | Chat deletion, part 2 | `fix(agent-mode): delete only the chat file a command identified` |
+| Delete only the file a cleanup request read, and report refused closes | Implemented | Chat deletion, part 2 | `fix(mcp): delete only the file a cleanup request read for each chat` |
 
 ## Chat files and Clear
 
@@ -29,3 +30,24 @@ After a workspace rename, a chat can have a file in the old and the new folder. 
 Right before each deletion, cleanup looks for another tab or archive entry with the same chat. If there is one, it keeps the file and reports the chat.
 
 Clear finishes the saves of both groups before it closes the first tab. Before it empties the archive, it resolves the related chats again from the rows that matched, and stops if one has left the tree. It refuses archived chats with different IDs and the same tab ID, and asks the user to delete them one at a time.
+
+## MCP requests
+
+- Decision: `cleanup_sessions` keeps the sessions below a listed one unless they're in the list too, as #755 decided. It closes only the tabs of the chats it deletes. Source: request.
+- Decision: `cleanup_sessions` applies its skip rules to every chat it would delete, including children. Source: request.
+- Decision: `cleanup_sessions` deletes the file it read for each chat. If that file has gone, a copy in another folder stays and the result reports the chat. Source: review finding.
+- Decision: a link to the chat, such as one in the archive, doesn't stop `cleanup_sessions`, because the request clears the links to the chats it deletes. Source: agent judgment, from the behavior on `main`.
+- Decision: `close_tab` checks that the tab still shows the chat it read, and a refused close is an error. Title bar Delete shows the refusal in the sidebar. If the tab can't close after its chat's file is gone, the cleanup result is `partial` and says that the file was deleted. Source: review finding.
+
+## Evidence
+
+The tests ran on all four commits together, on top of `main` at `5240655f0` (build 90). A temporary build had 49 switches, each turning off one part of the change. With every part on, all 64 selected tests passed. Each switch then made its test fail at the expected assertion. The runs cover these groups:
+
+- Chat IDs: deleting by tab ID took the earlier chat of the same tab too. Looking the chat up after its tab had closed left the confirmed file in place.
+- Tabs: attaching a tab to an older chat closed a tab with an unrelated chat, also for Cmd-W and title bar Delete. Closing a tab without a link deleted an older chat's file.
+- Files: without the recorded file, the copy in the other folder disappeared. Without the check for another link, a reopened chat lost its file.
+- Clear: reading the archive again on confirmation deleted a later arrival, and reading one page missed a match. Without the first set of saves, an open sub-agent chat was removed although saving the archived parent failed. Without the second check, Clear deleted a chat that had left the tree. A collapsed archive offered a chat that had never matched the search.
+- MCP: a request deleted both copies of a parent and its child, and a copy it hadn't read. It refused a chat because the archive had a link to it, and skipped one that its tab hadn't loaded. `close_tab` closed a tab whose chat had changed, and reported success after a refusal.
+- Queue: without the yield, deleting a new chat with unsent text was refused.
+
+On the code without switches, 285 tests passed in 21 suites, among them the one from #755 that keeps an unlisted child. Formatting, strict lint and the RepoPrompt build passed. The first three commits type-check on their own. The menus, the confirmation sheets and an MCP client still need a debug app check.

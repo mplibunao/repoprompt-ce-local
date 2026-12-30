@@ -911,11 +911,15 @@ actor AgentSessionDataService {
     }
 
     func metadataRecordForSessionID(_ id: UUID, for workspace: WorkspaceModel) async throws -> AgentSessionMetadataRecord? {
+        try await metadataWithSource(id, for: workspace)?.record
+    }
+
+    func metadataWithSource(_ id: UUID, for workspace: WorkspaceModel) async throws -> (record: AgentSessionMetadataRecord, source: URL)? {
         let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL())
         guard let fileURL = try location.selectedFiles(id: id)[id] else { return nil }
         let stub = try await loadAgentSessionStub(from: fileURL)
         guard stub.workspaceID == nil || stub.workspaceID == workspace.id else { throw CocoaError(.fileReadCorruptFile) }
-        return metadataRecord(from: stub, fileURL: fileURL)
+        return (metadataRecord(from: stub, fileURL: fileURL), fileURL)
     }
 
     private func metadataRecords(

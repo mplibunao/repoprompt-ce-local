@@ -236,6 +236,16 @@ class PromptViewModel: ObservableObject {
             !removedComposeTabIDs.isEmpty || !removedStashedTabIDs.isEmpty
         }
 
+        var closeFailure: String? {
+            if let issue = cleanupIssues.first {
+                return "Tab closed. " + issue.message
+            }
+            if let rejection = rejections.first {
+                return (didMutateProjection ? "Tab closed. " : "") + rejection.message
+            }
+            return didMutateProjection ? nil : "The tab could not be closed."
+        }
+
         mutating func merge(_ other: Self) {
             removedComposeTabIDs.formUnion(other.removedComposeTabIDs)
             removedStashedTabIDs.formUnion(other.removedStashedTabIDs)
@@ -252,8 +262,19 @@ class PromptViewModel: ObservableObject {
 
     @MainActor
     final class ChatDeletion {
+        struct Skipped: Error {
+            let reason: String
+        }
+
+        /// Set by `cleanup_sessions` and asked once more right before a file goes. A reason keeps the chat.
+        let skipReason: (@MainActor (UUID) -> String?)?
         var sources: [UUID: URL] = [:]
         var deleted: Set<UUID> = []
+        var closeFailures: [UUID: String] = [:]
+
+        init(skipReason: (@MainActor (UUID) -> String?)? = nil) {
+            self.skipReason = skipReason
+        }
     }
 
     struct RemovalChat: Equatable {

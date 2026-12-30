@@ -625,6 +625,17 @@ final class WindowRoutingService: Service {
         return targetWindow
     }
 
+    static func closeWorkspaceTab(in window: WindowState, workspaceID: UUID, tab: ComposeTabState, sessionID: UUID?) async throws {
+        let report = await window.promptManager.closeComposeTab(tab.id, isMutationContextCurrent: {
+            guard let workspace = window.workspaceManager.activeWorkspace, workspace.id == workspaceID,
+                  let current = workspace.composeTabs.first(where: { $0.id == tab.id }) else { return false }
+            return current.activeAgentSessionID == tab.activeAgentSessionID && window.agentModeViewModel.authoritativeSessionID(for: current) == sessionID
+        })
+        if let failure = report.closeFailure {
+            throw MCPError.invalidParams(failure)
+        }
+    }
+
     private func resolveComposeTab(rawTabParam: String, tabs: [ComposeTabState]) throws -> ComposeTabState {
         if let tabID = UUID(uuidString: rawTabParam),
            let exactIDMatch = tabs.first(where: { $0.id == tabID })
@@ -3550,13 +3561,14 @@ final class WindowRoutingService: Service {
                     let targetWindow = try await routingService.resolveTargetWindow(windowID: args["window_id"]?.intValue)
                     let allowActive = args["allow_active"]?.boolValue ?? false
                     let connectionID = await routingService.networkMgr.currentConnectionUUID()
-                    let (workspace, activeTabID, tabs, boundTabID): (WorkspaceModel?, UUID?, [ComposeTabState], UUID?) = await MainActor.run {
+                    let (workspace, activeTabID, tabs, boundTabID, liveIDs) = await MainActor.run {
                         let workspace = targetWindow.workspaceManager.activeWorkspace
                         return (
                             workspace,
                             workspace?.activeComposeTabID,
                             workspace?.composeTabs ?? [],
-                            targetWindow.mcpServer.boundTabID(forConnection: connectionID)
+                            targetWindow.mcpServer.boundTabID(forConnection: connectionID),
+                            targetWindow.agentModeViewModel.sessions.compactMapValues(\.activeAgentSessionID)
                         )
                     }
 
@@ -3597,7 +3609,9 @@ final class WindowRoutingService: Service {
                         )
                     }
 
-                    await targetWindow.promptManager.closeComposeTab(tab.id)
+                    try await Self.closeWorkspaceTab(
+                        in: targetWindow, workspaceID: workspace.id, tab: tab, sessionID: liveIDs[tab.id] ?? tab.activeAgentSessionID
+                    )
 
                     return ManageWorkspacesResponse(action: "close_tab", workspaces: nil, tabs: [summary], status: "ok")
 
