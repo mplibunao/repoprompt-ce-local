@@ -288,7 +288,7 @@ package enum MCPDomainToolCatalog {
         .init(name: MCPWindowToolName.prompt, scope: .window, capability: .promptMutate, admissionClass: .exclusive, operationPolicy: .init(
             operations: ["get", "set", "append", "clear", "export", "list_presets", "select_preset"],
             defaultOperation: "get",
-            normalization: .lowercased
+            normalization: .trimmedLowercased
         )),
         .init(name: MCPWindowToolName.applyEdits, scope: .window, capability: .fileContentEdit, admissionClass: .exclusive),
         .init(name: MCPWindowToolName.oracleUtils, scope: .window, capability: .conversationHelper, admissionClass: .control, operationPolicy: .init(

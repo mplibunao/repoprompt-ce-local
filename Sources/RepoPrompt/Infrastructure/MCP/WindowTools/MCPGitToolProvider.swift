@@ -493,12 +493,13 @@ final class MCPGitToolProvider {
         } else {
             await dependencies.context.captureRequestMetadata()
         }
+        let scopeRaw = args["scope"]?.stringValue ?? "all"
         let hasExplicitPathspecs = !(args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             || (args["paths"]?.arrayValue?.contains { !($0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) } ?? false)
         let preLookupSelectedPublicationContext: MCPServerViewModel.ResolvedTabContextSnapshot? = if op == .diff,
                                                                                                      args["artifacts"]?.boolValue == true,
                                                                                                      !hasExplicitPathspecs,
-                                                                                                     (args["scope"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "all") == "selected"
+                                                                                                     scopeRaw == "selected"
         {
             try appContext?.resolvedTabContext ?? dependencies.context.resolveTabContextSnapshot(
                 metadata,
@@ -1142,7 +1143,6 @@ final class MCPGitToolProvider {
                 guard let mode = GitDiffPublishMode(rawValue: modeRaw) else {
                     throw MCPError.invalidParams("Invalid mode: \(modeRaw)")
                 }
-                let scopeRaw = args["scope"]?.stringValue?.lowercased() ?? "all"
                 guard let scope = GitDiffScope(rawValue: scopeRaw) else {
                     throw MCPError.invalidParams("Invalid scope: \(scopeRaw)")
                 }

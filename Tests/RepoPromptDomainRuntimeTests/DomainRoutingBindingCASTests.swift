@@ -70,6 +70,37 @@ final class DomainRoutingBindingCASTests: XCTestCase {
         XCTAssertFalse(runBinding.ordinaryContextMatches(closed))
         XCTAssertTrue(DomainBinding.context(closed, explicit: true).ordinaryContextMatches(closed))
     }
+
+    /// Two callers can each find no registration and then both ask for one, the second before or after the first one binds.
+    func testAConnectionKeepsItsRegistrationUntilItIsReleased() async throws {
+        let fixture = try RoutingFixture.make()
+        let runtime = fixture.runtime()
+        try await runtime.start()
+        addTeardownBlock {
+            _ = await runtime.shutdown()
+            fixture.remove()
+        }
+        try await fixture.install(in: runtime)
+        let routing = runtime.routingCoordinator
+        let connectionID = UUID()
+        let context = DomainContextIdentity(workspaceID: fixture.primaryWorkspaceID, contextID: fixture.closedContextID)
+        let binding = DomainBinding.runScoped(runID: UUID(), context: context)
+
+        _ = await routing.registerConnection(connectionID: connectionID, operationID: UUID())
+        let first = try await routing.currentRegistration(connectionID: connectionID)
+        _ = await routing.registerConnection(connectionID: connectionID, operationID: UUID())
+        let bound = await routing.bind(connection: first, binding: binding, operationID: UUID())
+        XCTAssertEqual(bound.disposition.rawValue, "applied", bound.diagnostic ?? "")
+        _ = await routing.registerConnection(connectionID: connectionID, operationID: UUID())
+        let read = try await routing.resolveReadContext(connection: first)
+        XCTAssertEqual(read.context, context)
+
+        _ = await routing.unregisterConnection(first, operationID: UUID())
+        let registered = await routing.registerConnection(connectionID: connectionID, operationID: UUID())
+        let next = try XCTUnwrap(registered.snapshot.connections.first { $0.registration.connectionID == connectionID })
+        XCTAssertGreaterThan(next.registration.generation, first.generation)
+        XCTAssertEqual(next.binding, .unbound)
+    }
 }
 
 private struct RoutingFixture {

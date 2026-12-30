@@ -569,6 +569,11 @@ actor DirectHeadlessMCPService {
             supportedOperations = ["start", "poll", "wait", "cancel"]
         case "agent_explore":
             supportedOperations = ["start", "poll", "wait", "cancel"]
+        case MCPWindowToolName.applyEdits:
+            // Unwrapped once and here, so that the permission check and the tool read the same arguments.
+            return MCPToolArgsNormalizer.normalize(
+                params: arguments, originalToolName: toolName, canonicalToolName: toolName
+            ).payload
         default:
             return arguments
         }

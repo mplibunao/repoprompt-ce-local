@@ -187,8 +187,14 @@ package struct MCPDomainReadToolProvider {
         context initialContext: DomainReadInvocationContext
     ) async throws -> Value {
         var context = initialContext
+        // The wait, the tab snapshot and the published diff must all use the same scope.
+        var arguments = arguments
+        if toolName == "git", let scope = arguments["scope"]?.stringValue {
+            arguments["scope"] = .string(scope.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        }
+
         if let handle = context.handle,
-           requiresSelectionSideEffectDrain(toolName: toolName, arguments: arguments)
+           Self.requiresSelectionSideEffectDrain(toolName: toolName, arguments: arguments)
         {
             let revision = try await sideEffects.highWaterRevision(
                 for: handle,
@@ -294,25 +300,23 @@ package struct MCPDomainReadToolProvider {
         }
     }
 
-    private func requiresSelectionSideEffectDrain(
+    static func requiresSelectionSideEffectDrain(
         toolName: String,
         arguments: [String: Value]
     ) -> Bool {
         switch toolName {
         case "get_code_structure":
-            arguments["paths"] == nil
+            return arguments["paths"] == nil
         case "get_file_tree":
-            arguments["mode"]?.stringValue?.lowercased() == "selected"
-        case "workspace_context":
-            (arguments["op"]?.stringValue ?? "snapshot").lowercased() == "snapshot"
-        case "prompt":
-            arguments["op"]?.stringValue?.lowercased() == "export"
+            return arguments["mode"]?.stringValue?.lowercased() == "selected"
+        case "workspace_context", "prompt":
+            let operation = MCPPromptContextOperation.parse(toolName: toolName, arguments: arguments)
+            return operation == .export || (toolName == "workspace_context" && operation == .snapshot)
         case "git":
-            arguments["op"]?.stringValue?.lowercased() == "diff"
-                && arguments["artifacts"]?.boolValue == true
-                && arguments["scope"]?.stringValue?.lowercased() == "selected"
+            let operation = arguments["op"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return operation == "diff" && arguments["artifacts"]?.boolValue == true && arguments["scope"]?.stringValue == "selected"
         default:
-            false
+            return false
         }
     }
 }

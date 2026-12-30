@@ -4,6 +4,29 @@ import MCP
 import XCTest
 
 final class MCPDomainReadToolProviderTests: XCTestCase {
+    /// These calls wait for the selection updates that are still running, however their operation is written.
+    func testACallWaitsForSelectionUpdatesRegardlessOfTheSpellingOfItsOperation() {
+        let calls: [(toolName: String, arguments: [String: Value], waits: Bool)] = [
+            ("prompt", ["op": .string(" Export ")], true),
+            ("prompt", ["op": .string(" Get ")], false),
+            ("workspace_context", ["op": .string(" Snapshot ")], true),
+            ("workspace_context", [:], true),
+            ("workspace_context", ["op": .string(" Export ")], true),
+            ("workspace_context", ["op": .string(" list_presets ")], false),
+            ("git", ["op": .string(" Diff "), "artifacts": .bool(true), "scope": .string("selected")], true),
+            ("git", ["op": .string(" Diff "), "artifacts": .bool(true), "scope": .string("all")], false)
+        ]
+        for call in calls {
+            XCTAssertEqual(
+                MCPDomainReadToolProvider.requiresSelectionSideEffectDrain(toolName: call.toolName, arguments: call.arguments),
+                call.waits, "\(call.toolName) \(call.arguments)"
+            )
+        }
+        XCTAssertEqual(
+            MCPDomainToolCatalog.operationIdentity(for: "prompt", input: .value(" Export ")).normalizedOperation, "export"
+        )
+    }
+
     func testContextRequirementsPreserveUnscopedAndOptionalFamilies() async throws {
         let identity = makeIdentity()
         let handle = makeHandle(identity: identity)

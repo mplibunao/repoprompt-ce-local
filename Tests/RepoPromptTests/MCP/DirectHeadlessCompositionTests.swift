@@ -74,6 +74,73 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         }
     }
 
+    /// The permission check and the tool agree on the kind of an `apply_edits` request, also when a client wraps the
+    /// arguments, or sends a value that is null or has the wrong type.
+    func testHeadlessChecksThePermissionForTheEditThatTheToolMakes() throws {
+        let edit: [String: Value] = ["search": .string("a"), "replace": .string("b")]
+        let single = ApplyEditsMode.single(search: "a", replace: "b", replaceAll: false)
+        let cases: [(arguments: [String: Value], mode: ApplyEditsMode, action: String)] = [
+            (["rewrite": .string("text"), "on_missing": .string("create")], .rewrite(newText: "text", onMissing: .create), "rewrite"),
+            (edit.merging(["rewrite": .null]) { $1 }, single, "replace"),
+            (edit.merging(["edits": .null]) { $1 }, single, "replace"),
+            (
+                ["rewrite": .int(5), "edits": .array([.object(edit)])],
+                .batch([ApplyEditsOperation(search: "a", replace: "b", replaceAll: false)]),
+                "batch"
+            )
+        ]
+        for testCase in cases {
+            let plain = testCase.arguments.merging(["path": .string("New.swift")]) { $1 }
+            for sent in [plain, ["args": .object(plain)], ["apply_edits": .object(plain)]] {
+                let arguments = try DirectHeadlessMCPService.validatedCallArguments(toolName: "apply_edits", arguments: sent)
+                let operation = MCPDomainProtectedMutationToolProvider.operation(toolName: "apply_edits", arguments: arguments)
+                XCTAssertEqual(operation?.action, testCase.action, "\(sent)")
+                let request = try ApplyEditsRequestBuilder().buildFromNormalizedPayload(arguments)
+                XCTAssertEqual(request.mode, testCase.mode, "\(sent)")
+            }
+        }
+    }
+
+    /// A wrapped rewrite needs the permission for a rewrite.
+    func testHeadlessRefusesAWrappedRewriteWithoutItsPermission() async throws {
+        try await withHeadlessRuntime { runtime, _, context, _ in
+            let backend = DirectHeadlessFilesystemBackend(context: context)
+            let applyEdits = try runtime.protectedMutationProvider.protectedBinding(MCPDomainToolBinding(
+                definition: XCTUnwrap(MCPDomainCanonicalToolDefinitions.definition(named: MCPWindowToolName.applyEdits)),
+                operation: { arguments in
+                    let request = try DomainPhysicalToolRequest(argumentsJSON: JSONEncoder().encode(arguments), securityContext: nil)
+                    _ = try await backend.applyFileEdits(request)
+                    return .string("edited")
+                }
+            ))
+            let arguments = try DirectHeadlessMCPService.validatedCallArguments(
+                toolName: MCPWindowToolName.applyEdits,
+                arguments: ["args": .object(["path": .string("New.swift"), "rewrite": .string("text")])]
+            )
+            for (granted, isRefused) in [("apply_edits.replace", true), ("apply_edits.rewrite", false)] {
+                let caller = DomainToolInvocationSecurityContext(
+                    principal: DomainClientPrincipal(
+                        principalID: UUID(), stableKey: "client:test", displayName: "test client", kind: .runScoped,
+                        assurance: .verifiedProcess, processID: 42, runID: UUID(), provider: "test",
+                        verifiedIdentityFingerprint: "client:test"
+                    ),
+                    connectionID: UUID(), connectionGeneration: 1, invocationID: UUID(),
+                    runtimeID: runtime.identity.runtimeID, runtimeGeneration: runtime.identity.lifecycleGeneration,
+                    authorizedCanonicalRoots: [], hasAuthoritativeRoutingContext: true,
+                    ephemeralGrantedToolNames: [], ephemeralGrantedOperations: [granted]
+                )
+                do {
+                    _ = try await MCPDomainInvocationSecurityContext.$current.withValue(caller) { try await applyEdits(arguments) }
+                    XCTFail("The fixture has no workspace for the edit")
+                } catch DomainMutationPolicyError.grantMissing {
+                    XCTAssertTrue(isRefused, granted)
+                } catch DirectHeadlessDomainContext.Error.routingUnavailable {
+                    XCTAssertFalse(isRefused, granted)
+                }
+            }
+        }
+    }
+
     func testHeadlessBindContextRejectsAdvertisedWindowSelectorWithoutChangingScope() async throws {
         try await withHeadlessRuntime(checkWindowSelector)
     }

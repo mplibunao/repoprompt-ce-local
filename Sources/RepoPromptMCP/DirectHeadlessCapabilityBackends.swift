@@ -83,7 +83,7 @@ actor DirectHeadlessFilesystemBackend: DomainFilesystemMutationBackend {
     func applyFileEdits(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
         let args = try request.mcpArguments()
         let snapshot = try await context.snapshot(for: request)
-        let parsed = try ApplyEditsRequestBuilder().build(from: args)
+        let parsed = try ApplyEditsRequestBuilder().buildFromNormalizedPayload(args)
         let allowsCreation: Bool = if case let .rewrite(_, onMissing) = parsed.mode {
             onMissing == .create
         } else {

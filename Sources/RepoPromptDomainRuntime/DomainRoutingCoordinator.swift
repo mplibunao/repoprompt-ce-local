@@ -400,9 +400,14 @@ package actor DomainRoutingCoordinator {
         return finish(operationID, disposition: .applied, diagnostic: nil)
     }
 
+    /// Registers a connection that has no registration, and otherwise keeps the one it has. Several callers look for a
+    /// registration and then ask for one, so a second request must not replace the one that the first caller binds.
     package func registerConnection(connectionID: UUID, operationID: UUID) -> DomainRoutingOutcome {
         guard !isStopped else { return stoppedOutcome(operationID) }
         if let prior = routingOperations[operationID] { return prior }
+        guard connections[connectionID] == nil else {
+            return finish(operationID, disposition: .unchanged, diagnostic: nil)
+        }
         let generation = nextConnectionGeneration[connectionID, default: 0] &+ 1
         nextConnectionGeneration[connectionID] = generation
         connections[connectionID] = DomainConnectionBindingSnapshot(

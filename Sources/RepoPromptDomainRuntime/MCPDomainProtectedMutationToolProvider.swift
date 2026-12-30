@@ -127,7 +127,7 @@ package struct MCPDomainProtectedMutationToolProvider: Sendable {
         guard isProtectedFamily(toolName) else { return nil }
         switch toolName {
         case "manage_selection":
-            let action = arguments["op"]?.stringValue ?? "get"
+            let action = normalizedOperation(arguments["op"], fallback: "get")
             return ["add", "remove", "set", "clear", "promote", "demote"].contains(action)
                 ? .init(toolName: toolName, action: action)
                 : nil
@@ -144,28 +144,27 @@ package struct MCPDomainProtectedMutationToolProvider: Sendable {
                 allowedOperations: [.export, .selectPreset]
             )
         case "bind_context":
-            let action = arguments["op"]?.stringValue ?? "list"
+            let action = normalizedOperation(arguments["op"], fallback: "list")
             return action == "bind" ? .init(toolName: toolName, action: action) : nil
         case "manage_workspaces":
-            let action = arguments["action"]?.stringValue ?? "list"
+            let action = normalizedOperation(arguments["action"], fallback: "list")
             return [
                 "switch", "create", "hide", "unhide", "delete", "add_folder", "remove_folder",
                 "select_tab", "create_tab", "close_tab",
             ].contains(action) ? .init(toolName: toolName, action: action) : nil
         case "file_actions":
-            let action = arguments["action"]?.stringValue ?? ""
+            let action = normalizedOperation(arguments["action"], fallback: "")
             return action.isEmpty ? nil : .init(toolName: toolName, action: action)
         case "apply_edits":
-            let action: String = if arguments["rewrite"] != nil {
-                "rewrite"
-            } else if arguments["edits"] != nil {
-                "batch"
-            } else {
-                "replace"
+            // If the edit mode can't be parsed, check replace.
+            let action = switch try? ApplyEditsRequestBuilder().mode(of: arguments) {
+            case .rewrite: "rewrite"
+            case .batch: "batch"
+            case .single, nil: "replace"
             }
             return .init(toolName: toolName, action: action)
         case "manage_worktree":
-            let action = arguments["op"]?.stringValue ?? "list"
+            let action = normalizedOperation(arguments["op"], fallback: "list")
             let mutating = ["create", "bind", "select", "unbind", "apply", "continue", "abort"].contains(action)
             let persistsVisuals = ["list", "show"].contains(action)
                 && arguments["persist_visuals"]?.boolValue == true
@@ -173,6 +172,11 @@ package struct MCPDomainProtectedMutationToolProvider: Sendable {
         default:
             return nil
         }
+    }
+
+    /// The app's tools ignore the case of an operation, and some of them the spaces around it.
+    private static func normalizedOperation(_ value: Value?, fallback: String) -> String {
+        (value?.stringValue ?? fallback).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
     private static func promptContextMutationOperation(

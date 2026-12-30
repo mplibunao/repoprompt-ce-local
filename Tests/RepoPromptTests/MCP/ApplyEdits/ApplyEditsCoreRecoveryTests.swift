@@ -902,7 +902,10 @@ final class ApplyEditsCoreRecoveryTests: XCTestCase {
         ]
 
         for testCase in cases {
-            let request = try builder.build(from: testCase.args)
+            let normalized = MCPToolArgsNormalizer.normalize(
+                params: testCase.args, originalToolName: "apply_edits", canonicalToolName: "apply_edits"
+            )
+            let request = try builder.buildFromNormalizedPayload(normalized.payload)
             XCTAssertEqual(request.path, "file.swift", testCase.name)
             switch request.mode {
             case let .batch(edits):
