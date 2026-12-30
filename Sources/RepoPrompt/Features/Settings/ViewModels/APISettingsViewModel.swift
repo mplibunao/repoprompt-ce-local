@@ -558,7 +558,8 @@ public class APISettingsViewModel: ObservableObject {
 
     /// The same for a run that is about to start. An agent that isn't ready is checked once more, because
     /// one that was slow at launch would otherwise stay unavailable. After `limit` the run fails, but the
-    /// check goes on, so the next run can use its result.
+    /// check goes on, so the next run can use its result. A Codex that is checked because its last run failed
+    /// still counts as ready. For it, the run starts after `limit`, and the result counts for the next one.
     func contextBuilderProblemAfterCheck(
         with selection: AgentModelCatalog.NormalizedAgentSelection,
         limit: Duration = APISettingsViewModel.contextBuilderCheckLimit
