@@ -130,8 +130,8 @@ extension OracleViewModel {
         if !stopped.isEmpty {
             result.warnings.append(.init(
                 code: "previous_answer_stopped",
-                message: "Stopped before finishing the group's previous request: \(stopped.joined(separator: ", ")). "
-                    + "This follow-up continued from a missing or cut-off answer there."
+                message: "When the group's previous request was stopped, these Oracles hadn't finished: \(stopped.joined(separator: ", ")). "
+                    + "Their answers to it may be missing or cut off."
             ))
         }
         var fields = OracleGroupMCPCodec.groupFields(result)
@@ -419,6 +419,17 @@ extension OracleViewModel {
               answeringOracleLanes[group.groupID] == nil, !Self.runningOracleGroupIDs.contains(group.groupID),
               allLanesSaved(turn, for: chat, group: group) else { return }
         latestOracleTurnIDs[group.groupID] = nil
+    }
+
+    /// What the chat list says about a lane. `saved` is the outcome in the chat's file.
+    func oracleLaneStatus(of chatID: UUID, in group: OracleGroupMembership, saved: OracleLaneOutcome?) -> String? {
+        guard let answering = answeringOracleLanes[group.groupID] else {
+            // Until the other window saves its answers, the files hold the outcomes of the request before.
+            return Self.runningOracleGroupIDs.contains(group.groupID) ? "answering_in_another_window" : saved?.status.rawValue
+        }
+        // Every lane has ended and the group is being saved. The rows already have what the files get.
+        guard !answering.isEmpty else { return sessions.first { $0.id == chatID }?.oracleLaneOutcome?.status.rawValue }
+        return answering.contains(chatID) ? "answering" : "awaiting_group"
     }
 
     /// Whether this is the text a lane had written when its latest group request was stopped.

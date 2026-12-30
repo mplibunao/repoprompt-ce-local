@@ -2960,10 +2960,9 @@ import XCTest
                 oracle: oracle, anchorID: ids[0], tabID: fixture.tabID, agentID: nil, runID: nil, select: { _ in }
             ).lanes
             XCTAssertEqual(rows.map(\.status), ["answering", "Settled · awaiting group"])
-            let since = try XCTUnwrap(rows[0].answeringSince)
+            XCTAssertEqual(rows.map(\.answeringSince), [began, nil])
             let later = began.addingTimeInterval(252)
-            XCTAssertEqual(AnsweringTimeText.text(label: rows[0].status, since: since, now: later), "answering · 4:12")
-            XCTAssertNil(rows[1].answeringSince)
+            XCTAssertEqual(AnsweringTimeText.text(label: rows[0].status, since: began, now: later), "answering · 4:12")
 
             try await turns.answer(ids[0], "Slow")
             _ = try await oracle.settleOracleGroup(call.value)
@@ -2976,15 +2975,6 @@ import XCTest
             let oracle = fixture.window.oracleViewModel
             let group = await turns.newGroup(3)
             let ids = group.members.map(\.chatID)
-            // What follows "a follow-up asks all 3" in each lane's line. An unmarked line goes on with its message count.
-            func listed() async throws -> [String] {
-                let list = try await oracle.tool_chatList(args: [:])
-                guard case let .text(text, _, _) = ToolOutputFormatter.formatChatList(value: .object(list)).first else { return [] }
-                return try ids.indices.map { index in
-                    let line = try XCTUnwrap(text.split(separator: "\n").first { $0.contains("lane \(index + 1) of 3") })
-                    return line.components(separatedBy: " — ")[2]
-                }
-            }
 
             let first = turns.run(group)
             try await turns.answer(ids[1], "Cut", terminal: nil)
@@ -2992,10 +2982,8 @@ import XCTest
             try await turns.answer(ids[2], "Unfinished", terminal: .incomplete(reason: "limit"))
             try await turns.answer(ids[0], "Whole")
             _ = try await oracle.settleOracleGroup(first.value)
-            let afterStop = try await listed()
-            XCTAssertEqual(
-                afterStop, ["2 msgs", "last group answer stopped, so it is missing or cut off", "last group answer failed"]
-            )
+            let afterStop = try await laneNotes(of: group, in: oracle)
+            XCTAssertEqual(afterStop, ["2 msgs", Self.stoppedLaneNote, "last group answer failed"])
             for (id, isCutOff) in zip(ids, [false, true, false]) {
                 let saved = try await turns.readChat(id)
                 let answer = try XCTUnwrap(saved.messages.last)
@@ -3007,19 +2995,62 @@ import XCTest
             for id in ids {
                 _ = try await turns.packaged(id)
             }
-            let whileAnswering = try await listed()
+            let whileAnswering = try await laneNotes(of: group, in: oracle)
             XCTAssertEqual(whileAnswering, Array(repeating: "answering now", count: 3))
             try await turns.answer(ids[1], "Whole")
             try await turns.wait(until: "The second lane is done") {
                 oracle.answeringOracleLanes[group.groupID]?.contains(ids[1]) == false
             }
-            let whileWaiting = try await listed()
+            let whileWaiting = try await laneNotes(of: group, in: oracle)
             XCTAssertEqual(whileWaiting, ["answering now", "ended, waiting for the other Oracles", "answering now"])
             try await turns.answer(ids[0], "Whole")
             try await turns.answer(ids[2], "Whole")
             _ = try await oracle.settleOracleGroup(second.value)
-            let afterAnswers = try await listed()
+            let afterAnswers = try await laneNotes(of: group, in: oracle)
             XCTAssertEqual(afterAnswers, Array(repeating: "4 msgs", count: 3))
+        }
+
+        func testListOmitsTheOutcomeOfAnEarlierRequestWhileItsGroupIsRunning() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-other-window")
+            addTeardownBlock { await fixture.cleanup() }
+            let turns = makeTurnDriver(for: fixture)
+            let oracle = fixture.window.oracleViewModel
+            let group = await turns.newGroup()
+            let ids = group.members.map(\.chatID)
+            let call = turns.run(group)
+            try await turns.answer(ids[1], "Cut", terminal: nil)
+            await oracle.cancelStreaming(in: ids[1])
+            try await turns.answer(ids[0], "Whole")
+            _ = try await oracle.settleOracleGroup(call.value)
+
+            // This window knows of a request in another one only by the running groups that all windows share.
+            OracleViewModel.runningOracleGroupIDs.insert(group.groupID)
+            defer { OracleViewModel.runningOracleGroupIDs.remove(group.groupID) }
+            let elsewhere = try await laneNotes(of: group, in: oracle)
+            XCTAssertEqual(elsewhere, Array(repeating: "the group is answering in another window", count: 2))
+
+            // This window's own request has ended in every lane and is being saved.
+            oracle.answeringOracleLanes[group.groupID] = []
+            defer { oracle.answeringOracleLanes[group.groupID] = nil }
+            let saved = try await laneNotes(of: group, in: oracle)
+            XCTAssertEqual(saved, ["2 msgs", Self.stoppedLaneNote])
+            let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == ids[1] })
+            oracle.sessions[index].oracleLaneOutcome = nil
+            let unsaved = try await laneNotes(of: group, in: oracle)
+            XCTAssertEqual(unsaved, ["2 msgs", "2 msgs"], "the file's older outcome was listed")
+        }
+
+        private static let stoppedLaneNote =
+            "the group's last request was stopped before this Oracle finished, so its answer may be missing or cut off"
+
+        /// What follows "a follow-up asks all" in each lane's line. A line without a note goes on with its message count.
+        private func laneNotes(of group: OracleGroupMembership, in oracle: OracleViewModel) async throws -> [String] {
+            let list = try await oracle.tool_chatList(args: [:])
+            guard case let .text(text, _, _) = ToolOutputFormatter.formatChatList(value: .object(list)).first else { return [] }
+            return try group.members.indices.map { index in
+                let line = try XCTUnwrap(text.split(separator: "\n").first { $0.contains("lane \(index + 1) of \(group.members.count)") })
+                return line.components(separatedBy: " — ")[2]
+            }
         }
 
         func testFollowUpAfterAStopNamesTheStoppedOracle() async throws {
@@ -3042,7 +3073,7 @@ import XCTest
                 }
                 let reply = try await turns.outcome(of: call).get()
                 let text = ToolOutputFormatter.oracleReplyText(toolName: MCPWindowToolName.oracleSend, value: reply)
-                let notes = text.split(separator: "\n").filter { $0.hasPrefix("Stopped before finishing the group's previous request: Oracle 2.") }
+                let notes = text.split(separator: "\n").filter { $0.contains("previous request was stopped, these Oracles hadn't finished: Oracle 2.") }
                 XCTAssertEqual(notes.count, followsAStop ? 1 : 0, question)
             }
         }
