@@ -258,6 +258,8 @@ final class AgentNavigationHUDViewModel: ObservableObject {
             "session changed"
         case .blockedByActiveDifferentSession:
             "another session is active"
+        case .blockedByUnsentText:
+            "the tab has unsent text"
         }
     }
 }

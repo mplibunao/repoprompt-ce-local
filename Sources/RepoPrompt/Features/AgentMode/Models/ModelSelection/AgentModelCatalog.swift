@@ -287,6 +287,15 @@ enum AgentModelCatalog {
             }
         }
 
+        // An effort that the model no longer supports goes alone, or the default would replace the model.
+        if agent.usesClaudeTooling, let candidate = candidateModelRaw,
+           case let specifier = ClaudeModelSpecifier(raw: candidate),
+           specifier.effortLevel != nil, let base = specifier.baseModel, !base.contains(":"),
+           !isValid(rawModel: candidate, for: agent, availability: effectiveAvailability)
+        {
+            candidateModelRaw = base
+        }
+
         let fallbackModelRaw = defaultModelRaw(
             for: agent,
             availability: effectiveAvailability,

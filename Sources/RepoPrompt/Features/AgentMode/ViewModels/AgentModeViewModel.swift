@@ -308,21 +308,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             guard selectedAgent != oldValue, !isRestoringState else { return }
             if let session = activeSession,
                !canSelectAgent(selectedAgent, for: session)
+               || (session.hasPendingStartup && selectedAgent != session.selectedAgent)
             {
-                isRestoringState = true
-                selectedAgent = session.selectedAgent
-                selectedModelRaw = session.selectedModelRaw
-                selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
-                isRestoringState = false
-                return
-            }
-            if let session = activeSession,
-               session.hasPendingStartup,
-               selectedAgent != session.selectedAgent
-            {
-                isRestoringState = true
-                selectedAgent = session.selectedAgent
-                isRestoringState = false
+                refusePick(in: session)
                 return
             }
             if usesProductionAgentDefaultsAndModelPolling {
@@ -346,7 +334,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
                 refreshActiveContextUsage(from: session)
                 updatePermissionBindingState(from: session)
-                scheduleSave(for: session.tabID)
+                savePick(in: session)
             }
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
             refreshAutoEditPermissionGuidanceForActiveSession()
@@ -359,21 +347,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     @Published var selectedModelRaw: String = AgentModel.defaultModel.rawValue {
         didSet {
             guard selectedModelRaw != oldValue, !isRestoringState else { return }
-            if let session = activeSession,
-               !canSelectModel(selectedModelRaw, for: session)
-            {
-                isRestoringState = true
-                selectedModelRaw = session.selectedModelRaw
-                isRestoringState = false
+            if let session = activeSession, !session.canBeSaved {
+                refusePick(in: session)
                 syncComposerUIState()
                 syncRuntimeMetricsUIState()
                 syncRunInteractionUIState()
                 return
-            }
-            if !isModelRawValid(selectedModelRaw, for: selectedAgent, availability: effortOnlyModelEditAvailability) {
-                isRestoringState = true
-                selectedModelRaw = defaultModelRaw(for: selectedAgent)
-                isRestoringState = false
             }
             // Persist last-used model for this agent so it survives app reboot
             persistLastUsedModelIfNeeded(agent: selectedAgent, modelRaw: selectedModelRaw)
@@ -382,7 +361,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
                 refreshActiveContextUsage(from: session)
                 updatePermissionBindingState(from: session)
-                scheduleSave(for: session.tabID)
+                savePick(in: session)
                 claudeCoordinator.scheduleApplyCurrentClaudeModelAndEffortIfPossible(
                     for: session,
                     reason: "selected_model_changed"
@@ -402,6 +381,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 syncRunInteractionUIState()
             }
             guard let session = activeSession else { return }
+            guard session.canBeSaved else {
+                refusePick(in: session)
+                return
+            }
             session.selectedReasoningEffortRaw = selectedReasoningEffortRaw
             codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
             if session.selectedAgent == .codexExec,
@@ -413,8 +396,24 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 )
                 codexCoordinator.recordLastUsedReasoningEffort(effort, forModelRaw: session.selectedModelRaw)
             }
-            scheduleSave(for: session.tabID)
+            savePick(in: session)
         }
+    }
+
+    /// Saves a provider, model, or effort that the user or an agent picked. When the app changes a
+    /// chat's selection by itself, that alone doesn't rewrite the chat's file.
+    func savePick(in session: TabSession) {
+        session.isDirty = true
+        scheduleSave(for: session)
+    }
+
+    /// Shows the chat's own selection again.
+    private func refusePick(in session: TabSession) {
+        isRestoringState = true
+        selectedAgent = session.selectedAgent
+        selectedModelRaw = session.selectedModelRaw
+        selectedReasoningEffortRaw = session.selectedReasoningEffortRaw
+        isRestoringState = false
     }
 
     var selectedModel: AgentModel {
@@ -462,11 +461,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return "Fork (⑂) or start a new chat to switch from \(session.selectedAgent.displayName)."
     }
 
-    private func canSelectModel(_ rawModel: String, for session: TabSession) -> Bool {
-        true
-    }
-
+    /// Until a chat has loaded, its load would undo a pick.
     private func canSelectAgent(_ candidate: AgentProviderKind, for session: TabSession) -> Bool {
+        guard session.canBeSaved else { return false }
         guard session.isProviderSelectionLocked else { return true }
         if candidate == session.selectedAgent {
             return true
@@ -498,6 +495,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         didSet {
             for tabID in oldValue.keys where sessions[tabID] == nil {
                 ui.transcript.clearDisclosureChoices(for: tabID)
+            }
+            for (tabID, session) in sessions where oldValue[tabID] !== session {
+                session.window = self
+            }
+            for (tabID, session) in oldValue where sessions[tabID] !== session {
+                session.window = nil
             }
             syncSidebarUIState(refresh: true, reason: .sessionList)
         }
@@ -639,8 +642,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private let acpIdleClock: AgentProviderIdleClock
 
     private var isRestoringState = false
-    /// The availability the model setter checks against during `selectModelDroppingEffortSuffix(_:)`.
-    private var effortOnlyModelEditAvailability: AgentModelCatalog.AvailabilityContext?
     private var activeUISyncSuppressionDepth = 0
     private var isActiveUISyncSuppressed: Bool {
         activeUISyncSuppressionDepth > 0
@@ -809,6 +810,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private var cancellables = Set<AnyCancellable>()
     private let listeners = ListenerRegistry()
     private var isAgentModeActive = false
+    /// The tab whose chat was on screen last. A window that waits for the chat may have it once it's hidden.
+    /// A chat that was never on screen here stays, because an agent can have taken it for a run.
+    private var shownTabID: UUID? {
+        didSet {
+            if let oldValue, oldValue != shownTabID, let session = sessions[oldValue] {
+                tellWaitingWindowsChatIsFree(session)
+            }
+        }
+    }
+
     #if DEBUG
         private var test_currentTabIDOverride: UUID?
         private var test_activeWorkspaceIDForSessionIndexOverride: UUID?
@@ -877,7 +888,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             TabSession
         ) async -> AgentRunTerminalPublicationResult)?
     #endif
-    private var hasPreparedForWindowClose = false
+    private var windowClose: Task<Void, Never>?
     private static let uiRefreshCoalesceDelayNanos: UInt64 = 75_000_000
     private static let sessionSidebarRestoreBatchSize = 32
     private nonisolated static let sessionSidebarRestoreRetryLimit = 1
@@ -1511,14 +1522,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func selectAgentAndModel(agent: AgentProviderKind, rawModel: String) {
-        if let session = activeSession,
-           session.hasPendingStartup,
-           agent != session.selectedAgent
-        {
-            return
-        }
+        let current = agent == selectedAgent ? selectedModelRaw : nil
         selectedAgent = agent
-        selectModel(rawModel: rawModel)
+        // The chat can refuse another provider, and then that provider's model doesn't fit either.
+        guard selectedAgent == agent else { return }
+        selectModel(rawModel: providerBindingService.modelRawWithEffort(rawModel, for: agent, current: current))
     }
 
     /// Model parameters stay as they are during a run, and until the chat has loaded, because the
@@ -1695,15 +1703,6 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         isRestoringState = false
     }
 
-    /// Selects `modelRaw` for an edit that only drops its effort suffix. The model stays the same, so
-    /// it stays selected while its provider is disconnected, when the setter's check would replace
-    /// it with the default.
-    func selectModelDroppingEffortSuffix(_ modelRaw: String) {
-        effortOnlyModelEditAvailability = agentAvailabilityContext.assumingAvailable(selectedAgent)
-        defer { effortOnlyModelEditAvailability = nil }
-        selectedModelRaw = modelRaw
-    }
-
     private func persistLastUsedModelIfNeeded(agent: AgentProviderKind, modelRaw: String) {
         #if DEBUG
             test_lastUsedModelObserver?(agent, modelRaw)
@@ -1876,15 +1875,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return "\((session?.selectedAgent ?? selectedAgent).displayName) is not connected. \(wayToSwitch), or connect it in Settings."
     }
 
-    private func isModelRawValid(
-        _ rawModel: String,
-        for agent: AgentProviderKind,
-        availability: AgentModelCatalog.AvailabilityContext? = nil
-    ) -> Bool {
+    private func isModelRawValid(_ rawModel: String, for agent: AgentProviderKind) -> Bool {
         AgentModelCatalog.isValid(
             rawModel: rawModel,
             for: agent,
-            availability: availability ?? agentAvailabilityContext,
+            availability: agentAvailabilityContext,
             codexDynamicModels: codexDynamicModels
         )
     }
@@ -1921,13 +1916,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard normalized.agent != selectedAgent || normalized.modelRaw.caseInsensitiveCompare(selectedModelRaw) != .orderedSame else {
             return
         }
+        let modelRaw = providerBindingService.modelRawWithEffort(normalized.modelRaw, for: normalized.agent)
         isRestoringState = true
         selectedAgent = normalized.agent
-        selectedModelRaw = normalized.modelRaw
+        selectedModelRaw = modelRaw
         isRestoringState = false
         if let session = activeSession {
             session.selectedAgent = normalized.agent
-            session.selectedModelRaw = normalized.modelRaw
+            session.selectedModelRaw = modelRaw
             codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: false)
             scheduleSave(for: session.tabID)
         }
@@ -4366,6 +4362,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let workspaceIDForLog = workspaceManager?.activeWorkspace?.id
         #endif
         isAgentModeActive = isActive
+        shownTabID = isActive ? currentTabID : nil
         guard isActive else {
             #if DEBUG
                 WorkspaceRestorePerfLog.log(
@@ -4422,8 +4419,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     func prepareForWindowClose() async {
-        guard !hasPreparedForWindowClose else { return }
-        hasPreparedForWindowClose = true
+        // Quitting also closes the windows that are closing already, and has to wait for their writes.
+        if let windowClose {
+            return await windowClose.value
+        }
+        let close = Task { await closeSessionsWithWindow() }
+        windowClose = close
+        await close.value
+    }
+
+    private func closeSessionsWithWindow() async {
         unregisterObserverRegistrations()
         stopOpenCodeModelsSubscription()
         stopCursorModelsSubscription()
@@ -4437,8 +4442,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await withTaskGroup(of: Void.self) { group in
             for tabID in tabIDs {
                 group.addTask { @MainActor [weak self] in
-                    guard let self, let session = sessions[tabID] else { return }
-                    await prepareSessionForWindowClose(session)
+                    guard let self else { return }
+                    // The provider's process ends only once. A take that is running ends first, and one that
+                    // comes now waits for this.
+                    _ = await sessions[tabID]?.lettingGo?.value
+                    guard let session = sessions[tabID] else { return }
+                    let close = Task { () -> AgentChatInOtherWindow? in
+                        await self.prepareSessionForWindowClose(session)
+                        return nil
+                    }
+                    session.lettingGo = close
+                    _ = await close.value
                 }
             }
         }
@@ -4499,6 +4513,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func prepareSessionForWindowClose(_ session: TabSession) async {
+        await endRuntime(of: session)
+        await loadBeforeDrop(session)
+        writeBeforeDrop(session)
+        session.window = nil
+        let sessionID = boundSessionID(for: session.tabID)
+        await cleanupMCPRunRoutingIfPresent(
+            boundSessionID: sessionID,
+            liveSession: session,
+            reason: "window_close"
+        )
+        await releaseSessionWorktreeOwnership(sessionID: sessionID)
+    }
+
+    /// Ends everything that works on the chat, and a run too if there is one.
+    private func endRuntime(of session: TabSession, keepsRunResult: Bool = false) async {
         flushStreamedText(session)
         removePendingUIRefresh(for: session.tabID)
         if !session.hasEditsWaitingForLoad {
@@ -4517,7 +4546,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         cancelPendingApproval(for: session)
         await teardownApplyEditsApprovalSessionSync(for: session, cleanupScope: true)
         cancelPendingInstruction(for: session)
-        await teardownMCPControl(for: session, cleanupSessionStore: true)
+        await teardownMCPControl(for: session, cleanupSessionStore: !keepsRunResult)
         if session.runState.isActive {
             await cancelAgentRun(tabID: session.tabID)
         }
@@ -4525,20 +4554,208 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         await session.disposeProviderIfPresent()
         await codexCoordinator.shutdownCodexSession(session)
         await claudeCoordinator.shutdownClaudeSession(session)
-        await loadBeforeDrop(session)
+    }
+
+    // MARK: - Chats in Other Windows
+
+    private func isInOtherWindow(_ sessionID: UUID?) -> Bool {
+        savedChats.holder(of: sessionID).map { $0.window !== self } ?? false
+    }
+
+    private func isShowing(_ session: TabSession) -> Bool {
+        isAgentModeActive && currentTabID == session.tabID
+    }
+
+    /// Has another window let go of the chat. Returns why that window keeps it, or nil once no other
+    /// window has it.
+    private func freeChat(_ sessionID: UUID?, takesShownChat: Bool) async -> AgentChatInOtherWindow? {
+        while let holder = savedChats.holder(of: sessionID), let window = holder.window, window !== self {
+            // A window that closes or switches its workspace meanwhile no longer keeps the chat.
+            if let use = await window.letGo(of: holder, takesShownChat: takesShownChat),
+               savedChats.holder(of: sessionID) === holder
+            {
+                return use
+            }
+        }
+        return nil
+    }
+
+    /// Saves the chat, ends its Claude or Codex process, and replaces the session with one that hasn't
+    /// loaded the chat. A start that was accepted before keeps the chat here.
+    private func letGo(of session: TabSession, takesShownChat: Bool) async -> AgentChatInOtherWindow? {
+        if let use = currentUse(of: session, countsShown: !takesShownChat) {
+            return use
+        }
+        await session.persistedLoadTask?.value
+        if let runtime = attachedProviderRuntime(of: session) {
+            if case let .claude(controller) = runtime, await controller.idleProbe().hasLiveBackgroundTasks {
+                return .backgroundWork
+            }
+            if await providerProbeBlocker(runtime, reason: .explicitStop) != nil {
+                return .running
+            }
+        }
+        if let lettingGo = session.lettingGo {
+            return await lettingGo.value
+        }
+        guard savedChats.holder(of: session.activeAgentSessionID) === session else { return nil }
+        if let use = currentUse(of: session, countsShown: !takesShownChat) {
+            return use
+        }
+        // Nothing waits between the check above and here, so a start and this can't both succeed.
+        let lettingGo = Task { await saveAndDrop(session) }
+        session.lettingGo = lettingGo
+        // This doesn't wait either, because a queued Codex message whose turn comes would start a run.
+        runService.returnWaitingMessages(session: session, beforeDrop: true)
+        return await lettingGo.value
+    }
+
+    private func currentUse(of session: TabSession, countsShown: Bool) -> AgentChatInOtherWindow? {
+        let blocker = sharedProviderRetirementBlocker(for: session)
+            ?? attachedProviderRuntime(of: session).flatMap { providerRetirementBlocker($0, session: session) }
+        switch blocker {
+        case nil, .queuedInstructions, .missingProviderSessionID:
+            if session.isCodexCompactionInFlight {
+                return .running
+            }
+            return countsShown && isShowing(session) ? .open : nil
+        default:
+            return .running
+        }
+    }
+
+    private func saveAndDrop(_ session: TabSession) async -> AgentChatInOtherWindow? {
+        let tabID = session.tabID
+        let sessionID = session.activeAgentSessionID
+        guard await saveBeforeLettingGo(session) else {
+            session.lettingGo = nil
+            return .notSaved
+        }
+        guard session.window === self else { return nil }
+        if session.isExploreAgent {
+            session.releasedExploreSessionID = sessionID
+        }
+        await endRuntime(of: session, keepsRunResult: true)
+        await cleanupMCPRunRoutingIfPresent(boundSessionID: sessionID, liveSession: session, reason: "chat_taken")
+        // Claude can name its conversation as late as its shutdown, and text can have been typed since the save.
+        guard await saveBeforeLettingGo(session) else {
+            session.lettingGo = nil
+            // The chat stays, and the next `agent_run` on it has to see its state again.
+            configureMCPStateObservation(for: session)
+            return .notSaved
+        }
+        // A workspace switch or the end of the window can have dropped the session meanwhile.
+        guard session.window === self else { return nil }
+        // Everything is saved, so this only remembers what the message box holds.
         writeBeforeDrop(session)
-        let sessionID = boundSessionID(for: session.tabID)
-        await cleanupMCPRunRoutingIfPresent(
-            boundSessionID: sessionID,
-            liveSession: session,
-            reason: "window_close"
-        )
-        await releaseSessionWorktreeOwnership(sessionID: sessionID)
+        session.hasLoadedPersistedState = false
+        savedChats.release(sessionID, by: session, isTaken: true)
+        sessions.removeValue(forKey: tabID)
+        tabsWithActiveAgentRun.remove(tabID)
+        mcpControlledTabIDs.remove(tabID)
+        if let replacement = self.session(for: tabID, createIfNeeded: false) {
+            replacement.chatInOtherWindow = .open
+            replacement.parentSessionID = session.parentSessionID
+            replacement.releasedExploreSessionID = session.releasedExploreSessionID
+            if tabID == currentTabID {
+                applySessionToBindings(replacement)
+            }
+        }
+        return nil
+    }
+
+    /// Saves until the file has everything, also what was typed or streamed during a save. Returns false
+    /// if that fails. The chat then stays here and can be used again.
+    /// A running chat can change during every save. With `maxSaves`, a save that a change put off is
+    /// tried again too, and this gives up after that many.
+    private func saveBeforeLettingGo(_ session: TabSession, maxSaves: Int? = nil) async -> Bool {
+        var saves = 0
+        while session.window === self {
+            flushStreamedText(session)
+            if let sessionID = session.activeAgentSessionID, saveInFlightSessionIDs.contains(sessionID) {
+                await waitForInFlightSave(sessionID: sessionID)
+                continue
+            }
+            session.saveDebounceTask?.cancel()
+            saves += 1
+            switch await saveSession(for: session.tabID) {
+            case .saved where session.needsSave || !session.pendingAssistantDelta.isEmpty:
+                break
+            case .saved, .notRequired:
+                return true
+            case .deferred, .failed:
+                if maxSaves == nil {
+                    return false
+                }
+            }
+            if let maxSaves, saves >= maxSaves {
+                return false
+            }
+        }
+        return true
+    }
+
+    private func tellWaitingWindowsChatIsFree(_ session: TabSession) {
+        guard savedChats.holder(of: session.activeAgentSessionID) === session else { return }
+        savedChats.tellWaitingWindows(about: session.activeAgentSessionID, chatIsFree: true)
+    }
+
+    private func tellWaitingWindowsAboutRun(of session: TabSession) {
+        // Loading a chat sets its run state too.
+        guard session.hasLoadedPersistedState, savedChats.holder(of: session.activeAgentSessionID) === session else { return }
+        guard !session.runState.isActive else {
+            savedChats.tellWaitingWindows(about: session.activeAgentSessionID, chatIsFree: false)
+            return
+        }
+        // Until its result is committed, the run keeps the chat here.
+        Task { [savedChats] in
+            await session.runLifecycle.waitForTerminalCommitCompletion()
+            savedChats.tellWaitingWindows(about: session.activeAgentSessionID, chatIsFree: true)
+        }
+    }
+
+    /// The chat that this window shows as being elsewhere is free, or its use there has changed.
+    func otherWindowChangedChat(of session: TabSession, isFree: Bool) {
+        guard windowClose == nil, sessions[session.tabID] === session, isShowing(session),
+              session.persistedLoadTask == nil
+        else { return }
+        let holder = savedChats.holder(of: session.activeAgentSessionID)
+        if let use = holder.flatMap({ $0.window?.currentUse(of: $0, countsShown: true) }) {
+            session.chatInOtherWindow = use
+            publishTranscriptPane(of: session)
+        } else if isFree {
+            onTabChanged(session.tabID)
+        }
+    }
+
+    func continueChatHere(tabID: UUID) {
+        guard tabID == currentTabID, let session = sessions[tabID], session.chatInOtherWindow != nil,
+              session.persistedLoadTask == nil
+        else { return }
+        onTabChanged(tabID, takesShownChat: true)
+    }
+
+    func showOtherWindowWithChat(tabID: UUID) {
+        guard let holder = savedChats.holder(of: sessions[tabID]?.activeAgentSessionID),
+              let workspaceID = holder.workspaceID, let windowID = holder.window?.windowID,
+              let window = WindowStatesManager.shared.window(withID: windowID)
+        else {
+            // The other window has closed since.
+            continueChatHere(tabID: tabID)
+            return
+        }
+        let route = AgentSessionDeepLinkRoute(workspaceID: workspaceID, tabID: holder.tabID, sessionID: holder.activeAgentSessionID)
+        Task { _ = await window.routeToAgentSession(route) }
     }
 
     // MARK: - Tab Management
 
-    private func onTabChanged(_ tabID: UUID?, allowDuringWorkspaceSwitch: Bool = false) {
+    private func onTabChanged(
+        _ tabID: UUID?,
+        allowDuringWorkspaceSwitch: Bool = false,
+        takesShownChat: Bool = false
+    ) {
+        shownTabID = isAgentModeActive ? tabID : nil
         sessionActivationGeneration &+= 1
         let activationGeneration = sessionActivationGeneration
         let shouldDeferForWorkspaceSwitch = !allowDuringWorkspaceSwitch && workspaceManager?.isSwitchingWorkspace == true
@@ -4606,7 +4823,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #if DEBUG
                 defer { test_afterTabActivationContinuation?(tabID, activationGeneration) }
             #endif
-            await loadSessionFromDisk(for: session)
+            await loadSessionFromDisk(for: session, takesShownChat: takesShownChat)
             guard sessionActivationGeneration == activationGeneration, currentTabID == tabID, sessions[tabID] === session else { return }
             workspaceSwitchInFlight = false
             applySessionToBindings(session)
@@ -4711,6 +4928,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             persistRunStateTransitionIfNeeded(for: session)
             republishTranscriptPresentationForRunStateChangeIfNeeded(session)
+            tellWaitingWindowsAboutRun(of: session)
         }
         // Initialize new session with current UI selection
         newSession.selectedAgent = selectedAgent
@@ -4724,6 +4942,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         } else {
             // A new chat takes the effort a run started without one would use, not the visible chat's.
             codexCoordinator.dropEffortScopedToOneChat(from: newSession)
+            dropClaudeEffort(from: newSession)
+            newSession.selectedModelRaw = providerBindingService.modelRawWithEffort(newSession.selectedModelRaw, for: selectedAgent)
         }
         if let draft = tabDraftText.removeValue(forKey: tabID) {
             newSession.draftText = draft
@@ -4731,6 +4951,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         newSession.editorTextInFile = editorTextOfDroppedTabs.removeValue(forKey: tabID)
         configureMCPStateObservation(for: newSession)
         return newSession
+    }
+
+    /// Leaves the model without an effort, so that it takes the last one picked.
+    private func dropClaudeEffort(from session: TabSession) {
+        guard session.selectedAgent.usesClaudeTooling else { return }
+        session.selectedModelRaw = ClaudeModelSpecifier(raw: session.selectedModelRaw).modelRawWithoutEffort
     }
 
     /// The workspace with the tab. After a switch, the editor can still store its text for a tab of
@@ -5028,7 +5254,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             modelRaw: indexEntry.agentModelRaw
         )
         session.selectedAgent = normalizedSelection.agent
-        session.selectedModelRaw = normalizedSelection.modelRaw
+        session.selectedModelRaw = providerBindingService.modelRawWithEffort(normalizedSelection.modelRaw, for: normalizedSelection.agent)
         session.selectedReasoningEffortRaw = indexEntry.agentReasoningEffortRaw
         session.acpModelParameterSelections = indexEntry.acpModelParameterSelections
         session.autoEditEnabled = indexEntry.autoEditEnabled
@@ -5087,7 +5313,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     }
 
     private func ensureApplyEditsApprovalSessionSync(for session: TabSession) {
-        guard session.applyEditsApprovalSubscriptionTask == nil else { return }
+        guard session.applyEditsApprovalSubscriptionTask == nil, session.lettingGo == nil else { return }
         let tabID = session.tabID
         let scope = applyEditsScope(for: tabID)
         let approvalStore = applyEditsApprovalStore
@@ -5100,20 +5326,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 updateGlobalDefault: false
             )
             let (subscriptionID, stream) = await approvalStore.subscribe(scope: scope)
-            await MainActor.run { [weak self] in
-                guard let self, let liveSession = sessions[tabID] else { return }
-                liveSession.applyEditsApprovalSubscriptionID = subscriptionID
+            await MainActor.run { [weak self, weak session] in
+                guard let self, let session, sessions[tabID] === session else { return }
+                session.applyEditsApprovalSubscriptionID = subscriptionID
             }
             for await snapshot in stream {
-                await MainActor.run { [weak self] in
-                    guard let self, let liveSession = sessions[tabID] else { return }
-                    applyEditsApprovalSnapshot(snapshot, to: liveSession)
+                await MainActor.run { [weak self, weak session] in
+                    guard let self, let session, sessions[tabID] === session else { return }
+                    applyEditsApprovalSnapshot(snapshot, to: session)
                 }
             }
-            await MainActor.run { [weak self] in
-                guard let self, let liveSession = sessions[tabID] else { return }
-                liveSession.applyEditsApprovalSubscriptionID = nil
-                liveSession.applyEditsApprovalSubscriptionTask = nil
+            await MainActor.run { [weak self, weak session] in
+                guard let self, let session, sessions[tabID] === session else { return }
+                session.applyEditsApprovalSubscriptionID = nil
+                session.applyEditsApprovalSubscriptionTask = nil
             }
         }
     }
@@ -5125,7 +5351,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let autoEditChanged = session.autoEditEnabled != snapshot.autoEditEnabled
         session.autoEditEnabled = snapshot.autoEditEnabled
         // A chat that is still loading has no rows to save yet. Its load saves a switch made meanwhile.
-        if autoEditChanged, session.mcpControlContext == nil, session.isSavedChatLoaded {
+        if autoEditChanged, session.mcpControlContext == nil, session.canBeSaved {
             session.isDirty = true
             scheduleSave(for: session.tabID)
         }
@@ -5682,6 +5908,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         else {
             throw PersistentBindingMutationError.blockedByOwnership
         }
+        // The text can't be saved with its own chat, and would end up in the other one.
+        guard targetSession.canBeSaved || targetSession.unsentMessage?.hasContent != true else {
+            throw PersistentBindingMutationError.blockedByUnsentText
+        }
 
         if let workspaceManager {
             guard workspaceManager.activeAgentSessionID(forTabID: targetSession.tabID) == targetCurrentSessionID else {
@@ -5790,7 +6020,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         applySessionToBindings(session)
     }
 
-    private func loadSessionFromDisk(for session: TabSession) async {
+    /// Loads the chat, unless another window keeps it. `takesShownChat` also takes one that the other
+    /// window has on screen.
+    private func loadSessionFromDisk(for session: TabSession, takesShownChat: Bool = false) async {
         #if DEBUG
             let loadStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
             let debugTabID = session.tabID
@@ -5822,7 +6054,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             #if DEBUG
                 logLoadTask(outcome: "joinedExistingTask")
             #endif
-            return
+            // The load that was running left the chat to the window that shows it.
+            guard takesShownChat, session.chatInOtherWindow == .open,
+                  session.persistedLoadTask == nil || session.persistedLoadTask == persistedLoadTask
+            else { return }
         }
         let startRevision = session.sourceItemsRevision
         let expectedBinding = session.persistentSessionBindingIdentity
@@ -5835,6 +6070,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         let persistedLoadTask = Task { [weak self] in
             guard let self else { return }
+            if let use = await freeChat(expectedSessionID, takesShownChat: takesShownChat) {
+                guard persistedLoadStillOwnsBinding(session, expectedBinding: expectedBinding) else { return }
+                session.chatInOtherWindow = use
+                publishTranscriptPane(of: session)
+                return
+            }
+            guard persistedLoadStillOwnsBinding(session, expectedBinding: expectedBinding) else {
+                // This window doesn't take the chat after all, and the other one has already let go of it.
+                if savedChats.holder(of: expectedSessionID) == nil {
+                    savedChats.tellWaitingWindows(about: expectedSessionID, chatIsFree: true)
+                }
+                return
+            }
+            savedChats.setHolder(session)
             await performPersistedSessionLoad(
                 for: session,
                 hydrationToken: hydrationToken,
@@ -5915,6 +6164,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// Records that the tab's saved chat wasn't applied, and publishes the pane so it offers Retry.
     private func recordRestorationFailure(for session: TabSession) {
         session.recordRestorationFailure()
+        savedChats.release(session.activeAgentSessionID, by: session)
+        publishTranscriptPane(of: session)
+    }
+
+    private func publishTranscriptPane(of session: TabSession) {
         if session.tabID == currentTabID, !isActiveUISyncSuppressed {
             syncTranscriptUIState()
         }
@@ -6184,6 +6438,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         codexCoordinator.restoreCodexSelection(from: agentSession, session: session)
         session.userAutoEditEnabled = autoEditEnabled
         codexCoordinator.normalizeCodexSelectionForSession(session, preservingExplicitEffort: true)
+        // A chat saved before chats had a Claude effort of their own gets one now. Its file gets it
+        // with the next save.
+        session.selectedModelRaw = providerBindingService.modelRawWithEffort(session.selectedModelRaw, for: session.selectedAgent)
+        session.savedModelRaw = agentSession.agentModel
 
         session.runState = payload.normalizedRunState
         session.providerSessionID = agentSession.providerSessionID
@@ -6370,12 +6628,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     /// Ensures a session exists for the given tab ID and loads any persisted state.
     /// Used by MCP tool handlers to ensure session is ready before accessing it.
-    func ensureSessionReady(tabID: UUID, reconnectActiveProviders: Bool = false) async -> TabSession {
+    func ensureSessionReady(
+        tabID: UUID,
+        reconnectActiveProviders: Bool = false,
+        takesShownChat: Bool = true
+    ) async -> TabSession {
         let session = session(for: tabID)
 
         // Load persisted session if we haven't already.
         if !session.hasLoadedPersistedState {
-            await loadSessionFromDisk(for: session)
+            await loadSessionFromDisk(for: session, takesShownChat: takesShownChat)
         }
 
         // Apply to bindings if this is the active tab
@@ -6393,6 +6655,26 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return session
     }
 
+    /// The tab's chat for a caller that only reads it. Loading it here would take it from the window
+    /// that has it.
+    func sessionToRead(tabID: UUID) async -> TabSession {
+        let session = session(for: tabID)
+        if let holder = await sessionInOtherWindow(session.activeAgentSessionID, workspaceID: session.workspaceID) {
+            return holder
+        }
+        return await ensureSessionReady(tabID: tabID)
+    }
+
+    func sessionInOtherWindow(_ sessionID: UUID?, workspaceID: UUID?) async -> TabSession? {
+        while isInOtherWindow(sessionID), let holder = savedChats.holder(of: sessionID), holder.workspaceID == workspaceID {
+            await holder.persistedLoadTask?.value
+            // Its tab can have got another chat during the wait.
+            guard savedChats.holder(of: sessionID) === holder, holder.workspaceID == workspaceID else { continue }
+            return holder.hasLoadedPersistedState ? holder : nil
+        }
+        return nil
+    }
+
     func activateRoutedAgentSession(
         tabID: UUID,
         sessionID: UUID?,
@@ -6401,16 +6683,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // A tab whose saved chat didn't load isn't ready. Reporting success would also make the
         // window's second activation of the route read the same file again.
         guard let sessionID else {
-            let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
-            return sessions[tabID] === session && session.isSavedChatLoaded ? .ready : .sessionNotFound
+            return await activateLinkedSession(tabID: tabID)
         }
 
         let currentBinding = sessions[tabID]?.activeAgentSessionID
             ?? workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspace.id)
         if currentBinding == sessionID {
-            let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
-            return sessions[tabID] === session && session.activeAgentSessionID == sessionID
-                && session.isSavedChatLoaded ? .ready : .sessionNotFound
+            return await activateLinkedSession(tabID: tabID, sessionID: sessionID)
         }
 
         if let existing = sessions[tabID], existing.runState.isActive || existing.isCodexCompactionInFlight {
@@ -6435,6 +6714,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             initialPerformanceSnapshot: session.transcriptPerformanceSnapshot
         )
 
+        // What this reads now is old once the other window has let go of the chat.
+        let wasInOtherWindow = isInOtherWindow(sessionID)
         let payload: AgentSessionHydrationPayload
         #if DEBUG
             let routePrepareStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
@@ -6504,8 +6785,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .sessionTabMismatch
         }
 
-        // A chat that isn't loaded can't be saved, so its unsent text stays in the composer.
-        let savesReplacedChat = session.activeAgentSessionID != nil && session.isSavedChatLoaded
+        let replacesChat = session.activeAgentSessionID != nil
         do {
             _ = try await rebindPersistentSession(
                 sessionID,
@@ -6514,12 +6794,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
         } catch PersistentBindingMutationError.blockedByOwnership {
             return .blockedByActiveDifferentSession
+        } catch PersistentBindingMutationError.blockedByUnsentText {
+            return .blockedByUnsentText
         } catch {
             return .sessionNotFound
         }
 
         prepareSessionForRouteActivation(session)
-        if savesReplacedChat {
+        if replacesChat {
             session.selectedWorkflow = nil
             session.returnedDraftTextNotShown = ""
             session.editorShowsReplacedChat = true
@@ -6532,6 +6814,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             transition: session.persistentBindingTransitionToken(),
             requestedSessionID: binding.sessionID
         )
+        guard !wasInOtherWindow, !isInOtherWindow(sessionID) else {
+            return await activateLinkedSession(tabID: tabID, sessionID: sessionID)
+        }
+        savedChats.setHolder(session)
         guard await applyPersistedHydration(payload, to: session, token: hydrationToken),
               // The load waits for the approval store, and a workspace switch can remove the session meanwhile.
               sessions[tabID] === session
@@ -6545,6 +6831,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         let hydrated = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
         return hydrated.activeAgentSessionID == sessionID && hydrated.hasLoadedPersistedState ? .ready : .sessionNotFound
+    }
+
+    /// Shows the chat that the tab is linked to, or where it is if another window keeps it.
+    private func activateLinkedSession(tabID: UUID, sessionID: UUID? = nil) async -> AgentRouteSessionActivationResult {
+        let session = await ensureSessionReady(tabID: tabID, reconnectActiveProviders: true, takesShownChat: false)
+        return sessions[tabID] === session && (sessionID == nil || session.activeAgentSessionID == sessionID)
+            && (session.isSavedChatLoaded || session.chatInOtherWindow != nil) ? .ready : .sessionNotFound
     }
 
     private func prepareSessionForRouteActivation(_ session: TabSession) {
@@ -7612,6 +7905,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if let refusal = refuseSendDuringCodexCompaction(session) {
             return refusal
         }
+        if session.lettingGo != nil {
+            return session.savedChatNotLoadedMessage
+        }
         switch origin {
         case .user:
             return isStartupPendingBeforeProviderOwnership(session)
@@ -8224,15 +8520,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    /// The chat that a start takes its worktrees from, in whichever window has it. The launch read it there.
+    private func explicitTabSource(tabID: UUID, sessionID: UUID) -> TabSession? {
+        guard let session = sessions[tabID], session.activeAgentSessionID == sessionID else { return nil }
+        guard isInOtherWindow(sessionID), let holder = savedChats.holder(of: sessionID) else { return session }
+        return holder.workspaceID == session.workspaceID ? holder : nil
+    }
+
     func mcpReconcileExplicitTabSpawnWorktreeBindings(
         sourceTabID: UUID,
         expectedSourceSessionID: UUID,
         expectedBindings: [AgentSessionWorktreeBinding],
         target: MCPSessionTarget
     ) throws {
-        guard let sourceSession = sessions[sourceTabID],
-              sourceSession.activeAgentSessionID == expectedSourceSessionID
-        else {
+        guard let sourceSession = explicitTabSource(tabID: sourceTabID, sessionID: expectedSourceSessionID) else {
             throw MCPError.invalidParams(
                 "agent_run.start could not validate the explicit-tab source Agent session for worktree inheritance."
             )
@@ -8272,8 +8573,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         expectedBindings: [AgentSessionWorktreeBinding],
         target: MCPSessionTarget
     ) throws {
-        guard let sourceSession = sessions[sourceTabID],
-              sourceSession.activeAgentSessionID == expectedSourceSessionID,
+        guard let sourceSession = explicitTabSource(tabID: sourceTabID, sessionID: expectedSourceSessionID),
               sourceSession.hasLoadedPersistedState,
               sourceSession.worktreeBindings == expectedBindings
         else {
@@ -8372,17 +8672,22 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         switch persistentBindingResolution(for: sessionID, using: resolutionSnapshot) {
         case let .unique(authoritativeTabID):
             if let live = sessions[authoritativeTabID], live.activeAgentSessionID == sessionID {
-                return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
+                return bindingState(of: live)
             }
             // Retain the scalar API's explicit-tab compatibility for a unique
             // persisted claim whose live session has not yet joined the map.
             if let tabID, let live = sessions[tabID], live.activeAgentSessionID == sessionID {
-                return live.hasLoadedPersistedState ? .hydrated(live.worktreeBindings) : .unhydrated
+                return bindingState(of: live)
             }
             return .unhydrated
         case .notFound, .ambiguous:
             return .unavailable
         }
+    }
+
+    private func bindingState(of session: TabSession) -> AgentSessionWorktreeBindingState {
+        let source = savedChats.holder(of: session.activeAgentSessionID) ?? session
+        return source.hasLoadedPersistedState ? .hydrated(source.worktreeBindings) : .unhydrated
     }
 
     func worktreeBindingState(
@@ -8430,7 +8735,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         tabID: UUID?
     ) async -> AgentSessionWorktreeBindingState {
         guard let tabID else { return .unavailable }
-        let session = await ensureSessionReady(tabID: tabID)
+        let session = await sessionToRead(tabID: tabID)
         guard session.activeAgentSessionID == sessionID,
               !session.worktreeBindingTransitionInProgress
         else { return .unavailable }
@@ -8448,6 +8753,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return .unavailable
         }
         return state
+    }
+
+    /// A change of the chat's worktrees here wouldn't reach the window that has the chat.
+    func requireChatInThisWindow(_ sessionID: UUID) throws {
+        guard !isInOtherWindow(sessionID) else {
+            throw MCPError.invalidParams(AgentChatInOtherWindow.open.message + " Change its worktrees from that window.")
+        }
     }
 
     func requireLiveAgentSession(_ sessionID: UUID) throws {
@@ -8558,6 +8870,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         syncStatusPillsUIState()
         defer {
             session.isChangingExecutionLocation = false
+            tellWaitingWindowsChatIsFree(session)
             if tabID == currentTabID {
                 syncComposerUIState(tabID: tabID)
                 syncStatusPillsUIState()
@@ -8599,11 +8912,18 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         guard let session = try authoritativeLiveSession(for: sessionID) else {
             throw MCPError.invalidParams("The requested agent session is not currently available.")
         }
+        try requireChatInThisWindow(sessionID)
         guard !session.worktreeBindingTransitionInProgress else {
             throw ExecutionLocationTransitionError.stale
         }
         session.worktreeBindingTransitionInProgress = true
-        defer { session.worktreeBindingTransitionInProgress = false }
+        defer {
+            session.worktreeBindingTransitionInProgress = false
+            // An agent that prepares its first run still has to start it.
+            if case .initialSend = intent {} else {
+                tellWaitingWindowsChatIsFree(session)
+            }
+        }
         if let startupContext {
             WorktreeStartupInstrumentation.record(.bindingTransitionStarted, context: startupContext)
         }
@@ -9811,7 +10131,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// using it would run without its history, or report an empty chat as the saved one.
     func requireSavedChatLoadedForMCP(_ session: TabSession) throws {
         if let message = session.savedChatNotLoadedMessage {
-            throw MCPError.invalidParams(message)
+            let advice = session.chatInOtherWindow == .running ? " Wait until that run ends, or use it from that window." : ""
+            throw MCPError.invalidParams(message + advice)
         }
     }
 
@@ -9852,11 +10173,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 allowMatchingControlledSession: workspaceAuthority.allowMatchingControlledSession
             )
         }
-        let normalized = normalizedSelection(
-            agentRaw: agentRaw ?? session.selectedAgent.rawValue,
-            modelRaw: modelRaw ?? session.selectedModelRaw,
-            preserveUnavailableAgent: true
-        )
+        // A call that names none of them leaves the chat's own selection alone.
+        let namesSelection = agentRaw != nil || modelRaw != nil || reasoningEffortRaw != nil
+        let normalized = namesSelection
+            ? normalizedSelection(
+                agentRaw: agentRaw ?? session.selectedAgent.rawValue,
+                modelRaw: modelRaw ?? session.selectedModelRaw,
+                preserveUnavailableAgent: true
+            )
+            : .init(agent: session.selectedAgent, modelRaw: session.selectedModelRaw)
         if session.activeAgentSessionID != nil,
            normalized.agent != session.selectedAgent,
            !canSelectAgent(normalized.agent, for: session)
@@ -9902,7 +10227,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             )
         }
         session.selectedAgent = normalized.agent
-        session.selectedModelRaw = normalized.modelRaw
+        session.selectedModelRaw = providerBindingService.modelRawWithEffort(
+            normalized.modelRaw,
+            for: normalized.agent,
+            current: previousAgent == normalized.agent ? session.selectedModelRaw : nil
+        )
         if let reasoningEffortRaw {
             session.selectedReasoningEffortRaw = reasoningEffortRaw
         }
@@ -9911,10 +10240,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // tri-state policy's per-provider override never goes stale on an already-active
         // MCP-controlled session (sub-agent or top-level).
         _ = refreshMCPPermissionProfileIfNeeded(for: session)
-        codexCoordinator.normalizeCodexSelectionForSession(
-            session,
-            preservingExplicitEffort: reasoningEffortRaw != nil
-        )
+        if namesSelection {
+            codexCoordinator.normalizeCodexSelectionForSession(
+                session,
+                preservingExplicitEffort: reasoningEffortRaw != nil
+            )
+        }
         // Record last-used effort for the MCP path so the in-memory fallback
         // used by `normalizeCodexSelectionForSession` stays current.  The UI path
         // records this via the `@Published selectedReasoningEffortRaw` didSet, but
@@ -9936,8 +10267,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if tabID == currentTabID {
             applySessionToBindings(session)
         }
-        if session.activeAgentSessionID != nil {
-            scheduleSave(for: tabID)
+        // Also if the chat had the named selection already: a new chat's file doesn't exist yet.
+        if namesSelection {
+            savePick(in: session)
         }
         handleObservedMCPStateChange(for: session)
     }
@@ -14677,7 +15009,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func resolvedSessionDisplayName(for tabID: UUID) -> String {
         let workspace = chatWorkspace(for: tabID, session: sessions[tabID])
+        // An archived chat can be written once more after its tab has moved to the archive.
         let tab = workspace?.composeTabs.first { $0.id == tabID }
+            ?? workspace?.stashedTabs.first { $0.tab.id == tabID }?.tab
         return normalizedSessionTitle(tab?.name ?? workspaceManager?.composeTabName(with: tabID))
     }
 
@@ -15780,7 +16114,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 ))
             }
         }
-        guard flushedSessionClaims.allSatisfy({ removalPreflightSessionClaim(for: $0.tabID) == $0 }) else {
+        guard flushedSessionClaims.allSatisfy({ claim in
+            let current = removalPreflightSessionClaim(for: claim.tabID)
+            return reason == .stash ? current.hasSameMessages(as: claim) : current == claim
+        }) else {
             return .abort(.init(
                 stage: .requiredSessionFlush,
                 tabID: nil,
@@ -15878,14 +16215,50 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let capturedBoundSessionIDByTabID = Dictionary(
             uniqueKeysWithValues: orderedRuntimeCleanupTabIDs.map { ($0, boundSessionID(for: $0)) }
         )
+        // During a save, the tab can have been restored, or another window can have taken the chat.
+        func isStillStashed(_ tabID: UUID, _ session: TabSession) -> Bool {
+            let boundID = capturedBoundSessionIDByTabID[tabID] ?? nil
+            guard sessions[tabID] === session, boundID == nil || boundSessionID(for: tabID) == boundID else { return false }
+            guard let workspaceManager else { return true }
+            return workspaceManager.activeWorkspaceID == workspaceID
+                && workspaceManager.activeWorkspace?.composeTabs.contains { $0.id == tabID } == false
+        }
+        var keptTabIDs: Set<UUID> = []
         for tabID in orderedRuntimeCleanupTabIDs {
             if let capturedSession = capturedSessionsByTabID[tabID] ?? nil,
                sessions[tabID] === capturedSession
             {
                 if reason == .stash {
-                    writeBeforeDrop(capturedSession)
+                    runService.returnWaitingMessages(session: capturedSession, beforeDrop: true)
+                    let isSaved = await saveBeforeLettingGo(capturedSession, maxSaves: 3)
+                    guard isStillStashed(tabID, capturedSession) else {
+                        keptTabIDs.insert(tabID)
+                        continue
+                    }
+                    if isSaved {
+                        writeBeforeDrop(capturedSession)
+                    } else {
+                        // The run has already lost its connection to the tab, so the chat comes back without it.
+                        let wasRunning = capturedSession.runState.isActive
+                        await endRuntime(of: capturedSession)
+                        await cleanupMCPRunRoutingIfPresent(
+                            boundSessionID: capturedBoundSessionIDByTabID[tabID] ?? nil,
+                            liveSession: capturedSession,
+                            reason: "compose_tab_restored"
+                        )
+                        // It doesn't come back if it was deleted from the archive meanwhile.
+                        if await promptManager?.restoreStashedComposeTab(containingTabID: tabID) != nil {
+                            configureMCPStateObservation(for: capturedSession)
+                            keptTabIDs.insert(tabID)
+                            let message = "The chat couldn't be saved, so it's still open." + (wasRunning ? " Its run was stopped." : "")
+                            issues.append(.init(tabID: tabID, reason: reason, message: message))
+                            continue
+                        }
+                    }
                 }
-                sessions.removeValue(forKey: tabID)
+                if sessions[tabID] === capturedSession {
+                    sessions.removeValue(forKey: tabID)
+                }
                 // A chat whose file couldn't take the text keeps it with the tab until the app quits.
                 if reason == .stash, capturedSession.needsSave {
                     tabDraftText[tabID] = capturedSession.draftText
@@ -15896,9 +16269,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // Drop any sidebar attention / observed run-state for tabs that are
         // going away so we don't leave dangling entries referring to dead IDs.
         if workspaceManager == nil || workspaceManager?.activeWorkspaceID == workspaceID {
-            cleanupSidebarRunAttention(tabIDs: runtimeCleanupTabIDs)
+            cleanupSidebarRunAttention(tabIDs: runtimeCleanupTabIDs.subtracting(keptTabIDs))
         }
-        for tabID in orderedRuntimeCleanupTabIDs {
+        for tabID in orderedRuntimeCleanupTabIDs where !keptTabIDs.contains(tabID) {
             #if DEBUG
                 if let test_composeTabRemovalTeardownObserver {
                     await test_composeTabRemovalTeardownObserver(tabID)
@@ -16172,7 +16545,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         // The session holds less than the chat's file, so writing it would replace the chat. Not a
         // failure: the session stays dirty, and the save after the chat loads writes the edit.
-        guard session.isSavedChatLoaded else {
+        guard mayWriteChat(of: session) else {
             #if DEBUG
                 AgentModePerfDiagnostics.event("save.session.skipped", tabID: tabID, fields: ["reason": "savedChatNotLoaded"])
             #endif
@@ -16476,11 +16849,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             // A concurrent edit still needs the first save's destination.
             saveOwner(saveToken)?.persistedSourceFileURL = fileURL
             saveOwner(saveToken)?.savedUnsentMessage = agentSession.unsentMessage
-            guard isSaveCommitTokenCurrent(saveToken) else {
+            saveOwner(saveToken)?.savedModelRaw = agentSession.agentModel
+            guard saveOwner(saveToken)?.sourceItemsRevision == saveToken.sourceItemsRevision else {
                 requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
                 return .deferred("The session changed while persistence was committing.")
             }
-            session.isDirty = false
+            if isSaveCommitTokenCurrent(saveToken) {
+                session.isDirty = false
+            } else {
+                // The file has the rows, but a setting changed meanwhile or another save was requested.
+                requestFreshSaveForCurrentOwner(sessionID: sessionID, fallbackSession: session)
+            }
             session.lastUserMessageAt = lastUserMessageAt
             if let lastUserMessageAt {
                 sessionIndexStore.setSortDate(lastUserMessageAt, forTabID: tabID)
@@ -16542,6 +16921,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #endif
     }
 
+    /// A session that has let go of its chat may still hold it, also while its window closes. Another
+    /// window can have changed the file since.
+    private func mayWriteChat(of session: TabSession) -> Bool {
+        session.canBeSaved
+            && (session.activeAgentSessionID == nil || savedChats.holder(of: session.activeAgentSessionID) === session)
+    }
+
     private func loadBeforeDrop(_ session: TabSession) async {
         guard session.hasEditsWaitingForLoad else { return }
         await loadSessionFromDisk(for: session)
@@ -16562,7 +16948,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let saveIsRunning = session.activeAgentSessionID.map { saveInFlightSessionIDs.contains($0) } ?? false
         guard !AppLaunchConfiguration.current.suppressesAgentSessionPersistence
             || bypassesAgentSessionPersistenceSuppressionForTesting,
-            session.needsSave || saveIsRunning, session.isSavedChatLoaded,
+            session.needsSave || saveIsRunning, mayWriteChat(of: session),
             session.activeAgentSessionID != nil || !session.items.isEmpty
         else { return }
         guard let workspace = workspaceForSaving(session), let sessionID = ensureSessionBoundToTab(session) else {
@@ -16629,7 +17015,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         capturedSession.saveDebounceTask?.cancel()
         switch await saveSession(for: tabID) {
         case .saved:
-            guard !capturedSession.needsSave else {
+            // Every save of the workspace asks for one of this chat too, and that can come during this
+            // one. An archive goes on then: it writes a chat that needs a save again when it drops it.
+            let isSaved = waitsForLoadOfEditedChat
+                ? capturedSession.unsentMessage == capturedSession.savedUnsentMessage
+                : !capturedSession.needsSave
+            guard isSaved else {
                 return .failure(.init(
                     operation: .save,
                     tabID: tabID,
@@ -16960,6 +17351,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
             }
             sourceSnapshot.applySessionSettings(to: destinationSession)
+            // After its first chat, the source tab has only a model until an effort is picked in it.
+            destinationSession.selectedModelRaw = providerBindingService.modelRawWithEffort(
+                destinationSession.selectedModelRaw,
+                for: destinationSession.selectedAgent
+            )
             if !pendingState.isEmpty {
                 installPendingUserTurnState(pendingState, on: destinationSession)
             }
@@ -17024,6 +17420,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             clearPendingUserTurnState(on: sourceSession)
             // The source tab stays open for the next chat, which must not start at this one's effort.
             codexCoordinator.dropEffortScopedToOneChat(from: sourceSession)
+            dropClaudeEffort(from: sourceSession)
             clearComposerDraftIfUnchanged(for: claim)
             return result
         }
@@ -22156,14 +22553,23 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // can still be named.
         guard let tab = workspaceManager?.activeWorkspace?.composeTabs.first(where: { $0.id == target.tabID }),
               tab.activeAgentSessionID == identitySessionID,
-              session?.activeAgentSessionID == identitySessionID,
-              promptManager?.renameComposeTab(target.tabID, to: validatedName, onlyIfDefaultName: true) == true
+              session?.activeAgentSessionID == identitySessionID
         else { return nil }
+        let otherWindow = isInOtherWindow(identitySessionID) ? savedChats.holder(of: identitySessionID) : nil
+        if let otherWindow {
+            // That window writes the file, so it decides. It keeps a name that the user gave the chat there.
+            guard ComposeTabState.isDefaultName(tab.name), let window = otherWindow.window,
+                  window.promptManager?.renameComposeTab(otherWindow.tabID, to: validatedName, onlyIfDefaultName: true) == true
+            else { return nil }
+            window.renameSession(tabID: otherWindow.tabID, to: validatedName)
+        }
+        guard promptManager?.renameComposeTab(target.tabID, to: validatedName, onlyIfDefaultName: true) == true else { return nil }
         guard let identitySessionID, let session else { return validatedName }
         if var entry = ownerValidatedSessionIndex[identitySessionID] {
             entry.name = validatedName
             applyLocalSessionIndexUpsert(entry)
         }
+        guard otherWindow == nil else { return validatedName }
         session.isDirty = true
         scheduleSave(for: target.tabID)
         handleObservedMCPStateChange(for: session)
@@ -22188,7 +22594,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             applyLocalSessionIndexUpsert(entry)
         }
 
-        if let session = sessions[tabID], session.activeAgentSessionID == sessionID {
+        if isInOtherWindow(sessionID), let holder = savedChats.holder(of: sessionID) {
+            holder.window?.renameSession(tabID: holder.tabID, to: validatedName)
+        } else if let session = sessions[tabID], session.activeAgentSessionID == sessionID {
             session.isDirty = true
             scheduleSave(for: tabID)
             handleObservedMCPStateChange(for: session)

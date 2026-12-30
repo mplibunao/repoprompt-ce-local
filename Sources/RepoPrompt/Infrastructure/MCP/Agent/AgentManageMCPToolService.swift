@@ -365,6 +365,10 @@ struct AgentManageMCPToolService {
 
         for session in agentModeVM.sessions.values {
             guard let activeSessionID = session.activeAgentSessionID else { continue }
+            // This session holds nothing of a chat that another window took. Its saved entry does.
+            if session.chatInOtherWindow != nil, entriesByID[activeSessionID] != nil {
+                continue
+            }
             let tabName = targetWindow.workspaceManager.composeTab(with: session.tabID)?.name
             // A chat that's idle in this window can be running in another one.
             let runState = session.runState.isActive ? session.runState : activeRunStates[activeSessionID] ?? session.runState
@@ -833,6 +837,7 @@ struct AgentManageMCPToolService {
                     originatingConnectionID: metadata.connectionID,
                     taskLabelKind: selection.taskLabelKind,
                     startPending: false,
+                    // Resuming a chat doesn't change who created it.
                     markSessionAsMCPOriginated: false,
                     requireInactiveRunState: hasExplicitConfigurationChange
                 )
@@ -1132,14 +1137,19 @@ struct AgentManageMCPToolService {
             }
 
             let candidate: CleanupSessionCandidate?
+            // Only its file knows who started a chat that isn't loaded here, and its provider conversation.
+            var unloadedChat: AgentSession?
             do {
                 if let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID) {
+                    if !liveSession.hasLoadedPersistedState {
+                        unloadedChat = try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
+                    }
                     candidate = CleanupSessionCandidate(
                         sessionID: sessionID,
                         name: targetWindow.workspaceManager.composeTab(with: liveSession.tabID)?.name ?? "Agent Session",
                         tabID: liveSession.tabID,
                         isLive: true,
-                        isMCPOriginated: liveSession.isMCPOriginated,
+                        isMCPOriginated: unloadedChat?.isMCPOriginated ?? liveSession.isMCPOriginated,
                         runStateRaw: liveSession.runState.rawValue,
                         isEffectivelyActive: isEffectivelyActive(liveSession, in: agentModeVM)
                     )
@@ -1284,6 +1294,9 @@ struct AgentManageMCPToolService {
                         workspace
                     )
                     durableDeletionCommitted = true
+                    if let unloadedChat {
+                        providerCleanupOutcome = await agentModeVM.cleanupProviderConversationForPersistedAgentSession(unloadedChat)
+                    }
                     #if DEBUG
                         AgentModePerfDiagnostics.durationEvent(
                             "cleanup.sessions.deleteOpen",
@@ -1518,17 +1531,19 @@ struct AgentManageMCPToolService {
 
     /// The live session that `reference` names, loaded, or nil when no live session has that ID. A
     /// chat that isn't loaded throws, because it has no messages in memory and would read as empty.
-    /// The tab can also be linked to another chat while this one loads.
+    /// The tab can also be linked to another chat while this one loads. A chat that another window has
+    /// is read there.
     private func loadedLiveSession(
         reference: String,
+        workspace: WorkspaceModel,
         agentModeVM: AgentModeViewModel
     ) async throws -> (sessionID: UUID, session: AgentModeViewModel.TabSession)? {
         let normalizedReference = reference.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let sessionID = UUID(uuidString: normalizedReference),
-              let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID)
-        else {
-            return nil
+        guard let sessionID = UUID(uuidString: normalizedReference) else { return nil }
+        if let session = await agentModeVM.sessionInOtherWindow(sessionID, workspaceID: workspace.id) {
+            return (sessionID, session)
         }
+        guard let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID) else { return nil }
         let session = await agentModeVM.ensureSessionReady(tabID: liveSession.tabID)
         guard session.activeAgentSessionID == sessionID else {
             throw MCPError.invalidParams("The requested Agent session changed while its transcript was loading.")
@@ -1553,7 +1568,7 @@ struct AgentManageMCPToolService {
         workspace: WorkspaceModel,
         agentModeVM: AgentModeViewModel
     ) async throws -> (sessionID: UUID, name: String?, transcript: AgentTranscript) {
-        if let (sessionID, hydrated) = try await loadedLiveSession(reference: reference, agentModeVM: agentModeVM) {
+        if let (sessionID, hydrated) = try await loadedLiveSession(reference: reference, workspace: workspace, agentModeVM: agentModeVM) {
             let liveName = agentModeVM.sessionIndex[sessionID]?.name
             return (sessionID, liveName, hydrated.transcript)
         }
@@ -1567,7 +1582,7 @@ struct AgentManageMCPToolService {
         targetWindow: WindowState,
         agentModeVM: AgentModeViewModel
     ) async throws -> HandoffSessionInfo {
-        if let (sessionID, hydrated) = try await loadedLiveSession(reference: reference, agentModeVM: agentModeVM) {
+        if let (sessionID, hydrated) = try await loadedLiveSession(reference: reference, workspace: workspace, agentModeVM: agentModeVM) {
             let liveName = targetWindow.workspaceManager.composeTab(with: hydrated.tabID)?.name
                 ?? agentModeVM.sessionIndex[sessionID]?.name
                 ?? "Agent Session"

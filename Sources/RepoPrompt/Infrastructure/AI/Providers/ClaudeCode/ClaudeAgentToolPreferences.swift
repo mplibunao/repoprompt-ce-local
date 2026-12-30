@@ -391,6 +391,11 @@ struct ClaudeAgentToolPreferences {
         agentKind: AgentProviderKind,
         defaults: UserDefaults = .standard
     ) -> ClaudeCodeEffortLevel {
+        if let own = ClaudeModelSpecifier(raw: modelRaw).effortLevel,
+           isEffort(own, supportedForModelRaw: modelRaw, agentKind: agentKind)
+        {
+            return own
+        }
         if let stored = storedEffortLevel(forModelRaw: modelRaw, agentKind: agentKind, defaults: defaults) {
             return stored
         }

@@ -541,7 +541,7 @@ struct MCPOracleToolService {
             )
         }
 
-        let hydratedSession = await agentModeViewModel.ensureSessionReady(tabID: tabID)
+        let hydratedSession = await agentModeViewModel.sessionToRead(tabID: tabID)
         guard hydratedSession.activeAgentSessionID == storedSessionID else {
             return AgentOracleOwner(
                 agentSessionID: storedSessionID,

@@ -302,6 +302,30 @@ final class AgentModeProviderBindingService {
         )
     }
 
+    /// `modelRaw` with an effort of its own. A Claude chat needs one, or an effort picked in another
+    /// chat would change it. If `current` is the same model, its effort stays. Otherwise the model
+    /// starts at the last effort picked for it. Claude's own default has none until one is picked.
+    func modelRawWithEffort(
+        _ modelRaw: String,
+        for agentKind: AgentProviderKind,
+        current: String? = nil
+    ) -> String {
+        let model = ClaudeModelSpecifier(raw: modelRaw)
+        guard agentKind.usesClaudeTooling, model.effortLevel == nil else { return modelRaw }
+        let base = model.modelRawWithoutEffort
+        let supportedEfforts = AgentModelCatalog.supportedClaudeEfforts(forSelectedModelRaw: base, agentKind: agentKind)
+        guard !supportedEfforts.isEmpty else { return modelRaw }
+        let currentModel = ClaudeModelSpecifier(raw: current)
+        if currentModel.modelRawWithoutEffort.caseInsensitiveCompare(base) == .orderedSame,
+           let effort = currentModel.effortLevel, supportedEfforts.contains(effort)
+        {
+            return ClaudeModelSpecifier.encodedRaw(baseModelRaw: base, effort: effort)
+        }
+        guard model.baseModel != nil else { return modelRaw }
+        let effort = claudeEffortLevel(forModelRaw: base, agentKind: agentKind)
+        return ClaudeModelSpecifier.encodedRaw(baseModelRaw: base, effort: effort)
+    }
+
     func bumpRevision(for providerID: AgentProviderBindingID) {
         preferences.bumpRevision(for: providerID)
     }

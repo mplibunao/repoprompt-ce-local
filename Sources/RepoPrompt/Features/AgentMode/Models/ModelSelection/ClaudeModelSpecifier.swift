@@ -62,6 +62,11 @@ struct ClaudeModelSpecifier: Equatable {
         return baseModel
     }
 
+    /// The model's ID alone, which is "default" for Claude's own default.
+    var modelRawWithoutEffort: String {
+        baseModel ?? AgentModel.defaultModel.rawValue
+    }
+
     var explicitEffortLevel: ClaudeCodeEffortLevel? {
         effortLevel
     }

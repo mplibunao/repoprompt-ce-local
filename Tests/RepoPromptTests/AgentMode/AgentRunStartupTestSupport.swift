@@ -647,6 +647,13 @@ import XCTest
             let cancelledAtFinish: Bool
         }
 
+        /// A model ID, with its effort, that a running process was told to use.
+        struct AppliedModel: Equatable {
+            let runtime: Int
+            let model: String?
+        }
+
+        private(set) var appliedModels: [AppliedModel] = []
         private(set) var runtimes: [StartupTestClaudeRuntime] = []
         /// The process run ID each runtime was created for, in creation order.
         private(set) var runtimeRunIDs: [UUID] = []
@@ -754,6 +761,10 @@ import XCTest
             await ServerNetworkManager.shared
                 .debugPendingPolicySnapshot(for: AgentProviderKind.claudeMCPClientID)
                 .count { $0.runID == runID }
+        }
+
+        fileprivate func recordAppliedModel(_ model: String?, runtime: Int) {
+            appliedModels.append(.init(runtime: runtime, model: model))
         }
 
         fileprivate func recordProcessStart(runtime: Int) async {
@@ -966,7 +977,9 @@ import XCTest
             NativeAgentRuntimeSessionRef(sessionID: startedSessionID ?? "startup-test-claude")
         }
 
-        func applyModelAndEffort(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws {}
+        func applyModelAndEffort(model: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws {
+            await recorder.recordAppliedModel(model, runtime: index)
+        }
 
         func reconcileModelAndEffort(model _: String?, effortLevel _: NativeAgentRuntimeEffortLevel?) async throws -> Bool {
             try await recorder.recordReconcile()

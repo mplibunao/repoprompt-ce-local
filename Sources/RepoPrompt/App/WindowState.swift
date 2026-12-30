@@ -202,6 +202,12 @@ class WindowState: ObservableObject {
     /// Reference to the NSWindow this state is associated with
     weak var nsWindow: NSWindow?
     private var windowDelegateProxy: InterceptingWindowDelegateProxy?
+    #if DEBUG
+        /// Gets each warning instead of a sheet.
+        var test_warningObserver: ((_ title: String, _ message: String) -> Void)?
+        /// Runs when Cmd-W or the title menu has finished stashing a chat, or was refused.
+        var test_stashDidFinish: (() -> Void)?
+    #endif
 
     // MARK: - Agent Mode Titlebar Accessory
 
@@ -890,7 +896,7 @@ class WindowState: ObservableObject {
             return
         }
 
-        Task { await promptManager.stashTab(activeTabID) }
+        Task { await stashChat(activeTabID) }
     }
 
     /// Starts a new Agent session tab (mirrors the titlebar "New Session" control).
@@ -1100,10 +1106,22 @@ class WindowState: ObservableObject {
     }
 
     private func presentAgentChatHandoffInstructionsTooLongFeedback(count: Int, maximum: Int) {
+        showWarning(
+            "Handoff Instructions Too Long",
+            "The saved default contains \(count) characters; the maximum is \(maximum). Shorten or clear it in Settings → Agent Mode → Handoff Instructions, then try again."
+        )
+    }
+
+    private func showWarning(_ title: String, _ message: String) {
+        #if DEBUG
+            if let test_warningObserver {
+                return test_warningObserver(title, message)
+            }
+        #endif
         guard !isClosing, let window = nsWindow, window.attachedSheet == nil else { return }
         let alert = NSAlert()
-        alert.messageText = "Handoff Instructions Too Long"
-        alert.informativeText = "The saved default contains \(count) characters; the maximum is \(maximum). Shorten or clear it in Settings → Agent Mode → Handoff Instructions, then try again."
+        alert.messageText = title
+        alert.informativeText = message
         alert.alertStyle = .warning
         alert.addButton(withTitle: "OK")
         alert.beginSheetModal(for: window)
@@ -1113,13 +1131,21 @@ class WindowState: ObservableObject {
         guard agentChatTitleClusterMenuTargetIsValid(target) else { return }
         Task { @MainActor [weak self] in
             guard let self, agentChatTitleClusterMenuTargetIsValid(target) else { return }
-            await promptManager.stashTab(
-                target.tabID,
-                isMutationContextCurrent: { [weak self] in
-                    self?.agentChatTitleClusterMenuTargetIsValid(target) == true
-                }
-            )
+            await stashChat(target.tabID) { [weak self] in
+                self?.agentChatTitleClusterMenuTargetIsValid(target) == true
+            }
         }
+    }
+
+    /// Stashes the chat, or shows why the app refuses to.
+    private func stashChat(_ tabID: UUID, isMutationContextCurrent: (@MainActor () -> Bool)? = nil) async {
+        let report = await promptManager.stashTab(tabID, isMutationContextCurrent: isMutationContextCurrent)
+        if let reason = report.rejections.first?.message ?? report.cleanupIssues.first?.message {
+            showWarning("Chat Not Stashed", reason)
+        }
+        #if DEBUG
+            test_stashDidFinish?()
+        #endif
     }
 
     private func renameAgentChatFromTitlebar(target: AgentChatOptionsMenuTarget) {
@@ -1476,6 +1502,12 @@ class WindowState: ObservableObject {
                 workspace: activeWorkspace
             )
             guard activationResult == .ready else {
+                if activationResult == .blockedByUnsentText {
+                    showWarning(
+                        "Chat Not Opened",
+                        "This tab's message box has text for another chat, which isn't loaded in this window. Move or delete the text, then open the chat again."
+                    )
+                }
                 return agentSessionRouteResult(for: activationResult)
             }
         }
@@ -1545,6 +1577,8 @@ class WindowState: ObservableObject {
             .sessionMismatch
         case .blockedByActiveDifferentSession:
             .blockedByActiveDifferentSession
+        case .blockedByUnsentText:
+            .blockedByUnsentText
         }
     }
 

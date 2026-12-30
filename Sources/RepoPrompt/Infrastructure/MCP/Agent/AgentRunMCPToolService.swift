@@ -2917,7 +2917,11 @@ struct AgentRunMCPToolService {
         registration suppliedRegistration: AgentRunSessionStore.Registration? = nil,
         agentModeVM: AgentModeViewModel
     ) async -> AgentRunMCPSnapshot {
-        let registration = suppliedRegistration ?? agentModeVM.mcpRegistration(sessionID: sessionID)
+        var registration = suppliedRegistration ?? agentModeVM.mcpRegistration(sessionID: sessionID)
+        if registration == nil, (try? agentModeVM.authoritativeLiveSession(for: sessionID)) != nil {
+            // Another window took the chat after its run had ended. The result is still here.
+            registration = await AgentRunSessionStore.currentRegistration(for: sessionID)
+        }
         let storedSnapshot: AgentRunMCPSnapshot? = if let registration {
             await AgentRunSessionStore.snapshot(for: registration)
         } else {

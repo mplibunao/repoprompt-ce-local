@@ -1563,6 +1563,13 @@ struct AgentModeChatDetailView: View {
         transcriptSnapshot.panePresentation
     }
 
+    private var showsMessageBox: Bool {
+        if case .inOtherWindow(_, showsMessageBox: false) = panePresentation {
+            return false
+        }
+        return true
+    }
+
     private var dynamicSummaryLockTargetTurnID: UUID? {
         transcriptPresentation.metadata.dynamicSummaryLockTargetTurnID
     }
@@ -1888,29 +1895,31 @@ struct AgentModeChatDetailView: View {
                 }
 
                 // Floating input bar
-                AgentInputBar(
-                    agentModeVM: agentModeVM,
-                    composerUI: agentModeVM.ui.composer,
-                    statusPillsUI: agentModeVM.ui.statusPills,
-                    openContextDrawerFiles: openContextDrawerFiles,
-                    oracleViewModel: oracleViewModel,
-                    promptManager: promptManager,
-                    workspaceSearchService: workspaceSearchService,
-                    selectionCoordinator: selectionCoordinator,
-                    runtimeVM: runtimeVM,
-                    windowID: windowID,
-                    currentTabID: currentTabID,
-                    resetTextFieldTrigger: $resetTextFieldTrigger,
-                    composerBottomInset: Binding(
-                        get: { composerBottomInset },
-                        set: { composerBottomInset = $0 }
-                    ),
-                    transcriptBottomClearance: Binding(
-                        get: { transcriptBottomClearance },
-                        set: { transcriptBottomClearance = $0 }
-                    ),
-                    isFocused: _isInputFocused
-                )
+                if showsMessageBox {
+                    AgentInputBar(
+                        agentModeVM: agentModeVM,
+                        composerUI: agentModeVM.ui.composer,
+                        statusPillsUI: agentModeVM.ui.statusPills,
+                        openContextDrawerFiles: openContextDrawerFiles,
+                        oracleViewModel: oracleViewModel,
+                        promptManager: promptManager,
+                        workspaceSearchService: workspaceSearchService,
+                        selectionCoordinator: selectionCoordinator,
+                        runtimeVM: runtimeVM,
+                        windowID: windowID,
+                        currentTabID: currentTabID,
+                        resetTextFieldTrigger: $resetTextFieldTrigger,
+                        composerBottomInset: Binding(
+                            get: { composerBottomInset },
+                            set: { composerBottomInset = $0 }
+                        ),
+                        transcriptBottomClearance: Binding(
+                            get: { transcriptBottomClearance },
+                            set: { transcriptBottomClearance = $0 }
+                        ),
+                        isFocused: _isInputFocused
+                    )
+                }
             }
             .frame(maxHeight: .infinity)
         }
@@ -2427,6 +2436,8 @@ struct AgentModeChatDetailView: View {
             restoringPaneView
         case .unavailable:
             unavailablePaneView
+        case let .inOtherWindow(use, _):
+            otherWindowPaneView(use)
         }
         runningIndicatorSlot
         if let request = runInteractionSnapshot.pendingCodexHookReview {
@@ -5969,18 +5980,45 @@ struct AgentModeChatDetailView: View {
     /// Retry is offered only when a tab is selected. During a workspace switch the pane can describe
     /// a tab that isn't selected yet, and a retry for that tab does nothing.
     private var unavailablePaneView: some View {
+        messagePaneView("This saved conversation could not be loaded.", identifier: "agentTranscript.unavailable") { tabID in
+            Button("Retry") {
+                agentModeVM.retryTranscriptRestoration(tabID: tabID)
+            }
+            .accessibilityIdentifier("agentTranscript.retry")
+        }
+    }
+
+    private func otherWindowPaneView(_ use: AgentChatInOtherWindow) -> some View {
+        messagePaneView(use.message, identifier: "agentTranscript.inOtherWindow") { tabID in
+            if use.offersContinueHere {
+                Button("Continue Here") {
+                    agentModeVM.continueChatHere(tabID: tabID)
+                }
+                .accessibilityIdentifier("agentTranscript.continueHere")
+            }
+            Button("Show That Window") {
+                agentModeVM.showOtherWindowWithChat(tabID: tabID)
+            }
+            .accessibilityIdentifier("agentTranscript.showOtherWindow")
+        }
+    }
+
+    private func messagePaneView(
+        _ message: String,
+        identifier: String,
+        @ViewBuilder buttons: (UUID) -> some View
+    ) -> some View {
         VStack(spacing: 12) {
-            Text("This saved conversation could not be loaded.")
+            Text(message)
                 .font(fontPreset.swiftUIFont(sizeAtNormal: 14, weight: .medium))
                 .foregroundColor(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .accessibilityIdentifier("agentTranscript.unavailable")
+                .accessibilityIdentifier(identifier)
             if let tabID = currentTabID {
-                Button("Retry") {
-                    agentModeVM.retryTranscriptRestoration(tabID: tabID)
+                HStack(spacing: 8) {
+                    buttons(tabID)
                 }
-                .accessibilityIdentifier("agentTranscript.retry")
             }
         }
         .frame(maxWidth: .infinity)

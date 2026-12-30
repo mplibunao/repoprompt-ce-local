@@ -389,7 +389,7 @@ struct AgentComposerView: View, Equatable {
         if props.selectedAgent == .cursor, props.runState.isActive {
             return "Cursor model, effort, and speed controls are locked while this run is active."
         }
-        return "Model controls are temporarily unavailable."
+        return props.chatLoadingMessage ?? "Model controls are temporarily unavailable."
     }
 
     private var agentPickerDisabledTooltip: String {

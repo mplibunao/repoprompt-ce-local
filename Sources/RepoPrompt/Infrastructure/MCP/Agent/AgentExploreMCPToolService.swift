@@ -477,7 +477,7 @@ struct AgentExploreMCPToolService {
                 throw MCPError.invalidParams("Session '\(sessionID.uuidString)' is not a live explore child of the current agent session.")
             }
             guard liveSession.parentSessionID == callerSessionID,
-                  liveSession.mcpControlContext?.taskLabelKind == .explore
+                  liveSession.isExploreAgent
             else {
                 throw MCPError.invalidParams("Session '\(sessionID.uuidString)' is not an explore child of the current agent session.")
             }

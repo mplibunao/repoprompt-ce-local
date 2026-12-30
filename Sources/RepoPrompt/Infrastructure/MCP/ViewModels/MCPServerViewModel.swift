@@ -1105,7 +1105,7 @@ final class MCPServerViewModel: ObservableObject {
             sourceSession = nil
             lookupSource = tabSource
         } else if let sourceSessionID {
-            let hydrated = await targetWindow.agentModeViewModel.ensureSessionReady(tabID: sourceTabID)
+            let hydrated = await targetWindow.agentModeViewModel.sessionToRead(tabID: sourceTabID)
             guard hydrated.activeAgentSessionID == sourceSessionID,
                   snapshot.routedRunID == nil || hydrated.runID == snapshot.routedRunID
             else {

@@ -210,6 +210,16 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
+    /// The chat of an Explore agent whose control ended because another window took the chat. The agent
+    /// that started it can still ask for its result.
+    var releasedExploreSessionID: UUID?
+    var isExploreAgent: Bool {
+        guard let mcpControlContext else {
+            return releasedExploreSessionID != nil && releasedExploreSessionID == activeAgentSessionID
+        }
+        return mcpControlContext.taskLabelKind == .explore
+    }
+
     /// Whether this session was originally created by an MCP client.
     var isMCPOriginated: Bool = false
     /// Lifetime classification for sessions created, controlled, parented, or pending activation through MCP.
@@ -603,7 +613,7 @@ final class AgentTabSession: ObservableObject {
             viewModel?.sessions[chat.tabID] === session && ObjectIdentifier(session) == chat.sessionIdentity
                 && session.persistentSessionBindingIdentity == chat.binding
                 && session.bindingTransitionGeneration == chat.transitionGeneration
-                && !session.bindingTransitionInProgress && session.isSavedChatLoaded
+                && !session.bindingTransitionInProgress && session.canBeSaved
         }
     }
 
@@ -981,6 +991,8 @@ final class AgentTabSession: ObservableObject {
 
     /// The unsent message the chat's file holds.
     var savedUnsentMessage: AgentUnsentMessage?
+    /// The model in the chat's file, if there is a file and it names one.
+    var savedModelRaw: String?
     var attachmentsPendingProviderConsumptionCleanup: [AgentImageAttachment] = []
     var attachmentTurnState: AgentModeViewModel.AttachmentTurnState = .idle
 
@@ -1248,6 +1260,19 @@ final class AgentTabSession: ObservableObject {
     var workspaceID: UUID?
     var persistedSourceFileURL: URL?
     private(set) var persistentSessionBindingIdentity: AgentPersistentSessionBindingIdentity?
+    /// The window that shows this session, until it drops it.
+    weak var window: AgentModeViewModel? {
+        didSet {
+            if window == nil {
+                AgentSavedChats.shared.release(activeAgentSessionID, by: self)
+            }
+        }
+    }
+
+    /// Runs while another window takes the chat. This session still saves the chat, but starts nothing.
+    var lettingGo: Task<AgentChatInOtherWindow?, Never>?
+    /// Why this session couldn't load its chat, when another window has it.
+    var chatInOtherWindow: AgentChatInOtherWindow?
     var activeAgentSessionID: UUID? {
         persistentSessionBindingIdentity?.sessionID
     }
@@ -1260,7 +1285,14 @@ final class AgentTabSession: ObservableObject {
     /// Whether the session holds its saved chat, or has none to hold: no link, a new chat, or a
     /// link whose file doesn't exist. Installing a link resets it, and for a link to a saved chat
     /// only a load sets it. Saves, turns, worktree routing, and the sidebar rely on it.
-    var hasLoadedPersistedState: Bool = false
+    var hasLoadedPersistedState: Bool = false {
+        didSet {
+            if hasLoadedPersistedState {
+                AgentSavedChats.shared.setHolder(self)
+            }
+        }
+    }
+
     private(set) var authoritativeHydratedBinding: AgentPersistentSessionBindingIdentity?
     private(set) var authoritativeHydratedBindingTransitionGeneration: UInt64?
     var persistedLoadTask: Task<Void, Never>?
@@ -1454,6 +1486,7 @@ final class AgentTabSession: ObservableObject {
     func admitStartIfFree(submissionID: UUID?) -> AgentRunStartupTicket? {
         guard !runState.isActive,
               mcpPendingStartOwner == nil,
+              isSavedChatLoaded,
               let ticket = installStartupTicketIfAbsent()
         else { return nil }
         if let submissionID {
@@ -1572,8 +1605,14 @@ final class AgentTabSession: ObservableObject {
         if binding == nil || binding != persistentSessionBindingIdentity {
             persistedSourceFileURL = nil
             savedUnsentMessage = nil
+            savedModelRaw = nil
         }
+        let oldSessionID = activeAgentSessionID
         persistentSessionBindingIdentity = binding
+        if oldSessionID != binding?.sessionID {
+            chatInOtherWindow = nil
+            AgentSavedChats.shared.replaceLink(of: self, from: oldSessionID, to: binding?.sessionID)
+        }
         hasLoadedPersistedState = binding == nil || isNewSession
         autoEditChoiceWhileUnloaded = nil
         bindingTransitionInProgress = false
@@ -1648,14 +1687,19 @@ final class AgentTabSession: ObservableObject {
     }
 
     /// Whether the session holds its saved chat, or has none. Until it does, it holds less than
-    /// the chat's file, so nothing may save it over the file or start a turn in it.
-    var isSavedChatLoaded: Bool {
+    /// the chat's file, so nothing may save it over the file.
+    var canBeSaved: Bool {
         persistentSessionBindingIdentity == nil || hasLoadedPersistedState
+    }
+
+    /// Whether a turn may start in the session. Not while another window takes the chat.
+    var isSavedChatLoaded: Bool {
+        canBeSaved && lettingGo == nil
     }
 
     /// Whether the saved chat still has to load. A Retry counts, but a failed load without one doesn't.
     var isSavedChatLoading: Bool {
-        !isSavedChatLoaded && (persistedLoadTask != nil || !hasCurrentRestorationFailure)
+        !canBeSaved && (persistedLoadTask != nil || !hasCurrentRestorationFailure)
     }
 
     /// Whether there are edits that can only be saved once the chat has loaded.
@@ -1667,6 +1711,9 @@ final class AgentTabSession: ObservableObject {
     /// decide once a load has ended, so a current failure means the load they waited for failed.
     var savedChatNotLoadedMessage: String? {
         guard !isSavedChatLoaded else { return nil }
+        if let use = lettingGo == nil ? chatInOtherWindow : .open {
+            return use.message
+        }
         return hasCurrentRestorationFailure ? Self.savedChatLoadFailedMessage : Self.savedChatLoadingMessage
     }
 
