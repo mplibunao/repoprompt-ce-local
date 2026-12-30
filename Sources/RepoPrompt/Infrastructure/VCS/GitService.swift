@@ -238,8 +238,9 @@ actor GitService {
     /// calls with non-repo paths.
     private func getLayout(for repoURL: URL) -> GitRepositoryLayout? {
         let key = repoURL.standardizedFileURL.path
+        let known = worktreeLayoutCache[key]
 
-        if var cached = worktreeLayoutCache[key], !cached.isInvalidated {
+        if var cached = known, !cached.isInvalidated {
             worktreeLayoutCacheAccessOrdinal &+= 1
             cached.accessOrdinal = worktreeLayoutCacheAccessOrdinal
             worktreeLayoutCache[key] = cached
@@ -251,7 +252,8 @@ actor GitService {
         if let layout {
             cacheLayout(layout, forKey: key)
         }
-        return layout
+        // An outdated entry is used until the disk has a new layout.
+        return layout ?? known?.layout
     }
 
     private func cacheLayout(
@@ -277,6 +279,11 @@ actor GitService {
         {
             worktreeLayoutCache.removeValue(forKey: candidate.key)
         }
+    }
+
+    /// Reads the checkout's layout into the cache.
+    func cacheLayout(ofCheckoutAt root: URL) {
+        _ = getLayout(for: root)
     }
 
     func retainRepositoryLayout(_ layout: GitRepositoryLayout) {
@@ -317,16 +324,10 @@ actor GitService {
         evictWorktreeLayoutsIfNeeded()
     }
 
-    /// Clear the worktree layout cache (e.g., when workspace changes).
-    func clearLayoutCache() {
+    /// Marks every cached layout as outdated, so its next use reads the disk again.
+    func invalidateLayoutCache() {
         for key in Array(worktreeLayoutCache.keys) {
-            guard var cached = worktreeLayoutCache[key] else { continue }
-            if cached.retainCount == 0 {
-                worktreeLayoutCache.removeValue(forKey: key)
-            } else {
-                cached.isInvalidated = true
-                worktreeLayoutCache[key] = cached
-            }
+            worktreeLayoutCache[key]?.isInvalidated = true
         }
     }
 
@@ -941,7 +942,7 @@ actor GitService {
                         let benchmarkPostMutationStarted = benchmarkMutationFinished
                     #endif
 
-                    await clearLayoutCache()
+                    await invalidateLayoutCache()
                     let createdPath = mutationRequest.path.standardizedFileURL.path
                     let worktrees = try await listWorktrees(at: repoURL)
                     guard let created = worktrees.first(where: { $0.path == createdPath }) else {

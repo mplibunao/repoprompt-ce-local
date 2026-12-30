@@ -295,8 +295,7 @@ final class DomainWorkspaceStorageBoundaryTests: XCTestCase {
         ))
         _ = await restarted.shutdown()
 
-        // Bootstrap takes no workspace lock, so the workspace loads writable and the mutation
-        // reaches persistence, where taking the lock is refused.
+        // Startup can read a stable pair without opening this lock. The mutation still needs it.
         XCTAssertEqual(bootstrap.health, .writable)
         XCTAssertEqual(bootstrap.workspaces.map(\.document.workspaceID), [workspaceID])
         XCTAssertEqual(outcome.disposition, .failed)

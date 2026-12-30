@@ -1326,17 +1326,6 @@ actor DomainWorkspaceContextAuthority {
                 previousRevisions: record.contextRevisions,
                 workspaceRevision: revisions
             )
-            let provisional = DomainCommandOutcome(
-                operationID: envelope.operationID,
-                disposition: .applied,
-                before: before,
-                after: revisions,
-                catalogRevision: catalogRevision,
-                resultingDigest: document.contentDigest,
-                workspace: nil
-            )
-            let recorded = DomainRecordedOperation(fingerprint: fingerprint, recordedAt: Date(), outcome: provisional)
-            let operations = record.operations + [recorded]
             let requiresDirtyLifecycleFence = before.dirtyRevision != nil
                 && envelope.conflictRecoveryPolicy != .failClosed
             let persisted: DomainPersistenceWorkingCommit
@@ -1350,9 +1339,10 @@ actor DomainWorkspaceContextAuthority {
                     newRevision: revisions,
                     contextRevisions: contextUpdate.revisions,
                     contextTombstones: record.contextTombstones.merging(contextUpdate.tombstones) { _, new in new },
-                    operations: operations,
+                    operationID: envelope.operationID,
+                    fingerprint: fingerprint,
                     requiresMatchingConsolidationLifecycle: requiresDirtyLifecycleFence,
-                    now: recorded.recordedAt
+                    now: Date()
                 )
                 catalogRevision = max(catalogRevision, persisted.catalogRevision)
             } catch DomainPersistenceError.stateConflict {
@@ -1370,17 +1360,19 @@ actor DomainWorkspaceContextAuthority {
                 return persistenceFailureOutcome(envelope, record: record, error: error)
             }
             record.document = document
+            record.savedDigest = persisted.journal.savedDigest
             record.revisions = persisted.journal.revisions
             record.contextRevisions = persisted.journal.contextRevisions
             record.contextTombstones = persisted.journal.contextTombstones
             record.operations = persisted.journal.operations
             record.operationIndex.replace(with: persisted.journal.operations)
             store(record, over: before)
-            globalOperations.insert(recorded)
+            let recorded = record.operationIndex[envelope.operationID]
+            if let recorded { globalOperations.insert(recorded) }
             let applied = DomainCommandOutcome(
                 operationID: envelope.operationID,
                 disposition: .applied,
-                before: before,
+                before: recorded?.before ?? before,
                 after: record.revisions,
                 catalogRevision: catalogRevision,
                 resultingDigest: document.contentDigest,

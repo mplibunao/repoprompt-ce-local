@@ -130,6 +130,48 @@ final class DomainContextRevisionTests: XCTestCase {
             XCTAssertEqual(journal.texts, ["mine"])
         }
 
+        func testASaveDuringACommitDoesNotLookLikeAnOutsideEdit() async throws {
+            let stage = try await Stage(self, texts: ["old", "before"])
+            let runtime = try await stage.startRuntime()
+            let store = runtime.workspaceStore
+            try await stage.commit(["saved", "also saved"], on: runtime, from: 1)
+            await store.testSetBeforeWorkingPersistence { _ in
+                let saved = await stage.save(on: runtime, from: 2)
+                XCTAssertEqual(saved.disposition, .applied)
+            }
+            let edit = try DomainWorkspaceCommandEnvelope(
+                operationID: UUID(),
+                expectedWorkspaceRevision: 2,
+                origin: .standalone,
+                command: .replaceWorkingDocument(stage.document(["saved", "later"]))
+            )
+            let applied = await store.execute(edit)
+            await store.testSetBeforeWorkingPersistence(nil)
+            XCTAssertEqual(applied.disposition, .applied, applied.diagnostic ?? "")
+
+            let journal = stage.runtimeRoot.appendingPathComponent("working-journals/\(stage.workspaceID.uuidString).json")
+            let before = try Data(contentsOf: journal)
+            let snapshot = await store.snapshot()
+            let workspace = try XCTUnwrap(snapshot.workspaces.first)
+            XCTAssertEqual(workspace.revisions.savedRevision, 2)
+            XCTAssertEqual(workspace.contexts.map(\.revisions.savedRevision), [2, 2])
+            XCTAssertEqual(workspace.contexts.map(\.revisions.dirtyRevision), [nil, 3])
+
+            let activity = await store.reloadExternalChanges()
+            let after = await store.snapshot()
+            XCTAssertEqual(activity, .unchanged, "Polling mistook our save for an outside edit")
+            XCTAssertEqual(after.publicationSequence, snapshot.publicationSequence)
+            XCTAssertEqual(try Data(contentsOf: journal), before, "Polling rewrote the journal")
+
+            let reopened = try await stage.startRuntime()
+            let replay = await reopened.workspaceStore.execute(edit)
+            XCTAssertEqual(replay.disposition, .deduplicated)
+            XCTAssertEqual(replay.before, DomainRevisionState(workingRevision: 2, savedRevision: 2, dirtyRevision: nil))
+            XCTAssertEqual(replay.before, applied.before)
+            XCTAssertEqual(applied.after, workspace.revisions)
+            XCTAssertEqual(replay.after, applied.after, "A retry must report the edit with the saved revision")
+        }
+
         /// A writer that names a later revision than the runtime knows has seen a newer document.
         func testARuntimeReadsTheJournalBeforeItRefusesANewerRevision() async throws {
             let stage = try await Stage(self)
@@ -177,7 +219,84 @@ final class DomainContextRevisionTests: XCTestCase {
             XCTAssertNil(found)
         }
 
-        /// A save writes the file and then the journal. It must not run between the two reads of a refresh.
+        func testAnEditAfterStartupKeepsTheOtherTabsSave() async throws {
+            let stage = try await Stage(self, texts: ["old", "second"])
+            let writer = try await stage.startRuntime()
+            try await stage.commit(["saved", "second"], on: writer, from: 1)
+
+            // With no lock yet, the writer can finish its save between the server's two reads.
+            try FileManager.default.removeItem(at: stage.lockURL)
+            let firstRead = OSAllocatedUnfairLock(initialState: true)
+            let readFile = expectation(description: "The server read the workspace file")
+            let readJournal = DispatchSemaphore(value: 0)
+            let server = stage.reader {
+                let shouldPause = firstRead.withLock { first in
+                    defer { first = false }
+                    return first
+                }
+                guard shouldPause else { return }
+                readFile.fulfill()
+                XCTAssertEqual(readJournal.wait(timeout: .now() + 5), .success)
+            }
+            async let startup = server.snapshot()
+            await fulfillment(of: [readFile], timeout: 5)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: stage.lockURL.path))
+            let saved = await stage.save(on: writer, from: 2)
+            readJournal.signal()
+            XCTAssertEqual(saved.disposition, .applied)
+
+            let catalog = await startup
+            let workspace = try XCTUnwrap(catalog.workspaces.first)
+            let first = try XCTUnwrap(workspace.document.texts.first)
+            let edit = try await server.execute(.init(
+                operationID: UUID(),
+                expectedWorkspaceRevision: workspace.revisions.workingRevision,
+                expectedContextRevision: workspace.contexts[1].revisions.workingRevision,
+                origin: .standalone,
+                command: .replaceWorkingDocument(stage.document([first, "edited"]))
+            ))
+            XCTAssertEqual(edit.disposition, .applied, edit.diagnostic ?? "")
+            let reopened = try await stage.journal()
+            XCTAssertEqual(reopened.texts, ["saved", "edited"], "The server undid the save in the first tab")
+        }
+
+        func testAWorkspaceThatKeepsChangingAtStartupRecoversOnRefresh() async throws {
+            let stage = try await Stage(self)
+            let lock = open(stage.lockURL.path, O_RDWR)
+            XCTAssertGreaterThanOrEqual(lock, 0)
+            defer { close(lock) }
+            XCTAssertEqual(flock(lock, LOCK_EX | LOCK_NB), 0)
+
+            let changes = try (1 ... 4).map { try stage.document(["change \($0)"]).documentBytes }
+            let remaining = OSAllocatedUnfairLock(initialState: changes[...])
+            let server = stage.reader {
+                guard let bytes = remaining.withLock({ $0.popFirst() }) else { return }
+                do {
+                    try bytes.write(to: stage.fileURL, options: .atomic)
+                } catch {
+                    XCTFail("Could not replace the file: \(error)")
+                }
+            }
+            let ready = expectation(description: "The server starts while the writer holds the lock")
+            let startup = Task {
+                let snapshot = await server.snapshot()
+                ready.fulfill()
+                return snapshot
+            }
+            await fulfillment(of: [ready], timeout: 1)
+            XCTAssertEqual(flock(lock, LOCK_UN), 0)
+            let initial = await startup.value
+            let workspace = try XCTUnwrap(initial.workspaces.first)
+            XCTAssertFalse(workspace.health.acceptsMutations, "The server allowed edits to a changing workspace")
+            XCTAssertTrue(remaining.withLock { $0.isEmpty }, "Startup gave up before the third reread")
+
+            await server.reloadExternalChanges()
+            let refreshed = await server.canonicalWorkspaceSnapshot(stage.workspaceID)
+            XCTAssertEqual(refreshed?.health, .writable)
+            XCTAssertEqual(refreshed?.document.texts, ["change 4"])
+        }
+
+        /// A save writes the file and then the journal. The reader holds the workspace lock across both reads.
         func testARefreshDoesNotCombineAnOldFileWithANewJournal() async throws {
             let stage = try await Stage(self)
             _ = try await stage.startRuntime()
@@ -187,6 +306,9 @@ final class DomainContextRevisionTests: XCTestCase {
                 let isFree = stage.workspaceLockIsFree()
                 couldSave.withLock { $0 = isFree }
             }
+            _ = await persistence.bootstrap()
+            XCTAssertEqual(couldSave.withLock { $0 }, false, "A save could run between startup reads")
+            couldSave.withLock { $0 = nil }
             let refreshed = await persistence.refreshWorkspace(workspaceID: stage.workspaceID, fallbackFileURL: stage.fileURL)
             XCTAssertEqual(refreshed?.workspace?.document.texts, ["First"])
             XCTAssertEqual(couldSave.withLock { $0 }, false)
@@ -339,11 +461,32 @@ private struct Stage: @unchecked Sendable {
         try DomainWorkspaceDocument.decode(documentBytes: Data(contentsOf: fileURL), fileURL: fileURL).texts
     }
 
+    #if DEBUG
+        func reader(beforeReadingJournal: @escaping @Sendable () -> Void) -> DomainWorkspaceStore {
+            var coordinator = persistence
+            coordinator.testBeforeReadingTheJournal = beforeReadingJournal
+            return DomainWorkspaceStore(authority: DomainWorkspaceContextAuthority(
+                identity: DomainRuntimeIdentity(runtimeID: UUID(), lifecycleGeneration: 1, processID: 0, mode: .standalone, createdAt: Date()),
+                persistence: coordinator,
+                metrics: .disabled
+            ))
+        }
+    #endif
+
+    var runtimeRoot: URL {
+        DomainRuntimeConfiguration.runtimeRootDirectory(
+            storageDirectory: configuration.storageDirectory,
+            profileIdentifier: configuration.profileIdentifier
+        )
+    }
+
+    var lockURL: URL {
+        runtimeRoot.appendingPathComponent("locks/workspace-\(workspaceID.uuidString).lock")
+    }
+
     func workspaceLockIsFree() -> Bool {
-        let files = FileManager.default.enumerator(at: configuration.storageDirectory, includingPropertiesForKeys: nil)
-        let lock = files?.lazy.compactMap { $0 as? URL }.first { $0.lastPathComponent == "workspace-\(workspaceID.uuidString).lock" }
-        guard let lock else { return true }
-        let descriptor = open(lock.path, O_RDWR)
+        let descriptor = open(lockURL.path, O_RDWR)
+        guard descriptor >= 0 else { return true }
         defer { close(descriptor) }
         return flock(descriptor, LOCK_EX | LOCK_NB) == 0
     }

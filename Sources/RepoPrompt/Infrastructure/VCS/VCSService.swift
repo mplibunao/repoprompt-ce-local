@@ -14,6 +14,11 @@ public struct VCSResolvedRepo: Sendable {
         self.rootURL = rootURL
         self.backendKind = backendKind
     }
+
+    /// Whether the root is still a checkout on disk. A Jujutsu root always counts as one.
+    var isCheckout: Bool {
+        backendKind != .git || GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: rootURL) != nil
+    }
 }
 
 // MARK: - VCS Service
@@ -63,6 +68,12 @@ public actor VCSService {
 
     public init(jjRunner: JJCommandRunner = JJCommandRunner()) {
         self.jjRunner = jjRunner
+    }
+
+    /// Uses the given Git backend, so a caller can observe the Git processes it starts.
+    init(jjRunner: JJCommandRunner = JJCommandRunner(), gitBackend: GitBackend) {
+        self.jjRunner = jjRunner
+        _gitBackend = gitBackend
     }
 
     // MARK: - Backend Access
@@ -140,6 +151,15 @@ public actor VCSService {
         }
 
         return nil
+    }
+
+    /// The repository for a request that runs commands.
+    /// A folder that is no longer a checkout is skipped, and a request for it is refused.
+    func requireCheckout(from url: URL) async throws -> VCSResolvedRepo {
+        guard let resolved = await resolveRepo(from: url), resolved.isCheckout else {
+            throw VCSError.notARepository(path: url.path)
+        }
+        return resolved
     }
 
     /// Get the backend for a known repository root.
@@ -285,6 +305,15 @@ public actor VCSService {
                 }
             }
 
+            // A folder below a known root belongs to that root.
+            let currentPath = currentURL.standardizedFileURL.path
+            if let known = resolvedRepoCache[currentPath],
+               known.backendKind == .git,
+               known.rootURL.standardizedFileURL.path == currentPath
+            {
+                return known
+            }
+
             currentURL = currentURL.deletingLastPathComponent()
         }
 
@@ -413,9 +442,7 @@ extension VCSService {
     }
 
     private func requireGitBranchSwitchRepo(_ repoURL: URL, operation: String) async throws -> VCSResolvedRepo {
-        guard let resolved = await resolveRepo(from: repoURL) else {
-            throw VCSError.notARepository(path: repoURL.path)
-        }
+        let resolved = try await requireCheckout(from: repoURL)
         guard resolved.backendKind == .git else {
             throw VCSError.unsupportedOperation(operation: operation, backend: resolved.backendKind)
         }
@@ -426,8 +453,8 @@ extension VCSService {
 public extension VCSService {
     /// Get the working status.
     func getWorkingStatus(at repoURL: URL) async throws -> VCSWorkingStatus {
-        let backend = await backend(forRepoRoot: repoURL)
-        return try await backend.getWorkingStatus(at: repoURL)
+        let resolved = try await requireCheckout(from: repoURL)
+        return try await backend(for: resolved.backendKind).getWorkingStatus(at: repoURL)
     }
 
     /// Get commit log summaries.
@@ -481,6 +508,10 @@ public extension VCSService {
         guard resolved.backendKind == .git else {
             throw VCSError.unsupportedOperation(operation: "list_worktrees", backend: resolved.backendKind)
         }
+        // A folder that is no longer a checkout is skipped, and a request for it is refused.
+        guard resolved.isCheckout else {
+            throw VCSError.notARepository(path: resolved.rootURL.path)
+        }
         return try await gitBackend().listWorktrees(at: resolved.rootURL)
     }
 
@@ -509,7 +540,8 @@ public extension VCSService {
         resolved: VCSResolvedRepo,
         worktrees: [GitWorktreeDescriptor]?
     ) async -> GitWorktreeContextSummary? {
-        guard resolved.backendKind == .git else { return nil }
+        // A folder that is no longer a checkout is skipped, and a request for it is refused.
+        guard resolved.backendKind == .git, resolved.isCheckout else { return nil }
 
         if let worktrees,
            let summary = gitWorktreeContextFromList(
@@ -600,10 +632,7 @@ public extension VCSService {
         at repoURL: URL,
         initializationContext: GitWorktreeInitializationContext? = nil
     ) async throws -> GitWorktreeCreateResult {
-        let resolved = await resolveRepo(from: repoURL)
-        guard let resolved else {
-            throw VCSError.notARepository(path: repoURL.path)
-        }
+        let resolved = try await requireCheckout(from: repoURL)
         guard resolved.backendKind == .git else {
             throw VCSError.unsupportedOperation(operation: "create_worktree", backend: resolved.backendKind)
         }
@@ -784,11 +813,7 @@ public extension VCSService {
     }
 
     private func requireGitMergeEndpoint(_ endpoint: GitWorktreeMergeEndpoint, operation: String) async throws {
-        let url = endpoint.url
-        let resolved = await resolveRepo(from: url)
-        guard let resolved else {
-            throw VCSError.notARepository(path: endpoint.path)
-        }
+        let resolved = try await requireCheckout(from: endpoint.url)
         guard resolved.backendKind == .git else {
             throw VCSError.unsupportedOperation(operation: operation, backend: resolved.backendKind)
         }

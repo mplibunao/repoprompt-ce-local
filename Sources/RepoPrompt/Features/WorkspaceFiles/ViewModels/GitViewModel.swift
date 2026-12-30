@@ -30,7 +30,14 @@ final class GitViewModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var availableRootFolders: [FolderViewModel] = []
     @Published private var gitEnabledStatus: [String: Bool] = [:] // fullPath -> isGitRepo
-    @Published private(set) var gitWorktreeContextsByRootPath: [String: GitWorktreeContextSummary] = [:]
+    /// Assigned only when it changes, so every change restores the base wait of the refresh loop.
+    @Published private(set) var gitWorktreeContextsByRootPath: [String: GitWorktreeContextSummary] = [:] {
+        didSet { resetGitContextRefreshBackoff() }
+    }
+
+    /// The number of the read that gave each folder its context. See `acceptContextRead`.
+    private var contextReadNumbersByRootPath: [String: Int] = [:]
+
     @Published private(set) var fileSelectionStates: [String: Bool] = [:] { // relativePath -> isSelected
         didSet {
             assert(Thread.isMainThread, "fileSelectionStates mutated off main thread")
@@ -54,8 +61,20 @@ final class GitViewModel: ObservableObject {
         gitWorktreeContextsByRootPath = contexts
     }
 
-    private func setGitWorktreeContext(_ context: GitWorktreeContextSummary?, forStandardizedRootPath path: String) {
+    /// Whether a read can set the folder's context. It can't once a read that started later has set it.
+    private func acceptContextRead(_ readNumber: Int, forKey key: String) -> Bool {
+        guard readNumber >= contextReadNumbersByRootPath[key, default: 0] else { return false }
+        contextReadNumbersByRootPath[key] = readNumber
+        return true
+    }
+
+    private func setGitWorktreeContext(
+        _ context: GitWorktreeContextSummary?,
+        readNumber: Int,
+        forStandardizedRootPath path: String
+    ) {
         let key = CheckoutPathIdentity.canonicalPathOrOriginal(path)
+        guard acceptContextRead(readNumber, forKey: key) else { return }
         if let context {
             guard gitWorktreeContextsByRootPath[key] != context else { return }
             var next = gitWorktreeContextsByRootPath
@@ -77,7 +96,14 @@ final class GitViewModel: ObservableObject {
             .eraseToAnyPublisher()
     }
 
-    @Published var isPopoverVisible = false
+    @Published var isPopoverVisible = false {
+        didSet {
+            if isPopoverVisible, !oldValue {
+                resetGitContextRefreshBackoff()
+            }
+        }
+    }
+
     @Published var availableBranches: [VCSBranch] = []
     @Published var availableRemoteBranches: [VCSBranch] = []
     @Published var availableTags: [VCSTag] = []
@@ -107,7 +133,12 @@ final class GitViewModel: ObservableObject {
     private var lastVisibleRootPaths: [String] = []
     private var lastVisibleRootRawPaths: [String] = []
     private var gitContextRefreshTask: Task<Void, Never>?
+    /// The current pause of the refresh loop. It only sleeps, so cancelling it starts the next refresh.
+    private var gitContextRefreshWaitTask: Task<Void, Never>?
     private let gitContextRefreshIntervalNanoseconds: UInt64
+    private var gitContextRefreshDelayNanoseconds: UInt64
+    private var gitContextRefreshActivityGeneration: UInt64 = 0
+    private var isWindowFocused = false
     private let refreshGitContexts: @Sendable ([String]) async -> [GitStatusActor.RepoDetection]
     private var isRefreshingGitContexts = false
     private var isPreparingForWindowClose = false
@@ -140,6 +171,7 @@ final class GitViewModel: ObservableObject {
         self.fileManager = fileManager
         self.statusActor = statusActor
         self.gitContextRefreshIntervalNanoseconds = gitContextRefreshIntervalNanoseconds
+        gitContextRefreshDelayNanoseconds = gitContextRefreshIntervalNanoseconds
         self.refreshGitContexts = refreshGitContexts ?? { roots in
             await statusActor.updateRoots(roots)
         }
@@ -187,7 +219,11 @@ final class GitViewModel: ObservableObject {
             } else {
                 snapshot.rootPath
             }
-            setGitWorktreeContext(snapshot.gitWorktreeContext, forStandardizedRootPath: contextKey)
+            setGitWorktreeContext(
+                snapshot.gitWorktreeContext,
+                readNumber: snapshot.contextReadNumber,
+                forStandardizedRootPath: contextKey
+            )
         }
         latestStatusGeneration = snapshot.generation
         latestStatusRootPath = snapshot.rootPath
@@ -411,10 +447,14 @@ final class GitViewModel: ObservableObject {
         setGitWorktreeContextsByRootPath(gitWorktreeContextsByRootPath.filter { key, _ in
             visibleStandardizedPaths.contains(key)
         })
+        contextReadNumbersByRootPath = contextReadNumbersByRootPath.filter { visibleStandardizedPaths.contains($0.key) }
 
         let rootPaths = rootFolders.map(\.fullPath)
         let standardizedRootPaths = rootFolders.map { CheckoutPathIdentity.canonicalPathOrOriginal($0.standardizedFullPath) }
         let standardizedPathByRootPath = Self.standardizedPathByRootPath(for: rootFolders)
+        if lastVisibleRootRawPaths != rootPaths || lastVisibleRootPaths != standardizedRootPaths {
+            resetGitContextRefreshBackoff()
+        }
         lastVisibleRootPaths = standardizedRootPaths
         lastVisibleRootRawPaths = rootPaths
         updateGitContextRefreshLoop()
@@ -467,9 +507,12 @@ final class GitViewModel: ObservableObject {
         var contexts: [String: GitWorktreeContextSummary] = [:]
         for detection in detections {
             map[detection.rootPath] = detection.isGitRepo
-            if let context = detection.gitWorktreeContext {
-                let standardizedPath = standardizedPathByRootPath[detection.rootPath]
-                    ?? CheckoutPathIdentity.canonicalPathOrOriginal(detection.rootPath)
+            let standardizedPath = standardizedPathByRootPath[detection.rootPath]
+                ?? CheckoutPathIdentity.canonicalPathOrOriginal(detection.rootPath)
+            let context = acceptContextRead(detection.contextReadNumber, forKey: standardizedPath)
+                ? detection.gitWorktreeContext
+                : gitWorktreeContextsByRootPath[standardizedPath]
+            if let context {
                 contexts[standardizedPath] = context
             }
         }
@@ -477,6 +520,30 @@ final class GitViewModel: ObservableObject {
             gitEnabledStatus = map
         }
         setGitWorktreeContextsByRootPath(contexts)
+    }
+
+    /// A focused window refreshes at once. A refresh that is already running is followed by the base wait.
+    func setWindowFocused(_ focused: Bool) {
+        guard !isPreparingForWindowClose, isWindowFocused != focused else { return }
+        isWindowFocused = focused
+        guard focused else { return }
+        resetGitContextRefreshBackoff()
+        gitContextRefreshWaitTask?.cancel()
+    }
+
+    private func resetGitContextRefreshBackoff() {
+        gitContextRefreshActivityGeneration &+= 1
+        gitContextRefreshDelayNanoseconds = gitContextRefreshIntervalNanoseconds
+    }
+
+    private func startGitContextRefreshWait() -> Task<Void, Never> {
+        let delayNanoseconds = gitContextRefreshDelayNanoseconds
+        let wait = Task {
+            guard delayNanoseconds > 0 else { return }
+            try? await Task.sleep(nanoseconds: delayNanoseconds)
+        }
+        gitContextRefreshWaitTask = wait
+        return wait
     }
 
     private func updateGitContextRefreshLoop() {
@@ -487,12 +554,15 @@ final class GitViewModel: ObservableObject {
             return
         }
         guard gitContextRefreshTask == nil else { return }
-        let intervalNanoseconds = gitContextRefreshIntervalNanoseconds
         let refreshGitContexts = refreshGitContexts
         gitContextRefreshTask = Task { [weak self, refreshGitContexts] in
             while !Task.isCancelled {
-                if intervalNanoseconds > 0 {
-                    try? await Task.sleep(nanoseconds: intervalNanoseconds)
+                // Nothing suspends between the end of a refresh and this call, so a focus change can't be missed.
+                guard let wait = self?.startGitContextRefreshWait() else { break }
+                await withTaskCancellationHandler {
+                    await wait.value
+                } onCancel: {
+                    wait.cancel()
                 }
                 guard !Task.isCancelled else { break }
                 guard let request = self?.beginPeriodicGitContextRefresh() else {
@@ -549,6 +619,21 @@ final class GitViewModel: ObservableObject {
     }
 
     #if DEBUG
+        var test_gitContextRefreshDelayNanoseconds: UInt64 {
+            gitContextRefreshDelayNanoseconds
+        }
+
+        var test_gitContextRefreshWaitTask: Task<Void, Never>? {
+            gitContextRefreshWaitTask
+        }
+
+        func test_beginPeriodicGitContextRefresh() -> (([GitStatusActor.RepoDetection], Bool) -> Void)? {
+            guard let request = beginPeriodicGitContextRefresh() else { return nil }
+            return { [weak self] detections, shouldApply in
+                self?.finishPeriodicGitContextRefresh(request, detections: detections, shouldApply: shouldApply)
+            }
+        }
+
         var test_hasGitContextRefreshTask: Bool {
             gitContextRefreshTask != nil
         }
@@ -605,6 +690,7 @@ final class GitViewModel: ObservableObject {
     #endif
 
     private struct PeriodicGitContextRefreshRequest {
+        let activityGeneration: UInt64
         let rootPaths: [String]
         let standardizedRootPaths: [String]
         let standardizedPathByRootPath: [String: String]
@@ -616,6 +702,7 @@ final class GitViewModel: ObservableObject {
         guard !rootPaths.isEmpty else { return nil }
         isRefreshingGitContexts = true
         return PeriodicGitContextRefreshRequest(
+            activityGeneration: gitContextRefreshActivityGeneration,
             rootPaths: rootPaths,
             standardizedRootPaths: lastVisibleRootPaths,
             standardizedPathByRootPath: Self.standardizedPathByRootPath(for: availableRootFolders)
@@ -636,6 +723,12 @@ final class GitViewModel: ObservableObject {
             detections,
             standardizedPathByRootPath: request.standardizedPathByRootPath
         )
+        // Only an unchanged refresh lengthens the wait, and only if nothing reset it since the refresh began.
+        guard request.activityGeneration == gitContextRefreshActivityGeneration, !isPopoverVisible else { return }
+        let limit: UInt64 = isWindowFocused ? 5_000_000_000 : 30_000_000_000
+        // The limit never shortens an injected base interval.
+        guard gitContextRefreshDelayNanoseconds < limit else { return }
+        gitContextRefreshDelayNanoseconds = min(gitContextRefreshDelayNanoseconds * 2, limit)
     }
 
     // MARK: - Fetch API (delegates to actor)
@@ -651,6 +744,9 @@ final class GitViewModel: ObservableObject {
     }
 
     func fetchUnstagedFiles(trigger: GitStatusActor.Trigger) async {
+        if trigger == .explicitRefresh || trigger == .popoverOpen {
+            resetGitContextRefreshBackoff()
+        }
         guard selectedRootFolder != nil else {
             unstagedFiles = []
             errorMessage = "No root folder selected"
@@ -694,9 +790,9 @@ final class GitViewModel: ObservableObject {
         forRootPath rootPath: String,
         standardizedRootPath: String? = nil
     ) async throws -> GitBranchSwitchResult {
-        let (result, context) = try await statusActor.switchGitBranch(request, forRootPath: rootPath)
+        let (result, context, readNumber) = try await statusActor.switchGitBranch(request, forRootPath: rootPath)
         let contextKey = CheckoutPathIdentity.canonicalPathOrOriginal(standardizedRootPath ?? rootPath)
-        setGitWorktreeContext(context, forStandardizedRootPath: contextKey)
+        setGitWorktreeContext(context, readNumber: readNumber, forStandardizedRootPath: contextKey)
         return result
     }
 
