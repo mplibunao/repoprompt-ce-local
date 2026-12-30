@@ -754,7 +754,7 @@ private struct ReasoningPopover: View {
     private var popoverContent: some View {
         Group {
             if reasoningContent.isEmpty {
-                Text("The model is thinking. Its reasoning will appear here when the first text arrives.")
+                Text("The model has started thinking. No reasoning text has arrived so far.")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             } else {

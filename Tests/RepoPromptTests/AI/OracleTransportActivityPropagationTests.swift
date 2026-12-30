@@ -273,10 +273,78 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
         XCTAssertEqual(reloaded.messages.first(where: { !$0.isUser })?.rawText, expected)
     }
 
-    /// A script stands in for `claude`. It prints each part of a made-up stream when that part's file
-    /// appears, so the chat can be checked between the parts.
     func testClaudeThinkingReachesTheChatOnceAndBeforeTheAnswer() async throws {
-        let fixture = try await makeOracleStreamingFixture(name: "claude-thinking")
+        let turn = try await startScriptedClaudeTurn(name: "claude-thinking")
+        let thought = "Weighing both options."
+        let lines = try [
+            claudeBlockStart("thinking", parent: "tool"),
+            claudeDelta("thinking", "A subagent's thought.", parent: "tool"),
+            claudeBlockStart("thinking"),
+            claudeDelta("thinking", "Weighing "),
+            claudeDelta("thinking", ""),
+            claudeDelta("thinking", "both options."),
+            claudeAssistantLine([["type": "thinking", "thinking": thought]]),
+            claudeBlockStart("text"),
+            claudeDelta("text", "The answer."),
+            claudeAssistantLine([["type": "text", "text": "The answer."]]),
+            #"{"type":"result","subtype":"success","is_error":false,"result":"The answer."}"#
+        ].map { Data(($0 + "\n").utf8) }
+
+        // Each part ends inside a line, as a chunk of the CLI's output can.
+        try turn.play(1, Data(lines[..<3].joined()) + lines[3].prefix(40))
+        let begun = try await turn.message { $0.hasStartedReasoning }
+        XCTAssertTrue(begun.hasStartedReasoning, "the start of the thinking didn't reach the chat")
+        XCTAssertEqual(begun.reasoningContent, "")
+
+        try turn.play(2, lines[3].dropFirst(40) + Data(lines[4 ..< 7].joined()) + lines[7].prefix(40))
+        let thinking = try await turn.message { $0.reasoningContent == thought }
+        XCTAssertEqual(thinking.reasoningContent, thought)
+        XCTAssertEqual(thinking.content, "", "the answer came before the thinking")
+
+        try turn.play(3, lines[7].dropFirst(40) + Data(lines[8...].joined()))
+        let answered = try await turn.message { $0.isFinalized }
+        XCTAssertEqual(answered.content, "The answer.")
+        XCTAssertEqual(answered.reasoningContent, thought, "the finished block repeated the thinking")
+    }
+
+    func testClaudeThinkingOnlyInTheFinishedBlockReachesTheChatBeforeTheAnswer() async throws {
+        let turn = try await startScriptedClaudeTurn(name: "claude-finished-thinking")
+        let thought = "Weighing both options."
+        let thinkingLines = try [
+            claudeBlockStart("thinking"),
+            claudeDelta("thinking", ""),
+            claudeAssistantLine([["type": "thinking", "thinking": thought]])
+        ]
+        try turn.play(1, Data(thinkingLines.map { $0 + "\n" }.joined().utf8))
+        let thinking = try await turn.message { $0.reasoningContent == thought }
+        XCTAssertEqual(thinking.reasoningContent, thought)
+        XCTAssertEqual(thinking.content, "")
+
+        try turn.play(2, Data((claudeAssistantLine([["type": "text", "text": "The answer."]]) + "\n").utf8))
+        try turn.play(3, Data(#"{"type":"result","subtype":"success","is_error":false,"result":"The answer."}"#.utf8))
+        let answered = try await turn.message { $0.isFinalized }
+        XCTAssertEqual(answered.content, "The answer.")
+        XCTAssertEqual(answered.reasoningContent, thought)
+    }
+
+    private func claudeBlockStart(_ type: String, parent: Any = NSNull()) throws -> String {
+        try claudeEventLine([
+            "type": "stream_event", "parent_tool_use_id": parent,
+            "event": ["type": "content_block_start", "index": 0, "content_block": ["type": type, type: ""]]
+        ])
+    }
+
+    private func claudeDelta(_ type: String, _ text: String, parent: Any = NSNull()) throws -> String {
+        try claudeEventLine([
+            "type": "stream_event", "parent_tool_use_id": parent,
+            "event": ["type": "content_block_delta", "index": 0, "delta": ["type": "\(type)_delta", type: text]]
+        ])
+    }
+
+    /// Asks a Claude Code Oracle whose `claude` is a script. The script prints the parts 1, 2 and 3 of a
+    /// made-up stream, each when its file appears, so that the chat can be checked between them.
+    private func startScriptedClaudeTurn(name: String) async throws -> ScriptedClaudeTurn {
+        let fixture = try await makeOracleStreamingFixture(name: name)
         addTeardownBlock { await fixture.cleanup() }
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("OracleTransportActivityPropagationTests-claude-\(UUID().uuidString)", isDirectory: true)
@@ -306,25 +374,7 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
         fixture.oracle.setOraclePostPackagingTransportOverrideForTesting { message, _ in
             try await queries.sendPrompt(message, model: .claudeCode)
         }
-
-        func play(_ part: Int, _ lines: [String]) throws {
-            let output = lines.map { $0 + "\n" }.joined()
-            try Data(output.utf8).write(to: root.appendingPathComponent("\(part)"), options: .atomic)
-        }
-        func blockStart(_ type: String, parent: Any = NSNull()) throws -> String {
-            try claudeEventLine([
-                "type": "stream_event", "parent_tool_use_id": parent,
-                "event": ["type": "content_block_start", "index": 0, "content_block": ["type": type, type: ""]]
-            ])
-        }
-        func delta(_ type: String, _ text: String, parent: Any = NSNull()) throws -> String {
-            try claudeEventLine([
-                "type": "stream_event", "parent_tool_use_id": parent,
-                "event": ["type": "content_block_delta", "index": 0, "delta": ["type": "\(type)_delta", type: text]]
-            ])
-        }
-
-        let startedQueryID = await fixture.oracle.sendMessage(
+        let queryID = await fixture.oracle.sendMessage(
             "prompt",
             sessionID: fixture.sessionID,
             overrideModel: fixture.model,
@@ -332,43 +382,7 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
             selectionOverride: StoredSelection(),
             overrideAIMessage: AIMessage(systemPrompt: "system", userMessage: "prompt")
         )
-        let queryID = try XCTUnwrap(startedQueryID)
-        func message(once condition: @MainActor (AIChatMessage) -> Bool) async throws -> AIChatMessage {
-            _ = await MCPWindowTestSupport.waitUntil(timeout: .seconds(30)) {
-                fixture.oracle.getChatMessage(withId: queryID).map(condition) == true
-            }
-            return try XCTUnwrap(fixture.oracle.getChatMessage(withId: queryID))
-        }
-
-        try play(1, [
-            blockStart("thinking", parent: "tool"),
-            delta("thinking", "A subagent's thought.", parent: "tool"),
-            blockStart("thinking")
-        ])
-        let begun = try await message { $0.hasStartedReasoning }
-        XCTAssertTrue(begun.hasStartedReasoning, "the start of the thinking didn't reach the chat")
-        XCTAssertEqual(begun.reasoningContent, "")
-
-        let thought = "Weighing both options."
-        try play(2, [
-            delta("thinking", ""),
-            delta("thinking", "Weighing "),
-            delta("thinking", "both options."),
-            claudeAssistantLine([["type": "thinking", "thinking": thought]])
-        ])
-        let thinking = try await message { $0.reasoningContent == thought }
-        XCTAssertEqual(thinking.reasoningContent, thought)
-        XCTAssertEqual(thinking.content, "", "the answer came before the thinking")
-
-        try play(3, [
-            blockStart("text"),
-            delta("text", "The answer."),
-            claudeAssistantLine([["type": "text", "text": "The answer."]]),
-            #"{"type":"result","subtype":"success","is_error":false,"result":"The answer."}"#
-        ])
-        let answered = try await message { $0.isFinalized }
-        XCTAssertEqual(answered.content, "The answer.")
-        XCTAssertEqual(answered.reasoningContent, thought, "the finished block repeated the thinking")
+        return try ScriptedClaudeTurn(oracle: fixture.oracle, queryID: XCTUnwrap(queryID), folder: root)
     }
 
     func testOraclePostContentWatchdogUsesStrictGraceBoundary() {
@@ -840,6 +854,25 @@ private struct SlowlyEndingProvider: AIProvider {
 
     func dispose() async {
         await disposal.wait()
+    }
+}
+
+@MainActor
+private struct ScriptedClaudeTurn {
+    let oracle: OracleViewModel
+    let queryID: UUID
+    let folder: URL
+
+    func play(_ part: Int, _ output: Data) throws {
+        try output.write(to: folder.appendingPathComponent("\(part)"), options: .atomic)
+    }
+
+    /// The answer once `condition` holds, or as it is after 30 seconds.
+    func message(once condition: @MainActor (AIChatMessage) -> Bool) async throws -> AIChatMessage {
+        _ = await MCPWindowTestSupport.waitUntil(timeout: .seconds(30)) {
+            oracle.getChatMessage(withId: queryID).map(condition) == true
+        }
+        return try XCTUnwrap(oracle.getChatMessage(withId: queryID))
     }
 }
 

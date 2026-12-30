@@ -192,20 +192,20 @@ final class ClaudeCodeProvider: AIProvider {
         // can stay silent for longer than the inactivity budget. The codec validates their lines and
         // takes only thinking from them, no answer text.
         let args = options.toTokens() + ["--include-partial-messages"]
+        let thinking = OSAllocatedUnfairLock(initialState: StreamJSONThinking())
+        let onStdoutChunk: (@Sendable (Data) -> Void)? = report.map { report in
+            { @Sendable chunk in
+                report()
+                thinking.withLock { $0.read(chunk) }.forEach(report.reasoning)
+            }
+        }
 
         var attempt = 0
         var delay = initialBackoff
 
         while true {
             try Task.checkCancellation()
-            // One per attempt, because a failed child can leave an unfinished line.
-            let thinking = OSAllocatedUnfairLock(initialState: StreamJSONThinking())
-            let onStdoutChunk: (@Sendable (Data) -> Void)? = report.map { report in
-                { @Sendable chunk in
-                    report()
-                    thinking.withLock { $0.read(chunk) }.forEach(report.reasoning)
-                }
-            }
+            thinking.withLock { $0.startAttempt() }
             let result: CLIProcessRunner.Result
             do {
                 result = try await runner.run(
@@ -625,6 +625,12 @@ final class ClaudeCodeProvider: AIProvider {
         private var blockHasText = false
         private var hasText = false
 
+        /// A failed child can leave an unfinished line or block. Its thinking stays in the chat.
+        mutating func startAttempt() {
+            unfinishedLine = Data()
+            blockHasText = false
+        }
+
         mutating func read(_ chunk: Data) -> [AIStreamResult] {
             unfinishedLine.append(chunk)
             guard let end = unfinishedLine.lastIndex(of: 0x0A) else { return [] }
@@ -639,7 +645,7 @@ final class ClaudeCodeProvider: AIProvider {
             guard isTopLevel(event) else { return nil }
             let text: String
             if let part = event["event"] as? [String: Any] {
-                if (part["content_block"] as? [String: Any])?["type"] as? String == "thinking" {
+                if ["thinking", "redacted_thinking"].contains((part["content_block"] as? [String: Any])?["type"] as? String) {
                     blockHasText = false
                     return AIStreamResult(type: AIStreamResult.reasoningStartedType, text: nil)
                 }
