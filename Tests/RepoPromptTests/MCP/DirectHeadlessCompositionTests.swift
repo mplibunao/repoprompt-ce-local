@@ -80,7 +80,7 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         let edit: [String: Value] = ["search": .string("a"), "replace": .string("b")]
         let single = ApplyEditsMode.single(search: "a", replace: "b", replaceAll: false)
         let cases: [(arguments: [String: Value], mode: ApplyEditsMode, action: String)] = [
-            (["rewrite": .string("text"), "on_missing": .string("create")], .rewrite(newText: "text", onMissing: .create), "rewrite"),
+            (["rewrite": .string("[]"), "on_missing": .string("create")], .rewrite(newText: "[]", onMissing: .create), "rewrite"),
             (edit.merging(["rewrite": .null]) { $1 }, single, "replace"),
             (edit.merging(["edits": .null]) { $1 }, single, "replace"),
             (

@@ -72,8 +72,10 @@ package enum MCPToolCallDeadlineEnvelopeValueCodec {
 
 /// Pure, stateless helpers for argument sanitization
 package enum MCPToolArgsNormalizer {
+    private static let replacementKeys: Set<String> = ["replace", "with", "content"]
+
     /// Normalize MCP tool call arguments by:
-    /// 1. Parsing JSON strings
+    /// 1. Decoding JSON wrappers and structured arguments
     /// 2. Unwrapping Codex-style "args" wrappers
     /// 3. Unwrapping tool-name wrappers (e.g., {"apply_edits": {...}})
     /// 4. Stripping hidden routing fields
@@ -109,8 +111,23 @@ package enum MCPToolArgsNormalizer {
             .absent
         }
 
+        // A file or prompt can itself be JSON. Decoding it would lose the original text.
+        let properties = MCPDomainCanonicalToolDefinitions.definition(named: canonicalToolName)?
+            .inputSchema.objectValue?["properties"]?.objectValue
+        func isTextArgument(_ key: String) -> Bool {
+            if canonicalToolName == MCPWindowToolName.applyEdits, replacementKeys.contains(key) {
+                return true
+            }
+            // `agent_run` reads an encoded `response` the same way as before.
+            if canonicalToolName == MCPWindowToolName.agentRun, key == "response" {
+                return false
+            }
+            return properties?[key]?.objectValue?["type"] == .string("string")
+        }
+
         // Case 1: Entire arguments payload is a single JSON string → treat it as the object
-        if raw.count == 1, let (_, onlyVal) = raw.first, case let .string(s) = onlyVal,
+        if raw.count == 1, let (key, onlyVal) = raw.first, case let .string(s) = onlyVal,
+           !isTextArgument(key),
            let obj = Value.objectFromJSONString(s)
         {
             raw = obj
@@ -126,8 +143,8 @@ package enum MCPToolArgsNormalizer {
             }
         }
 
-        // Case 3: Best-effort—parse any other JSON-string subfields
-        for (k, v) in raw {
+        // Case 3: Decode structured arguments sent as JSON strings.
+        for (k, v) in raw where !isTextArgument(k) {
             if case let .string(s) = v {
                 let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
                 if (t.first == "{" && t.last == "}") || (t.first == "[" && t.last == "]") {
@@ -235,7 +252,6 @@ package enum MCPToolArgsNormalizer {
     /// Example: {"search": "...", "\tprivate func...": "..."} → {"search": "...", "replace": "..."}
     package static func repairMalformedReplacement(in args: [String: Value]) -> (repaired: [String: Value], didRepair: Bool) {
         // Try standard replacement keys first
-        let replacementKeys: Set = ["replace", "with", "content"]
         for key in replacementKeys {
             if args[key]?.stringValue != nil {
                 return (args, false) // Already has valid replacement key
