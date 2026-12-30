@@ -452,6 +452,9 @@ struct AgentModelsSettingsView: View {
             sectionHeader(title: "Context Builder Agent", subtitle: "Used to discover files and build optimized context for Oracle, plans, and reviews.")
 
             if !viewModel.hasConnectedCLIProvider {
+                Text(viewModel.contextBuilderTitle)
+                    .font(.callout)
+
                 HStack(spacing: 8) {
                     Image(systemName: "info.circle")
                         .foregroundColor(.secondary)
@@ -483,7 +486,7 @@ struct AgentModelsSettingsView: View {
                             AgentModelSelectionSummaryLabel(
                                 agentKind: viewModel.selectedContextBuilderAgent,
                                 rawModel: viewModel.selectedContextBuilderModelRaw,
-                                title: "\(viewModel.selectedContextBuilderAgent.displayName) · \(viewModel.selectedContextBuilderDisplayName)",
+                                title: viewModel.contextBuilderTitle,
                                 iconFont: .caption
                             )
                             .font(.callout)
@@ -504,7 +507,7 @@ struct AgentModelsSettingsView: View {
                             modelRaw: expectedModelRaw,
                             providerID: providerID,
                             providerDisplayName: viewModel.selectedContextBuilderAgent.displayName,
-                            probeContext: .resolved(promptVM.activeWorkspaceRootPath),
+                            probeContext: .init(workspacePath: promptVM.activeWorkspaceRootPath, agent: viewModel.selectedContextBuilderAgent, availability: viewModel.availability),
                             savedSelections: viewModel.contextBuilderModelParameters,
                             isEnabled: true
                         ) { change in
@@ -534,6 +537,13 @@ struct AgentModelsSettingsView: View {
                         .controlSize(.small)
                     }
                 }
+            }
+
+            if let problem = viewModel.contextBuilderProblem {
+                Text(problem)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

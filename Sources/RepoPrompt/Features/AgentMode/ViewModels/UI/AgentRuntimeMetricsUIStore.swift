@@ -41,4 +41,10 @@ final class AgentRuntimeMetricsUIStore: ObservableObject {
             )
         #endif
     }
+
+    func refreshClaudeContextWindow() {
+        if runtimeVM.refreshClaudeContextWindow() {
+            revision &+= 1
+        }
+    }
 }

@@ -1,6 +1,6 @@
 import Combine
 import enum MCP.Value
-@testable import RepoPromptApp
+@_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
 @MainActor
@@ -379,10 +379,37 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
         try await assertClearedSelection(in: reloaded, phase: "after reload")
     }
 
-    /// A usable saved agent with an absent or blank model keeps its provider and catalog default, even when the
-    /// recommendation filter excludes it. An invalid nonempty model or an unavailable agent still falls back to
-    /// exactly what resolving with no saved selection returns.
-    func testContextBuilderResolverKeepsSavedProviderDefaultBeforeRecommendationFiltering() throws {
+    /// The model lists of Grok and OpenCode are replaced in the background. A saved model stays the
+    /// choice even if its list loses it right after the lookup first read that list.
+    func testContextBuilderKeepsTheSavedModelWhenItsListChangesDuringTheLookup() {
+        let registry = AgentACPModelRegistry.shared
+        for (agent, providerID) in [(AgentProviderKind.grokBuild, ACPProviderID.grokBuild), (.openCode, .openCode)] {
+            registry.test_reset(providerID: providerID)
+            defer { registry.test_reset(providerID: providerID) }
+            func refreshList(_ models: [String]) {
+                let options = models.map {
+                    AgentModelOption(rawValue: $0, displayName: $0, description: nil, isPlaceholderDefault: false, isProviderDefault: false)
+                }
+                registry.updateDiscoveredModels(ACPDiscoveredSessionModels(options: options, currentModelRaw: models[0]), for: providerID)
+            }
+            refreshList(["other-model", "saved-model"])
+            registry.test_afterNextRead(providerID: providerID) { refreshList(["other-model"]) }
+
+            let selection = AutoRecommendationEngine.resolveContextBuilderSelection(
+                persistedAgentRaw: agent.rawValue,
+                persistedModelRaw: "saved-model",
+                availability: .init(
+                    claudeCodeAvailable: false, codexAvailable: false, openCodeAvailable: true, grokBuildAvailable: true
+                )
+            )
+            XCTAssertEqual(selection, .init(agent: agent, modelRaw: "saved-model"), agent.rawValue)
+        }
+    }
+
+    /// A saved agent is kept while it's unavailable or its model is unknown, even when the recommendation
+    /// filter excludes it, so no other agent runs in its place. An absent or blank model is its catalog
+    /// default. The problem with an unknown model names a few models that work.
+    func testContextBuilderKeepsTheSavedAgentWhetherOrNotItCanRun() throws {
         let invalidModel = "not-a-claude-model"
         let claudeAndCodex = AgentModelCatalog.AvailabilityContext(
             claudeCodeAvailable: true, codexAvailable: true, openCodeAvailable: false
@@ -403,18 +430,16 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
                 enabledRecommendationProviders: [.codex]
             )
         }
-        let claudeDefault = AgentModelCatalog.NormalizedAgentSelection(
-            agent: .claudeCode,
-            modelRaw: AgentModelCatalog.defaultModelRaw(for: .claudeCode, availability: claudeAndCodex)
-        )
+        let defaultModel = AgentModelCatalog.defaultModelRaw(for: .claudeCode, availability: claudeAndCodex)
         let scenarios: [(
-            name: String, model: String?, availability: AgentModelCatalog.AvailabilityContext, keepsSavedClaude: Bool
+            name: String, model: String?, availability: AgentModelCatalog.AvailabilityContext, expectedModel: String
         )] = [
-            ("absent model keeps Claude despite the Codex-only filter", nil, claudeAndCodex, true),
-            ("empty model keeps Claude despite the Codex-only filter", "", claudeAndCodex, true),
-            ("whitespace model keeps Claude despite the Codex-only filter", " \n\t ", claudeAndCodex, true),
-            ("invalid nonempty Claude model keeps the fallback", invalidModel, claudeAndCodex, false),
-            ("unavailable Claude with an absent model keeps the fallback", nil, codexOnly, false)
+            ("absent model", nil, claudeAndCodex, defaultModel),
+            ("empty model", "", claudeAndCodex, defaultModel),
+            ("whitespace model", " \n\t ", claudeAndCodex, defaultModel),
+            ("unknown model", invalidModel, claudeAndCodex, invalidModel),
+            ("unavailable Claude with an absent model", nil, codexOnly, defaultModel),
+            ("unavailable Claude with a model", AgentModel.claudeSonnet.rawValue, codexOnly, AgentModel.claudeSonnet.rawValue)
         ]
         for scenario in scenarios {
             let selection = try XCTUnwrap(
@@ -425,16 +450,71 @@ final class AutoRecommendationEngineScopedSettingsTests: XCTestCase {
                 ),
                 scenario.name
             )
-            if scenario.keepsSavedClaude {
-                XCTAssertEqual(selection, claudeDefault, scenario.name)
-            } else {
-                let fallback = try XCTUnwrap(
-                    resolve(agentRaw: nil, modelRaw: nil, availability: scenario.availability),
-                    scenario.name
-                )
-                XCTAssertEqual(fallback.agent, .codexExec, scenario.name)
-                XCTAssertEqual(selection, fallback, scenario.name)
+            XCTAssertEqual(selection, .init(agent: .claudeCode, modelRaw: scenario.expectedModel), scenario.name)
+
+            let problem = AutoRecommendationEngine.contextBuilderModelProblem(with: selection, availability: scenario.availability)
+            guard scenario.expectedModel == invalidModel else {
+                XCTAssertNil(problem, scenario.name)
+                continue
             }
+            guard case let .unusableModel(model, .claudeCode, usable)? = problem, model == invalidModel else {
+                XCTFail("\(scenario.name): \(String(describing: problem))")
+                continue
+            }
+            XCTAssertTrue((1 ... 5).contains(usable.count), "\(usable)")
+            for model in usable {
+                XCTAssertTrue(AgentModelCatalog.isValid(rawModel: model, for: .claudeCode, availability: claudeAndCodex), model)
+            }
+        }
+        XCTAssertEqual(resolve(agentRaw: nil, modelRaw: nil, availability: claudeAndCodex)?.agent, .codexExec, "Nothing saved")
+    }
+
+    /// Settings shows the chosen agent and why it can't run, also when no provider is connected. With
+    /// nothing chosen it shows what a run would use now, and no problem.
+    func testSettingsShowTheChoiceOrAutomatic() throws {
+        let codexRaw = AgentProviderKind.codexExec.rawValue
+        let codexIsChosen = AgentModelsSettingsProfile(
+            contextBuilderAgentRaw: codexRaw,
+            contextBuilderModelsByAgent: [codexRaw: "gpt-5.6-sol-low"]
+        )
+        let chosenName = "Codex CLI · \(AgentModelCatalog.displayName(for: "gpt-5.6-sol-low", agentKind: .codexExec))"
+        let notConnected = ContextBuilderSelectionProblem.notConnected(.codexExec).message
+        let rows: [(name: String, profile: AgentModelsSettingsProfile, connected: Bool, title: String?, problem: String?)] = [
+            ("chosen, nothing connected", codexIsChosen, false, chosenName, notConnected),
+            ("nothing chosen, nothing connected", AgentModelsSettingsProfile(), false, "Automatic", nil),
+            ("nothing chosen, Claude's check failed", AgentModelsSettingsProfile(), true, nil, nil)
+        ]
+        for row in rows {
+            let fixture = try makeFixture()
+            defer { fixture.apiSettings.prepareForWindowClose() }
+            let apiSettings = fixture.apiSettings
+            apiSettings.isClaudeCodeConnected = row.connected
+            apiSettings.isCodexConnected = row.connected
+            apiSettings.isOpenCodeConnected = false
+            apiSettings.isCursorConnected = false
+            apiSettings.isGrokBuildConnected = false
+            apiSettings.test_completeContextBuilderProviderValidation(verifiedProviders: row.connected ? [.codexExec] : [])
+            fixture.store.setGlobalAgentModelsProfile(row.profile, contextBuilderWriteIntent: .userInitiated)
+            let settings = AgentModelsSettingsViewModel(
+                apiSettingsVM: apiSettings,
+                workspaceID: nil,
+                settingsManager: fixture.store,
+                settingsStore: fixture.store,
+                notificationCenter: NotificationCenter()
+            )
+            XCTAssertEqual(settings.contextBuilderProblem, row.problem, row.name)
+            if let title = row.title {
+                XCTAssertEqual(settings.contextBuilderTitle, title, row.name)
+                continue
+            }
+            let recommended = try XCTUnwrap(AutoRecommendationEngine.resolveContextBuilderSelection(
+                persistedAgentRaw: nil,
+                persistedModelRaw: nil,
+                availability: apiSettings.contextBuilderRestorationAvailabilityContext
+            ))
+            XCTAssertEqual(recommended.agent, .codexExec, "Precondition: a run takes Codex")
+            XCTAssertEqual(settings.selectedContextBuilderSelection, recommended, row.name)
+            XCTAssertTrue(settings.contextBuilderTitle.hasPrefix("Automatic (Codex CLI · "), settings.contextBuilderTitle)
         }
     }
 

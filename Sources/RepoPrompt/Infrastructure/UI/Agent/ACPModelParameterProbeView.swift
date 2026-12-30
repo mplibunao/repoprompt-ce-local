@@ -7,6 +7,11 @@ import SwiftUI
 enum ACPModelParameterProbeContext: Equatable {
     case resolved(String?)
     case unavailable
+
+    /// For a row that keeps showing a chosen agent while it's disconnected.
+    init(workspacePath: String?, agent: AgentProviderKind, availability: AgentModelCatalog.AvailabilityContext) {
+        self = AgentModelCatalog.isAgentAvailable(agent, availability: availability) ? .resolved(workspacePath) : .unavailable
+    }
 }
 
 /// Lists every parameter pin for one ACP provider/model row and renders one

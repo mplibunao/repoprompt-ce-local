@@ -15,6 +15,8 @@ public struct ClaudeNativeModelList: Equatable, Sendable {
     public let models: [Model]
     /// Each alias, such as `opus` or `opus[1m]`, mapped to the concrete ID it resolves to.
     public let aliases: [String: String]
+    /// An empty set explicitly disables effort. A missing key leaves the catalog default in place.
+    public let reportedEfforts: [String: Set<String>]
     /// The reported rows reduced to model metadata, with sorted keys.
     public let storageJSON: String
 
@@ -24,6 +26,7 @@ public struct ClaudeNativeModelList: Equatable, Sendable {
         var choices: [String: (model: Model, priority: Int)] = [:]
         var disabled: Set<String> = []
         var resolutions: [String: String] = [:]
+        var efforts: [String: Set<String>] = [:]
         var sanitized: [[String: Any]] = []
 
         for case let row as [String: Any] in rows {
@@ -64,6 +67,9 @@ public struct ClaudeNativeModelList: Equatable, Sendable {
                 description: row["description"] as? String,
                 supportedEffortLevels: supportsEffort == false ? [] : advertised
             )
+            if levels != nil || supportsEffort == false {
+                efforts[value] = model.supportedEffortLevels
+            }
             record["displayName"] = model.displayName
             record["description"] = model.description
             record["supportsEffort"] = supportsEffort
@@ -88,6 +94,7 @@ public struct ClaudeNativeModelList: Equatable, Sendable {
         else { return nil }
         self.models = models
         aliases = resolutions.filter { !disabled.contains($0.value) }
+        reportedEfforts = efforts.filter { !disabled.contains(resolutions[$0.key] ?? $0.key) }
         storageJSON = String(decoding: data, as: UTF8.self)
     }
 

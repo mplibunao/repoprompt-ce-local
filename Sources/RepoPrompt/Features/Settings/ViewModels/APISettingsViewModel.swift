@@ -532,6 +532,99 @@ public class APISettingsViewModel: ObservableObject {
         }
     }
 
+    /// Why Context Builder can't run on `selection`, as far as the last checks know.
+    func contextBuilderProblem(
+        with selection: AgentModelCatalog.NormalizedAgentSelection
+    ) -> ContextBuilderSelectionProblem? {
+        let agent = selection.agent
+        let availability = contextBuilderRestorationAvailabilityContext
+        guard AgentModelCatalog.isAgentAvailable(agent, availability: availability) else {
+            return contextBuilderProviderIsConnected(agent) ? .checkFailed(agent) : .notConnected(agent)
+        }
+        return AutoRecommendationEngine.contextBuilderModelProblem(with: selection, availability: availability)
+    }
+
+    /// The text below the choice in the app. It's nil when nothing is chosen, and until the checks at
+    /// launch have ended.
+    func shownContextBuilderProblem(in profile: AgentModelsSettingsProfile) -> String? {
+        guard isContextBuilderProviderValidationComplete,
+              let chosen = AutoRecommendationEngine.savedContextBuilderSelection(
+                  in: profile,
+                  availability: contextBuilderRestorationAvailabilityContext
+              )
+        else { return nil }
+        return contextBuilderProblem(with: chosen)?.message
+    }
+
+    /// The same for a run that is about to start. An agent that isn't ready is checked once more, because
+    /// one that was slow at launch would otherwise stay unavailable. After `limit` the run fails, but the
+    /// check goes on, so the next run can use its result.
+    func contextBuilderProblemAfterCheck(
+        with selection: AgentModelCatalog.NormalizedAgentSelection,
+        limit: Duration = APISettingsViewModel.contextBuilderCheckLimit
+    ) async -> ContextBuilderSelectionProblem? {
+        let finished = await Self.finishes(within: limit) { await self.checkContextBuilderAgent(selection.agent) }
+        let problem = contextBuilderProblem(with: selection)
+        return finished || problem == nil ? problem : .checkTimedOut(selection.agent)
+    }
+
+    static let contextBuilderCheckLimit: Duration = .seconds(10)
+
+    /// Whether `work` ends within `limit`. When it doesn't, it still goes on.
+    static func finishes(within limit: Duration, _ work: @escaping @MainActor () async -> Void) async -> Bool {
+        let (results, result) = AsyncStream.makeStream(of: Bool.self)
+        Task {
+            await work()
+            result.yield(true)
+        }
+        let timer = Task {
+            try await Task.sleep(for: limit)
+            result.yield(false)
+        }
+        defer { timer.cancel() }
+        return await results.first { _ in true } ?? false
+    }
+
+    /// With nothing chosen, any agent will do. The checks at launch run once, so a run after them checks
+    /// every agent again that isn't ready.
+    func checkContextBuilderAgentsForRecommendation() async {
+        guard isContextBuilderProviderValidationComplete else {
+            await validateCachedContextBuilderProvidersIfNeeded()
+            return
+        }
+        await withTaskGroup(of: Void.self) { checks in
+            for agent in AgentProviderKind.allCases {
+                checks.addTask { await self.checkContextBuilderAgent(agent) }
+            }
+        }
+    }
+
+    private func checkContextBuilderAgent(_ agent: AgentProviderKind) async {
+        guard !AgentModelCatalog.isAgentAvailable(agent, availability: contextBuilderRestorationAvailabilityContext) else { return }
+        let isConnected = contextBuilderProviderIsConnected(agent)
+        let passed: Bool
+        switch agent {
+        case .claudeCode:
+            passed = await probeCachedClaudeCodeConnection(ifNeeded: isConnected, verifyBinaryForCompatibleBackends: false)
+        case .codexExec:
+            passed = await probeCachedCodexConnection(ifNeeded: isConnected)
+        case .openCode:
+            passed = await probeCachedOpenCodeConnection(ifNeeded: isConnected)
+        case .cursor:
+            passed = await probeCachedCursorConnection(ifNeeded: isConnected)
+        case .grokBuild:
+            passed = await probeCachedGrokBuildConnection(ifNeeded: isConnected)
+        case .claudeCodeGLM, .kimiCode, .customClaudeCompatible:
+            // Their keys are loaded at launch, and they run in the Claude Code CLI.
+            await initialLoadTask?.value
+            if claudeCodeCLIStatus.isKnownMissing {
+                _ = await refreshClaudeCodeBinaryStatus(forceProbe: true)
+            }
+            return
+        }
+        applyContextBuilderProviderValidationResult(passed, provider: agent)
+    }
+
     var isCodexExecutableUnavailable: Bool {
         if case .executableUnavailable = codexConnectionPhase {
             return true

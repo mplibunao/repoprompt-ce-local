@@ -48,7 +48,7 @@ final class OracleGroupReplyTests: XCTestCase {
         }
         assertOnceInOrder(
             [
-                "Lanes (3):", "## Final Prompt", "## Selection", "## Code Review", "Last answer", "Continue here.",
+                "Lanes (3):", "- Discovery agent: Codex CLI, model `gpt-5.6-sol-low`", "## Final Prompt", "## Selection", "## Code Review", "Last answer", "Continue here.",
                 "### Oracle export", "The file contains 3 independent Oracle lanes", "\nEnd of Oracle group:"
             ],
             in: text("context_builder", context)
@@ -323,7 +323,7 @@ final class OracleGroupReplyTests: XCTestCase {
     private func contextPayload(_ reply: ChatSendReply, prompt: String, type: String, managed: Bool? = nil) -> ContextBuilderToolResult {
         ContextBuilderToolResult(
             tabID: "context", status: "completed", prompt: prompt, fileCount: 1, totalTokens: 100,
-            userTotalTokens: nil, tokenNote: nil, tokenBudget: nil, promptMode: nil, agent: nil, model: nil,
+            userTotalTokens: nil, tokenNote: nil, tokenBudget: nil, promptMode: nil, agent: "codexExec", model: "gpt-5.6-sol-low",
             planningModel: nil, selection: "File.swift", responseType: type,
             plan: type == "review" ? nil : reply, review: type == "review" ? reply : nil,
             followUpHint: managed.map { ContextBuilderToolResult.continuationHint(for: reply, mode: type, managed: $0) } ?? "Continue here."

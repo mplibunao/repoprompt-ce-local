@@ -352,26 +352,79 @@ final class AutoRecommendationEngine {
         return nil
     }
 
-    /// Restores a usable saved Context Builder agent, using its catalog default when the saved model is absent or blank.
-    /// Invalid nonempty models or unavailable agents fall back through the same recommendation ranking as the wizard.
+    /// The saved Context Builder agent and model, whether or not they can run now, so that no other agent
+    /// takes their place unnoticed. An absent or blank model is the agent's catalog default.
+    static func savedContextBuilderSelection(
+        persistedAgentRaw: String?,
+        persistedModelRaw: String?,
+        availability: AgentModelCatalog.AvailabilityContext
+    ) -> AgentModelCatalog.NormalizedAgentSelection? {
+        guard let agentRaw = persistedAgentRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let agent = AgentProviderKind(rawValue: agentRaw)
+        else { return nil }
+        let modelRaw = persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // The lists of Grok and OpenCode are replaced in the background. Looking the model up more than
+        // once could find it and then miss it, and put a default in its place.
+        if agent == .grokBuild || agent == .openCode, !modelRaw.isEmpty,
+           modelRaw.caseInsensitiveCompare(AgentModel.defaultModel.rawValue) != .orderedSame
+        {
+            return AgentModelCatalog.NormalizedAgentSelection(agent: agent, modelRaw: modelRaw)
+        }
+        guard modelRaw.isEmpty
+            || isValidPersistedContextBuilderModel(modelRaw, for: agent, availability: availability.assumingAvailable(agent))
+        else {
+            return AgentModelCatalog.NormalizedAgentSelection(agent: agent, modelRaw: modelRaw)
+        }
+        return AgentModelCatalog.normalizePersistedSelection(
+            agentRaw: agent.rawValue,
+            modelRaw: modelRaw,
+            availability: availability
+        )
+    }
+
+    static func savedContextBuilderSelection(
+        in profile: AgentModelsSettingsProfile,
+        availability: AgentModelCatalog.AvailabilityContext
+    ) -> AgentModelCatalog.NormalizedAgentSelection? {
+        savedContextBuilderSelection(
+            persistedAgentRaw: profile.contextBuilderAgentRaw,
+            persistedModelRaw: profile.contextBuilderAgentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] },
+            availability: availability
+        )
+    }
+
+    /// Set when Context Builder can't use the model of `selection`, whatever the state of its agent.
+    static func contextBuilderModelProblem(
+        with selection: AgentModelCatalog.NormalizedAgentSelection,
+        availability: AgentModelCatalog.AvailabilityContext
+    ) -> ContextBuilderSelectionProblem? {
+        let agent = selection.agent
+        let availability = availability.assumingAvailable(agent)
+        func isUsable(_ modelRaw: String) -> Bool {
+            isValidPersistedContextBuilderModel(modelRaw, for: agent, availability: availability)
+        }
+        // The list of an ACP provider can be missing or old, so the run checks the model after the provider starts.
+        guard agent.acpProviderID == nil, !isUsable(selection.modelRaw) else { return nil }
+        let usable = AgentModelCatalog.options(for: agent, availability: availability, includeClaudeEffortVariants: false)
+            .map(\.rawValue)
+            .filter(isUsable)
+        return .unusableModel(selection.modelRaw, agent, usable: Array(usable.prefix(5)))
+    }
+
+    /// What Context Builder is set to: the saved choice, or with nothing saved, the first agent of the
+    /// wizard's recommendation ranking that is available.
     static func resolveContextBuilderSelection(
         persistedAgentRaw: String?,
         persistedModelRaw: String?,
         availability: AgentModelCatalog.AvailabilityContext,
         enabledRecommendationProviders: Set<RecommendationProviderKind> = Set(RecommendationProviderKind.allCases)
     ) -> AgentModelCatalog.NormalizedAgentSelection? {
-        if let agentRaw = persistedAgentRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let agent = AgentProviderKind(rawValue: agentRaw),
-           AgentModelCatalog.isAgentAvailable(agent, availability: availability)
-        {
-            let modelRaw = persistedModelRaw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if modelRaw.isEmpty || isValidPersistedContextBuilderModel(modelRaw, for: agent, availability: availability) {
-                return AgentModelCatalog.normalizeSelection(
-                    agentRaw: agent.rawValue,
-                    modelRaw: modelRaw,
-                    availability: availability
-                )
-            }
+        if let saved = savedContextBuilderSelection(
+            persistedAgentRaw: persistedAgentRaw,
+            persistedModelRaw: persistedModelRaw,
+            availability: availability
+        ) {
+            return saved
         }
 
         let status = ProviderStatusSnapshot(

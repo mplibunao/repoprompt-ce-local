@@ -1237,6 +1237,12 @@ final class AgentTabSession: ObservableObject {
         hasSentFirstMessage && !pendingHandoff.defersProviderLockUntilSend
     }
 
+    /// Whether the chat is new and nothing was typed, attached, or saved in it. Only then may the
+    /// app move it to a connected provider by itself.
+    var isUntouchedNewChat: Bool {
+        isSavedChatLoaded && persistedSourceFileURL == nil && !needsSave && !runState.isActive && !hasPendingStartup
+    }
+
     // Persistence
     /// The workspace that the tab's chat is read from and saved to, whichever workspace is active.
     var workspaceID: UUID?

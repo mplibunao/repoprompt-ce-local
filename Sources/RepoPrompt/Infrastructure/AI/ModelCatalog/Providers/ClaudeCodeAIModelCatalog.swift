@@ -38,20 +38,20 @@ enum ClaudeCodeAIModelCatalog {
         ModelDefinition(runtimeModelRaw: "claude-opus-4-7", displayName: "Opus 4.7", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "claude-opus-4-6", displayName: "Opus 4.6", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "claude-opus-4-5-20251101", displayName: "Opus 4.5", supportedEfforts: []),
-        ModelDefinition(runtimeModelRaw: "sonnet[1m]", displayName: "Sonnet Latest (1M)", supportedEfforts: [.low, .medium, .high]),
-        ModelDefinition(runtimeModelRaw: "sonnet", displayName: "Sonnet Latest", supportedEfforts: [.low, .medium, .high]),
+        ModelDefinition(runtimeModelRaw: "sonnet[1m]", displayName: "Sonnet Latest (1M)", supportedEfforts: pickerEffortOrder),
+        ModelDefinition(runtimeModelRaw: "sonnet", displayName: "Sonnet Latest", supportedEfforts: pickerEffortOrder),
         ModelDefinition(runtimeModelRaw: "claude-sonnet-5-6", displayName: "Sonnet 5.6", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "claude-sonnet-5-5", displayName: "Sonnet 5.5", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "claude-sonnet-5", displayName: "Sonnet 5", supportedEfforts: [.low, .medium, .high, .xhigh, .max]),
         ModelDefinition(runtimeModelRaw: "claude-sonnet-4-6", displayName: "Sonnet 4.6", supportedEfforts: [.low, .medium, .high]),
         ModelDefinition(runtimeModelRaw: "claude-sonnet-4-5-20250929", displayName: "Sonnet 4.5", supportedEfforts: []),
-        ModelDefinition(runtimeModelRaw: "haiku", displayName: "Haiku Latest", supportedEfforts: []),
+        ModelDefinition(runtimeModelRaw: "haiku", displayName: "Haiku Latest", supportedEfforts: pickerEffortOrder),
         ModelDefinition(runtimeModelRaw: "claude-haiku-4-5-20251001", displayName: "Haiku 4.5", supportedEfforts: [])
     ]
 
     private static var discoveredDefinitions: [ModelDefinition] {
         ClaudeDiscoveredModelStore.current.models.entries.map {
-            ModelDefinition(runtimeModelRaw: $0.id, displayName: $0.displayName, supportedEfforts: $0.efforts)
+            ModelDefinition(runtimeModelRaw: $0.id, displayName: $0.displayName, supportedEfforts: $0.menuEfforts)
         }
     }
 
@@ -153,7 +153,7 @@ enum ClaudeCodeAIModelCatalog {
             let name = ClaudeDiscoveredModelStore.current.models.displayName(forBaseModelRaw: trimmed) ?? trimmed
             return name.isEmpty ? "Claude Code" : "Claude Code \(name)"
         }
-        if let effort = parsed.explicitEffortLevel {
+        if let effort = ClaudeDiscoveredModelStore.current.models.supportedEffort(parsed.explicitEffortLevel, for: parsed.baseModel) {
             return "Claude Code \(displayName(of: definition)) \(effort.displayName)"
         }
         return "Claude Code \(displayName(of: definition))"
@@ -161,13 +161,15 @@ enum ClaudeCodeAIModelCatalog {
 
     static func modelsForPicker() -> [AIModel] {
         var models: [AIModel] = [.claudeCode]
+        let aliasEfforts = ClaudeDiscoveredModelStore.current.models.aliasEfforts
         for definition in modelDefinitions + discoveredDefinitions {
             if let legacyModel = legacyModel(forBaseModelRaw: definition.runtimeModelRaw) {
                 models.append(legacyModel)
             } else {
                 models.append(.claudeCodeModel(specifier: definition.runtimeModelRaw))
             }
-            models.append(contentsOf: definition.supportedEfforts.map {
+            let efforts = aliasEfforts[definition.runtimeModelRaw] ?? definition.supportedEfforts
+            models.append(contentsOf: efforts.map {
                 .claudeCodeModel(specifier: encodedSpecifier(baseModelRaw: definition.runtimeModelRaw, effort: $0))
             })
         }

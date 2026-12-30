@@ -34,6 +34,13 @@ struct ContextBuilderAgentView: View {
             // Header with agent/model selection
             headerSection
 
+            if let problem = viewModel.selectionProblem {
+                Text(problem)
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             // Clarifying question input (shown when agent asks a question)
             if let pendingAskUser = viewModel.pendingAskUser(for: subjectTabID) {
                 AgentAskUserWizardCard(
@@ -848,7 +855,7 @@ struct ContextBuilderAgentView: View {
                     AgentModelSelectionSummaryLabel(
                         agentKind: viewModel.selectedAgent,
                         rawModel: viewModel.selectedModelRaw,
-                        title: "\(viewModel.selectedAgent.displayName) · \(viewModel.selectedModelDisplayName)",
+                        title: viewModel.selectionTitle,
                         iconFont: .caption
                     )
                     .font(.callout)
@@ -864,7 +871,7 @@ struct ContextBuilderAgentView: View {
                     modelRaw: expectedModelRaw,
                     providerID: providerID,
                     providerDisplayName: viewModel.selectedAgent.displayName,
-                    probeContext: .resolved(viewModel.chooserProbeWorkspacePath),
+                    probeContext: viewModel.chooserProbeContext,
                     savedSelections: viewModel.contextBuilderModelParameters,
                     isEnabled: !isContextBuilderRunningForTab
                 ) { change in
@@ -982,11 +989,10 @@ struct ContextBuilderAgentView: View {
                                 .font(.caption2)
                                 .foregroundColor(.green)
                         }
-                        let runAgent = viewModel.runAgentKind ?? viewModel.selectedAgent
                         AgentModelSelectionSummaryLabel(
-                            agentKind: runAgent,
+                            agentKind: viewModel.runAgentKind ?? viewModel.selectedAgent,
                             rawModel: viewModel.runModelRaw ?? viewModel.selectedModelRaw,
-                            title: "\(runAgent.displayName) · \(viewModel.runModelDisplayName)",
+                            title: viewModel.runTitle,
                             iconFont: .caption2
                         )
                         .font(.caption2)
@@ -1020,8 +1026,7 @@ struct ContextBuilderAgentView: View {
                 selectedAgent: viewModel.selectedAgent,
                 selectedModelRaw: viewModel.selectedModelRaw
             ) { selectedAgent, selectedOption in
-                viewModel.selectedAgent = selectedAgent
-                viewModel.selectModel(rawModel: selectedOption.rawValue)
+                viewModel.selectModel(selectedOption.rawValue, of: selectedAgent)
             }
         }
         AgentProviderSettingsMenuAction.appendStableMenuItem(

@@ -193,7 +193,7 @@ final class AutoRecommendationEngineModelRefreshTests: XCTestCase {
     // MARK: - Saved selections
 
     /// A saved default that already holds Persistent, from an earlier build or an import, is left out:
-    /// a run without a model takes the role's recommendation, and Context Builder does the same. A
+    /// a run without a model takes the role's recommendation, and Context Builder refuses to start. A
     /// run that names Persistent keeps it, a real model with such a name stays pinned, and the
     /// settings don't change.
     func testSavedPersistentDefaultsAreLeftOutOfRunsThatNameNoModel() throws {
@@ -215,13 +215,6 @@ final class AutoRecommendationEngineModelRefreshTests: XCTestCase {
         func runWithoutModel() throws -> String? {
             try AgentMCPSelectionResolver.resolve(modelID: nil, defaultTaskLabel: .pair, availability: availability).modelRaw
         }
-        func contextBuilderModel() -> String? {
-            AutoRecommendationEngine.resolveContextBuilderSelection(
-                persistedAgentRaw: saved.contextBuilderAgentRaw,
-                persistedModelRaw: saved.contextBuilderModelsByAgent?[codexRaw],
-                availability: availability
-            )?.modelRaw
-        }
 
         let astra = CodexDiscoveryTestState.remoteModel("gpt-6.3-astra", efforts: ["low", "high", "persistent"], defaultEffort: "low")
         CodexDiscoveryTestState.setDiscoveredModels([astra])
@@ -233,7 +226,13 @@ final class AutoRecommendationEngineModelRefreshTests: XCTestCase {
         XCTAssertEqual(resolution.pinState, .unavailable)
         XCTAssertEqual(try runWithoutModel(), resolution.recommended.modelRaw)
         XCTAssertNotEqual(try runWithoutModel(), "gpt-6.3-astra-persistent")
-        XCTAssertEqual(contextBuilderModel(), "gpt-5.6-sol-low")
+        let contextBuilder = try XCTUnwrap(AutoRecommendationEngine.resolveContextBuilderSelection(
+            persistedAgentRaw: saved.contextBuilderAgentRaw,
+            persistedModelRaw: saved.contextBuilderModelsByAgent?[codexRaw],
+            availability: availability
+        ))
+        XCTAssertEqual(contextBuilder.modelRaw, "gpt-6.3-astra-fast-persistent")
+        XCTAssertNotNil(AutoRecommendationEngine.contextBuilderModelProblem(with: contextBuilder, availability: availability))
         XCTAssertEqual(
             try AgentMCPSelectionResolver.resolve(modelID: persistentID, availability: availability).modelRaw,
             "gpt-6.3-astra-persistent"

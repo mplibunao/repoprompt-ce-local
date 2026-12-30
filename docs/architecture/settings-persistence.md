@@ -402,7 +402,7 @@ The following runtime surfaces use this effective profile:
 - `MCPAgentRoleDefaultsService` and MCP agent tools for role-label defaults in the active workspace.
 - `AutoRecommendationEngine` for recommendation satisfaction and apply targets.
 
-Context Builder agent/model selection follows the effective Agent Models profile. The seven Context Builder behavioral controls use the app-wide scalar authority described in [Context Builder behavior](#context-builder-behavior).
+Context Builder agent/model selection follows the effective Agent Models profile. A saved agent and model stay selected while they can't run: a run first checks the agent once more, and if that fails, the run fails with the reason and no other agent takes over. `AutoRecommendationEngine` picks an agent only when none is saved, or when this build doesn't recognize the saved ID. The seven Context Builder behavioral controls use the app-wide scalar authority described in [Context Builder behavior](#context-builder-behavior).
 
 ## Change notifications
 
@@ -443,7 +443,7 @@ The MCP `app_settings` surface remains global for model-related keys such as:
 
 Those keys write the global backing fields. Workspace-specific Agent Models overrides are not exposed through `app_settings`; they are selected by the active RepoPrompt workspace/window and resolved by runtime services.
 
-`context_builder.agent` and `context_builder.model` read and write the stored global Context Builder selection, independent of provider availability, so reads return a saved agent ID unchanged even when this build doesn't recognize it. Clearing `context_builder.model` removes only a known saved agent's own model slot, and at runtime that agent, when available, runs its catalog default without saving it. With an unknown saved agent, clearing is a no-op. Availability checks and executable fallback belong to [runtime resolution](#effective-runtime-resolution).
+`context_builder.agent` and `context_builder.model` read and write the stored global Context Builder selection, independent of provider availability, so reads return a saved agent ID unchanged even when this build doesn't recognize it. Clearing `context_builder.model` removes only a known saved agent's own model slot, and at runtime that agent runs its catalog default without saving it. With an unknown saved agent, clearing is a no-op. Availability checks belong to [runtime resolution](#effective-runtime-resolution).
 
 ## Non-goals and migration notes
 

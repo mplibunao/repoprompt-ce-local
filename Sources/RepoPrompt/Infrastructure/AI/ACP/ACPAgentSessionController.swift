@@ -297,6 +297,8 @@ actor ACPAgentSessionController {
     private var loadSessionSupported = false
     private var discoveredSessionModels: ACPDiscoveredSessionModels?
     private var sessionModelConfigOptionID: String?
+    /// The advertised ID that the last `setSessionModel` resolved its model to.
+    private var lastSetModelID: String?
     /// True when the provider conforms to `ACPDirectSessionModelProvider` and the session
     /// advertised no modern `configOptions` model selector, so model application flows
     /// through the provider-owned direct RPC (e.g. Grok's `session/set_model`).
@@ -613,9 +615,11 @@ actor ACPAgentSessionController {
         providerSessionIdentity
     }
 
+    /// Sends one prompt. With `requiresSetModel`, nothing is sent if the session has left the model set last.
     func prompt(
         _ message: AgentMessage,
-        request overrideRunRequest: ACPRunRequest? = nil
+        request overrideRunRequest: ACPRunRequest? = nil,
+        requiresSetModel: Bool = false
     ) async throws {
         promptWasWritten = false
         guard state == .sessionOpen || state == .promptRunning, let sessionID else {
@@ -651,6 +655,9 @@ actor ACPAgentSessionController {
                 }
             #endif
             try validatePromptModelParameterSelections(promptRequest)
+            if requiresSetModel {
+                try confirmLastSetModel()
+            }
             response = try await sendRequest(
                 method: "session/prompt",
                 params: [
@@ -1020,6 +1027,7 @@ actor ACPAgentSessionController {
             throw ControllerError.requestFailed("ACP runtime does not advertise a safe config value for selected model '\(model)'.")
         }
         let configValue = try canonicalSessionModelValue(mappedConfigValue)
+        lastSetModelID = configValue
         if configValue != model {
             log("Mapping selected model \(model) to ACP config value \(configValue)")
         }
@@ -1039,6 +1047,18 @@ actor ACPAgentSessionController {
             requiredModeValue: nil,
             requiredModelValue: configValue
         )
+    }
+
+    /// Fails if a model was set and the session is no longer on it. The answer to a mode change or a
+    /// later update can name another model, and can also change the list. So this compares the ID that
+    /// was resolved then, and doesn't look the model up again.
+    private func confirmLastSetModel() throws {
+        let current = discoveredSessionModels?.currentModelRaw
+        if let lastSetModelID, current != lastSetModelID {
+            throw ControllerError.requestFailed(
+                "The agent changed the model from '\(lastSetModelID)' to '\(current ?? "unknown")', so nothing was sent. Choose another model and try again."
+            )
+        }
     }
 
     func setSessionMode(_ modeID: String) async throws {
@@ -2457,6 +2477,7 @@ actor ACPAgentSessionController {
     }
 
     private func beginOpeningSessionConfiguration() {
+        lastSetModelID = nil
         discoveredSessionModels = nil
         sessionModelConfigOptionID = nil
         sessionModelDirectSelectionSupported = false

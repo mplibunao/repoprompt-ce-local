@@ -48,7 +48,11 @@ final class AgentACPModelRegistry {
     }
 
     func resolvedSnapshot(for providerID: ACPProviderID) -> ACPDiscoveredSessionModels? {
-        snapshotFromMemory(for: providerID)
+        let snapshot = snapshotFromMemory(for: providerID)
+        #if DEBUG
+            lock.withLock { testActionsAfterNextRead.removeValue(forKey: providerID) }?()
+        #endif
+        return snapshot
     }
 
     func warmStandardStoreIfNeeded() async {
@@ -104,9 +108,19 @@ final class AgentACPModelRegistry {
     }
 
     #if DEBUG
+        private var testActionsAfterNextRead: [ACPProviderID: () -> Void] = [:]
+
+        /// Runs `action` once, right after the next read of the provider's list, so that a test can
+        /// change the list between two reads.
+        @_spi(TestSupport)
+        public func test_afterNextRead(providerID: ACPProviderID, _ action: @escaping () -> Void) {
+            lock.withLock { testActionsAfterNextRead[providerID] = action }
+        }
+
         @_spi(TestSupport)
         public func test_reset(providerID: ACPProviderID) {
             lock.lock()
+            testActionsAfterNextRead.removeValue(forKey: providerID)
             liveSnapshotsByProvider.removeValue(forKey: providerID)
             liveSignaturesByProvider.removeValue(forKey: providerID)
             persistedSnapshotsByProvider.removeValue(forKey: providerID)

@@ -368,10 +368,13 @@ struct ClaudeAgentToolPreferences {
         }
         let key = effortPreferenceKey(forModelRaw: concreteModelRaw, agentKind: agentKind)
         if let rawValue = defaults.dictionary(forKey: effortLevelsByModelSlugKey)?[key] as? String,
-           let effort = ClaudeCodeEffortLevel.parse(rawValue),
-           isEffort(effort, supportedForModelRaw: concreteModelRaw, agentKind: agentKind)
+           let effort = ClaudeCodeEffortLevel.parse(rawValue)
         {
-            return effort
+            // Launch filters the saved effort against the alias's latest list. A fallback here would send a different effort.
+            let reportedAlias = agentKind == .claudeCode && ClaudeDiscoveredModelStore.current.models.aliasEfforts[concreteModelRaw.lowercased()] != nil
+            if reportedAlias || isEffort(effort, supportedForModelRaw: concreteModelRaw, agentKind: agentKind) {
+                return effort
+            }
         }
         guard includeLegacyFallback,
               let legacyRaw = defaults.string(forKey: effortLevelKey),

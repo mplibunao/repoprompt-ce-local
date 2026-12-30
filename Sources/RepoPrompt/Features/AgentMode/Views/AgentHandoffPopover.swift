@@ -57,7 +57,11 @@ struct AgentHandoffPopover: View {
     }
 
     private var selectedModelDisplayName: String {
-        selectedModelOption?.displayName ?? selectedModelRaw
+        if let selectedModelOption {
+            return selectedModelOption.displayName
+        }
+        guard selectedAgent == .claudeCode else { return selectedModelRaw }
+        return AgentModelCatalog.displayName(for: selectedModelRaw, agentKind: selectedAgent, includeEffortSuffix: false)
     }
 
     private var canPerformHandoff: Bool {
@@ -299,6 +303,7 @@ struct AgentHandoffPopover: View {
     private func reconcileSelectionWithAvailability() {
         let agents = availableAgents
         guard let agent = agents.contains(selectedAgent) ? selectedAgent : agents.first else { return }
+        let currentModelRaw = selectedAgent == agent ? selectedModelRaw : nil
         if selectedAgent != agent {
             selectedAgent = agent
         }
@@ -309,7 +314,8 @@ struct AgentHandoffPopover: View {
         let fallbackModelRaw = Self.initialModelRaw(
             for: agent,
             preferredModelRaw: agent == config.defaultDestinationAgent ? config.defaultModelRaw : nil,
-            config: config
+            config: config,
+            currentModelRaw: currentModelRaw
         )
         selectedModelRaw = fallbackModelRaw
         selectedReasoningEffortRaw = Self.initialReasoningEffortRaw(
@@ -339,16 +345,24 @@ struct AgentHandoffPopover: View {
         return AgentHandoffSelection(agent: agent, modelRaw: modelRaw, reasoningEffortRaw: reasoningEffortRaw)
     }
 
-    private static func initialModelRaw(
+    static func initialModelRaw(
         for agent: AgentProviderKind,
         preferredModelRaw: String?,
-        config: AgentHandoffConfig
+        config: AgentHandoffConfig,
+        currentModelRaw: String? = nil
     ) -> String {
         let options = config.modelOptionsProvider(agent)
-        if let preferredModelRaw,
-           let option = option(matching: preferredModelRaw, in: options)
-        {
-            return option.rawValue
+        for case let raw? in [currentModelRaw, preferredModelRaw] {
+            if let match = option(matching: raw, in: options) {
+                return match.rawValue
+            }
+            // A shorter effort list can remove the exact row while the same model is still available.
+            if agent == .claudeCode, let base = ClaudeModelSpecifier(raw: raw).baseModel {
+                let bases = options.lazy.compactMap { ClaudeModelSpecifier(raw: $0.rawValue).baseModel }
+                if let match = bases.first(where: { $0.caseInsensitiveCompare(base) == .orderedSame }) {
+                    return match
+                }
+            }
         }
         return visibleModelOptions(options).first?.rawValue
             ?? options.first?.rawValue

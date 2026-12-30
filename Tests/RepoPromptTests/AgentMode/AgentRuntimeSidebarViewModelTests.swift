@@ -223,7 +223,7 @@ final class AgentRuntimeSidebarViewModelTests: XCTestCase {
             codexUsage: nil,
             liveSelectedFileCount: nil,
             selectedAgent: .claudeCode,
-            selectedModelRaw: "sonnet:high"
+            selectedModelRaw: "claude-sonnet-4-6:high"
         )
         XCTAssertEqual(store.runtimeVM.snapshot.effectiveContextWindowTokens, 200_000)
     }
@@ -533,7 +533,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
             expectedTokens: Int?
         )] = [
             ("cap below the model window", "claude-fable-5", 400_000, nil, 400_000, nil),
-            ("cap above the model window uses the model window", "sonnet", 1_000_000, nil, 200_000, nil),
+            ("cap above the model window uses the model window", "claude-sonnet-4-6", 1_000_000, nil, 200_000, nil),
             ("unknown model window leaves the cap", "claude-unlisted-model", 400_000, nil, 400_000, nil),
             (
                 "restored uncapped window is capped on the next init",
@@ -701,7 +701,7 @@ final class ClaudeContextWindowResolutionTests: XCTestCase {
         XCTAssertEqual(session.identityValidContextWindowCapacity, 1_000_000, "Effort does not change capacity")
 
         // A 200K model is sized at once, before any usage event: 150K is 75% of it, not 38% of 400K.
-        session.selectedModelRaw = "sonnet"
+        session.selectedModelRaw = "claude-sonnet-4-6"
         XCTAssertNil(session.identityValidContextWindowCapacity, "Another model's capacity is not this model's")
         XCTAssertEqual(sidebarWindow(session), 200_000)
         XCTAssertEqual(session.contextUsageSnapshot?.window, 200_000)

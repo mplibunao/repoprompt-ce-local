@@ -59,6 +59,32 @@ final class CursorLocalModelCatalogTests: XCTestCase {
         )
     }
 
+    /// A saved choice stays while the provider's list is missing or doesn't have it. "Default" isn't
+    /// a choice, so it becomes the model that the provider names.
+    func testSavedModelThatTheListLacksIsKept() {
+        let registry = AgentACPModelRegistry.shared
+        let providers: [ACPProviderID] = [.openCode, .grokBuild, .cursor]
+        providers.forEach { registry.test_reset(providerID: $0) }
+        defer { providers.forEach { registry.test_reset(providerID: $0) } }
+        func restored(_ modelRaw: String, for agent: AgentProviderKind) -> String {
+            AgentModelCatalog.normalizePersistedSelection(agentRaw: agent.rawValue, modelRaw: modelRaw).modelRaw
+        }
+
+        for agent in [AgentProviderKind.openCode, .grokBuild, .cursor] {
+            XCTAssertEqual(restored("vendor/saved-model", for: agent), "vendor/saved-model", "No list: \(agent.rawValue)")
+        }
+
+        XCTAssertTrue(registry.updateDiscoveredModels(
+            ACPDiscoveredSessionModels(
+                options: [.init(rawValue: "vendor/listed-model", displayName: "Listed", description: nil, isDefault: true)],
+                currentModelRaw: "vendor/listed-model"
+            ),
+            for: .openCode
+        ))
+        XCTAssertEqual(restored("vendor/saved-model", for: .openCode), "vendor/saved-model")
+        XCTAssertEqual(restored(AgentModel.defaultModel.rawValue, for: .openCode), "vendor/listed-model")
+    }
+
     func testGrok45DefinesExactLocalEffortAndSpeedDefaults() throws {
         let parameterSet = try XCTUnwrap(CursorAIModelCatalog.parameterSet(for: "grok-4.5"))
 

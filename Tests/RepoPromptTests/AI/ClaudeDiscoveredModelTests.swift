@@ -6,7 +6,7 @@ import XCTest
 /// Every store here reads and writes its own `UserDefaults` suite, never the user's saved list.
 @MainActor
 final class ClaudeDiscoveredModelTests: XCTestCase {
-    /// Shaped like the list Claude Code 2.1.358 reported: five alias rows and no concrete row.
+    /// The five aliases from Claude Code 2.1.358, with a made-up Haiku version outside the catalog.
     private static let aliasOnlyJSON = """
     [
       {"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Opus 5.6",
@@ -17,7 +17,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
        "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
       {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6",
        "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]},
-      {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5",
+      {"value": "haiku", "resolvedModel": "claude-haiku-9-9", "displayName": "Haiku", "description": "Haiku 9.9",
        "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]}
     ]
     """
@@ -66,7 +66,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         let store = try ClaudeDiscoveredModelStore(defaults: makeDefaults())
         if let json {
             store.accept(modelsJSON: json, reportedAt: .now)
-            XCTAssertFalse(store.models.entries.isEmpty, "The fixture must add models")
+            XCTAssertNotEqual(store.models, ClaudeDiscoveredModels(), "The fixture must report a model or an alias")
         }
         return store
     }
@@ -89,9 +89,9 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
     func testAliasOnlyReportAddsOnlyUnshippedModels() throws {
         let models = try XCTUnwrap(ClaudeDiscoveredModels(modelsJSON: Self.aliasOnlyJSON))
         XCTAssertEqual(models.entries, [
-            .init(id: "claude-haiku-5-5", displayName: "Haiku 5.5", description: "Haiku 5.5", efforts: [.low, .medium, .high, .xhigh, .max])
+            .init(id: "claude-haiku-9-9", displayName: "Haiku 9.9", description: "Haiku 9.9", efforts: [.low, .medium, .high, .xhigh, .max])
         ])
-        XCTAssertEqual(models.aliasVersions, ["opus": "5.6", "fable": "5.2", "sonnet": "5.6", "haiku": "5.5"])
+        XCTAssertEqual(models.aliasVersions, ["opus": "5.6", "fable": "5.2", "sonnet": "5.6", "haiku": "9.9"])
         XCTAssertEqual(models.displayName(forBaseModelRaw: "opus"), "Opus Latest (5.6)")
         XCTAssertNil(models.displayName(forBaseModelRaw: "opus[1m]"), "No opus[1m] row was reported")
 
@@ -128,7 +128,12 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             XCTAssertEqual(store.models, expected, json)
         }
         XCTAssertEqual(defaults.string(forKey: storageKey), saved)
-        XCTAssertEqual(ClaudeDiscoveredModelStore(defaults: defaults).models, expected, "A new process restores the saved list")
+        let reopened = ClaudeDiscoveredModelStore(defaults: defaults)
+        XCTAssertEqual(reopened.models.entries.map(\.displayName), expected.entries.map(\.displayName))
+        try ClaudeDiscoveredModelStore.$current.withValue(reopened) {
+            let selection = try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:claude-opus-9-0:low", availability: availability)
+            XCTAssertEqual(selection.modelRaw, "claude-opus-9-0:low", "The previous process only offered High")
+        }
 
         defaults.set("not json", forKey: storageKey)
         XCTAssertEqual(ClaudeDiscoveredModelStore(defaults: defaults).models, ClaudeDiscoveredModels())
@@ -155,7 +160,7 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
         XCTAssertEqual(store.models.entries.map(\.id), ["claude-opus-9-1"], "An identical newer report still advances the receipt time")
 
         XCTAssertEqual(sends, 2, "Only the two reports that changed the list notify")
-        XCTAssertEqual(ClaudeDiscoveredModelStore(defaults: defaults).models, store.models, "The saved list is the newest one")
+        XCTAssertEqual(ClaudeDiscoveredModelStore(defaults: defaults).models.entries.map(\.id), ["claude-opus-9-1"])
     }
 
     func testAgentCatalogOffersOnlyAdvertisedEfforts() throws {
@@ -269,6 +274,12 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             }
         }
 
+        try withStore(Self.olderAliasesJSON) {
+            for raw in ["sonnet:xhigh", "haiku:high"] {
+                XCTAssertEqual(restored(raw), [raw, raw, "claude_code__\(raw)"])
+            }
+        }
+
         // A newer list that offers the saved model with fewer efforts, or with none.
         try withStore(Self.discoveryJSON) {
             for raw in ["claude-opus-9-1:xhigh", "claude-fable-9-2:high"] {
@@ -353,6 +364,37 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             // A live change supplies the effort apart from the model.
             let suppliedSent = try await agentModeSettings("claude-fable-9-2", .high)
             XCTAssertEqual(suppliedSent, ["model": "claude-fable-9-2"])
+
+            ClaudeDiscoveredModelStore.current.accept(modelsJSON: Self.olderAliasesJSON, reportedAt: .now)
+            let sonnet = try await agentModeSettings("sonnet:xhigh")
+            let haiku = try await agentModeSettings("haiku:high")
+            XCTAssertEqual(sonnet, ["model": "sonnet"])
+            XCTAssertEqual(haiku, ["model": "haiku"])
+        }
+    }
+
+    func testSonnetUsesTheCLIDefaultWhenTheListDropsItsStoredEffort() async throws {
+        let preferences = try makeDefaults()
+        ClaudeAgentToolPreferences.setEffortLevel(.xhigh, forModelRaw: "sonnet", agentKind: .claudeCode, defaults: preferences)
+        try await ClaudeDiscoveredModelStore.$current.withValue(makeStore(Self.olderAliasesJSON)) {
+            let agentMode = makeAgentModeViewModel(preferences: preferences)
+            defer { agentMode.test_setCurrentTabIDOverride(nil) }
+            let session = AgentModeViewModel.TabSession(tabID: UUID())
+            session.hasLoadedPersistedState = true
+            session.selectedAgent = .claudeCode
+            session.selectedModelRaw = "sonnet"
+            agentMode.test_installLiveSession(session)
+            agentMode.test_setCurrentTabIDOverride(session.tabID)
+            agentMode.applySessionToBindings(session)
+
+            let props = agentMode.ui.composer.props
+            XCTAssertNil(props.selectedClaudeEffort, "The composer should show Default")
+            let supplied = try XCTUnwrap(props.providerControls?.claudeTools?.effortLevel)
+            let claude = try ScriptedClaude(folder: makeFolder(), models: Self.olderAliasesJSON.replacingOccurrences(of: "\n", with: ""))
+            let controller = claude.makeController(preferences: preferences)
+            try await claude.start(controller, model: session.selectedModelRaw, effortLevel: supplied)
+            await controller.shutdown()
+            XCTAssertEqual(try claude.flagSettingsAndMessages(), [.flagSettings(["model": "sonnet"])])
         }
     }
 
@@ -674,6 +716,289 @@ final class ClaudeDiscoveredModelTests: XCTestCase {
             session.selectedAgent = .claudeCode
             coordinator.observeRuntimeInit(status, session: session)
             XCTAssertEqual(ClaudeDiscoveredModelStore.current.models.entries.map(\.id), ["claude-opus-9-1", "claude-fable-9-2"])
+        }
+    }
+
+    private static let olderAliasesJSON = """
+    [
+      {"value": "opus", "resolvedModel": "claude-opus-4-6"},
+      {"value": "sonnet", "resolvedModel": "claude-sonnet-4-6", "supportedEffortLevels": ["low", "medium", "high"]},
+      {"value": "haiku", "resolvedModel": "claude-haiku-4-5", "supportsEffort": false}
+    ]
+    """
+
+    private func discoveryWindow(_ alias: String) throws -> Int? {
+        let claude = try XCTUnwrap(AgentModelCatalog.discoveryAgents(availability: availability).first { $0.agent == .claudeCode })
+        let model = try XCTUnwrap(claude.models.first { $0.id == alias })
+        XCTAssertEqual(try XCTUnwrap(model.startTargets.first).contextWindowTokens, model.contextWindowTokens, alias)
+        return model.contextWindowTokens
+    }
+
+    func testReopenedCatalogPublishesOnlyTheFirstUnchangedReport() throws {
+        // A built-in model without an alias adds nothing to the catalog, even after confirmation.
+        let report = #"[{"value":"claude-sonnet-4-6"}]"#
+        let defaults = try makeDefaults()
+        defaults.set(report, forKey: storageKey)
+        let reopened = ClaudeDiscoveredModelStore(defaults: defaults)
+        let cached = reopened.models
+        var updates = 0
+        let subscription = reopened.changes.sink { updates += 1 }
+        defer { subscription.cancel() }
+
+        let start = ContinuousClock.now
+        reopened.accept(modelsJSON: report, reportedAt: start)
+        XCTAssertEqual(reopened.models, cached)
+        XCTAssertEqual(updates, 1, "The first report confirms the cached list")
+        reopened.accept(modelsJSON: report, reportedAt: start.advanced(by: .seconds(1)))
+        XCTAssertEqual(updates, 1, "Later identical reports need no refresh")
+    }
+
+    func testReopenedCatalogUsesCachedNamesUntilTheFirstClaudeReport() throws {
+        for (report, window, offersXHigh) in [(Self.aliasOnlyJSON, 1_000_000, true), (Self.olderAliasesJSON, 200_000, false)] {
+            let defaults = try makeDefaults()
+            ClaudeDiscoveredModelStore(defaults: defaults).accept(modelsJSON: Self.olderAliasesJSON, reportedAt: .now)
+            let reopened = ClaudeDiscoveredModelStore(defaults: defaults)
+            try ClaudeDiscoveredModelStore.$current.withValue(reopened) {
+                @MainActor
+                func request() throws -> String? {
+                    try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:sonnet:xhigh", availability: availability).modelRaw
+                }
+                XCTAssertEqual(reopened.models.displayName(forBaseModelRaw: "sonnet"), "Sonnet Latest (4.6)")
+                XCTAssertNil(try discoveryWindow("sonnet"))
+                XCTAssertEqual(try request(), "sonnet:xhigh", "A cached effort list must not block the first launch")
+
+                reopened.accept(modelsJSON: report, reportedAt: .now)
+                XCTAssertEqual(try discoveryWindow("sonnet"), window)
+                if offersXHigh {
+                    XCTAssertEqual(try request(), "sonnet:xhigh")
+                } else {
+                    XCTAssertThrowsError(try request())
+                }
+            }
+        }
+    }
+
+    func testHandoffKeepsTheClaudeModelWhenItsEffortDisappears() throws {
+        try withStore(Self.olderAliasesJSON) {
+            let options = AgentModelCatalog.options(for: .claudeCode, availability: availability)
+            let config = AgentHandoffConfig(
+                itemID: UUID(),
+                defaultDestinationAgent: .claudeCode,
+                defaultModelRaw: "opus:high",
+                defaultReasoningEffortRaw: nil,
+                availableAgentsProvider: { [.claudeCode] },
+                modelOptionsProvider: { _ in options },
+                windowID: 1,
+                buildPayloadForClipboard: { "" },
+                performHandoff: { _ in }
+            )
+            XCTAssertEqual(AgentHandoffPopover.initialModelRaw(for: .claudeCode, preferredModelRaw: "sonnet:low", config: config), "sonnet:low")
+            for (raw, base) in [("haiku:high", "haiku"), ("sonnet:xhigh", "sonnet")] {
+                let initial = AgentHandoffPopover.initialModelRaw(for: .claudeCode, preferredModelRaw: raw, config: config)
+                XCTAssertEqual(initial, base, "Opening a handoff from \(raw)")
+                let reconciled = AgentHandoffPopover.initialModelRaw(
+                    for: .claudeCode,
+                    preferredModelRaw: config.defaultModelRaw,
+                    config: config,
+                    currentModelRaw: raw
+                )
+                XCTAssertEqual(reconciled, base, "Refreshing a handoff after choosing \(raw)")
+            }
+        }
+    }
+
+    func testAliasContextWindowsFollowReportedTargetAndStayUnknownOtherwise() throws {
+        func indicatorWindow(_ modelRaw: String, usage: AgentContextUsage? = nil) -> Int? {
+            let store = AgentRuntimeMetricsUIStore()
+            store.update(
+                transcriptSnapshot: AgentTranscriptAnalyticsSnapshot(),
+                codexUsage: usage,
+                liveSelectedFileCount: nil,
+                selectedAgent: .claudeCode,
+                selectedModelRaw: modelRaw
+            )
+            return store.runtimeVM.snapshot.effectiveContextWindowTokens
+        }
+
+        try withStore(nil) {
+            for alias in ["opus", "sonnet", "haiku"] {
+                XCTAssertNil(indicatorWindow(alias), "Before initialize: \(alias)")
+                XCTAssertNil(indicatorWindow("\(alias):high"), "Before initialize encoded: \(alias)")
+                XCTAssertNil(try discoveryWindow(alias), "Discovery before initialize: \(alias)")
+            }
+            XCTAssertEqual(indicatorWindow("opus[1m]"), 1_000_000)
+            XCTAssertEqual(indicatorWindow("claude-sonnet-4-6"), 200_000)
+        }
+
+        try withStore(Self.aliasOnlyJSON) {
+            XCTAssertEqual(indicatorWindow("opus"), 1_000_000)
+            XCTAssertEqual(indicatorWindow("sonnet:high"), 1_000_000)
+            XCTAssertNil(indicatorWindow("haiku"), "Haiku 9.9 is unshipped and reports no window in initialize")
+            XCTAssertEqual(try discoveryWindow("opus"), 1_000_000)
+            XCTAssertEqual(try discoveryWindow("sonnet"), 1_000_000)
+            XCTAssertNil(try discoveryWindow("haiku"))
+            let liveUsage = AgentContextUsage(modelContextWindow: 250_000, lastTotalTokens: 150_000, totalTotalTokens: 150_000)
+            XCTAssertEqual(indicatorWindow("sonnet", usage: liveUsage), 250_000)
+            XCTAssertEqual(indicatorWindow("haiku", usage: liveUsage), 250_000)
+            let cappedSession = AgentModeViewModel.TabSession(tabID: UUID())
+            cappedSession.selectedAgent = .claudeCode
+            cappedSession.selectedModelRaw = "sonnet"
+            cappedSession.claudeAutoCompactWindowTokens = 400_000
+            XCTAssertEqual(ClaudeContextUsageEstimator.resolvedContextWindow(reported: nil, session: cappedSession), 400_000)
+        }
+
+        try withStore(Self.olderAliasesJSON) {
+            for alias in ["opus", "sonnet", "haiku"] {
+                XCTAssertEqual(indicatorWindow(alias), 200_000, "Older CLI: \(alias)")
+                XCTAssertEqual(try discoveryWindow(alias), 200_000, "Older CLI discovery: \(alias)")
+            }
+            XCTAssertEqual(indicatorWindow("opus[1m]"), 1_000_000)
+        }
+    }
+
+    func testFirstInitializeRefreshesOpenIndicatorAndMenusWithoutChangingRunningChat() async throws {
+        let store = try makeStore(nil)
+        await ClaudeDiscoveredModelStore.$current.withValue(store) {
+            let keyManager = KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend()))
+            let settings = APISettingsViewModel(
+                aiQueriesService: AIQueriesService(keyManager: keyManager),
+                keyManager: keyManager,
+                loadStoredDataOnInit: false
+            )
+            defer { settings.prepareForWindowClose() }
+            settings.isClaudeCodeConnected = true
+            await settings.updateAvailableModels()
+
+            let agentMode = makeAgentModeViewModel()
+            let idleTab = UUID()
+            let runningTab = UUID()
+            defer { agentMode.test_setCurrentTabIDOverride(nil) }
+
+            let idleSession = AgentModeViewModel.TabSession(tabID: idleTab)
+            idleSession.hasLoadedPersistedState = true
+            idleSession.selectedAgent = .claudeCode
+            idleSession.selectedModelRaw = "sonnet:xhigh"
+            agentMode.test_installLiveSession(idleSession)
+
+            let runningSession = AgentModeViewModel.TabSession(tabID: runningTab)
+            runningSession.hasLoadedPersistedState = true
+            runningSession.selectedAgent = .claudeCode
+            runningSession.selectedModelRaw = "sonnet"
+            runningSession.runState = .running
+            runningSession.codexContextUsage = AgentContextUsage(
+                modelContextWindow: 250_000,
+                lastTotalTokens: 40000,
+                totalTotalTokens: 40000
+            )
+            agentMode.test_installLiveSession(runningSession)
+
+            agentMode.test_setCurrentTabIDOverride(idleTab)
+            agentMode.applySessionToBindings(idleSession)
+            let json = #"{"status":"ok","files":[{"path":"Test.swift","tokens":10,"render_mode":"full","is_auto":false}],"total_tokens":10}"#
+            let tool = AgentChatItem(timestamp: .now, kind: .toolResult, text: json, toolName: "manage_selection", toolResultJSON: json)
+            idleSession.transcriptAnalyticsSnapshot = AgentTranscriptAnalyticsSnapshot(latestManageSelectionItem: tool)
+            let metrics = agentMode.ui.runtimeMetrics
+            agentMode.syncRuntimeMetricsUIState()
+            XCTAssertEqual(metrics.runtimeVM.snapshot.selectionTokens, 10)
+            metrics.update(
+                transcriptSnapshot: idleSession.transcriptAnalyticsSnapshot,
+                codexUsage: nil,
+                liveSelectedFileCount: 0,
+                selectedAgent: .claudeCode,
+                selectedModelRaw: idleSession.selectedModelRaw
+            )
+            XCTAssertNil(metrics.runtimeVM.snapshot.effectiveContextWindowTokens)
+            let revisionBefore = metrics.revision
+
+            let xhigh = AIModel.claudeCodeModel(specifier: "sonnet:xhigh")
+            XCTAssertTrue(settings.availableModels.contains(xhigh))
+            XCTAssertEqual(agentMode.ui.composer.props.selectedClaudeEffort, .xhigh)
+            let published = expectation(description: "Oracle models refresh after first initialize")
+            published.assertForOverFulfill = false
+            let sub = settings.$availableModels.dropFirst().filter { !$0.contains(xhigh) }.sink { _ in published.fulfill() }
+            let report = #"[{"value":"sonnet","resolvedModel":"claude-sonnet-5-6","supportedEffortLevels":["low","high"]}]"#
+            store.accept(modelsJSON: report, reportedAt: .now)
+            await fulfillment(of: [published], timeout: 5)
+            sub.cancel()
+
+            XCTAssertEqual(metrics.runtimeVM.snapshot.effectiveContextWindowTokens, 1_000_000)
+            XCTAssertGreaterThan(metrics.revision, revisionBefore)
+            XCTAssertEqual(metrics.runtimeVM.snapshot.selectionFileCount, 0)
+            XCTAssertNil(metrics.runtimeVM.snapshot.selectionTokens)
+            XCTAssertEqual(agentMode.ui.composer.props.selectedModelDisplayName, "Sonnet Latest (5.6)")
+            XCTAssertEqual(agentMode.ui.composer.props.claudeEfforts, [.low, .high])
+            XCTAssertNil(agentMode.ui.composer.props.selectedClaudeEffort, "The CLI gets its default effort")
+            XCTAssertEqual(idleSession.selectedModelRaw, "sonnet:xhigh")
+            XCTAssertEqual(runningSession.runState, .running)
+            XCTAssertEqual(runningSession.selectedModelRaw, "sonnet")
+            XCTAssertEqual(runningSession.codexContextUsage?.modelContextWindow, 250_000)
+        }
+    }
+
+    func testAliasEffortsFollowReportedListAcrossAgentModeOracleMCPAndLaunch() throws {
+        func agentMenuEfforts(_ alias: String) -> [String]? {
+            let options = AgentModelCatalog.options(for: .claudeCode, availability: availability)
+            let menu = AgentModelCatalog.claudeMenu(for: options, agentKind: .claudeCode)
+            guard let group = menu.groups.first(where: { $0.baseModelRaw == alias }) else { return nil }
+            return group.options.compactMap { ClaudeModelSpecifier(raw: $0.rawValue).effortLevel?.rawValue }
+        }
+
+        func oracleMenuEfforts(_ alias: String) -> [String]? {
+            let menu = ClaudeCodeAIModelCatalog.menu(for: ClaudeCodeAIModelCatalog.modelsForPicker())
+            guard let group = menu.groups.first(where: { $0.baseModelRaw == alias }) else { return nil }
+            return group.options.compactMap { option in
+                option.model.claudeCodeRuntimeSpecifierRaw.flatMap { ClaudeModelSpecifier(raw: $0).explicitEffortLevel?.rawValue }
+            }
+        }
+
+        let allFive = ["low", "medium", "high", "xhigh", "max"]
+
+        for json in [nil, Self.aliasOnlyJSON] {
+            try withStore(json) {
+                for alias in ["sonnet", "haiku"] {
+                    XCTAssertEqual(agentMenuEfforts(alias), allFive, "Agent Mode \(alias)")
+                    XCTAssertEqual(oracleMenuEfforts(alias), allFive, "Oracle \(alias)")
+                    XCTAssertEqual(
+                        try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:\(alias):xhigh", availability: availability).modelRaw,
+                        "\(alias):xhigh"
+                    )
+                }
+                XCTAssertEqual(oracleMenuEfforts("sonnet[1m]"), allFive)
+            }
+        }
+
+        try withStore(Self.olderAliasesJSON) {
+            XCTAssertEqual(agentMenuEfforts("opus"), allFive, "An omitted list keeps the fallback")
+            XCTAssertEqual(agentMenuEfforts("sonnet"), ["low", "medium", "high"])
+            XCTAssertEqual(oracleMenuEfforts("sonnet"), ["low", "medium", "high"])
+            XCTAssertEqual(oracleMenuEfforts("sonnet[1m]"), ["low", "medium", "high"])
+            XCTAssertEqual(agentMenuEfforts("haiku"), [])
+            XCTAssertEqual(oracleMenuEfforts("haiku"), [])
+
+            XCTAssertEqual(
+                try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:sonnet:high", availability: availability).modelRaw,
+                "sonnet:high"
+            )
+            XCTAssertEqual(
+                try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:haiku", availability: availability).modelRaw,
+                "haiku"
+            )
+            XCTAssertThrowsError(try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:sonnet:xhigh", availability: availability)) { error in
+                let message = String(describing: error)
+                XCTAssertTrue(message.contains("effort 'xhigh'"), message)
+                XCTAssertTrue(message.contains("low, medium, high"), message)
+            }
+            XCTAssertThrowsError(try AgentMCPSelectionResolver.resolve(modelID: "claudeCode:haiku:high", availability: availability))
+            for (raw, base) in [("sonnet:xhigh", "sonnet"), ("haiku:high", "haiku")] {
+                let config = ClaudeCodeAgentConfig.discovery(modelString: raw)
+                XCTAssertEqual(config.modelString, base, raw)
+                XCTAssertNil(config.effortLevel, raw)
+                XCTAssertEqual(
+                    try ClaudeCodeProvider.resolveCLIModelSelection(for: .claudeCodeModel(specifier: raw)),
+                    ClaudeCodeCLIModelSelection(modelArgument: base, effortLevel: nil),
+                    raw
+                )
+            }
         }
     }
 }

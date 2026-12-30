@@ -72,6 +72,9 @@ struct SendOrResendButton: View {
     let hasMessages: Bool
     let sendWhenEmpty: Bool
     let sendTooltip: String
+    /// Disables the button whatever the input is. `disabled` around the button would also take its
+    /// tooltip away, because a disabled view gets no hover events.
+    let isBlocked: Bool
     let foregroundColor: Color
     let sendAction: () -> Void
     let resendAction: () -> Void
@@ -81,6 +84,7 @@ struct SendOrResendButton: View {
         hasMessages: Bool,
         sendWhenEmpty: Bool = false,
         sendTooltip: String = "Send Message",
+        isBlocked: Bool = false,
         foregroundColor: Color = .accentColor,
         sendAction: @escaping () -> Void,
         resendAction: @escaping () -> Void
@@ -89,6 +93,7 @@ struct SendOrResendButton: View {
         self.hasMessages = hasMessages
         self.sendWhenEmpty = sendWhenEmpty
         self.sendTooltip = sendTooltip
+        self.isBlocked = isBlocked
         self.foregroundColor = foregroundColor
         self.sendAction = sendAction
         self.resendAction = resendAction
@@ -127,7 +132,7 @@ struct SendOrResendButton: View {
     }
 
     private var isEnabled: Bool {
-        !inputText.isEmpty || hasMessages || sendWhenEmpty
+        !isBlocked && (!inputText.isEmpty || hasMessages || sendWhenEmpty)
     }
 }
 

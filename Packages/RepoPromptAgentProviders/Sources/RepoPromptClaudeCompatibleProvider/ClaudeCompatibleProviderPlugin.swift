@@ -343,7 +343,7 @@ public enum ClaudeCompatibleModelCatalog {
             rawValue: sonnetRaw,
             displayName: "Sonnet Latest",
             description: "Balanced speed and capability. Good for general coding, analysis, and everyday work.",
-            supportsXHigh: false
+            supportsXHigh: true
         ),
         StaticModel(
             rawValue: sonnet56Raw,
@@ -379,7 +379,7 @@ public enum ClaudeCompatibleModelCatalog {
             rawValue: haikuRaw,
             displayName: "Haiku Latest",
             description: "Fast and lightweight. Good for exploration, quick edits, and mapping codebases.",
-            supportsXHigh: false
+            supportsXHigh: true
         ),
         StaticModel(
             rawValue: haiku45Raw,
@@ -400,7 +400,8 @@ public enum ClaudeCompatibleModelCatalog {
     public static func snapshot(
         pluginID: ClaudeCompatibleProviderPluginID,
         backendConfig: ClaudeCompatibleBackendConfig? = nil,
-        includeEffortVariants: Bool = true
+        includeEffortVariants: Bool = true,
+        aliasEfforts: [String: [String]] = [:]
     ) -> ClaudeCompatibleModelCatalogSnapshot {
         switch pluginID {
         case .claudeCode:
@@ -411,7 +412,7 @@ public enum ClaudeCompatibleModelCatalog {
                     description: model.description,
                     isPlaceholderDefault: false,
                     isProviderDefault: false,
-                    supportedEffortLevels: supportedEfforts(supportsXHigh: model.supportsXHigh).map(\.raw)
+                    supportedEffortLevels: aliasEfforts[model.rawValue] ?? supportedEfforts(supportsXHigh: model.supportsXHigh).map(\.raw)
                 )
             }
             return ClaudeCompatibleModelCatalogSnapshot(

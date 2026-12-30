@@ -791,6 +791,9 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
     func testARunWithoutInstructionsOfItsOwnUsesTheNewestOfItsTab() async throws {
         let (window, tabIDs) = await makeGatedWindow()
         let viewModel = window.contextBuilderAgentViewModel
+        // The Run button starts only on an agent that is connected and passed its check.
+        window.apiSettingsViewModel.isClaudeCodeConnected = true
+        window.apiSettingsViewModel.test_completeContextBuilderProviderValidation(verifiedProviders: [.claudeCode])
         viewModel.contextBuilderInstructions = "stored before"
         let workspaceID = try XCTUnwrap(window.workspaceManager.activeWorkspaceID)
         window.promptManager.typeInstructions("just typed", in: .init(workspaceID: workspaceID, tabID: tabIDs[0]))

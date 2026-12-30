@@ -248,7 +248,8 @@ enum ClaudeCompatibleProviderRuntimeBridge {
         RepoPromptClaudeCompatibleProvider.ClaudeCompatibleModelCatalog.snapshot(
             pluginID: pluginID,
             backendConfig: backendConfig.map(pluginBackendConfig(from:)),
-            includeEffortVariants: includeEffortVariants
+            includeEffortVariants: includeEffortVariants,
+            aliasEfforts: pluginID == .claudeCode ? ClaudeDiscoveredModelStore.current.models.aliasEfforts.mapValues { $0.map(\.rawValue) } : [:]
         )
     }
 

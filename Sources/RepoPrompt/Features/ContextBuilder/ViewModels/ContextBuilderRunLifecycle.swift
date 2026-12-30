@@ -364,9 +364,9 @@ final class ContextBuilderRunRecord {
     let session: ContextBuilderAgentViewModel.TabSession
     let ownership: AgentRunOwnership
     let origin: ContextBuilderRunOrigin
-    let agentKind: AgentProviderKind
-    let modelRaw: String
-    let modelParameterSelections: [ACPModelParameterSelection]
+    private(set) var agentKind: AgentProviderKind
+    private(set) var modelRaw: String
+    private(set) var modelParameterSelections: [ACPModelParameterSelection]
     let progressReporter: ContextBuilderMCPProgressReporter?
     let activityReporter: ContextBuilderMCPActivityReporter?
     let workspaceContext: ContextBuilderWorkspaceContext?
@@ -434,6 +434,16 @@ final class ContextBuilderRunRecord {
         self.continuation = continuation
         self.progressReporter = progressReporter
         self.activityReporter = activityReporter
+    }
+
+    /// The Run button registers its run first and then finds out which agent can run it.
+    func useSelection(_ selection: AgentModelCatalog.NormalizedAgentSelection, in profile: AgentModelsSettingsProfile) {
+        agentKind = selection.agent
+        modelRaw = selection.modelRaw
+        modelParameterSelections = profile.contextBuilderModelParameterSelections(
+            for: selection.agent,
+            modelRaw: selection.modelRaw
+        )
     }
 
     func reportProgress(_ phase: ContextBuilderMCPProgressPhase) async {

@@ -425,20 +425,20 @@ struct AgentComposerView: View, Equatable {
         return !message.isEmpty
     }
 
-    private var steeringUnsupportedInfoBoxHeight: CGFloat {
+    private var infoBoxHeight: CGFloat {
         fontPreset.scaledClamped(48, min: 48, max: 62)
     }
 
-    private var steeringUnsupportedInfoBoxReservedHeight: CGFloat {
-        guard hasSteeringUnsupportedNotice else { return 0 }
-        return steeringUnsupportedInfoBoxHeight + AgentAttachmentStripLayout.composerVerticalSpacingWhenPresent
+    private var infoBoxesReservedHeight: CGFloat {
+        let count = (hasSteeringUnsupportedNotice ? 1 : 0) + (props.unavailableSelectedAgentMessage == nil ? 0 : 1)
+        return CGFloat(count) * (infoBoxHeight + AgentAttachmentStripLayout.composerVerticalSpacingWhenPresent)
     }
 
     private var mainContentHeight: CGFloat {
         editorTextFieldHeight + AgentAttachmentStripLayout.reservedHeight(
             hasImages: hasPendingImageAttachments,
             hasTaggedFiles: hasPendingTaggedFileAttachments
-        ) + steeringUnsupportedInfoBoxReservedHeight
+        ) + infoBoxesReservedHeight
     }
 
     private var composerChromeVerticalPadding: CGFloat {
@@ -579,39 +579,36 @@ struct AgentComposerView: View, Equatable {
 
     // MARK: - Transient Submit Guidance
 
-    @ViewBuilder
-    private var steeringUnsupportedInfoBox: some View {
-        if let message = steeringUnsupportedMessage, !message.isEmpty {
-            HStack(alignment: .top, spacing: 6) {
-                Image(systemName: "info.circle")
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
-                    .padding(.top, 1)
-                Text(message)
-                    .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: steeringUnsupportedInfoBoxHeight, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
-            )
-            .transition(.opacity.combined(with: .move(edge: .top)))
+    private func infoBox(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "info.circle")
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .semibold))
+                .padding(.top, 1)
+            Text(message)
+                .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: infoBoxHeight, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(Color.secondary.opacity(0.2), lineWidth: 0.5)
+        )
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
     // MARK: - Main Content (ResizableTextField)
 
     private var mainContent: some View {
         VStack(alignment: .leading, spacing: AgentAttachmentStripLayout.composerVerticalSpacingWhenPresent) {
-            if hasSteeringUnsupportedNotice {
-                steeringUnsupportedInfoBox
+            if let message = steeringUnsupportedMessage, !message.isEmpty {
+                infoBox(message)
             }
 
             if hasPendingAttachments {
@@ -660,6 +657,11 @@ struct AgentComposerView: View, Equatable {
                     .allowsHitTesting(false),
                 alignment: .topLeading
             )
+
+            // Next to the disabled Send button, for as long as it's disabled for this reason.
+            if let reason = props.unavailableSelectedAgentMessage {
+                infoBox(reason)
+            }
         }
     }
 
@@ -716,12 +718,14 @@ struct AgentComposerView: View, Equatable {
                         inputText: localInputText,
                         hasMessages: false, // Disable resend in agent mode - just show greyed send button
                         sendWhenEmpty: hasPendingAttachments,
-                        sendTooltip: "Send Message",
+                        sendTooltip: props.unavailableSelectedAgentMessage ?? "Send Message",
+                        isBlocked: !canSubmitToRenderedTarget,
                         foregroundColor: .accentColor,
                         sendAction: sendMessage,
                         resendAction: {}
                     )
-                    .disabled(!canSubmitToRenderedTarget)
+                    // An open tooltip keeps the text it opened with, so a new reason needs a new button.
+                    .id(props.unavailableSelectedAgentMessage)
                     .transaction { transaction in
                         transaction.animation = nil
                     }
@@ -1094,9 +1098,8 @@ struct AgentComposerView: View, Equatable {
     private var claudeEffortPicker: some View {
         // A model with no efforts is launched without one, so a disabled chip that still reads
         // "High" would be wrong.
-        if !props.claudeEfforts.isEmpty,
-           let claudeTools = props.providerControls?.claudeTools
-        {
+        if !props.claudeEfforts.isEmpty, props.providerControls?.claudeTools != nil {
+            let selectedEffort = props.selectedClaudeEffort
             Menu {
                 ForEach(props.claudeEfforts, id: \.rawValue) { level in
                     Button {
@@ -1104,7 +1107,7 @@ struct AgentComposerView: View, Equatable {
                     } label: {
                         HStack {
                             Text(level.displayName)
-                            if claudeTools.effortLevel == level {
+                            if selectedEffort == level {
                                 Spacer()
                                 Image(systemName: "checkmark")
                             }
@@ -1113,7 +1116,7 @@ struct AgentComposerView: View, Equatable {
                 }
             } label: {
                 HStack(spacing: 4) {
-                    Text(claudeTools.effortLevel.displayName)
+                    Text(selectedEffort?.displayName ?? "Default")
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 11))
                 }
                 .foregroundColor(.secondary)
@@ -1554,9 +1557,8 @@ struct AgentComposerView: View, Equatable {
             return
         }
         guard props.canSendWithCurrentProvider else {
-            if props.hasAvailableAgentProviders {
-                showSteeringUnsupportedNotice(props.unavailableSelectedAgentMessage ?? "Connect this agent provider in Settings before sending.")
-            } else {
+            // With a provider connected, the reason above the button already says what to do.
+            if !props.hasAvailableAgentProviders {
                 openCLIProvidersSettings()
             }
             return

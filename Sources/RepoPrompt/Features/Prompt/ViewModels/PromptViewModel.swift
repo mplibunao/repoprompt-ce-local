@@ -598,7 +598,7 @@ class PromptViewModel: ObservableObject {
     /// Legacy enum wrapper over contextBuilderAgentModelRaw.
     var contextBuilderAgentModel: AgentModel {
         get { AgentModel.resolvedModel(forRaw: contextBuilderAgentModelRaw, agentKind: contextBuilderAgent) ?? .defaultModel }
-        set { selectContextBuilderAgentModel(rawModel: newValue.rawValue) }
+        set { contextBuilderAgentModelRaw = newValue.rawValue }
     }
 
     var contextBuilderAgentModelDisplayName: String {
@@ -609,11 +609,16 @@ class PromptViewModel: ObservableObject {
         )
     }
 
+    /// Why the chosen agent and model can't run, for the text below them.
+    var contextBuilderProblem: String? {
+        apiSettingsViewModel?.shownContextBuilderProblem(in: currentAgentModelsProfile())
+    }
+
     func contextBuilderModelOptions(for agentKind: AgentProviderKind) -> [AgentModelOption] {
         AgentModelCatalog.savedDefaultOptions(for: agentKind, availability: agentAvailabilityContext)
     }
 
-    private var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
+    var agentAvailabilityContext: AgentModelCatalog.AvailabilityContext {
         apiSettingsViewModel?.agentModeAvailabilityContext ?? .none
     }
 
@@ -626,13 +631,15 @@ class PromptViewModel: ObservableObject {
     }
 
     private func resolvedPersistedContextBuilderSelection() -> AgentModelCatalog.NormalizedAgentSelection? {
+        let profile = currentAgentModelsProfile()
+        let agentRaw = profile.contextBuilderAgentRaw
+        // A recommendation needs the checks at launch. A saved choice doesn't.
         guard let apiSettingsViewModel,
-              apiSettingsViewModel.isContextBuilderProviderValidationComplete
+              agentRaw.flatMap(AgentProviderKind.init) != nil
+              || apiSettingsViewModel.isContextBuilderProviderValidationComplete
         else {
             return nil
         }
-        let profile = currentAgentModelsProfile()
-        let agentRaw = profile.contextBuilderAgentRaw
         let modelRaw = agentRaw.flatMap { profile.contextBuilderModelsByAgent?[$0] }
         return AutoRecommendationEngine.resolveContextBuilderSelection(
             persistedAgentRaw: agentRaw,
@@ -640,10 +647,6 @@ class PromptViewModel: ObservableObject {
             availability: apiSettingsViewModel.contextBuilderRestorationAvailabilityContext,
             enabledRecommendationProviders: settingsManager.globalRecommendationProviderFilter()
         )
-    }
-
-    func selectContextBuilderAgentModel(rawModel: String) {
-        contextBuilderAgentModelRaw = rawModel
     }
 
     private func isContextBuilderModelRawValidForAgent(_ rawModel: String, agent: AgentProviderKind) -> Bool {
@@ -664,9 +667,13 @@ class PromptViewModel: ObservableObject {
         }
     }
 
-    /// Persist the visible Context Builder selection to the active Agent Models profile even
-    /// when the user re-selects the same runtime fallback and observers do not fire.
-    func commitContextBuilderSettings() {
+    /// Saves a click in a model menu as the user's choice, also on the row that is already shown. The
+    /// agent and the model are set together, for the reason in `ContextBuilderAgentViewModel.selectModel`.
+    func selectContextBuilderModel(_ rawModel: String, of agent: AgentProviderKind) {
+        isSyncingSettings = true
+        contextBuilderAgent = agent
+        contextBuilderAgentModelRaw = rawModel
+        isSyncingSettings = false
         persistContextBuilderSelectionToEffectiveProfile()
         postRecommendationsShouldRefresh(reason: "contextBuilderSettingsCommitted")
     }

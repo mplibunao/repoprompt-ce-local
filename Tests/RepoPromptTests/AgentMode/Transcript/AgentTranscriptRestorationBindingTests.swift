@@ -14,6 +14,8 @@
     /// a chat that isn't loaded.
     @MainActor
     final class AgentTranscriptRestorationBindingTests: XCTestCase {
+        private typealias SavedSelection = (agent: AgentProviderKind, modelRaw: String, effortRaw: String?)
+
         private static let waitTimeout: TimeInterval = 5
         /// Truncated JSON, so decoding the saved session fails.
         private static let unreadableFileBytes = Data(#"{"id": "#.utf8)
@@ -529,6 +531,100 @@
 
                 await fixture.prompt.switchComposeTab(otherTabID)
                 assertComposer(shows: other, tags: ["Sources/Other.swift"], "The second tab is selected again")
+            }
+        }
+
+        /// A chat that loads while its provider isn't connected keeps its model and effort, and its next
+        /// save writes them back.
+        func testChatLoadedWhileItsProviderIsDisconnectedKeepsItsModel() async throws {
+            let cases: [SavedSelection] = [
+                (.claudeCode, "claude-sonnet-5-6:high", nil),
+                (.codexExec, "gpt-6.2-sol", "high")
+            ]
+            for saved in cases {
+                let label = saved.agent.rawValue
+                try await withSavedTabFixture(savedSelection: saved) { fixture in
+                    let viewModel = fixture.viewModel
+                    viewModel.test_agentAvailabilityContextOverride = .init(
+                        claudeCodeAvailable: saved.agent != .claudeCode,
+                        codexAvailable: saved.agent != .codexExec,
+                        openCodeAvailable: false
+                    )
+                    // The chat loads without its tab on screen. Teardown waits for the tab's activation
+                    // after each load that the gate counts, and this one has none.
+                    viewModel.test_beforePersistedHydrationPrepare = nil
+                    let session = await viewModel.ensureSessionReady(tabID: fixture.tabID)
+                    XCTAssertTrue(session.isSavedChatLoaded, "Precondition: the chat is loaded. \(label)")
+                    XCTAssertEqual(session.selectedAgent, saved.agent, label)
+                    XCTAssertEqual(session.selectedModelRaw, saved.modelRaw, label)
+                    XCTAssertEqual(session.selectedReasoningEffortRaw, saved.effortRaw, label)
+
+                    session.isDirty = true
+                    await viewModel.flushSave(for: fixture.tabID)
+                    let file = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: fixture.workspace)
+                    XCTAssertEqual(file?.agentModel, saved.modelRaw, label)
+                    XCTAssertEqual(file?.agentReasoningEffort, saved.effortRaw, label)
+                }
+            }
+        }
+
+        /// An unsent handoff keeps its provider and model while the provider is disconnected, whether or
+        /// not another one is connected. Until the reconnect, its send refuses and says what to do.
+        func testUnsentHandoffKeepsItsSelectionWhileItsProviderIsDisconnected() async throws {
+            let modelRaw = "claude-sonnet-5-6:high"
+            let refusals = [
+                (true, "Claude Code is not connected. Pick another provider in the model menu, or connect it in Settings."),
+                (false, "Connect a CLI provider in Settings before starting Agent Mode.")
+            ]
+            for (codexIsConnected, refusal) in refusals {
+                let label = "Codex connected: \(codexIsConnected)"
+                try await withSavedTabFixture(selectsTab: true) { fixture in
+                    let viewModel = fixture.viewModel
+                    _ = try await loadSavedChat(fixture)
+                    try await setClaudeCode(connected: true, codexIsConnected: codexIsConnected, in: fixture)
+                    let tabID = try await viewModel.prepareHandoffToNewTab(
+                        upToItemID: fixture.savedRowID,
+                        destinationAgent: .claudeCode,
+                        destinationModelRaw: modelRaw,
+                        destinationReasoningEffortRaw: nil
+                    )
+                    let handoff = try XCTUnwrap(viewModel.sessions[tabID], label)
+                    XCTAssertEqual(viewModel.currentTabID, tabID, "Precondition: the handoff is on screen. \(label)")
+
+                    try await setClaudeCode(connected: false, codexIsConnected: codexIsConnected, in: fixture)
+                    XCTAssertEqual(handoff.selectedAgent, .claudeCode, label)
+                    XCTAssertEqual(handoff.selectedModelRaw, modelRaw, label)
+                    XCTAssertEqual(viewModel.submitUserTurn(text: "go", tabID: tabID), .blocked(message: refusal), label)
+                    XCTAssertEqual(viewModel.ui.composer.props.unavailableSelectedAgentMessage, refusal, label)
+
+                    try await setClaudeCode(connected: true, codexIsConnected: codexIsConnected, in: fixture)
+                    let props = viewModel.ui.composer.props
+                    XCTAssertTrue(props.canSendWithCurrentProvider, label)
+                    XCTAssertEqual(props.selectedAgent, .claudeCode, label)
+                    XCTAssertEqual(props.selectedModelRaw, modelRaw, label)
+                }
+            }
+        }
+
+        /// A new chat whose provider isn't connected moves to one that is, but only while the chat is
+        /// untouched. A chat with typed text stays where it is.
+        func testOnlyAnUntouchedNewChatMovesToAConnectedProvider() async throws {
+            let kimi = AgentModel.kimiCode.rawValue
+            try await withSavedTabFixture(selectsTab: true, savedSelection: (.kimiCode, kimi, nil)) { fixture in
+                let viewModel = fixture.viewModel
+                try await setClaudeCode(connected: false, in: fixture)
+                _ = try await loadSavedChat(fixture)
+                for (text, expectedAgent) in [("Not sent yet", AgentProviderKind.kimiCode), ("", .claudeCode)] {
+                    let createdTabID = await viewModel.createAndActivateSessionTab()
+                    let tabID = try XCTUnwrap(createdTabID, text)
+                    let chat = try XCTUnwrap(viewModel.sessions[tabID], text)
+                    XCTAssertEqual(chat.selectedAgent, .kimiCode, "Precondition: a new chat takes the provider on screen.")
+                    viewModel.storeEditorDraftText(for: tabID, text)
+
+                    try await setClaudeCode(connected: true, in: fixture)
+                    XCTAssertEqual(chat.selectedAgent, expectedAgent, "Typed: \"\(text)\"")
+                    try await setClaudeCode(connected: false, in: fixture)
+                }
             }
         }
 
@@ -2577,6 +2673,25 @@
             return held
         }
 
+        /// Connects or disconnects Claude Code in the window's settings, and returns once Agent Mode has
+        /// handled it. No other provider counts as connected, except Codex if asked for.
+        private func setClaudeCode(
+            connected: Bool,
+            codexIsConnected: Bool = false,
+            in fixture: SavedTabFixture
+        ) async throws {
+            let viewModel = fixture.viewModel
+            viewModel.test_agentAvailabilityContextOverride = .init(
+                claudeCodeAvailable: connected,
+                codexAvailable: codexIsConnected,
+                openCodeAvailable: false
+            )
+            fixture.window.apiSettingsViewModel.isClaudeCodeConnected = connected
+            try await waitUntil("Agent Mode sees Claude Code \(connected ? "connected" : "disconnected")") {
+                viewModel.availableAgents.contains(.claudeCode) == connected
+            }
+        }
+
         /// Shows Agent Mode with the saved tab selected and its unreadable file, then returns once the
         /// load has failed. The gate is open afterward.
         private func activateSelectedTabAndFailLoad(_ fixture: SavedTabFixture) async throws -> HeldActivation {
@@ -2795,6 +2910,7 @@
             linksTab: Bool = true,
             savedAutoEditEnabled: Bool = false,
             savedCursorEffort: ACPModelParameterSelection? = nil,
+            savedSelection: SavedSelection? = nil,
             _ body: (SavedTabFixture) async throws -> Void
         ) async throws {
             let fixture = try await makeSavedTabFixture(
@@ -2803,7 +2919,8 @@
                 savedUnderPreviousName: savedUnderPreviousName,
                 linksTab: linksTab,
                 savedAutoEditEnabled: savedAutoEditEnabled,
-                savedCursorEffort: savedCursorEffort
+                savedCursorEffort: savedCursorEffort,
+                savedSelection: savedSelection
             )
             var bodyError: Error?
             do {
@@ -2827,7 +2944,8 @@
             savedUnderPreviousName: Bool,
             linksTab: Bool,
             savedAutoEditEnabled: Bool,
-            savedCursorEffort: ACPModelParameterSelection?
+            savedCursorEffort: ACPModelParameterSelection?,
+            savedSelection: SavedSelection?
         ) async throws -> SavedTabFixture {
             let rootURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("AgentTranscriptRestorationBindingTests-\(UUID().uuidString)", isDirectory: true)
@@ -2847,7 +2965,8 @@
 
             let previousMCPAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
-            let window = WindowState()
+            // Loading the stored settings would reset the provider connections that a test sets.
+            let window = WindowState(codexModelPollingService: .shared, loadStoredAPISettingsDataOnInit: false)
             WindowStatesManager.shared.registerWindowState(window)
             GlobalSettingsStore.shared.setMCPAutoStart(previousMCPAutoStart, commit: false)
 
@@ -2901,8 +3020,9 @@
                     workspaceID: workspace.id,
                     composeTabID: tabID,
                     name: "Saved session",
-                    agentKind: savedCursorEffort.map { _ in AgentProviderKind.cursor.rawValue },
-                    agentModel: savedCursorEffort?.baseModelRaw,
+                    agentKind: savedSelection?.agent.rawValue ?? savedCursorEffort.map { _ in AgentProviderKind.cursor.rawValue },
+                    agentModel: savedSelection?.modelRaw ?? savedCursorEffort?.baseModelRaw,
+                    agentReasoningEffort: savedSelection?.effortRaw,
                     acpModelParameterSelections: savedCursorEffort.map { [$0] } ?? [],
                     lastRunState: AgentSessionRunState.completed.rawValue,
                     autoEditEnabled: savedAutoEditEnabled

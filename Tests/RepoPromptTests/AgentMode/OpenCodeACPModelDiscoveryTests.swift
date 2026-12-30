@@ -369,12 +369,6 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
     /// `session/prompt`; asserting the request merely *contains* the selection would pass while
     /// `beforePrompt` still ignored it — the exact failure this feature exists to prevent.
     func testHeadlessProviderAppliesPinnedEffortBeforePrompt() async throws {
-        let workspace = try makeTestDirectory(name: "OpenCodeACPHeadlessPin")
-        let recordURL = workspace.appendingPathComponent("requests.jsonl")
-        let scriptURL = workspace.appendingPathComponent("opencode")
-        try Self.headlessPinServerScript.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-
         let modelRaw = "ollama-cloud/kimi-k3"
         let pin = ACPModelParameterSelection(
             providerID: .openCode,
@@ -383,29 +377,8 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
             configID: "effort",
             valueRaw: "high"
         )
-        let provider = OpenCodeACPHeadlessAgentProvider(
-            config: OpenCodeAgentConfig(
-                modelString: modelRaw,
-                enableDebugLogging: false,
-                includeRepoPromptMCPServer: false,
-                includeManagedConfigOverlay: false,
-                cleanupLegacyPersistentConfig: false,
-                toolProfile: .headless,
-                modelParameterSelections: [pin]
-            ),
-            workspacePath: workspace.path,
-            providerFactory: { _ in
-                OpenCodeDiscoveryFakeProvider(
-                    commandPath: scriptURL.path,
-                    environment: ["ACP_RECORD_PATH": recordURL.path]
-                )
-            }
-        )
-        let stream = try await provider.streamAgentMessage(AgentMessage(userMessage: "hi"))
-        for try await _ in stream {}
-        await provider.dispose()
-
-        let sequence = recordedRequestSequence(at: recordURL)
+        let (sequence, error) = try await runHeadless(modelRaw: modelRaw, pins: [pin])
+        XCTAssertNil(error)
         let effortIndex = sequence.firstIndex {
             $0.method == "session/set_config_option" && $0.params["configId"] as? String == "effort"
         }
@@ -416,6 +389,128 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
         XCTAssertLessThan(effortIndex, promptIndex, "effort must be applied before the prompt")
         XCTAssertEqual(sequence[effortIndex].params["value"] as? String, "high")
         XCTAssertEqual(sequence.count(where: { $0.method == "session/prompt" }), 1)
+    }
+
+    /// The answer to the mode change can name another model, also one whose ID differs only in its case.
+    /// The task is then not sent, because it would run on a model that nobody chose while the result
+    /// names the chosen one.
+    func testHeadlessProviderSendsNothingWhenTheModeChangesTheModel() async throws {
+        let chosen = "ollama-cloud/kimi-k3"
+        for modelAfterModeChange in [chosen, "anthropic/claude-sonnet", "Ollama-Cloud/Kimi-K3"] {
+            let (sequence, error) = try await runHeadless(
+                modelRaw: chosen,
+                environment: ["ACP_START_MODE": "build", "ACP_MODEL_AFTER_MODE": modelAfterModeChange]
+            )
+            let changes = sequence.filter { $0.method == "session/set_config_option" }
+            XCTAssertEqual(changes.last?.params["configId"] as? String, "mode", "Precondition: the mode is set last.")
+            let prompts = sequence.count(where: { $0.method == "session/prompt" })
+            if modelAfterModeChange == chosen {
+                XCTAssertNil(error)
+                XCTAssertEqual(prompts, 1)
+            } else {
+                XCTAssertEqual(
+                    error?.localizedDescription,
+                    "ACP request failed: The agent changed the model from '\(chosen)' to '\(modelAfterModeChange)', so nothing was sent. Choose another model and try again."
+                )
+                XCTAssertEqual(prompts, 0, modelAfterModeChange)
+            }
+        }
+    }
+
+    /// The answer to the mode change can also change the list. If it only lists the chosen ID in another
+    /// spelling, that is another model, and the task is not sent.
+    func testHeadlessProviderSendsNothingWhenTheModeReplyDropsTheChosenModel() async throws {
+        let (sequence, error) = try await runHeadless(modelRaw: "v/Model", environment: [
+            "ACP_START_MODE": "build",
+            "ACP_MODELS": "v/Model,v/model",
+            "ACP_MODELS_AFTER_MODE": "v/model",
+            "ACP_MODEL_AFTER_MODE": "v/model"
+        ])
+        XCTAssertEqual(
+            error?.localizedDescription,
+            "ACP request failed: The agent changed the model from 'v/Model' to 'v/model', so nothing was sent. Choose another model and try again."
+        )
+        XCTAssertEqual(sequence.count(where: { $0.method == "session/prompt" }), 0)
+    }
+
+    /// A saved `v/MODEL` means the only listed `v/Model`. If the answer to the mode change also lists
+    /// `v/model`, the saved spelling fits both, but the session is still on the model that was set.
+    func testHeadlessProviderSendsWhenTheModeReplyListsAnotherSpelling() async throws {
+        let (sequence, error) = try await runHeadless(modelRaw: "v/MODEL", environment: [
+            "ACP_START_MODE": "build",
+            "ACP_MODELS": "v/Model",
+            "ACP_MODELS_AFTER_MODE": "v/Model,v/model"
+        ])
+        XCTAssertNil(error)
+        XCTAssertEqual(sequence.count(where: { $0.method == "session/prompt" }), 1)
+    }
+
+    /// An update from OpenCode can change the model after the last setting was confirmed. Sending the
+    /// prompt compares the model itself, so no update fits between the comparison and the prompt.
+    func testPromptIsNotSentAfterALaterUpdateChangesTheModel() async throws {
+        let chosen = "ollama-cloud/kimi-k3"
+        let other = "anthropic/claude-sonnet"
+        try await withParameterDiscoveryController(environment: ["ACP_MODEL_UPDATE_AFTER_MODE": other]) { controller, recordURL in
+            try await controller.setSessionModel(chosen, forceRPC: true)
+            try await controller.setSessionMode("plan")
+            let deadline = ContinuousClock.now + .seconds(5)
+            while await controller.currentDiscoveredSessionModels()?.currentModelRaw != other, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let current = await controller.currentDiscoveredSessionModels()?.currentModelRaw
+            XCTAssertEqual(current, other, "Precondition: the update has arrived.")
+
+            do {
+                try await controller.prompt(AgentMessage(userMessage: "hi"), requiresSetModel: true)
+                XCTFail("The prompt was sent")
+            } catch {
+                XCTAssertEqual(
+                    error.localizedDescription,
+                    "ACP request failed: The agent changed the model from '\(chosen)' to '\(other)', so nothing was sent. Choose another model and try again."
+                )
+            }
+            XCTAssertTrue(recordedRequests(at: recordURL, method: "session/prompt").isEmpty)
+        }
+    }
+
+    /// Runs one message through the headless provider and returns what the server received, and the
+    /// error that the run ended with.
+    private func runHeadless(
+        modelRaw: String,
+        pins: [ACPModelParameterSelection] = [],
+        environment: [String: String] = [:]
+    ) async throws -> (requests: [RecordedRequest], error: Error?) {
+        let workspace = try makeTestDirectory(name: "OpenCodeACPHeadless")
+        let recordURL = workspace.appendingPathComponent("requests.jsonl")
+        let scriptURL = workspace.appendingPathComponent("opencode")
+        try Self.headlessServerScript.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        let provider = OpenCodeACPHeadlessAgentProvider(
+            config: OpenCodeAgentConfig(
+                modelString: modelRaw,
+                enableDebugLogging: false,
+                includeRepoPromptMCPServer: false,
+                includeManagedConfigOverlay: false,
+                cleanupLegacyPersistentConfig: false,
+                toolProfile: .headless,
+                modelParameterSelections: pins
+            ),
+            workspacePath: workspace.path,
+            providerFactory: { _ in
+                OpenCodeDiscoveryFakeProvider(
+                    commandPath: scriptURL.path,
+                    environment: environment.merging(["ACP_RECORD_PATH": recordURL.path]) { _, new in new }
+                )
+            }
+        )
+        var runError: Error?
+        do {
+            for try await _ in try await provider.streamAgentMessage(AgentMessage(userMessage: "hi")) {}
+        } catch {
+            runError = error
+        }
+        await provider.dispose()
+        return (recordedRequestSequence(at: recordURL), runError)
     }
 
     private struct RecordedRequest {
@@ -663,6 +758,8 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
             if config_id == "model":
                 confirmed = os.environ.get("ACP_CONFIRM_MODEL") or params.get("value", model)
                 model = confirmed
+            elif config_id == "mode":
+                mode = params.get("value", mode)
             if os.environ.get("ACP_MALFORMED_MUTATION"):
                 result = {}
             else:
@@ -670,22 +767,32 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
         else:
             result = {}
         print(json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}), flush=True)
+        if params.get("configId") == "mode" and os.environ.get("ACP_MODEL_UPDATE_AFTER_MODE"):
+            model = os.environ["ACP_MODEL_UPDATE_AFTER_MODE"]
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                              "params": {"sessionId": "opencode-parameter-discovery", "update": {
+                                  "sessionUpdate": "config_option_update",
+                                  "configOptions": post_mutation_options()}}}), flush=True)
     """#
 
     /// Capture-faithful headless fixture: bootstrap advertises `model` + `mode` (including the
     /// managed headless mode) but NO `effort`; effort appears only after a model set, and its
     /// current value tracks the last applied effort so the mutation can be confirmed.
-    private static let headlessPinServerScript = #"""
+    private static let headlessServerScript = #"""
     #!/usr/bin/env python3
     import json
     import os
     import sys
 
-    model = "ollama-cloud/kimi-k3"
-    mode = "repoprompt_headless"
+    def listed(names):
+        return [(name, name) for name in names.split(",")]
+
+    MODELS = listed(os.environ.get(
+        "ACP_MODELS", "ollama-cloud/kimi-k3,anthropic/claude-sonnet,Ollama-Cloud/Kimi-K3"))
+    model = MODELS[0][0]
+    mode = os.environ.get("ACP_START_MODE", "repoprompt_headless")
     effort = "max"
 
-    MODELS = [("ollama-cloud/kimi-k3", "Kimi K3"), ("anthropic/claude-sonnet", "Claude Sonnet")]
     EFFORT_CHOICES = [("low", "Low"), ("medium", "Medium"), ("high", "High"), ("max", "Max")]
 
     def selector(id, name, category, current, choices):
@@ -723,6 +830,11 @@ final class OpenCodeACPModelDiscoveryTests: XCTestCase {
                 model = params.get("value", model)
             elif config_id == "effort":
                 effort = params.get("value", effort)
+            elif config_id == "mode":
+                mode = params.get("value", mode)
+                model = os.environ.get("ACP_MODEL_AFTER_MODE", model)
+                if os.environ.get("ACP_MODELS_AFTER_MODE"):
+                    MODELS = listed(os.environ["ACP_MODELS_AFTER_MODE"])
             result = {"configOptions": options()}
         elif method == "session/prompt":
             print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
