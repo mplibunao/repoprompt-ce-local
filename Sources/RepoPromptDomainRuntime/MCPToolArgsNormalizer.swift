@@ -118,6 +118,10 @@ package enum MCPToolArgsNormalizer {
             if canonicalToolName == MCPWindowToolName.applyEdits, replacementKeys.contains(key) {
                 return true
             }
+            // `agent_run` reads an encoded `response` the same way as before.
+            if canonicalToolName == MCPWindowToolName.agentRun, key == "response" {
+                return false
+            }
             return properties?[key]?.objectValue?["type"] == .string("string")
         }
 

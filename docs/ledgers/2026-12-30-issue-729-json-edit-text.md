@@ -3,6 +3,7 @@
 | Item | Outcome | Agent session | Commit |
 | --- | --- | --- | --- |
 | #729 | The app and headless server keep JSON strings in edits. | Builder | `fix(mcp): preserve JSON text in tool arguments` |
+| #729 | `agent_run` reads an encoded `response` the same way as before. | Second builder, after two reviews | `fix(mcp): read an encoded agent_run response as before` |
 
 ## Decisions
 
@@ -12,4 +13,4 @@
 
 ## Evidence
 
-`ApplyEditsNoChangeTests` compares the bytes sent to the write host for a formatted JSON rewrite and for replacements of `{}` with `[]`. It also checks the error for a rewrite and a replacement in one call. `DirectHeadlessCompositionTests` checks that the headless server classifies a rewrite of `[]` as a rewrite. `MCPDomainStandaloneCompositionTests` checks a search pattern sent alone, prompt text, file contents, and a structured argument.
+`ApplyEditsNoChangeTests` compares the bytes sent to the write host for a formatted JSON rewrite and for replacements of `{}` with `[]`. It also checks the error for a rewrite and a replacement in one call. `DirectHeadlessCompositionTests` checks that the headless server classifies a rewrite of `[]` as a rewrite. `MCPDomainStandaloneCompositionTests` checks a search pattern sent alone, prompt text, file contents, and a structured argument. It also checks that `agent_run` reads an encoded `response` the same way as before.

@@ -20,6 +20,21 @@ final class MCPDomainStandaloneCompositionTests: XCTestCase {
         }
     }
 
+    func testAgentRunReadsAnEncodedResponseTheSameWayAsBefore() {
+        let cases: [(text: String, decoded: Value)] = [
+            (#"{"key":"value"}"#, .object(["key": .string("value")])),
+            (#"["value"]"#, .array([.string("value")]))
+        ]
+        for (text, decoded) in cases {
+            let normalized = MCPToolArgsNormalizer.normalize(
+                params: ["message": .string(text), "response": .string(text)],
+                originalToolName: "agent_run", canonicalToolName: "agent_run"
+            )
+            XCTAssertEqual(normalized.payload["response"], decoded, "response \(text)")
+            XCTAssertEqual(normalized.payload["message"], .string(text), "message \(text)")
+        }
+    }
+
     func testStandaloneInstallerResolvesEveryCanonicalToolWithoutAppComposition() async throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("rp-domain-standalone-\(UUID().uuidString)", isDirectory: true)
