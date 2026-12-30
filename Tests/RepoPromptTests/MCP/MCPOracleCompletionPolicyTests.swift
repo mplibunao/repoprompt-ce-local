@@ -3054,27 +3054,37 @@ import XCTest
         }
 
         func testFollowUpAfterAStopNamesTheStoppedOracle() async throws {
-            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-follow-up-after-stop")
-            addTeardownBlock { await fixture.cleanup() }
-            let turns = makeTurnDriver(for: fixture)
-            let oracle = fixture.window.oracleViewModel
-            fixture.configureRoster([fixture.model.rawValue])
-            let first = turns.call(["message": .string("First"), "new_chat": .bool(true)])
-            let ids = try await turns.startedGroup().members.map(\.chatID)
-            try await turns.answer(ids[1], "Cut", terminal: nil)
-            await oracle.cancelStreaming(in: ids[1])
-            try await turns.answer(ids[0], "Whole")
-            _ = try await turns.outcome(of: first).get()
-
-            for (question, followsAStop) in [("Second", true), ("Third", false)] {
-                let call = turns.call(["message": .string(question), "chat_id": .string(ids[0].uuidString)])
-                for id in ids {
-                    try await turns.answer(id, "Whole")
+            for tool in [MCPWindowToolName.oracleSend, MCPWindowToolName.askOracle] {
+                let fixture = try await makeAnsweringOracles(for: tool).0
+                let turns = makeTurnDriver(for: fixture)
+                let oracle = fixture.window.oracleViewModel
+                fixture.configureRoster([fixture.model.rawValue])
+                let first = turns.call(["message": .string("First"), "new_chat": .bool(true)], through: tool)
+                let group = try await turns.startedGroup()
+                let ids = group.members.map(\.chatID)
+                try await turns.answer(ids[1], "Cut", terminal: nil)
+                await oracle.cancelStreaming(in: ids[1])
+                try await turns.answer(ids[0], "Whole")
+                _ = try await turns.outcome(of: first).get()
+                if tool == MCPWindowToolName.askOracle {
+                    // The stop belongs to the group, so an agent's next run hears of it too.
+                    await startNextRun(in: fixture)
                 }
-                let reply = try await turns.outcome(of: call).get()
-                let text = ToolOutputFormatter.oracleReplyText(toolName: MCPWindowToolName.oracleSend, value: reply)
-                let notes = text.split(separator: "\n").filter { $0.contains("previous request was stopped, these Oracles hadn't finished: Oracle 2.") }
-                XCTAssertEqual(notes.count, followsAStop ? 1 : 0, question)
+
+                for (question, followsAStop) in [("Second", true), ("Third", false)] {
+                    let listed = try await laneNotes(of: group, in: oracle)
+                    XCTAssertEqual(listed.contains(Self.stoppedLaneNote), followsAStop, "\(tool): the list before \(question)")
+                    let call = turns.call(["message": .string(question), "chat_id": .string(ids[0].uuidString)], through: tool)
+                    for id in ids {
+                        try await turns.answer(id, "Whole")
+                    }
+                    let reply = try await turns.outcome(of: call).get()
+                    let text = ToolOutputFormatter.oracleReplyText(toolName: tool, value: reply)
+                    let notes = text.split(separator: "\n").filter {
+                        $0.contains("previous request was stopped, these Oracles hadn't finished: Oracle 2.")
+                    }
+                    XCTAssertEqual(notes.count, followsAStop ? 1 : 0, "\(tool): the reply to \(question)")
+                }
             }
         }
 
