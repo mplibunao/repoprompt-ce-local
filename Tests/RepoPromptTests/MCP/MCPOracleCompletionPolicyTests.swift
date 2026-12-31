@@ -1885,6 +1885,127 @@ import XCTest
             }
         }
 
+        func testEditedFollowUpGoesOnlyToItsChatsOracle() async throws {
+            for tool in [MCPWindowToolName.askOracle, MCPWindowToolName.oracleSend] {
+                let (fixture, turns) = try await makeAnsweringOracles(for: tool)
+                let oracle = fixture.window.oracleViewModel
+                let prompts = fixture.window.promptManager
+                let primary = AIModel.openaiCustom(name: "primary")
+                let extra = AIModel.openaiCustom(name: "extra")
+                let builtIn = AIModel.openaiCustom(name: "built-in")
+                prompts.preferredModel = AIModel.openaiCustom(name: "earlier").rawValue
+                fixture.configureRoster([extra.rawValue], primary: primary.rawValue)
+                let chatID = try await turns.ask("Question", isNewChat: true, through: tool)
+                _ = try await turns.ask("Second", in: chatID, through: tool)
+                let group = try XCTUnwrap(oracle.resolveSession(id: chatID)?.oracleGroup, tool)
+                let edited = group.members[1].chatID
+                await oracle.switchToSession(edited)
+                prompts.preferredModel = builtIn.rawValue
+                XCTAssertNotEqual(oracle.currentSession?.preferredAIModel, builtIn.rawValue, "\(tool): the chat still has the earlier model")
+                XCTAssertNil(prompts.modelFromCurrentChatPreset(), "\(tool): the preset leaves the choice to the built-in model")
+                let preset = prompts.selectedChatPresetID
+
+                func readGroup() async throws -> [ChatSession] {
+                    await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+                    var chats: [ChatSession] = []
+                    for member in group.members {
+                        try await chats.append(turns.readChat(member.chatID))
+                    }
+                    return chats
+                }
+                let originals = try await readGroup()
+                for chat in originals {
+                    XCTAssertEqual(chat.messages.map(\.rawText), ["Question", "Answer", "Second", "Answer"], tool)
+                    XCTAssertEqual(chat.oracleLaneOutcome?.status, .completed, tool)
+                }
+                func submit(_ text: String, inPlaceOf question: StoredMessage) async throws -> UUID {
+                    turns.submissions.models.removeAll()
+                    turns.submissions.messages.removeAll()
+                    let edit = MessageBubble.Edit(sessionID: edited, messageID: question.id, text: text)
+                    let sent = await edit.submit(to: oracle, policy: .standard)
+                    let target = try XCTUnwrap(sent, "\(tool): \(text) is still pending")
+                    // Once no chat is answering, a question to any other Oracle has reached the transport too.
+                    try await turns.wait(until: "\(text) has its answer") {
+                        let messages = oracle.messagesSnapshot(for: target)
+                        return oracle.answeringOracleLanes.isEmpty && !oracle.isAnySessionStreaming
+                            && messages.last?.isFinalized == true && messages.dropLast().last?.content == text
+                    }
+                    return target
+                }
+
+                let fork = try await submit("Edited", inPlaceOf: originals[1].messages[2])
+                XCTAssertEqual(turns.submissions.models, [extra.rawValue], tool)
+                XCTAssertEqual(
+                    turns.submissions.messages.map { $0.conversationMessages.last?.content },
+                    [PromptPackagingService.wrappingUserInstructionsIfNeeded("Edited")], tool
+                )
+                let after = try await readGroup()
+                for (chat, original) in zip(after, originals) {
+                    XCTAssertEqual(chat.messages, original.messages, tool)
+                    XCTAssertEqual(chat.oracleLaneOutcome, original.oracleLaneOutcome, tool)
+                }
+                let saved = try await turns.readChat(fork)
+                XCTAssertEqual(saved.messages.map(\.rawText), ["Question", "Answer", "Edited", "Answer"], tool)
+                XCTAssertEqual(saved.messages.prefix(2).map(\.id), originals[1].messages.prefix(2).map(\.id), tool)
+                XCTAssertEqual(saved.messages.last?.modelName, extra.displayName, tool)
+                XCTAssertNil(saved.oracleGroup, tool)
+                XCTAssertNil(saved.oracleLaneOutcome, tool)
+                XCTAssertEqual(saved.preferredAIModel, prompts.preferredModel, "\(tool): the send saves the window's model")
+                XCTAssertNotEqual(saved.preferredAIModel, extra.rawValue, "\(tool): the Oracle isn't saved as the chat's model")
+
+                // An edit of the first question restarts the chat it is in.
+                await oracle.switchToSession(edited)
+                let restarted = try await submit("Restarted", inPlaceOf: originals[1].messages[0])
+                XCTAssertEqual(restarted, edited, tool)
+                XCTAssertEqual(turns.submissions.models, [extra.rawValue], tool)
+                XCTAssertEqual(prompts.preferredModel, builtIn.rawValue, tool)
+                XCTAssertEqual(prompts.selectedChatPresetID, preset, tool)
+            }
+        }
+
+        func testUnresolvableOracleLeavesTheEditPending() async throws {
+            let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "unresolvable-oracle")
+            addTeardownBlock { await fixture.cleanup() }
+            let oracle = fixture.window.oracleViewModel
+            let available = AIModel.openaiCustom(name: "oracle").rawValue
+            // The built-in model could answer in every case.
+            fixture.window.promptManager.preferredModel = AIModel.openaiCustom(name: "built-in").rawValue
+            let chat = try await openOldChat(in: fixture)
+            // An unavailable model adds a question and its error without waiting for a provider.
+            fixture.window.apiSettingsViewModel.isOpenAIKeyValid = false
+            _ = await oracle.sendMessage("Second", sessionID: chat.id, overrideModel: .gpt5)
+            await oracle.drainTrackedAutosaves(for: fixture.workspaceID)
+            let listed = oracle.sessions.map(\.id)
+            let shown = oracle.messagesSnapshot(for: chat.id)
+            XCTAssertEqual(shown.map(\.isUser), [true, false, true, false])
+
+            for (name, firstID, secondID, secondModel, isProviderOn) in [
+                ("missing member", UUID(), UUID(), available, true),
+                ("broken group", chat.id, chat.id, available, true),
+                ("invalid model", UUID(), chat.id, "codex_cli_unknown", true),
+                ("unavailable provider", UUID(), chat.id, available, false)
+            ] {
+                let index = try XCTUnwrap(oracle.sessions.firstIndex { $0.id == chat.id }, name)
+                oracle.sessions[index].oracleGroup = OracleGroupMembership(groupID: UUID(), members: [
+                    .init(chatID: firstID, modelRaw: available),
+                    .init(chatID: secondID, modelRaw: secondModel)
+                ])
+                fixture.window.apiSettingsViewModel.isOpenAIKeyValid = isProviderOn
+
+                // An edit of the first question would restart the chat, and an edit of the second would fork it.
+                for question in shown.filter(\.isUser) {
+                    let label = "\(name), \(question.content)"
+                    let edit = MessageBubble.Edit(sessionID: chat.id, messageID: question.id, text: "Edited")
+                    XCTAssertTrue(edit.canSubmit(to: oracle, policy: .standard), label)
+                    let sent = await edit.submit(to: oracle, policy: .standard)
+                    XCTAssertNil(sent, label)
+                    XCTAssertEqual(oracle.sessions.map(\.id), listed, label)
+                    XCTAssertEqual(oracle.messagesSnapshot(for: chat.id), shown, label)
+                    XCTAssertFalse(oracle.isAnySessionStreaming, label)
+                }
+            }
+        }
+
         func testReopeningABackgroundChatDoesNotUndoAnotherWindowsChanges() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "reopened-chat")
             addTeardownBlock { await fixture.cleanup() }
