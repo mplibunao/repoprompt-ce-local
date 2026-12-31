@@ -502,7 +502,8 @@ extension OracleViewModel {
             }
         }
         sessions[index].oracleLaneOutcome = outcome
-        let rowMessages = sessions[index].messages
+        let messagesBeforeSave = sessions[index].messages
+        let markBeforeSave = unsavedRows[chatID]
         var snapshot = sessions[index]
         // A later question can already be streaming. Keep its placeholder out of the saved transcript.
         let hasPendingTurn = isSessionStreaming(chatID) && messages.last?.id == activeQueryId(for: chatID)
@@ -517,17 +518,21 @@ extension OracleViewModel {
             await drainTrackedAutosaves(for: workspaceID)
             guard let settled = currentIndex(), savedSessionIndex(snapshot, url: url) == settled,
                   sessions[settled].oracleLaneOutcome == outcome else { return false }
+            // The end of the turn gives the file this time, even if the answer is gone.
+            sessions[settled].savedAt = max(sessions[settled].savedAt, snapshot.savedAt)
             if let answer, finalizedAssistantContent(for: queryID, in: chatID) != answer.content {
                 sessions[settled].oracleLaneOutcome = nil
                 try await rewriteTranscriptAfterOwnershipMiss(sessionID: chatID, saveSession: saveSession)
                 return false
             }
             sessions[settled].fileURL = url
-            sessions[settled].savedAt = max(sessions[settled].savedAt, snapshot.savedAt)
             // A delete or a new question during the save has already changed the row.
-            if sessions[settled].messages == rowMessages {
+            if sessions[settled].messages == messagesBeforeSave {
                 sessions[settled].messages = snapshot.messages
             }
+            // The file has the row now, so the mark that an earlier failed save left can go. A later change has its own mark,
+            // and a question that is still streaming is saved when its turn ends.
+            clearUnsavedMark(markBeforeSave, of: chatID)
             return true
         } catch {
             if let index = currentIndex() {

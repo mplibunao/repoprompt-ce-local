@@ -86,3 +86,14 @@ struct StoredMessage: Codable, Equatable {
         self.modelName = modelName
     }
 }
+
+extension [StoredMessage] {
+    /// Whether a message here is new or changed compared with `earlier`, which moves the chat's time. An agent's next question
+    /// goes to its chat with the newest time, so removing or reordering messages doesn't move it.
+    ///
+    /// Messages are compared by all their fields, so both lists have to be in the same form, for example in how they store
+    /// an empty list of paths.
+    func movesChat(from earlier: [StoredMessage]) -> Bool {
+        !allSatisfy(earlier.contains)
+    }
+}

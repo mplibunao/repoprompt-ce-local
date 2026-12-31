@@ -412,8 +412,10 @@ actor ChatDataService {
                     copy.messageCount = nil
                     if copy != file {
                         // Chats that are loaded again take their time from here, so only a question, an answer or the end of a
-                        // group's turn moves it. A chat without a file keeps its own time.
-                        if let file, copy.oracleLaneOutcome != file.oracleLaneOutcome || !copy.messages.allSatisfy(file.messages.contains) {
+                        // group's turn moves it. A deletion doesn't, even if it takes back the end of a turn. A chat without a
+                        // file keeps its own time.
+                        let endsTurn = copy.oracleLaneOutcome != nil && copy.oracleLaneOutcome != file?.oracleLaneOutcome
+                        if let file, endsTurn || copy.messages.movesChat(from: file.messages) {
                             copy.savedAt = Date()
                         }
                         try JSONEncoder().encode(copy).write(to: url, options: .atomic)

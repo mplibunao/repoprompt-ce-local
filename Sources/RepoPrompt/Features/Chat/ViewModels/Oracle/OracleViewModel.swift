@@ -678,8 +678,9 @@ class OracleViewModel: ObservableObject {
     private var latestTokenCountsTask: Task<Void, Never>?
     private var upcomingTokenEstimateTask: Task<Void, Never>?
     private var autosaveTasksByWorkspaceID: [UUID: [UUID: Task<Void, Never>]] = [:]
-    /// Chats whose row can be newer than the file, each with an ID for the newest change. A save clears only its own ID.
-    private var unsavedRows: [UUID: UUID] = [:]
+    /// Chats whose row can be newer than the file, each with an ID for the newest change. A save clears only its own ID, and a
+    /// group's last save clears the ID that an earlier failed save left.
+    private(set) var unsavedRows: [UUID: UUID] = [:]
 
     /// Store Combine cancellables
     private var cancellables = Set<AnyCancellable>()
@@ -1755,22 +1756,19 @@ class OracleViewModel: ObservableObject {
         guard sessionIDByMessageId[queryID] == sessionID,
               let liveMessages = messageStore[sessionID],
               liveMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized }),
-              var sessionSnapshot = sessions.first(where: { $0.id == sessionID })
+              let rowIndex = sessions.firstIndex(where: { $0.id == sessionID })
         else {
             throw OracleContextBuilderCompletionError.missingExactQuery
         }
 
-        sessionSnapshot.messages = Self.storedMessages(from: liveMessages)
-        sessionSnapshot.savedAt = Date()
-
-        let fileURL: URL = if let saveSession {
-            try await saveSession(sessionSnapshot)
-        } else {
-            try await autosaveSession(sessionSnapshot)
+        // The row gets the answer before the save. Otherwise a delete during the save would find the answer new and move the
+        // chat's time.
+        updateRow(at: rowIndex, with: liveMessages)
+        guard let sessionIndex = try await saveRow(at: rowIndex, saveSession: saveSession) else {
+            throw OracleContextBuilderCompletionError.missingExactQuery
         }
         // The save suspended as well. If a resend replaced the answer meanwhile, the file now
         // holds a stale transcript: refresh it from the current one and report the miss.
-        guard let sessionIndex = savedSessionIndex(sessionSnapshot, url: fileURL) else { throw OracleContextBuilderCompletionError.missingExactQuery }
         guard sessionIDByMessageId[queryID] == sessionID,
               let currentMessages = messageStore[sessionID],
               currentMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized })
@@ -1778,28 +1776,13 @@ class OracleViewModel: ObservableObject {
             try await rewriteTranscriptAfterOwnershipMiss(sessionID: sessionID, saveSession: saveSession)
             throw OracleContextBuilderCompletionError.missingExactQuery
         }
-        // Only the fields the save produced are copied back, and the transcript mirror follows
-        // the live store rather than the pre-save snapshot: a turn the user added while the save
-        // was in flight stays, and the file is rewritten (and awaited) so it carries that turn too
-        // before settlement reports success.
-        sessions[sessionIndex].messages = Self.storedMessages(from: currentMessages)
-        if sessions[sessionIndex].messages != sessionSnapshot.messages {
-            // The file holds the snapshot. If no later save succeeds, leaving the chat has to save it.
-            unsavedRows[sessionID] = UUID()
-        }
-        sessions[sessionIndex].savedAt = sessionSnapshot.savedAt
-        sessions[sessionIndex].fileURL = fileURL
+        updateRow(at: sessionIndex, with: currentMessages)
         guard currentMessages.map(\.id) != liveMessages.map(\.id) else { return }
 
-        sessionSnapshot.fileURL = fileURL
-        let correctedURL: URL = if let saveSession {
-            try await saveSession(sessions[sessionIndex])
-        } else {
-            try await autosaveSession(sessions[sessionIndex])
+        // This save is awaited so that the file has what changed during the first save before settlement reports success.
+        guard try await saveRow(at: sessionIndex, saveSession: saveSession) != nil else {
+            throw OracleContextBuilderCompletionError.missingExactQuery
         }
-        // The corrective save suspended too, so ownership is proven once more before settlement
-        // may report success for this chat and this answer.
-        guard let settledIndex = savedSessionIndex(sessionSnapshot, url: correctedURL) else { throw OracleContextBuilderCompletionError.missingExactQuery }
         guard sessionIDByMessageId[queryID] == sessionID,
               let settledMessages = messageStore[sessionID],
               settledMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized })
@@ -1807,11 +1790,8 @@ class OracleViewModel: ObservableObject {
             try await rewriteTranscriptAfterOwnershipMiss(sessionID: sessionID, saveSession: saveSession)
             throw OracleContextBuilderCompletionError.missingExactQuery
         }
-        sessions[settledIndex].fileURL = correctedURL
-        // A further turn during the corrective save is mirrored and rewritten in the background;
-        // the awaited saves already guarantee the file holds the answer settlement reports.
+        // The row is left to the background save, which has to see a further turn as new to move the chat's time.
         if settledMessages.map(\.id) != currentMessages.map(\.id) {
-            sessions[settledIndex].messages = Self.storedMessages(from: settledMessages)
             autosaveChatHistory(for: sessionID, force: true)
         }
     }
@@ -1827,19 +1807,55 @@ class OracleViewModel: ObservableObject {
         guard let index = sessions.firstIndex(where: { $0.id == sessionID }),
               let liveMessages = messageStore[sessionID]
         else { return }
-        sessions[index].messages = Self.storedMessages(from: liveMessages)
-        sessions[index].savedAt = Date()
-        // The row is ahead of its file until this save succeeds.
-        unsavedRows[sessionID] = UUID()
+        updateRow(at: index, with: liveMessages)
+        try await saveRow(at: index, saveSession: saveSession)
+    }
+
+    /// Gives the row the live messages. If that changes the row, it's ahead of its file, and leaving the chat has to save it
+    /// if no other save succeeds. A change that the row already has keeps the mark of its own save.
+    ///
+    /// As in an ordinary save, a new or changed message moves the chat's time, and a removal alone doesn't. `removeMessage`
+    /// has already saved the row by now. `editAndResendMessage` takes the old question out of the live chat without a save, and
+    /// can then wait for a running answer to stop before it adds the new one.
+    private func updateRow(at index: Int, with liveMessages: [AIChatMessage]) {
+        let messages = Self.storedMessages(from: liveMessages)
+        let rowMessages = Self.savedForm(of: sessions[index])
+        guard messages != rowMessages else { return }
+        if messages.movesChat(from: rowMessages) {
+            sessions[index].savedAt = Date()
+        }
+        sessions[index].messages = messages
+        unsavedRows[sessions[index].id] = UUID()
+    }
+
+    /// Saves the chat's row, waits for it and returns the row's place, or `nil` if the chat is gone. The row counts as ahead of
+    /// its file until then, and afterwards too if the save fails or something else has changed the row meanwhile.
+    @discardableResult
+    private func saveRow(at index: Int, saveSession: (@MainActor (ChatSession) async throws -> URL)?) async throws -> Int? {
         let snapshot = sessions[index]
+        let saveID = UUID()
+        unsavedRows[snapshot.id] = saveID
         let fileURL: URL = if let saveSession {
             try await saveSession(snapshot)
         } else {
             try await autosaveSession(snapshot)
         }
-        if let index = savedSessionIndex(snapshot, url: fileURL) {
-            sessions[index].fileURL = fileURL
+        guard let saved = savedSessionIndex(snapshot, url: fileURL) else { return nil }
+        sessions[saved].fileURL = fileURL
+        clearUnsavedMark(saveID, of: snapshot.id)
+        return saved
+    }
+
+    /// Clears the chat's mark in `unsavedRows` if it's still `mark`. A later change has its own mark, which has to stay.
+    func clearUnsavedMark(_ mark: UUID?, of chatID: UUID) {
+        if unsavedRows[chatID] == mark {
+            unsavedRows[chatID] = nil
         }
+    }
+
+    /// The row's messages as a save writes them. A file can hold an empty list of paths where a save writes none.
+    private static func savedForm(of row: ChatSession) -> [StoredMessage] {
+        storedMessages(from: row.messages.map(parseSingleRawMessage))
     }
 
     static func storedMessages(from messages: [AIChatMessage]) -> [StoredMessage] {
@@ -3221,9 +3237,8 @@ class OracleViewModel: ObservableObject {
             ? Array(promptViewModel.selectedPromptIDsForChat)
             : session.selectedPromptIDs
 
-        // A file can hold an empty list of paths where a save writes none, so both sides are built the same way.
         let storedMessages = Self.storedMessages(from: liveMessages)
-        let rowMessages = Self.storedMessages(from: session.messages.map(Self.parseSingleRawMessage))
+        let rowMessages = Self.savedForm(of: session)
         let messagesUnchanged = storedMessages == rowMessages
         // A file can go missing while its chat is open.
         let lacksFile = !liveMessages.isEmpty && !oracleChatStillExists(session)
@@ -3287,8 +3302,7 @@ class OracleViewModel: ObservableObject {
         // ------------------------------------------------------------------
         var sessionCopy = session
         sessionCopy.messages = storedMessages
-        // An agent's next question goes to its chat with the newest time, so only a question or an answer moves it.
-        if !storedMessages.allSatisfy(rowMessages.contains) {
+        if storedMessages.movesChat(from: rowMessages) {
             sessionCopy.savedAt = Date()
         }
         sessionCopy.selectedFilePaths = sessionSelectedFilePaths
