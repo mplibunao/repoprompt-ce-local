@@ -1194,6 +1194,8 @@ class WindowState: ObservableObject {
         )
         if let notice = agentModeViewModel.sidebarBulkActionNotice(for: report, action: .delete, origin: .command) {
             agentModeViewModel.ui.sessionSidebar.showNotice(notice)
+        } else {
+            agentModeViewModel.ui.sessionSidebar.dismissBulkActionNotice()
         }
     }
 

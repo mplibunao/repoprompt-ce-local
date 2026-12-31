@@ -1381,6 +1381,9 @@ struct AgentManageMCPToolService {
                 if let failure = deletion.closeFailures[sessionID] {
                     deletedSession["local_cleanup_completed"] = .bool(false)
                     deletedSession["message"] = .string("The chat file was deleted. \(failure)")
+                } else if let read = try? await cleanupDependencies.loadPersistedMetadata(sessionID, workspace), read.source != deletion.sources[sessionID] {
+                    // After a rename, two folders can have the chat. The request deletes only the file it read.
+                    deletedSession["message"] = .string("A copy of this chat in another folder of the workspace stays, so list_sessions still shows it.")
                 }
                 deletedSessions.append(deletedSession)
                 if cancelledAfterCommittedDeletion {

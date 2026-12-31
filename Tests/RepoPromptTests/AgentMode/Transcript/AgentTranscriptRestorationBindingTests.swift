@@ -908,6 +908,9 @@
                 XCTAssertFalse(FileManager.default.fileExists(atPath: shown.path))
                 XCTAssertEqual(try? Data(contentsOf: primary), fixture.savedFileBytes, "Keep the parent's other copy")
                 XCTAssertEqual(try? Data(contentsOf: hidden), before, "Keep the child's other copy")
+                for entry in try XCTUnwrap(reply.objectValue?["deleted_sessions"]?.arrayValue).compactMap(\.objectValue) {
+                    XCTAssertTrue(entry["message"]?.stringValue?.contains("A copy of this chat") == true, "Say that a copy stays: \(entry)")
+                }
             }
         }
 
@@ -929,6 +932,7 @@
                 XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
                 let archived = try XCTUnwrap(manager.workspaces[index].stashedTabs.first)
                 XCTAssertNil(archived.tab.activeAgentSessionID, "The archive must not link to a deleted chat")
+                XCTAssertNil(reply.objectValue?["deleted_sessions"]?.arrayValue?.first?.objectValue?["message"], "No copy is left")
             }
         }
 

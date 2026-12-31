@@ -506,12 +506,17 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             let token = fixture.window.promptManager.setComposeTabsRemovalPreflight { _, _, _ in
                 .abort(.init(stage: .requiredSessionFlush, tabID: target.tabID, message: "Save failed"))
             }
-            defer { fixture.window.promptManager.removeComposeTabsRemovalPreflight(token) }
-
             await fixture.window.deleteAgentChatFromTitlebar(target: target)
+            fixture.window.promptManager.removeComposeTabsRemovalPreflight(token)
 
             XCTAssertNotNil(fixture.tab(target.tabID))
             XCTAssertEqual(fixture.viewModel.ui.sessionSidebar.selectionState.notice?.message, "Save failed", "Show the title bar refusal")
+
+            fixture.viewModel.test_setAgentSessionDeleter { _, _ in }
+            await fixture.window.deleteAgentChatFromTitlebar(target: target)
+
+            XCTAssertNil(fixture.tab(target.tabID))
+            XCTAssertNil(fixture.viewModel.ui.sessionSidebar.selectionState.notice, "A Delete that worked must clear the earlier refusal")
         }
     }
 
