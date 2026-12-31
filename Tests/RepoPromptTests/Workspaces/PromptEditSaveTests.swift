@@ -696,6 +696,121 @@ import XCTest
             }
         }
 
+        func testADamagedJournalWarnsBeforeASaveAndUntilRecovery() async throws {
+            let (row, goodJournal, stored) = try await reopenWithADamagedJournal(warningDelay: .zero)
+            let manager = row.manager
+            await manager.test_pendingReadOnlyWarningTask?.value
+            let warning = "\(row.workspace.name) is read-only. New text won't be saved. Copy it before you close this window or quit."
+            XCTAssertEqual(manager.readOnlyWorkspaceWarning, warning)
+            XCTAssertEqual(row.editor.promptText, "First")
+
+            let message = """
+            "\(row.workspace.name)" couldn't be saved. It's read-only because of a problem with its file. \
+            Your edits are still in this window. Copy them before you close this window or quit.
+            """
+            // This save gives up before the runtime can refuse it. Saving again wouldn't help here either.
+            try await makeNextSaveGiveUp(in: row, textMoves: 0)
+            manager.saveWorkspaceManually()
+            try await waitUntil("the alert after the first save") { manager.pendingWorkspaceSwitchBlockedNotice != nil }
+            let notice = try XCTUnwrap(manager.pendingWorkspaceSwitchBlockedNotice)
+            XCTAssertEqual(notice.message, message, "a save that gives up early")
+            manager.dismissWorkspaceSwitchBlockedNotice(id: notice.id)
+
+            row.editor.promptText = "typed"
+            manager.saveWorkspaceManually()
+            try await waitUntil("the alert after the second save") { manager.pendingWorkspaceSwitchBlockedNotice != nil }
+            XCTAssertEqual(manager.pendingWorkspaceSwitchBlockedNotice?.title, "Workspace Not Saved")
+            XCTAssertEqual(manager.pendingWorkspaceSwitchBlockedNotice?.message, message)
+            let target = try XCTUnwrap(manager.workspaces.first { $0.id != row.workspace.id })
+            let result = await manager.requestWorkspaceSwitch(to: target)
+            XCTAssertEqual(result, .blocked(message))
+            XCTAssertEqual(manager.pendingWorkspaceSwitchBlockedNotice?.title, "Workspace Switch Blocked")
+            XCTAssertEqual(manager.activeWorkspaceID, row.workspace.id)
+            XCTAssertEqual(manager.readOnlyWorkspaceWarning, warning)
+            XCTAssertEqual(row.editor.promptText, "typed")
+            XCTAssertEqual(try storedBytes(of: row), stored)
+
+            try goodJournal.write(to: XCTUnwrap(journalURL(of: row)))
+            await row.stage.runtime.workspaceStore.reloadExternalChanges()
+            try await waitUntil("the warning about the journal to clear") { manager.readOnlyWorkspaceWarning == nil }
+            try await assertSaved(row, first: "typed", editor: "typed")
+            try await assertRelaunchShows("typed", after: row)
+        }
+
+        func testStartupRecoveryDoesNotPublishAReadOnlyWarning() async throws {
+            let (row, goodJournal, _) = try await reopenWithADamagedJournal(warningDelay: .seconds(60))
+            XCTAssertNil(row.manager.readOnlyWorkspaceWarning)
+            let pending = try XCTUnwrap(row.manager.test_pendingReadOnlyWarningTask)
+            let issue = await row.manager.domainAuthorityAdmissionIssue(for: row.workspace.id)
+            XCTAssertEqual(issue?.kind, .degradedReadOnly)
+            XCTAssertEqual(row.manager.test_pendingReadOnlyWarningTask, pending, "A second refusal can't start the delay again.")
+
+            try goodJournal.write(to: XCTUnwrap(journalURL(of: row)))
+            await row.stage.runtime.workspaceStore.reloadExternalChanges()
+            try await waitUntil("the recovery to cancel the warning") { pending.isCancelled }
+            await pending.value
+            XCTAssertNil(row.manager.readOnlyWorkspaceWarning)
+        }
+
+        func testAnOlderWriteThatFailsIsNotARecovery() async throws {
+            try await runQuitRow("a failed write after a refusal") { row in
+                row.manager.readOnlyWarningDelay = .seconds(60)
+                // The runtime admits this write, then finds the file damaged, and then the write fails.
+                let hold = try await holdSave(in: row, beforeItsJournalWrite: true) { row.manager.pollAndSaveState() }
+                try Data("{}".utf8).write(to: row.fileURL)
+                await row.stage.runtime.workspaceStore.reloadExternalChanges()
+                try await waitUntil("the refusal during the write") { row.manager.test_pendingReadOnlyWarningTask != nil }
+                let next = row.manager.test_pendingReadOnlyWarningTask
+                try setJournalFolder(of: row, isWritable: false)
+                defer { try? setJournalFolder(of: row, isWritable: true) }
+                await hold.open()
+                await row.manager.waitForSaves()
+                XCTAssertEqual(row.manager.test_pendingReadOnlyWarningTask, next, "An older write that fails isn't a recovery.")
+            }
+        }
+
+        func testAReadOnlyCatalogWarnsInExistingAndNewWindows() async throws {
+            let stage = try await makeStage()
+            let existing = stage.window.workspaceManager
+            existing.readOnlyWarningDelay = .zero
+            let workspace = try XCTUnwrap(existing.activeWorkspace)
+            let catalog = try XCTUnwrap(stage.runtime.configuration.managedStateLocations.first {
+                $0.lastPathComponent == DomainRuntimeStateFile.catalog.rawValue
+            })
+            let original = try Data(contentsOf: catalog)
+            try Data("{}".utf8).write(to: catalog)
+            let snapshot = await otherWriter(on: stage.runtime).reloadExternalChanges()
+            XCTAssertEqual(snapshot.workspaces.first?.health, .writable)
+            try await waitUntil("the existing window to warn about the catalog") { existing.readOnlyWorkspaceWarning != nil }
+            let new = await makeDomainRuntimeWindow(on: stage.runtime).workspaceManager
+            try await waitUntil("the new window to warn about the catalog") { new.readOnlyWorkspaceWarning != nil }
+
+            for (label, manager) in [("the existing window", existing), ("the new window", new)] {
+                let warning = try XCTUnwrap(manager.readOnlyWorkspaceWarning, label)
+                _ = await manager.domainAuthorityAdmissionIssue(for: workspace.id)
+                XCTAssertEqual(manager.readOnlyWorkspaceWarning, warning, "\(label): a writable record can't clear a catalog warning")
+
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == workspace.id })
+                manager.workspaces[index].isEphemeral = true
+                XCTAssertNil(manager.readOnlyWorkspaceWarning, "\(label): the workspace became temporary")
+                manager.workspaces[index].isEphemeral = false
+
+                manager.readOnlyWarningDelay = .zero
+                manager.activeWorkspace = manager.createEphemeralWorkspace(name: "Temporary", repoPaths: [])
+                XCTAssertNil(manager.readOnlyWorkspaceWarning, "\(label): a temporary workspace")
+                manager.activeWorkspace = workspace
+                XCTAssertNil(manager.readOnlyWorkspaceWarning, "\(label): returning starts a new delay")
+                await manager.test_pendingReadOnlyWarningTask?.value
+                XCTAssertEqual(manager.readOnlyWorkspaceWarning, warning, "\(label): after the new delay")
+            }
+
+            try original.write(to: catalog)
+            await stage.runtime.workspaceStore.reloadExternalChanges()
+            try await waitUntil("both catalog warnings to clear") {
+                existing.readOnlyWorkspaceWarning == nil && new.readOnlyWorkspaceWarning == nil
+            }
+        }
+
         func testASwitchStopsWhenNothingCanKeepTheEdits() async throws {
             try await runQuitRow("a journal that can't be written") { row in
                 let target = try await addUnshownWorkspace(on: row.stage)
@@ -1872,6 +1987,7 @@ import XCTest
                 revisionsByWorkspaceID: byID(\.revisions),
                 digestsByWorkspaceID: byID(\.document.contentDigest),
                 healthByWorkspaceID: byID(\.health),
+                catalogHealth: snapshot.health,
                 catalogRevision: snapshot.catalogRevision,
                 preferredActiveWorkspaceID: row.workspace.id,
                 publicationSequence: snapshot.publicationSequence
@@ -2231,6 +2347,30 @@ import XCTest
             try await switchWindow(window, to: row.workspace.id)
             XCTAssertEqual(window.promptManager.promptText, prompt, "\(row.label): the editor after a relaunch")
             return window
+        }
+
+        /// Saves a workspace, damages its journal while nothing runs, and shows the workspace in a new window on a new
+        /// runtime. Returns the journal from before the damage and the stored bytes from after it.
+        private func reopenWithADamagedJournal(
+            warningDelay: Duration
+        ) async throws -> (row: Row, goodJournal: Data, stored: [Data]) {
+            let saved = try await makeRow("Draft", on: makeStage())
+            try await waitForACleanVersion(saved.manager)
+            await makeWindowDisappear(saved.stage.window).value
+            _ = await saved.stage.runtime.shutdown()
+            let journal = try XCTUnwrap(journalURL(of: saved))
+            let goodJournal = try Data(contentsOf: journal)
+            try Data("{}".utf8).write(to: journal)
+            let stored = try storedBytes(of: saved)
+
+            let runtime = try await startDomainRuntime(on: saved.stage.storage)
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            // A window opens on the first workspace by name, which is "Default", so no delay has started yet.
+            window.workspaceManager.readOnlyWarningDelay = warningDelay
+            try await switchWindow(window, to: saved.workspace.id)
+            let stage = Stage(window: window, runtime: runtime, storage: saved.stage.storage, root: saved.stage.root)
+            let row = Row(label: saved.label, stage: stage, workspace: saved.workspace, fileURL: saved.fileURL)
+            return (row, goodJournal, stored)
         }
 
         private typealias Run = (connectionID: UUID, runID: UUID)

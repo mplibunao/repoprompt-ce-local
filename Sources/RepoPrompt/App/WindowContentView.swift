@@ -23,6 +23,7 @@ struct WindowContentView: View {
     var body: some View {
         ContentView(windowState: windowState)
             .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
+            .safeAreaInset(edge: .top, spacing: 0) { ReadOnlyWorkspaceBanner(manager: windowState.workspaceManager) }
             .debugBuildWindowEdge()
             .environmentObject(windowState) // If your subviews need it
             .environment(\.windowIsPresentationVisible, windowState.isPresentationVisible)
@@ -81,6 +82,24 @@ struct WindowContentView: View {
             .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
                 VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
             }
+    }
+}
+
+private struct ReadOnlyWorkspaceBanner: View {
+    @ObservedObject var manager: WorkspaceManagerViewModel
+
+    var body: some View {
+        if let warning = manager.readOnlyWorkspaceWarning {
+            Label {
+                Text(warning).fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            .font(.callout)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.orange.opacity(0.12))
+        }
     }
 }
 

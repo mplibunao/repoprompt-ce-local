@@ -746,8 +746,9 @@ enum WorkspacePersistenceFailureCategory: String, CaseIterable, Equatable {
         }
     }
 
-    /// The text of an alert about a workspace whose edits couldn't be saved.
-    func explanation(for workspaceName: String) -> String {
+    /// The text of an alert about a workspace whose edits couldn't be saved. Callers go through the manager's
+    /// `explanation(of:for:)`, which picks the read-only text when the runtime refuses writes.
+    fileprivate func explanation(for workspaceName: String) -> String {
         let problem = switch self {
         case .localSavePreparationRetryExhausted, .authorityRevisionConflict:
             "changed while it was being saved."
@@ -762,7 +763,10 @@ enum WorkspacePersistenceFailureCategory: String, CaseIterable, Equatable {
         case .cancelled, .persistenceFailure, .workspaceChanged, .unrecoverableDocument:
             "couldn't be saved. Its file couldn't be written."
         }
-        return "\"\(workspaceName)\" \(problem) Your edits are still in this window. Save the workspace again."
+        let advice = self == .authorityReadOnly
+            ? "Copy them before you close this window or quit."
+            : "Save the workspace again."
+        return "\"\(workspaceName)\" \(problem) Your edits are still in this window. \(advice)"
     }
 
     static func classify(reason: String) -> Self {
@@ -882,6 +886,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     @Published private(set) var domainWorkspaceAuthorityIssue: DomainWorkspaceAuthorityIssue?
+    /// The workspace that `readOnlyWorkspaceWarning` is about.
+    @Published private var warnedWorkspaceID: UUID?
+    private var pendingReadOnlyWarning: (id: UUID, task: Task<Void, Never>)?
+    /// The runtime checks its files again after about a second, so a refusal at launch often ends within this time.
+    var readOnlyWarningDelay: Duration = .seconds(2)
+
     /// Presentation union of restores owned by this manager and incomplete two-phase restores
     /// recovered from the runtime authority. The component sets remain separate so a projection
     /// can never clear an operation that this manager still owns.
@@ -975,6 +985,7 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var domainWorkspaceRevisionsByID: [UUID: DomainRevisionState] = [:]
     private var domainWorkspaceDigestsByID: [UUID: String] = [:]
     private var domainWorkspaceHealthByID: [UUID: DomainAuthorityHealth] = [:]
+    private var domainCatalogHealth: DomainAuthorityHealth = .writable
     private var workspaceRenameIntentByID: [UUID: UUID] = [:]
     private var workspaceHiddenIntentByID: [UUID: UUID] = [:]
     private var domainWorkspaceCatalogRevision: UInt64 = 0
@@ -2880,6 +2891,8 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     func prepareForWindowClose() {
         isClosing = true
+        pendingReadOnlyWarning?.task.cancel()
+        pendingReadOnlyWarning = nil
         workspaceActivityCoordinator.unregister(ownerID: instanceID)
         // Running saves go on. A canceled one can still finish and make the close save fail.
         pollTimer?.invalidate()
@@ -2912,6 +2925,10 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         func test_firePollTimer() {
             schedulePollTimerSave()
+        }
+
+        var test_pendingReadOnlyWarningTask: Task<Void, Never>? {
+            pendingReadOnlyWarning?.task
         }
 
         /// Awaits the index-driven legacy reloads so a test observes the state they applied.
@@ -3030,7 +3047,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard let failure, let edited = copyWithUnsentEdits(of: workspaceID), let base = baseDocumentByID[workspaceID],
               WorkspaceDocumentMerge.hasContentToMiss(edited, comparedTo: base.workspace) else { return nil }
         Self.logger.error("The journal didn't get the edits of workspace \(workspaceID, privacy: .public): \(failure.rawValue, privacy: .public)")
-        return failure.explanation(for: edited.name)
+        return explanation(of: failure, for: edited)
     }
 
     private func sendUnsentEdits(
@@ -3161,6 +3178,7 @@ class WorkspaceManagerViewModel: ObservableObject {
                     healthByWorkspaceID: Dictionary(uniqueKeysWithValues: snapshot.workspaces.map {
                         ($0.document.workspaceID, $0.health)
                     }),
+                    catalogHealth: snapshot.health,
                     catalogRevision: snapshot.catalogRevision,
                     preferredActiveWorkspaceID: activeWorkspaceID,
                     publicationSequence: snapshot.publicationSequence
@@ -5451,7 +5469,8 @@ class WorkspaceManagerViewModel: ObservableObject {
             workspaceID: workspaceID,
             revisions: outcome.workspace?.revisions ?? outcome.after,
             digest: outcome.workspace?.document.contentDigest ?? outcome.resultingDigest,
-            health: outcome.workspace?.health,
+            // The answer to a failed write has the record from before the write. An event brings what has changed since.
+            health: outcome.disposition == .failed ? nil : outcome.workspace?.health,
             catalogRevision: outcome.catalogRevision
         )
         if Self.isSuccessfulDomainOutcome(outcome),
@@ -5550,7 +5569,53 @@ class WorkspaceManagerViewModel: ObservableObject {
         domainWorkspaceAuthorityIssue = issue
     }
 
+    /// True while the runtime can't trust the workspace list or a file of this workspace. Another program's change to
+    /// the file also stops a save, but the runtime can take that change in, so it doesn't count here.
+    private func runtimeRefusesWrites(to workspace: WorkspaceModel) -> Bool {
+        !workspace.isEphemeral && [domainCatalogHealth, domainWorkspaceHealthByID[workspace.id]].contains {
+            if case .degradedReadOnly = $0 {
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    /// The shown workspace, if the runtime refuses writes to it.
+    private var readOnlyActiveWorkspace: WorkspaceModel? {
+        activeWorkspace.flatMap { runtimeRefusesWrites(to: $0) ? $0 : nil }
+    }
+
+    /// The banner's text while the shown workspace is read-only.
+    var readOnlyWorkspaceWarning: String? {
+        // A workspace can become temporary while it stays shown.
+        guard let workspace = readOnlyActiveWorkspace, workspace.id == warnedWorkspaceID else { return nil }
+        return "\(workspace.name) is read-only. New text won't be saved. Copy it before you close this window or quit."
+    }
+
+    private func updateReadOnlyWarning() {
+        let id = readOnlyActiveWorkspace?.id
+        guard !isClosing, id != (pendingReadOnlyWarning?.id ?? warnedWorkspaceID) else { return }
+        pendingReadOnlyWarning?.task.cancel()
+        pendingReadOnlyWarning = nil
+        if warnedWorkspaceID != nil {
+            warnedWorkspaceID = nil
+        }
+        guard let id else { return }
+        pendingReadOnlyWarning = (id, Task { [weak self, readOnlyWarningDelay] in
+            try? await Task.sleep(for: readOnlyWarningDelay)
+            // After a cancellation, the pending entry can belong to a newer task.
+            guard !Task.isCancelled, let self else { return }
+            pendingReadOnlyWarning = nil
+            guard !isClosing, !WindowStatesManager.shared.isTerminating,
+                  readOnlyActiveWorkspace?.id == id
+            else { return }
+            warnedWorkspaceID = id
+        })
+    }
+
     private func synchronizeDomainAuthorityIssueForActiveWorkspace(operation: String) {
+        updateReadOnlyWarning()
         guard let activeWorkspaceID,
               let health = domainWorkspaceHealthByID[activeWorkspaceID]
         else { return }
@@ -6062,6 +6127,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         revisionsByWorkspaceID: [UUID: DomainRevisionState],
         digestsByWorkspaceID: [UUID: String],
         healthByWorkspaceID: [UUID: DomainAuthorityHealth],
+        catalogHealth: DomainAuthorityHealth,
         catalogRevision: UInt64,
         preferredActiveWorkspaceID: UUID?,
         publicationSequence: UInt64
@@ -6105,6 +6171,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             domainWorkspaceRevisionsByID = revisionsByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceDigestsByID = digestsByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceHealthByID = healthByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
+            domainCatalogHealth = catalogHealth
             baseDocumentByID = baseDocumentByID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceCatalogRevision = catalogRevision
             forgetOlderDocuments()
@@ -6282,6 +6349,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         revisionsByWorkspaceID: [UUID: DomainRevisionState],
         digestsByWorkspaceID: [UUID: String],
         healthByWorkspaceID: [UUID: DomainAuthorityHealth],
+        catalogHealth: DomainAuthorityHealth,
         catalogRevision: UInt64,
         publicationSequence: UInt64
     ) {
@@ -6294,6 +6362,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         domainWorkspaceRevisionsByID = revisionsByWorkspaceID
         domainWorkspaceDigestsByID = digestsByWorkspaceID
         domainWorkspaceHealthByID = healthByWorkspaceID
+        domainCatalogHealth = catalogHealth
         domainWorkspaceCatalogRevision = catalogRevision
         scheduleAuthorityIncompleteRestoreClassification(
             workspaces: workspaces,
@@ -9049,11 +9118,18 @@ class WorkspaceManagerViewModel: ObservableObject {
 
     private func showSaveFailure(_ category: WorkspacePersistenceFailureCategory, of workspaceID: UUID) {
         guard let workspace = workspace(withID: workspaceID) else { return }
+        Self.logger.error("A manual save of workspace \(workspaceID, privacy: .public) failed: \(category.rawValue, privacy: .public)")
         pendingWorkspaceSwitchBlockedNotice = WorkspaceSwitchBlockedNotice(
             title: "Workspace Not Saved",
-            message: category.explanation(for: workspace.name),
+            message: explanation(of: category, for: workspace),
             unsavedWorkspaceID: workspaceID
         )
+    }
+
+    /// A save can fail for another reason before it finds out that the workspace is read-only. Trying again doesn't
+    /// help then.
+    private func explanation(of failure: WorkspacePersistenceFailureCategory, for workspace: WorkspaceModel) -> String {
+        (runtimeRefusesWrites(to: workspace) ? .authorityReadOnly : failure).explanation(for: workspace.name)
     }
 
     /// Stores the text that this window still holds back while the user types.
@@ -10172,6 +10248,7 @@ class WorkspaceManagerViewModel: ObservableObject {
             healthByWorkspaceID: Dictionary(uniqueKeysWithValues: projection.snapshot.workspaces.map {
                 ($0.document.workspaceID, $0.health)
             }),
+            catalogHealth: projection.snapshot.health,
             catalogRevision: projection.snapshot.catalogRevision,
             preferredActiveWorkspaceID: activeWorkspaceID,
             publicationSequence: projection.snapshot.publicationSequence

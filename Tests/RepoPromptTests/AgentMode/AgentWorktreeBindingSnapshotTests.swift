@@ -276,6 +276,7 @@
                 revisionsByWorkspaceID: [:],
                 digestsByWorkspaceID: [:],
                 healthByWorkspaceID: [:],
+                catalogHealth: .writable,
                 catalogRevision: 1,
                 preferredActiveWorkspaceID: incoming.id,
                 publicationSequence: 1
