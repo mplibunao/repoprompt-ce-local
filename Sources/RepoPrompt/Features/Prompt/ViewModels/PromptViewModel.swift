@@ -4261,58 +4261,35 @@ class PromptViewModel: ObservableObject {
 
         if tabs.isEmpty {
             await appendReplacementBlankComposeTabIfNeeded(manager: manager, workspaceIndex: index)
-            loadComposeTabsFromWorkspace(manager.workspaces[index])
-            onProjectionRemovalCommitted?(tabsBeingClosed)
-            #if DEBUG
-                for tabID in tabsBeingClosed {
-                    AgentModePerfDiagnostics.markSidebarDeleteVisibleRemoved(
-                        tabID: tabID,
-                        source: "PromptViewModel.closeComposeTabs.currentComposeTabs",
-                        fields: ["reason": String(describing: reason)]
-                    )
+        } else {
+            var newActiveID = previousActiveID
+            if let preferred = preferredActiveID, tabs.contains(where: { $0.id == preferred }) {
+                newActiveID = preferred
+            } else if let previousActiveID, resolvedIDs.contains(previousActiveID) {
+                if let fallbackActiveID, tabs.contains(where: { $0.id == fallbackActiveID }) {
+                    newActiveID = fallbackActiveID
+                } else {
+                    newActiveID = tabs.last?.id ?? tabs.first?.id
                 }
-            #endif
-            manager.markWorkspaceDirty()
-            manager.pollAndSaveState()
-            await report.cleanupIssues.append(contentsOf: runPostProjectionComposeTabCleanup(
-                tabsBeingClosed,
-                chatsByTabID: plan.composeChatsForCleanup,
-                deletion: deletion,
-                worktreeScopedTabIDs: worktreeScopedTabIDs,
-                reason: reason,
-                workspaceID: workspace.id
-            ))
-            await report.merge(removeArchive())
-            return report
-        }
-
-        var newActiveID = previousActiveID
-        if let preferred = preferredActiveID, tabs.contains(where: { $0.id == preferred }) {
-            newActiveID = preferred
-        } else if let previousActiveID, resolvedIDs.contains(previousActiveID) {
-            if let fallbackActiveID, tabs.contains(where: { $0.id == fallbackActiveID }) {
-                newActiveID = fallbackActiveID
-            } else {
-                newActiveID = tabs.last?.id ?? tabs.first?.id
+            } else if newActiveID == nil {
+                newActiveID = tabs.first?.id
             }
-        } else if newActiveID == nil {
-            newActiveID = tabs.first?.id
-        }
 
-        if newActiveID != previousActiveID,
-           let newActiveID,
-           let tab = tabs.first(where: { $0.id == newActiveID })
-        {
-            await withComposeTabActivationSnapshotSuspended(targetTabID: newActiveID, manager: manager) {
+            if newActiveID != previousActiveID,
+               let newActiveID,
+               let tab = tabs.first(where: { $0.id == newActiveID })
+            {
+                await withComposeTabActivationSnapshotSuspended(targetTabID: newActiveID, manager: manager) {
+                    manager.workspaces[index].activeComposeTabID = newActiveID
+                    activeComposeTabID = newActiveID
+                    await withComposeTabSwitching {
+                        await manager.applyComposeTabState(tab)
+                    }
+                }
+            } else {
                 manager.workspaces[index].activeComposeTabID = newActiveID
                 activeComposeTabID = newActiveID
-                await withComposeTabSwitching {
-                    await manager.applyComposeTabState(tab)
-                }
             }
-        } else {
-            manager.workspaces[index].activeComposeTabID = newActiveID
-            activeComposeTabID = newActiveID
         }
 
         loadComposeTabsFromWorkspace(manager.workspaces[index])

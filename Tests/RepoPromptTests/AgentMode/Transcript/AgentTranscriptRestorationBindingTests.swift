@@ -115,7 +115,7 @@
             for testCase in cases {
                 try await withSavedTabFixture(savedFile: testCase.savedFile, savedUnderPreviousName: testCase.savedFile == .unsearchable) { fixture in
                     if testCase.savedFile == .unsearchable {
-                        _ = try registerOriginalFolder(fixture)
+                        _ = try registerOriginalFolder(fixture, copying: nil)
                     }
                     let viewModel = fixture.viewModel
                     let held = try await activateTabFromWorkspaceSwitchAndHoldPreparation(fixture)
@@ -767,12 +767,19 @@
         // write it until a load succeeds: not after a refused message, a rename, or Clear Chat. The
         // refused send has no side effects, even with a new worktree chosen for the first turn.
 
-        private func registerOriginalFolder(_ fixture: SavedTabFixture) throws -> URL {
+        /// Creates the folder that carries the workspace's current name, and returns where the chat's file goes in it.
+        /// The file exists only if `bytes` are given.
+        private func registerOriginalFolder(_ fixture: SavedTabFixture, copying bytes: Data?) throws -> URL {
             let root = fixture.savedFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
             let directory = root.appendingPathComponent(WorkspaceDirectoryName.directoryName(name: fixture.workspace.name, id: fixture.workspace.id))
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             try JSONEncoder().encode(fixture.workspace).write(to: directory.appendingPathComponent("workspace.json"))
-            return directory.appendingPathComponent("AgentSessions", isDirectory: true).appendingPathComponent(fixture.savedFileURL.lastPathComponent)
+            let file = directory.appendingPathComponent("AgentSessions", isDirectory: true).appendingPathComponent(fixture.savedFileURL.lastPathComponent)
+            if let bytes {
+                try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try bytes.write(to: file)
+            }
+            return file
         }
 
         /// Opening a tab saves the workspace, which asks for a save of the open chat. A Delete right after it must
@@ -793,9 +800,7 @@
 
         func testDeletingTwoLinksKeepsTheOtherCopy() async throws {
             try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
-                let primary = try registerOriginalFolder(fixture)
-                try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fixture.savedFileBytes.write(to: primary)
+                let primary = try registerOriginalFolder(fixture, copying: fixture.savedFileBytes)
                 let held = try await loadSavedChat(fixture)
                 XCTAssertEqual(held.session.persistedSourceFileURL, fixture.savedFileURL)
                 let manager = fixture.window.workspaceManager
@@ -865,33 +870,58 @@
             }
         }
 
+        /// Merging two copies of a workspace can leave another archived tab with the listed chat's tab ID. That tab has no
+        /// row if its chat is empty, if the chat's file is gone, or if it has no link.
         func testClearDeletesAListedChatWhoseTabAlsoHasAChatWithoutARow() async throws {
-            for fileIsGone in [false, true] {
+            enum Other: String, CaseIterable {
+                case emptyChat = "other chat is empty"
+                case missingFile = "other chat's file is gone"
+                case unlinkedFirst = "unlinked tab first"
+                case unlinkedLast = "unlinked tab last"
+            }
+            for other in Other.allCases {
+                let label = "(\(other.rawValue))"
                 try await withSavedTabFixture(linksTab: false) { fixture in
                     let manager = fixture.window.workspaceManager
                     let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
                     let shared = UUID()
                     let row = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Listed")
-                    let listed = AgentSession(workspaceID: fixture.workspace.id, composeTabID: shared, name: "Listed").withItems([row])
-                    let other = AgentSession(workspaceID: fixture.workspace.id, composeTabID: shared, name: "Other").withItems(fileIsGone ? [row] : [])
-                    let listedFile = try await AgentSessionDataService.shared.saveAgentSession(listed, for: fixture.workspace)
-                    let otherFile = try await AgentSessionDataService.shared.saveAgentSession(other, for: fixture.workspace)
-                    if fileIsGone {
-                        try FileManager.default.removeItem(at: otherFile)
+                    let chat = AgentSession(workspaceID: fixture.workspace.id, composeTabID: shared, name: "Listed").withItems([row])
+                    let listedFile = try await AgentSessionDataService.shared.saveAgentSession(chat, for: fixture.workspace)
+                    let listed = StashedTab(tab: ComposeTabState(id: shared, name: "Listed", activeAgentSessionID: chat.id))
+                    var otherTab = StashedTab(tab: ComposeTabState(id: shared, name: "Other"))
+                    var otherFile: URL?
+                    if other == .emptyChat || other == .missingFile {
+                        let otherChat = AgentSession(workspaceID: fixture.workspace.id, composeTabID: shared, name: "Other")
+                            .withItems(other == .missingFile ? [row] : [])
+                        let file = try await AgentSessionDataService.shared.saveAgentSession(otherChat, for: fixture.workspace)
+                        if other == .missingFile {
+                            try FileManager.default.removeItem(at: file)
+                        }
+                        otherTab.tab.activeAgentSessionID = otherChat.id
+                        otherFile = file
                     }
-                    let stashes = [listed, other].map { StashedTab(tab: ComposeTabState(id: shared, name: $0.name, activeAgentSessionID: $0.id)) }
-                    manager.workspaces[index].stashedTabs = stashes
+                    manager.workspaces[index].stashedTabs = other == .unlinkedFirst ? [otherTab, listed] : [listed, otherTab]
 
                     try await withWindowAfterIndexRebuild(fixture) { second in
                         let model = second.agentModeViewModel
-                        XCTAssertEqual(model.filteredArchivedSessionTabs(stashes, searchText: nil).map(\.tab.name), ["Listed"])
+                        @MainActor func archive() -> [StashedTab] {
+                            second.workspaceManager.activeWorkspace?.stashedTabs ?? []
+                        }
+                        XCTAssertEqual(model.filteredArchivedSessionTabs(archive()).map(\.tab.name), ["Listed"], "List the chat once \(label)")
+                        XCTAssertEqual(
+                            model.filteredArchivedSessionTabs(archive(), searchText: "Listed").map(\.id), [listed.id],
+                            "Find the chat by its own name \(label)"
+                        )
 
                         try await clearArchive(in: second)
 
-                        XCTAssertFalse(FileManager.default.fileExists(atPath: listedFile.path), "Clear must delete the listed chat (other file gone \(fileIsGone))")
-                        XCTAssertNil(model.ui.sessionSidebar.selectionState.notice)
-                        XCTAssertEqual(second.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stashes[1].id], "Leave the tab without a row alone")
-                        XCTAssertEqual(FileManager.default.fileExists(atPath: otherFile.path), !fileIsGone, "Keep the empty chat's file")
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: listedFile.path), "Clear must delete the listed chat \(label)")
+                        XCTAssertNil(model.ui.sessionSidebar.selectionState.notice, "Clear must succeed \(label)")
+                        XCTAssertEqual(archive(), [otherTab], "Leave the tab without a row alone \(label)")
+                        if let otherFile {
+                            XCTAssertEqual(FileManager.default.fileExists(atPath: otherFile.path), other == .emptyChat, "Keep the empty chat's file")
+                        }
                     }
                 }
             }
@@ -899,9 +929,7 @@
 
         func testMCPCleanupDeletesOneCopyOfEachRequestedChat() async throws {
             try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
-                let primary = try registerOriginalFolder(fixture)
-                try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fixture.savedFileBytes.write(to: primary)
+                let primary = try registerOriginalFolder(fixture, copying: fixture.savedFileBytes)
                 let held = try await loadSavedChat(fixture)
                 held.session.isMCPOriginated = true
                 let child = AgentSession(
@@ -925,10 +953,7 @@
                 let entry = AgentSessionRestoreSupport.buildSidebarIndexEntry(from: child, tabID: tab.id, name: child.name)
                 fixture.viewModel.test_installSessionIndexSnapshot([child.id: entry], owner: owner, latestOwner: owner, activeWorkspace: workspace)
 
-                let reply = try await makeAgentManageService(fixture.window).execute(args: [
-                    "op": .string("cleanup_sessions"),
-                    "session_ids": .array([fixture.sessionID, child.id].map { .string($0.uuidString) })
-                ])
+                let reply = try await cleanUpSessions([fixture.sessionID, child.id], using: makeAgentManageService(fixture.window))
 
                 XCTAssertEqual(reply.objectValue?["deleted_count"]?.intValue, 2, "\(reply)")
                 XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
@@ -964,9 +989,7 @@
                         checkCancellation: live.checkCancellation
                     ))
 
-                    let reply = try await service.execute(args: [
-                        "op": .string("cleanup_sessions"), "session_ids": .array([.string(chat.id.uuidString)])
-                    ])
+                    let reply = try await cleanUpSessions([chat.id], using: service)
 
                     XCTAssertEqual(reply.objectValue?["deleted_count"]?.intValue, 1, "Delete the archived chat: \(reply)")
                     XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
@@ -979,51 +1002,40 @@
         }
 
         /// Merging two copies of a workspace can also leave an archived tab without a link next to one with the same ID and a chat.
-        func testAnArchivedChatCanBeDeletedWhenAnUnlinkedTabSharesItsTabID() async throws {
-            enum Command: CaseIterable { case clear, cleanup }
-            for command in Command.allCases {
-                for unlinkedFirst in [true, false] {
-                    let label = "(\(command), unlinked tab first \(unlinkedFirst))"
-                    try await withSavedTabFixture(linksTab: false) { fixture in
-                        let manager = fixture.window.workspaceManager
-                        let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
-                        let shared = UUID()
-                        let row = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Linked")
-                        let chat = AgentSession(
-                            workspaceID: fixture.workspace.id, composeTabID: shared, name: "Linked", isMCPOriginated: true
-                        ).withItems([row])
-                        let file = try await AgentSessionDataService.shared.saveAgentSession(chat, for: fixture.workspace)
-                        let linked = StashedTab(tab: ComposeTabState(id: shared, name: "Linked", activeAgentSessionID: chat.id))
-                        let unlinked = StashedTab(tab: ComposeTabState(id: shared, name: "Blank"))
-                        manager.workspaces[index].stashedTabs = unlinkedFirst ? [unlinked, linked] : [linked, unlinked]
+        func testMCPCleanupDeletesAnArchivedChatWhenAnUnlinkedTabSharesItsTabID() async throws {
+            for unlinkedFirst in [true, false] {
+                let label = "(unlinked tab first \(unlinkedFirst))"
+                try await withSavedTabFixture(linksTab: false) { fixture in
+                    let manager = fixture.window.workspaceManager
+                    let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                    let shared = UUID()
+                    let row = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Linked")
+                    let chat = AgentSession(
+                        workspaceID: fixture.workspace.id, composeTabID: shared, name: "Linked", isMCPOriginated: true
+                    ).withItems([row])
+                    let file = try await AgentSessionDataService.shared.saveAgentSession(chat, for: fixture.workspace)
+                    let linked = StashedTab(tab: ComposeTabState(id: shared, name: "Linked", activeAgentSessionID: chat.id))
+                    let unlinked = StashedTab(tab: ComposeTabState(id: shared, name: "Blank"))
+                    manager.workspaces[index].stashedTabs = unlinkedFirst ? [unlinked, linked] : [linked, unlinked]
 
-                        try await withWindowAfterIndexRebuild(fixture) { second in
-                            let model = second.agentModeViewModel
-                            @MainActor func archive() -> [StashedTab] {
-                                second.workspaceManager.activeWorkspace?.stashedTabs ?? []
-                            }
-                            XCTAssertEqual(model.filteredArchivedSessionTabs(archive()).map(\.tab.name), ["Linked"], "List the chat once \(label)")
-                            XCTAssertEqual(
-                                model.filteredArchivedSessionTabs(archive(), searchText: "Linked").map(\.id), [linked.id],
-                                "Find the chat by its own name \(label)"
-                            )
-
-                            switch command {
-                            case .clear:
-                                try await clearArchive(in: second)
-                                XCTAssertNil(model.ui.sessionSidebar.selectionState.notice)
-                                XCTAssertEqual(archive(), [unlinked], "Leave the tab without a chat alone")
-                            case .cleanup:
-                                let reply = try await makeAgentManageService(second).execute(args: [
-                                    "op": .string("cleanup_sessions"), "session_ids": .array([.string(chat.id.uuidString)])
-                                ])
-                                XCTAssertEqual(reply.objectValue?["deleted_count"]?.intValue, 1, "\(reply)")
-                                XCTAssertEqual(
-                                    archive().compactMap(\.tab.activeAgentSessionID), [], "The archive must not link to a deleted chat \(label)"
-                                )
-                            }
-                            XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "Delete the chat's file \(label)")
+                    try await withWindowAfterIndexRebuild(fixture) { second in
+                        let model = second.agentModeViewModel
+                        @MainActor func archive() -> [StashedTab] {
+                            second.workspaceManager.activeWorkspace?.stashedTabs ?? []
                         }
+                        XCTAssertEqual(model.filteredArchivedSessionTabs(archive()).map(\.tab.name), ["Linked"], "List the chat once \(label)")
+                        XCTAssertEqual(
+                            model.filteredArchivedSessionTabs(archive(), searchText: "Linked").map(\.id), [linked.id],
+                            "Find the chat by its own name \(label)"
+                        )
+
+                        let reply = try await cleanUpSessions([chat.id], using: makeAgentManageService(second))
+
+                        XCTAssertEqual(reply.objectValue?["deleted_count"]?.intValue, 1, "\(reply)")
+                        XCTAssertEqual(
+                            archive().compactMap(\.tab.activeAgentSessionID), [], "The archive must not link to a deleted chat \(label)"
+                        )
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path), "Delete the chat's file \(label)")
                     }
                 }
             }
@@ -1064,9 +1076,7 @@
                         held.session.provider = ProviderWithSlowCleanup(cleanup: openLink)
                     }
 
-                    let reply = try await makeAgentManageService(fixture.window).execute(args: [
-                        "op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionID.uuidString)])
-                    ])
+                    let reply = try await cleanUpSessions([fixture.sessionID], using: makeAgentManageService(fixture.window))
 
                     let session = viewModel.sessions[fixture.tabID]
                     XCTAssertEqual(session?.activeAgentSessionID, opened.id, "Keep the chat that opened in the tab (\(moment))")
@@ -1114,13 +1124,11 @@
         func testMCPCleanupKeepsTheCopyThatReplacesTheFileItRead() async throws {
             for hasUnloadedTab in [false, true] {
                 try await withSavedTabFixture(savedUnderPreviousName: true, linksTab: hasUnloadedTab) { fixture in
-                    let primary = try registerOriginalFolder(fixture)
-                    try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
                     var chat = try JSONDecoder().decode(AgentSession.self, from: fixture.savedFileBytes)
                     chat.isMCPOriginated = true
                     let bytes = try JSONEncoder().encode(chat)
                     try bytes.write(to: fixture.savedFileURL)
-                    try bytes.write(to: primary)
+                    let primary = try registerOriginalFolder(fixture, copying: bytes)
                     if hasUnloadedTab {
                         let session = fixture.viewModel.session(for: fixture.tabID)
                         XCTAssertEqual(session.activeAgentSessionID, chat.id, "Precondition: the tab has the chat.")
@@ -1146,9 +1154,7 @@
                         checkCancellation: live.checkCancellation
                     ))
 
-                    let reply = try await service.execute(args: [
-                        "op": .string("cleanup_sessions"), "session_ids": .array([.string(chat.id.uuidString)])
-                    ])
+                    let reply = try await cleanUpSessions([chat.id], using: service)
 
                     XCTAssertEqual(reply.objectValue?["status"]?.stringValue, "partial")
                     XCTAssertEqual(try? Data(contentsOf: primary), bytes, "Keep the copy it didn't read (unloaded tab \(hasUnloadedTab))")
@@ -1160,9 +1166,7 @@
             for hasCopy in [false, true] {
                 try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: hasCopy) { fixture in
                     if hasCopy {
-                        let primary = try registerOriginalFolder(fixture)
-                        try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
-                        try fixture.savedFileBytes.write(to: primary)
+                        _ = try registerOriginalFolder(fixture, copying: fixture.savedFileBytes)
                     }
                     let held = try await loadSavedChat(fixture)
                     held.session.isMCPOriginated = true
@@ -1171,9 +1175,7 @@
                     }
                     defer { fixture.prompt.removeComposeTabsRemovalPreflight(token) }
 
-                    let reply = try await makeAgentManageService(fixture.window).execute(args: [
-                        "op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionID.uuidString)])
-                    ])
+                    let reply = try await cleanUpSessions([fixture.sessionID], using: makeAgentManageService(fixture.window))
 
                     XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
                     XCTAssertNotNil(fixture.window.workspaceManager.composeTab(with: fixture.tabID))
@@ -1189,6 +1191,41 @@
             }
         }
 
+        /// The refusal must come before the deletion cancels the queued save, or the edit of the chat in the tab is lost.
+        func testDeleteSessionRefusesAChatTheTabDoesNotShow() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let viewModel = fixture.viewModel
+                let held = try await loadSavedChat(fixture)
+                // A rename would also save the workspace, which saves the open chat at once.
+                let message = AgentChatItem.user("Added before the refusal", sequenceIndex: held.session.nextSequenceIndex)
+                held.session.appendItem(message)
+                let queuedSave = try XCTUnwrap(held.session.saveDebounceTask, "Precondition: the message queued a save.")
+                let generation = held.session.saveRequestGeneration
+
+                do {
+                    try await viewModel.deleteSession(
+                        tabID: fixture.tabID, sessionID: UUID(), workspace: fixture.workspace, deletion: .init()
+                    )
+                    XCTFail("Refuse a chat that the tab doesn't show")
+                } catch {
+                    XCTAssertEqual(error as? AgentModeViewModel.AgentSessionPersistenceFailure, .init(
+                        operation: .delete, tabID: fixture.tabID,
+                        message: "The tab's chat changed or loaded during the request, so nothing was deleted."
+                    ))
+                }
+
+                XCTAssertFalse(queuedSave.isCancelled, "Keep the queued save")
+                XCTAssertEqual(held.session.saveRequestGeneration, generation, "Leave the queued save alone")
+                XCTAssertTrue(viewModel.sessions[fixture.tabID] === held.session, "Keep the chat's session")
+                XCTAssertEqual(
+                    fixture.window.workspaceManager.composeTab(with: fixture.tabID)?.activeAgentSessionID, fixture.sessionID, "Keep the tab"
+                )
+                await queuedSave.value
+                let saved = try await AgentSessionDataService.shared.loadAgentSession(id: fixture.sessionID, for: fixture.workspace)
+                XCTAssertEqual(try userMessages(in: XCTUnwrap(saved)), [fixture.savedRowID, message.id], "Save the message")
+            }
+        }
+
         func testMCPCleanupChecksTheChatAfterPendingWrites() async throws {
             enum Change: CaseIterable { case runStarts, requestCancelled }
             for change in Change.allCases {
@@ -1197,9 +1234,7 @@
                     held.session.isMCPOriginated = true
                     let generation = held.session.saveRequestGeneration
                     let request = Task {
-                        try await makeAgentManageService(fixture.window).execute(args: [
-                            "op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionID.uuidString)])
-                        ])
+                        try await cleanUpSessions([fixture.sessionID], using: makeAgentManageService(fixture.window))
                     }
                     let write = AgentSavedChats.shared.write(sessionID: fixture.sessionID) {
                         await self.waitForDeletionToStart(of: held.session, after: generation)
@@ -1236,9 +1271,7 @@
 
         func testSidebarDeleteKeepsACopyThatThisWindowHasNotRead() async throws {
             try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
-                let primary = try registerOriginalFolder(fixture)
-                try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fixture.savedFileBytes.write(to: primary)
+                let primary = try registerOriginalFolder(fixture, copying: fixture.savedFileBytes)
                 let held = try await loadSavedChat(fixture)
                 XCTAssertEqual(held.session.persistedSourceFileURL, fixture.savedFileURL)
                 try await AgentSessionDataService.shared.deleteAgentSession(id: fixture.sessionID, for: fixture.workspace)
@@ -1261,9 +1294,7 @@
 
         func testAChatWhoseShownCopyIsDeletedOpensTheOtherCopyInAnotherWindow() async throws {
             try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
-                let primary = try registerOriginalFolder(fixture)
-                try FileManager.default.createDirectory(at: primary.deletingLastPathComponent(), withIntermediateDirectories: true)
-                try fixture.savedFileBytes.write(to: primary)
+                let primary = try registerOriginalFolder(fixture, copying: fixture.savedFileBytes)
                 let held = try await activateSelectedTabAndHoldPreparation(fixture)
                 fixture.gate.open()
                 await waitForActivations(1, in: fixture, description: "first window loads the sibling")
@@ -1359,7 +1390,7 @@
 
         func testFailedLoadKeepsItsFileUntilRetrySucceeds() async throws {
             try await withSavedTabFixture(savedFile: .unreadable, selectsTab: true, savedUnderPreviousName: true) { fixture in
-                let original = try registerOriginalFolder(fixture)
+                let original = try registerOriginalFolder(fixture, copying: nil)
                 XCTAssertFalse(FileManager.default.fileExists(atPath: original.path))
                 let viewModel = fixture.viewModel
                 let tabID = fixture.tabID
@@ -2037,10 +2068,7 @@
                 let resumed = try XCTUnwrap(fixture.viewModel.mcpControlledSession(sessionID: fixture.sessionID))
                 resumed.isDirty = true
                 await fixture.viewModel.flushSave(for: resumed.tabID)
-                let reply = try await service.execute(args: [
-                    "op": .string("cleanup_sessions"),
-                    "session_ids": .array([.string(fixture.sessionID.uuidString)])
-                ])
+                let reply = try await cleanUpSessions([fixture.sessionID], using: service)
                 let skipped = reply.objectValue?["skipped_sessions"]?.arrayValue?.first?.objectValue
                 XCTAssertEqual(skipped?["reason"], .string("not_mcp_originated"))
                 XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.savedFileURL.path))
@@ -2209,10 +2237,7 @@
                     ))
                     // The reason for each chat the cleanup skipped, and "deleted" for the others.
                     func cleanUp(_ sessionIDs: [UUID]) async throws -> [UUID: String] {
-                        let reply = try await service.execute(args: [
-                            "op": .string("cleanup_sessions"),
-                            "session_ids": .array(sessionIDs.map { .string($0.uuidString) })
-                        ])
+                        let reply = try await cleanUpSessions(sessionIDs, using: service)
                         var outcomes: [UUID: String] = [:]
                         for key in ["skipped_sessions", "deleted_sessions"] {
                             for entry in try XCTUnwrap(reply.objectValue?[key]?.arrayValue).compactMap(\.objectValue) {
@@ -3607,9 +3632,7 @@
                 }
                 let service = makeAgentManageService(fixture.window)
                 @MainActor func cleanUp(_ id: UUID) async throws -> String {
-                    try await String(describing: service.execute(
-                        args: ["op": .string("cleanup_sessions"), "session_ids": .array([.string(id.uuidString)])]
-                    ))
+                    try await String(describing: cleanUpSessions([id], using: service))
                 }
                 // The first call prepares more than the later ones, so it isn't the one that is timed.
                 _ = try await cleanUp(UUID())
@@ -4471,9 +4494,7 @@
                 }
                 let service = makeAgentManageService(fixture.window, caller: parent)
                 func cleanUp(_ list: String) async throws -> [String: Value] {
-                    let reply = try await service.execute(args: [
-                        "op": .string("cleanup_sessions"), "session_ids": .array([.string(fixture.sessionID.uuidString)])
-                    ])
+                    let reply = try await cleanUpSessions([fixture.sessionID], using: service)
                     return try XCTUnwrap(reply.objectValue?[list]?.arrayValue?.first?.objectValue, "\(reply)")
                 }
                 await withSecondWindow(fixture) { second in
@@ -4831,6 +4852,13 @@
                 autoEditEnabledBeforeOverride: session.autoEditEnabled,
                 taskLabelKind: nil
             )
+        }
+
+        private func cleanUpSessions(_ sessionIDs: [UUID], using service: AgentManageMCPToolService) async throws -> Value {
+            try await service.execute(args: [
+                "op": .string("cleanup_sessions"),
+                "session_ids": .array(sessionIDs.map { .string($0.uuidString) })
+            ])
         }
 
         private func makeAgentManageService(

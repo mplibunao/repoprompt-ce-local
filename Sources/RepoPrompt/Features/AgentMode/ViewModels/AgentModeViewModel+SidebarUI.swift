@@ -145,10 +145,6 @@ extension AgentModeViewModel {
             && !selectionState.showsSelectionPresentation
     }
 
-    func archivedSessionID(for stash: StashedTab) -> UUID? {
-        stash.tab.activeAgentSessionID ?? archivedSessionIDs(for: [stash])[stash.id]
-    }
-
     func sidebarRowIsCurrent(_ identity: AgentSidebarSelectionIdentity, workspaceID: UUID?, sessionID: UUID?) -> Bool {
         guard let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID else { return false }
         switch identity {

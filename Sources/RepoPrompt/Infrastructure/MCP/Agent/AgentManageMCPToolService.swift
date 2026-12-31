@@ -1287,7 +1287,7 @@ struct AgentManageMCPToolService {
                     #endif
                     mutationStarted = true
                     providerCleanupOutcome = try await agentModeVM.deleteSession(
-                        tabID: openTabID, workspace: workspace, deletion: deletion
+                        tabID: openTabID, sessionID: sessionID, workspace: workspace, deletion: deletion
                     )
                     durableDeletionCommitted = true
                     if let unloadedChat {
