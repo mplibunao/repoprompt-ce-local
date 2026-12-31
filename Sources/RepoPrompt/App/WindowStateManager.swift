@@ -1133,6 +1133,20 @@ class WindowStatesManager: ObservableObject {
 
     // MARK: - App Termination
 
+    /// The names, by ID, of the read-only workspaces with edits that a quit would lose, and the first window with such
+    /// edits. A closing window is past its own question.
+    func readOnlyEditsAtRiskOnQuit() -> (names: [UUID: String], firstWindow: WindowState?) {
+        var names: [UUID: String] = [:]
+        var firstWindow: WindowState?
+        for window in allWindows where !window.isClosing {
+            let edits = window.workspaceManager.readOnlyEditsAtRisk()
+            guard !edits.isEmpty else { continue }
+            firstWindow = firstWindow ?? window
+            names.merge(edits) { first, _ in first }
+        }
+        return (names, firstWindow)
+    }
+
     /// Signals that the app is terminating. Call this at the START of applicationWillTerminate
     /// to prevent SwiftUI observation crashes during shutdown.
     nonisolated func signalTermination() {

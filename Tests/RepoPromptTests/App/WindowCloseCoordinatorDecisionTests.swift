@@ -51,7 +51,11 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
         for testCase in cases {
             XCTAssertEqual(
-                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: testCase.authorization),
+                WindowCloseCoordinator.decide(
+                    snapshot: testCase.snapshot,
+                    authorization: testCase.authorization,
+                    readOnlyEdits: [UUID(): "Draft"]
+                ),
                 .allow,
                 testCase.name
             )
@@ -92,9 +96,41 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
         for testCase in cases {
             XCTAssertEqual(
-                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: nil),
+                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: nil, readOnlyEdits: [:]),
                 testCase.expected,
                 testCase.name
+            )
+        }
+    }
+
+    func testConfirmationNamesReadOnlyWorkspacesWithEdits() {
+        let running = activity(id: "a-session", count: 1, singular: "active agent session", plural: "active agent sessions")
+        let advice = "Closing this window may lose unsaved edits. Cancel and copy them first."
+        let cases: [(names: [String], activeItems: [WindowCloseActivityItem], message: String, button: String)] = [
+            (["Draft"], [], "Draft is read-only. \(advice)", "Close Anyway"),
+            (["Notes", "Draft"], [], "Draft and Notes are read-only. \(advice)", "Close Anyway"),
+            (["Notes", "Draft", "Draft"], [], "Draft, Draft, and Notes are read-only. \(advice)", "Close Anyway"),
+            (
+                ["Draft"],
+                [running],
+                "Closing this window will terminate 1 active agent session. Draft is read-only. \(advice)",
+                "Close and End Sessions"
+            )
+        ]
+
+        for testCase in cases {
+            XCTAssertEqual(
+                WindowCloseCoordinator.decide(
+                    snapshot: makeSnapshot(activeItems: testCase.activeItems),
+                    authorization: nil,
+                    readOnlyEdits: Dictionary(uniqueKeysWithValues: testCase.names.map { (UUID(), $0) })
+                ),
+                .confirm(WindowCloseConfirmation(
+                    title: "Close Window?",
+                    message: testCase.message,
+                    confirmButtonTitle: testCase.button
+                )),
+                testCase.message
             )
         }
     }
@@ -113,7 +149,7 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
         for testCase in cases {
             XCTAssertEqual(
-                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: nil),
+                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: nil, readOnlyEdits: [:]),
                 testCase.expected,
                 testCase.name
             )
@@ -211,7 +247,7 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
             let impact = try XCTUnwrap(snapshot)
             XCTAssertEqual(
-                WindowCloseCoordinator.decide(snapshot: impact, authorization: nil),
+                WindowCloseCoordinator.decide(snapshot: impact, authorization: nil, readOnlyEdits: [:]),
                 .confirm(activeWorkConfirmation("1 active agent session")),
                 "Creating one worktree for two tabs must count once"
             )

@@ -729,10 +729,12 @@ import XCTest
             XCTAssertEqual(manager.readOnlyWorkspaceWarning, warning)
             XCTAssertEqual(row.editor.promptText, "typed")
             XCTAssertEqual(try storedBytes(of: row), stored)
+            XCTAssertEqual(manager.readOnlyEditsAtRisk(), [row.workspace.id: row.workspace.name])
 
             try goodJournal.write(to: XCTUnwrap(journalURL(of: row)))
             await row.stage.runtime.workspaceStore.reloadExternalChanges()
             try await waitUntil("the warning about the journal to clear") { manager.readOnlyWorkspaceWarning == nil }
+            XCTAssertEqual(manager.readOnlyEditsAtRisk(), [:], "The runtime takes the edits again.")
             try await assertSaved(row, first: "typed", editor: "typed")
             try await assertRelaunchShows("typed", after: row)
         }
@@ -774,13 +776,7 @@ import XCTest
             let existing = stage.window.workspaceManager
             existing.readOnlyWarningDelay = .zero
             let workspace = try XCTUnwrap(existing.activeWorkspace)
-            let catalog = try XCTUnwrap(stage.runtime.configuration.managedStateLocations.first {
-                $0.lastPathComponent == DomainRuntimeStateFile.catalog.rawValue
-            })
-            let original = try Data(contentsOf: catalog)
-            try Data("{}".utf8).write(to: catalog)
-            let snapshot = await otherWriter(on: stage.runtime).reloadExternalChanges()
-            XCTAssertEqual(snapshot.workspaces.first?.health, .writable)
+            let (catalog, original) = try await damageCatalog(of: stage)
             try await waitUntil("the existing window to warn about the catalog") { existing.readOnlyWorkspaceWarning != nil }
             let new = await makeDomainRuntimeWindow(on: stage.runtime).workspaceManager
             try await waitUntil("the new window to warn about the catalog") { new.readOnlyWorkspaceWarning != nil }
@@ -809,6 +805,122 @@ import XCTest
             try await waitUntil("both catalog warnings to clear") {
                 existing.readOnlyWorkspaceWarning == nil && new.readOnlyWorkspaceWarning == nil
             }
+        }
+
+        /// The warning is still delayed here, and the question can't wait for it.
+        func testClosingAReadOnlyWorkspaceAsksBeforeLosingTypedText() async throws {
+            let (row, _, stored) = try await reopenWithADamagedJournal(warningDelay: .seconds(60))
+            let state: WindowState = row.stage.window
+            let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            state.attachWindow(window)
+            var questions: [(confirmation: WindowCloseConfirmation, answer: @MainActor (NSApplication.ModalResponse) -> Void)] = []
+            state.closeCoordinator.presentConfirmation = { confirmation, _, answer in
+                questions.append((confirmation, answer))
+                return nil
+            }
+            XCTAssertEqual(row.manager.readOnlyEditsAtRisk(), [:], "before an edit")
+
+            row.editor.promptText = "typed"
+            window.performClose(nil)
+            row.editor.promptText = "First"
+            window.performClose(nil)
+            XCTAssertFalse(state.isClosing, "A second attempt doesn't answer the question, even without an edit.")
+            row.editor.promptText = "typed"
+            XCTAssertNil(row.manager.readOnlyWorkspaceWarning)
+            XCTAssertEqual(questions.count, 1, "one question for both attempts")
+            XCTAssertEqual(questions.first?.confirmation.message.contains(row.workspace.name), true, "the question names the workspace")
+            questions.last?.answer(.alertSecondButtonReturn)
+            XCTAssertFalse(state.isClosing, "after Cancel")
+            XCTAssertEqual(row.editor.promptText, "typed", "after Cancel")
+
+            window.performClose(nil)
+            XCTAssertEqual(questions.count, 2, "a new attempt asks again")
+            questions.last?.answer(.alertFirstButtonReturn)
+            XCTAssertTrue(state.isClosing, "after Close Anyway")
+            XCTAssertEqual(questions.count, 2, "The confirmed close asks nothing.")
+            await makeWindowDisappear(state).value
+            XCTAssertEqual(try storedBytes(of: row), stored)
+            try await assertRelaunchShows("First", after: row)
+        }
+
+        /// Both windows show the workspace. Only the one behind has an edit.
+        func testQuittingAsksAboutReadOnlyEditsInAnotherWindow() async throws {
+            defer { WindowStatesManager.shared.setTerminatingForTesting(false) }
+            let (unedited, _, stored) = try await reopenWithADamagedJournal(warningDelay: .seconds(60))
+            let edited = await makeDomainRuntimeWindow(on: unedited.stage.runtime)
+            edited.workspaceManager.readOnlyWarningDelay = .seconds(60)
+            try await switchWindow(edited, to: unedited.workspace.id)
+
+            let windows = WindowStatesManager.shared
+            let coordinator = AppQuitCoordinator()
+            var shutdowns: [Task<Void, Never>] = []
+            let quit = {
+                coordinator.admitTermination {
+                    windows.signalTermination()
+                    shutdowns.append(Task { await windows.saveAndStopForTermination() })
+                }
+            }
+            var questions: [WindowCloseConfirmation] = []
+            var answer = NSApplication.ModalResponse.alertSecondButtonReturn
+            // The presenter and the coordinator hold each other.
+            defer { coordinator.presentConfirmation = { _ in .abort } }
+            coordinator.presentConfirmation = {
+                questions.append($0)
+                XCTAssertEqual(quit(), .terminateCancel, "a second quit during the question")
+                return answer
+            }
+            XCTAssertEqual(windows.readOnlyEditsAtRiskOnQuit().names, [:], "before an edit")
+
+            edited.promptManager.promptText = "typed"
+            XCTAssertEqual(quit(), .terminateCancel)
+            XCTAssertNil(edited.workspaceManager.readOnlyWorkspaceWarning)
+            XCTAssertEqual(questions, [WindowCloseConfirmation(
+                title: "Quit RepoPrompt CE?",
+                message: "\(unedited.workspace.name) is read-only. Quitting may lose unsaved edits. Cancel and copy them first.",
+                confirmButtonTitle: "Quit Anyway"
+            )])
+            XCTAssertFalse(windows.isTerminating, "after Cancel")
+            XCTAssertEqual(edited.promptManager.promptText, "typed", "after Cancel")
+
+            answer = .alertFirstButtonReturn
+            XCTAssertEqual(quit(), .terminateLater)
+            XCTAssertEqual(questions.count, 2, "a new quit asks again, and only once")
+            XCTAssertEqual(shutdowns.count, 1)
+            await shutdowns.first?.value
+            XCTAssertEqual(try storedBytes(of: unedited), stored)
+            try await assertRelaunchShows("First", after: unedited)
+        }
+
+        /// A damaged workspace list makes every workspace read-only, also one that no window shows.
+        func testAQuitFindsTheReadOnlyEditsOfEveryOpenWindow() async throws {
+            let stage = try await makeStage()
+            let first: WindowState = stage.window
+            let shown = try XCTUnwrap(first.workspaceManager.activeWorkspace)
+            let hidden = try await addUnshownWorkspace(on: stage)
+            let hiddenURL = try await runtimeWorkspace(hidden.id, in: stage.runtime).snapshot.document.fileURL
+            let hiddenRow = Row(label: "a hidden workspace", stage: stage, workspace: hidden, fileURL: hiddenURL)
+            let second = await makeDomainRuntimeWindow(on: stage.runtime)
+            for manager in [first, second].map(\.workspaceManager) {
+                manager.readOnlyWarningDelay = .seconds(60)
+            }
+            _ = try await damageCatalog(of: stage)
+            try await waitUntil("both windows to learn of the damage") {
+                [first, second].allSatisfy { $0.workspaceManager.test_pendingReadOnlyWarningTask != nil }
+            }
+            let windows = WindowStatesManager.shared
+            XCTAssertEqual(windows.readOnlyEditsAtRiskOnQuit().names, [:], "before an edit")
+
+            // The editor of the instructions holds typed text back for half a second.
+            let shownTab = try XCTUnwrap(shown.composeTabs.first).id
+            first.promptManager.typeInstructions("typed", in: .init(workspaceID: shown.id, tabID: shownTab))
+            store("typed", in: hiddenRow.first, of: hiddenRow, by: second)
+            let edits = windows.readOnlyEditsAtRiskOnQuit()
+            XCTAssertEqual(edits.names, [shown.id: shown.name, hidden.id: hidden.name])
+            XCTAssertIdentical(edits.firstWindow, first)
+
+            second.beginClose()
+            XCTAssertEqual(windows.readOnlyEditsAtRiskOnQuit().names, [shown.id: shown.name], "without the closing window")
         }
 
         func testASwitchStopsWhenNothingCanKeepTheEdits() async throws {
@@ -2371,6 +2483,18 @@ import XCTest
             let stage = Stage(window: window, runtime: runtime, storage: saved.stage.storage, root: saved.stage.root)
             let row = Row(label: saved.label, stage: stage, workspace: saved.workspace, fileURL: saved.fileURL)
             return (row, goodJournal, stored)
+        }
+
+        /// Damages the workspace list and lets the runtime notice. The workspaces' own files stay fine.
+        private func damageCatalog(of stage: Stage) async throws -> (file: URL, original: Data) {
+            let catalog = try XCTUnwrap(stage.runtime.configuration.managedStateLocations.first {
+                $0.lastPathComponent == DomainRuntimeStateFile.catalog.rawValue
+            })
+            let original = try Data(contentsOf: catalog)
+            try Data("{}".utf8).write(to: catalog)
+            let snapshot = await otherWriter(on: stage.runtime).reloadExternalChanges()
+            XCTAssertEqual(snapshot.workspaces.first?.health, .writable)
+            return (catalog, original)
         }
 
         private typealias Run = (connectionID: UUID, runID: UUID)

@@ -17,19 +17,91 @@ private let appDelegateLog = Logger(label: "com.repoprompt.app.delegate")
     private func appDelegateDebugLog(_ message: @autoclosure () -> String) {}
 #endif
 
+/// Decides whether the app may quit. It asks first if the quit would lose edits in a read-only workspace.
+@MainActor
+final class AppQuitCoordinator {
+    var findReadOnlyEdits: @MainActor () -> (names: [UUID: String], firstWindow: WindowState?) = {
+        WindowStatesManager.shared.readOnlyEditsAtRiskOnQuit()
+    }
+
+    var presentConfirmation: @MainActor (WindowCloseConfirmation) -> NSApplication.ModalResponse = runConfirmationAlert
+    var interruptConfirmation: @MainActor () -> Void = { NSApp.abortModal() }
+    /// Prevents re-entrant termination (Cmd+Q twice, menu + dock quit, etc.)
+    private var terminationInProgress = false
+    private var isAsking = false
+    private var isSignaled = false
+
+    /// Runs `beginShutdown` unless the user cancels the quit. It runs only once, however often a quit is requested.
+    func admitTermination(beginShutdown: () -> Void) -> NSApplication.TerminateReply {
+        guard !terminationInProgress else { return .terminateLater }
+        guard !isAsking else { return .terminateCancel }
+        if !isSignaled {
+            let (readOnlyEdits, firstWindow) = findReadOnlyEdits()
+            guard readOnlyEdits.isEmpty || isConfirmed(readOnlyEdits) else {
+                bringForward(firstWindow)
+                return .terminateCancel
+            }
+        }
+        terminationInProgress = true
+        beginShutdown()
+        return .terminateLater
+    }
+
+    /// Whoever stops the app with a signal may not be there to answer. So the quit asks nothing, and a question
+    /// that is open ends. While the question is open or the shutdown runs, `terminate` would end the app at once,
+    /// without asking the delegate and without the saves.
+    func terminateOnSignal(_ terminate: () -> Void) {
+        guard !terminationInProgress else { return }
+        isSignaled = true
+        if isAsking {
+            interruptConfirmation()
+        } else {
+            terminate()
+            // AppKit can refuse the quit before it asks the delegate.
+            isSignaled = false
+        }
+    }
+
+    private func isConfirmed(_ readOnlyEdits: [UUID: String]) -> Bool {
+        isAsking = true
+        defer { isAsking = false }
+        let response = presentConfirmation(WindowCloseConfirmation(
+            title: "Quit RepoPrompt CE?",
+            message: WindowCloseCoordinator.lossWarning(for: readOnlyEdits, exit: "Quitting"),
+            confirmButtonTitle: "Quit Anyway"
+        ))
+        return response == .alertFirstButtonReturn || isSignaled
+    }
+
+    private func bringForward(_ window: WindowState?) {
+        guard let window, !window.isClosing, let nsWindow = window.nsWindow else { return }
+        if nsWindow.isMiniaturized {
+            nsWindow.deminiaturize(nil)
+        }
+        nsWindow.makeKeyAndOrderFront(nil)
+    }
+
+    private static func runConfirmationAlert(_ confirmation: WindowCloseConfirmation) -> NSApplication.ModalResponse {
+        let alert = WindowCloseCoordinator.makeConfirmationAlert(for: confirmation)
+        // The sheet of a closing window lets a quit through. This alert is about a quit already.
+        alert.window.preventsApplicationTerminationWhenModal = true
+        NSApp.activate(ignoringOtherApps: true)
+        return alert.runModal()
+    }
+}
+
 @MainActor
 class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     typealias GlobalMCPRegistrationOperation = @MainActor @Sendable () async throws -> Void
     typealias DomainRuntimeShutdownOperation = @Sendable () async -> Void
-    /// Prevents re-entrant termination (Cmd+Q twice, menu + dock quit, etc.)
-    private var terminationInProgress = false
+    private let quitCoordinator = AppQuitCoordinator()
     private let dockMenuController = DockMenuController()
     /// The app delegate retains signal routing so its Dispatch sources remain active for the
     /// entire application lifetime.
     private lazy var terminationSignalRouter = AppTerminationSignalRouter(
         observer: DispatchTerminationSignalObserver()
-    ) {
-        NSApp.terminate(nil)
+    ) { [quitCoordinator] in
+        quitCoordinator.terminateOnSignal { NSApp.terminate(nil) }
     }
 
     /// App startup owns one explicit registration attempt; readiness only observes it.
@@ -199,10 +271,10 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        // Prevent re-entrancy (Cmd+Q twice, menu + dock quit, etc.)
-        guard !terminationInProgress else { return .terminateLater }
-        terminationInProgress = true
+        quitCoordinator.admitTermination { beginShutdown(sender) }
+    }
 
+    private func beginShutdown(_ sender: NSApplication) {
         // 1) Signal termination FIRST to prevent observation crashes.
         // This stops SwiftUI from trying to update views with deallocated objects
         // during the shutdown sequence (fixes EXC_BAD_ACCESS in ObservationRegistrar).
@@ -221,8 +293,6 @@ class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate {
             await shutdownDomainRuntimeForTermination()
             sender.reply(toApplicationShouldTerminate: true)
         }
-
-        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {

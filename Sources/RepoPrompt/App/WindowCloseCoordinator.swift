@@ -79,18 +79,18 @@ final class WindowCloseCoordinator {
         }
 
         let authorization = consumeAuthorization()
-        let snapshot = windowState.makeCloseImpactSnapshot()
-        let decision = Self.decide(snapshot: snapshot, authorization: authorization)
+        // Only an answer ends the open question, even if nothing is at risk anymore.
+        guard authorization != nil || pendingConfirmation == nil else { return .denyDuplicatePrompt }
 
-        switch decision {
-        case let .confirm(confirmation):
-            guard presentConfirmationIfNeeded(confirmation, for: window) else {
-                return .denyDuplicatePrompt
-            }
-            return .confirm(confirmation)
-        case .allow, .denyDuplicatePrompt:
-            return decision
+        let snapshot = windowState.makeCloseImpactSnapshot()
+        // The other users of the snapshot must not store the editors' text, so the edits aren't part of it.
+        let readOnlyEdits = authorization == nil ? windowState.workspaceManager.readOnlyEditsAtRisk() : [:]
+        let decision = Self.decide(snapshot: snapshot, authorization: authorization, readOnlyEdits: readOnlyEdits)
+
+        if case let .confirm(confirmation) = decision {
+            ask(confirmation, for: window)
         }
+        return decision
     }
 
     func beginClose() {
@@ -103,9 +103,11 @@ final class WindowCloseCoordinator {
         pendingAuthorization = nil
     }
 
+    /// `readOnlyEdits` has the names, by ID, of the read-only workspaces whose edits the close would lose.
     static func decide(
         snapshot: WindowCloseImpactSnapshot,
-        authorization: WindowCloseAuthorization?
+        authorization: WindowCloseAuthorization?,
+        readOnlyEdits: [UUID: String]
     ) -> WindowCloseDecision {
         if snapshot.isTerminating {
             return .allow
@@ -116,8 +118,8 @@ final class WindowCloseCoordinator {
         }
 
         let activeItems = activeItems(for: snapshot)
-        if !activeItems.isEmpty {
-            return .confirm(activeWorkConfirmation(activeItems: activeItems))
+        if !activeItems.isEmpty || !readOnlyEdits.isEmpty {
+            return .confirm(closeConfirmation(activeItems: activeItems, readOnlyEdits: readOnlyEdits))
         }
 
         return .allow
@@ -136,7 +138,7 @@ final class WindowCloseCoordinator {
         alert.alertStyle = .warning
         let confirmButton = alert.addButton(withTitle: confirmation.confirmButtonTitle)
         confirmButton.hasDestructiveAction = true
-        // Clear Return so a reflex keypress does not terminate running sessions.
+        // Clear Return so a reflex keypress does not terminate running sessions or lose edits.
         confirmButton.keyEquivalent = ""
         let cancelButton = alert.addButton(withTitle: "Cancel")
         cancelButton.keyEquivalent = "\u{1b}"
@@ -158,11 +160,7 @@ final class WindowCloseCoordinator {
         return alert
     }
 
-    private func presentConfirmationIfNeeded(_ confirmation: WindowCloseConfirmation, for window: NSWindow) -> Bool {
-        guard pendingConfirmation == nil else {
-            return false
-        }
-
+    private func ask(_ confirmation: WindowCloseConfirmation, for window: NSWindow) {
         let attempt = PendingCloseAttempt(id: UUID(), confirmation: confirmation)
         pendingConfirmation = attempt
 
@@ -188,8 +186,6 @@ final class WindowCloseCoordinator {
         if pendingConfirmation?.id == attempt.id {
             presentedAlert = alert
         }
-
-        return true
     }
 
     private func clearPendingSheetIfNeeded() {
@@ -217,12 +213,27 @@ final class WindowCloseCoordinator {
         return items.sorted { $0.id < $1.id }
     }
 
-    private static func activeWorkConfirmation(activeItems: [WindowCloseActivityItem]) -> WindowCloseConfirmation {
-        WindowCloseConfirmation(
+    private static func closeConfirmation(
+        activeItems: [WindowCloseActivityItem],
+        readOnlyEdits: [UUID: String]
+    ) -> WindowCloseConfirmation {
+        let activeWork = activeItems.isEmpty
+            ? nil : "Closing this window will terminate \(summaryText(for: activeItems))."
+        let question = readOnlyEdits.isEmpty
+            ? "Do you want to continue?" : lossWarning(for: readOnlyEdits, exit: "Closing this window")
+        return WindowCloseConfirmation(
             title: "Close Window?",
-            message: "Closing this window will terminate \(summaryText(for: activeItems)). Do you want to continue?",
-            confirmButtonTitle: "Close and End Sessions"
+            message: [activeWork, question].compactMap(\.self).joined(separator: " "),
+            confirmButtonTitle: activeItems.isEmpty ? "Close Anyway" : "Close and End Sessions"
         )
+    }
+
+    /// Two workspaces can share a name, and then the warning says it twice.
+    static func lossWarning(for readOnlyEdits: [UUID: String], exit: String) -> String {
+        let names = readOnlyEdits.values.sorted()
+        // The sentence around the names is English in every locale.
+        let list = names.formatted(.list(type: .and).locale(Locale(identifier: "en_US")))
+        return "\(list) \(names.count == 1 ? "is" : "are") read-only. \(exit) may lose unsaved edits. Cancel and copy them first."
     }
 
     private static func summaryText(for items: [WindowCloseActivityItem]) -> String {

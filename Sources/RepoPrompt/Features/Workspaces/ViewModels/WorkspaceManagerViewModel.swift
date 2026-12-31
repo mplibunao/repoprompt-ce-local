@@ -2997,6 +2997,22 @@ class WorkspaceManagerViewModel: ObservableObject {
         return merged?.keepsOwnChanges ?? true ? copy : nil
     }
 
+    /// The same copy, but only if it has edits that the user would miss.
+    private func copyWithContentToMiss(of workspaceID: UUID) -> WorkspaceModel? {
+        guard let edited = copyWithUnsentEdits(of: workspaceID), let base = baseDocumentByID[workspaceID],
+              WorkspaceDocumentMerge.hasContentToMiss(edited, comparedTo: base.workspace) else { return nil }
+        return edited
+    }
+
+    /// The names, by ID, of the read-only workspaces with edits that would be lost if this window closed now. It asks
+    /// neither the disk nor the runtime, so a close or a quit can wait for the answer.
+    func readOnlyEditsAtRisk() -> [UUID: String] {
+        let readOnlyIDs = workspaces.filter(runtimeRefusesWrites).map(\.id)
+        guard !readOnlyIDs.isEmpty else { return [:] }
+        flushEditors()
+        return readOnlyIDs.reduce(into: [:]) { names, id in names[id] = copyWithContentToMiss(of: id)?.name }
+    }
+
     /// Puts the edits that the saves left behind into the runtime's journal, for every workspace.
     func keepEditsInJournal() async {
         await withTaskGroup(of: Void.self) { group in
@@ -3044,8 +3060,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         } catch {
             failure = error is CancellationError ? .cancelled : .persistenceFailure
         }
-        guard let failure, let edited = copyWithUnsentEdits(of: workspaceID), let base = baseDocumentByID[workspaceID],
-              WorkspaceDocumentMerge.hasContentToMiss(edited, comparedTo: base.workspace) else { return nil }
+        guard let failure, let edited = copyWithContentToMiss(of: workspaceID) else { return nil }
         Self.logger.error("The journal didn't get the edits of workspace \(workspaceID, privacy: .public): \(failure.rawValue, privacy: .public)")
         return explanation(of: failure, for: edited)
     }
