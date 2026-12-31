@@ -582,11 +582,14 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         }
 
         let metadata = await dependencies.context.captureRequestMetadata()
-        if metadata.isForOneTab {
-            // Says why the tab can't be used. The lookup below would only find no repository.
-            _ = try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree)
+        let route: MCPServerViewModel.TabContextSnapshot? = if metadata.isForOneTab {
+            // Says why the tab can't be used. The lookup below would only fail closed.
+            try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree).snapshot
+        } else {
+            try? dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.manageWorktree).snapshot
         }
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
+        try await dependencies.selection.requireRepositoryScope(lookupContext, route)
         let visibleRoots = await dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope)
         let allRepos = try await discoverAllGitRepos(rootScope: lookupContext.rootScope)
         let defaultRepo = try await resolveDefaultGitRepo(rootScope: lookupContext.rootScope)

@@ -120,6 +120,27 @@ extension MCPServerViewModel {
         }) ?? AgentWorkspaceLookupContextResolver.failClosedLookupContext
     }
 
+    /// Refuses the call of a repository tool whose lookup failed closed.
+    /// `route` is the calling tab as the caller captured it. Its client may have to bind it again, or a worktree
+    /// folder of the tab is missing. Any other failure can be retried.
+    @MainActor
+    func requireRepositoryScope(_ lookupContext: WorkspaceLookupContext, route: TabContextSnapshot?) async throws {
+        guard lookupContext == AgentWorkspaceLookupContextResolver.failClosedLookupContext else { return }
+        if let route {
+            if let failure = Self.outdatedBindingFailure(for: route, workspaceManager: workspaceManager) {
+                throw MCPError.invalidParams(failure.localizedDescription)
+            }
+            let tab = await followingLiveSource(route)
+            if let diagnostic = MCPUnavailableWorktreeDiagnostic.classify(tab.worktreeBindings) {
+                throw MCPError.invalidParams(diagnostic.attachingRouteContext(from: tab).message)
+            }
+        }
+        throw MCPError.internalError(
+            "Retryable worktree_scope_unavailable: The calling tab's worktrees can't be read right now, so no repository "
+                + "was chosen and nothing was changed. Retry the call. If it keeps failing, tell the user."
+        )
+    }
+
     @MainActor
     func selectionCollectionsForCurrentTabContext(
         metadataOverride: RequestMetadata? = nil,

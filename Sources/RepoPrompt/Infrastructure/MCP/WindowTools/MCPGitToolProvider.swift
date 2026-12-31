@@ -505,14 +505,17 @@ final class MCPGitToolProvider {
             await dependencies.context.captureRequestMetadata()
         }
         // The tab that artifacts are recorded for. The connection can be bound to another one before they are written.
-        let artifactTabID: UUID? = if let appContext {
-            appContext.resolvedTabContext.snapshot.tabID
+        let artifactTab: MCPServerViewModel.TabContextSnapshot? = if let appContext {
+            appContext.resolvedTabContext.snapshot
         } else if metadata.isForOneTab {
-            // Also says why the tab can't be used. The lookup below would only find no repository.
-            try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.git).snapshot.tabID
+            // Also says why the tab can't be used. The lookup below would only fail closed.
+            try dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.git).snapshot
         } else {
             nil
         }
+        let artifactTabID = artifactTab?.tabID
+        // Only for the refusal below. Looked up again because the tab can change after `executeDomainRead` tried.
+        let route = artifactTab ?? (try? dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.git).snapshot)
         let scopeRaw = args["scope"]?.stringValue ?? "all"
         let hasExplicitPathspecs = !(args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             || (args["paths"]?.arrayValue?.contains { !($0.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) } ?? false)
@@ -533,6 +536,7 @@ final class MCPGitToolProvider {
         } else {
             await dependencies.selection.resolveFileToolLookupContext(metadata)
         }
+        try await dependencies.selection.requireRepositoryScope(lookupContext, route)
         let visibleRoots = await dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope)
         let requestContext = MCPGitRequestContext(rootRefs: visibleRoots, vcsService: vcsService)
         let allRepos = await requestContext.allRepos()

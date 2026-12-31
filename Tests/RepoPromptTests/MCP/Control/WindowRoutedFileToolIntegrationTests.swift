@@ -815,6 +815,203 @@ import XCTest
             }
         }
 
+        /// `git` and `manage_worktree` name the calling tab and its deleted worktree, also when the call names a
+        /// repository. They change nothing, and `unbind` with `all` still works from such a tab.
+        func testGitToolsNameTheDeletedWorktreeOfTheCallingTab() async throws {
+            for owner in MissingWorktreeOwner.allCases {
+                try await withWorktreeTab(ownedBy: owner) { fixture, tab, call in
+                    // Connections from before the deletion: one bound to the tab and, for a session, its running agent's.
+                    var connections: [PersistentMCPTestEndpoint] = []
+                    @MainActor
+                    func cleanup() async {
+                        for connection in connections {
+                            await MCPReadAutoSelectionRecoveryIntegrationTests.cleanupEndpoint(connection, manager: fixture.networkManager)
+                        }
+                    }
+                    do {
+                        let context = fixture.contextA
+                        let agents = context.window.agentModeViewModel
+                        let target = try await addSession(in: context).sessionID
+                        for runID in owner == .agentSession ? [nil, UUID()] : [nil] {
+                            let connection = try await MCPReadAutoSelectionRecoveryIntegrationTests.makeBoundEndpoint(
+                                label: "before-deletion", fixture: fixture, agentModeRunID: runID
+                            )
+                            connections.append(connection)
+                            if runID != nil {
+                                // The first call of a run replaces its connection's binding and registration.
+                                _ = try await connection.callTool(name: MCPWindowToolName.manageSelection, arguments: ["op": "clear"])
+                                await context.window.mcpServer.domainRoutingPublishTask?.value
+                                let bound = context.window.mcpServer.tabContextByConnectionID[connection.connectionID]
+                                XCTAssertEqual(bound?.runID, runID)
+                            }
+                        }
+                        @MainActor
+                        func statuses() async throws -> [String] {
+                            let arguments: [String: Any] = ["op": "status", "_rawJSON": true]
+                            var replies = try await [call(MCPWindowToolName.git, ["op": "status"])]
+                            for connection in connections {
+                                let response = try await connection.callTool(name: MCPWindowToolName.git, arguments: arguments)
+                                try replies.append(MCPWindowTestSupport.toolResultText(response))
+                            }
+                            return replies
+                        }
+                        for status in try await statuses() {
+                            let reply = try JSONDecoder().decode(ToolResultDTOs.GitToolReplyDTO.self, from: Data(status.utf8))
+                            XCTAssertEqual(reply.status?.branch, "linked", "\(owner): \(status)")
+                        }
+                        let tabName = try XCTUnwrap(context.window.workspaceManager.composeTab(with: context.tabID)).name
+                        let expected = MCPUnavailableWorktreeDiagnostic(
+                            binding: tab.binding, routeContext: .init(tabName: tabName, windowID: context.window.windowID)
+                        ).message
+                        try FileManager.default.removeItem(atPath: tab.binding.worktreeRootPath)
+
+                        let root = context.rootURL.path
+                        let key = GitRepoDescriptor(rootURL: URL(fileURLWithPath: tab.binding.worktreeRootPath)).repoKey
+                        let bind: [String: Any] = [
+                            "op": "bind", "session_id": target.uuidString, "worktree_id": tab.replacementID
+                        ]
+                        let replies = try await statuses() + [
+                            call(MCPWindowToolName.git, ["op": "status", "repo_root": root]),
+                            call(MCPWindowToolName.git, ["op": "status", "repo_key": key]),
+                            call(MCPWindowToolName.manageWorktree, bind.merging(["repo_root": root]) { $1 }),
+                            call(MCPWindowToolName.manageWorktree, bind.merging(["repo_key": key]) { $1 })
+                        ]
+                        for reply in replies {
+                            XCTAssertTrue(reply.contains(expected), "\(owner): \(reply)")
+                            XCTAssertFalse(reply.contains(fixture.rootURL.path), "\(owner): \(reply)")
+                        }
+                        XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: target), [], "\(owner)")
+                        XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: tab.sessionID), [tab.binding], "\(owner)")
+
+                        let unbind = try await call(MCPWindowToolName.manageWorktree, [
+                            "op": "unbind", "all": true, "session_id": tab.sessionID.uuidString
+                        ])
+                        XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: tab.sessionID), [], "\(owner): \(unbind)")
+                        await cleanup()
+                    } catch {
+                        await cleanup()
+                        throw error
+                    }
+                }
+            }
+        }
+
+        /// While the calling tab's worktrees can't be read, `git` and `manage_worktree` ask for a retry and use no repository.
+        func testGitToolsAskForARetryWhileTheCallingTabsWorktreesCannotBeRead() async throws {
+            try await withWorktreeTab(ownedBy: .agentSession) { fixture, tab, call in
+                let context = fixture.contextA
+                let server = context.window.mcpServer
+                let target = try await addSession(in: context).sessionID
+                let previousProvider = server.agentWorktreeBindingStateProvider
+                let previousResolver = server.agentWorktreeBindingStateResolver
+                defer {
+                    server.agentWorktreeBindingStateProvider = previousProvider
+                    server.agentWorktreeBindingStateResolver = previousResolver
+                }
+                server.agentWorktreeBindingStateProvider = { _, _ in .unhydrated }
+                server.agentWorktreeBindingStateResolver = { _, _ in .unhydrated }
+
+                let root = context.rootURL.path
+                let replies = try await [
+                    call(MCPWindowToolName.git, ["op": "status"]),
+                    call(MCPWindowToolName.git, ["op": "status", "repo_root": root]),
+                    call(MCPWindowToolName.manageWorktree, [
+                        "op": "bind", "session_id": target.uuidString, "repo_root": root, "worktree_id": tab.replacementID
+                    ])
+                ]
+                for reply in replies {
+                    XCTAssertTrue(reply.contains("Retryable worktree_scope_unavailable: The calling tab's worktrees can't be read"), reply)
+                    XCTAssertFalse(reply.contains(fixture.rootURL.path), reply)
+                }
+                XCTAssertEqual(context.window.agentModeViewModel.worktreeBindings(forAgentSessionID: target), [])
+            }
+        }
+
+        /// The worktree that the front tab of `withWorktreeTab` reads, the session that has it bound, and another
+        /// worktree of the same repository.
+        private struct WorktreeTab {
+            let binding: AgentSessionWorktreeBinding
+            let sessionID: UUID
+            let replacementID: String
+        }
+
+        /// Runs `body` with a front tab that reads a linked worktree, through its Agent session or as the tab's own.
+        /// `call` sends a tool call that names only the window.
+        private func withWorktreeTab(
+            ownedBy owner: MissingWorktreeOwner,
+            _ body: @MainActor (
+                _ fixture: PersistentMCPTestFixture,
+                _ tab: WorktreeTab,
+                _ call: @MainActor (_ tool: String, _ arguments: [String: Any]) async throws -> String
+            ) async throws -> Void
+        ) async throws {
+            try await MCPSharedServerTestLease.shared.withLease { lease in
+                let fixture = try await PersistentMCPTestFixture.make(
+                    lease: lease, domainRuntime: AppDomainRuntimeComposition.shared.runtime
+                )
+                let context = fixture.contextA
+                let window = context.window
+                @MainActor
+                func cleanup() async {
+                    _ = await window.mcpServer.setWindowToolsEnabled(false)
+                    await fixture.cleanup()
+                }
+                do {
+                    try await fixture.registerDomainWorkspace(context)
+                    window.agentModeViewModel.setAgentModeActive(true)
+                    try await MCPWindowTestSupport.activateWorkspace(context, reason: "WindowRoutedFileToolIntegrationTests")
+                    let toolsEnabled = await window.mcpServer.setWindowToolsEnabled(true)
+                    XCTAssertTrue(toolsEnabled)
+                    try await MCPWindowTestSupport.waitForAgentStartReadiness(of: window, workspaceID: context.workspaceID)
+                    let endpoint = try fixture.endpointA()
+                    await fixture.networkManager.debugSetDomainPeerIdentityForTesting(
+                        connectionID: endpoint.connectionID,
+                        identity: .verified(processID: Int(getpid()), fingerprint: "test:verified:worktree")
+                    )
+                    let git = try ReviewGitRepositoryFixture(name: "linked-worktrees", parentDirectory: fixture.rootURL)
+                    try git.initializeRepository(at: context.rootURL)
+                    try git.runGit(["add", "-A"], at: context.rootURL)
+                    try git.commit("Initial commit", at: context.rootURL)
+                    for branch in ["linked", "replacement"] {
+                        try git.runGit(["worktree", "add", "-b", branch, git.sandbox.appendingPathComponent(branch).path], at: context.rootURL)
+                    }
+                    let worktrees = try await VCSService.shared.listGitWorktrees(at: context.rootURL)
+                    let replacement = try XCTUnwrap(worktrees.first { $0.branch == "replacement" })
+
+                    @MainActor
+                    func call(_ tool: String, _ arguments: [String: Any]) async throws -> String {
+                        let arguments = arguments.merging(["_windowID": window.windowID, "_rawJSON": true]) { $1 }
+                        return try await MCPWindowTestSupport.toolResultText(endpoint.callTool(name: tool, arguments: arguments))
+                    }
+                    let sessionID = switch owner {
+                    case .agentSession: await addAgentsSession(in: context)
+                    case .tab: try await addSession(in: context).sessionID
+                    }
+                    let setup = try await call(MCPWindowToolName.manageWorktree, [
+                        "op": "bind", "session_id": sessionID.uuidString, "worktree": "@branch:linked", "label": "Linked checkout"
+                    ])
+                    let binding = try XCTUnwrap(
+                        window.agentModeViewModel.worktreeBindings(forAgentSessionID: sessionID).first, setup
+                    )
+                    if owner == .tab {
+                        let manager = window.workspaceManager
+                        let workspace = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == context.workspaceID })
+                        let tab = try XCTUnwrap(manager.workspaces[workspace].composeTabs.firstIndex { $0.id == context.tabID })
+                        manager.workspaces[workspace].composeTabs[tab].worktreeScope = .bound([binding])
+                    }
+                    try await body(
+                        fixture,
+                        WorktreeTab(binding: binding, sessionID: sessionID, replacementID: replacement.worktreeID),
+                        call
+                    )
+                    await cleanup()
+                } catch {
+                    await cleanup()
+                    throw error
+                }
+            }
+        }
+
         /// The window's active tab is bound to a worktree whose folder was deleted, through its Agent
         /// session or through the tab's own worktree scope. Reads refuse with the tab and worktree
         /// identity instead of a generic authority failure, and never fall back to the canonical
