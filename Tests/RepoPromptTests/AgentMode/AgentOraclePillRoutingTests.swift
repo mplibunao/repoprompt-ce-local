@@ -1257,6 +1257,61 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             }
         }
 
+        func testEachCopyOfAnAnswerKeepsItsReasoning() async throws {
+            // An agent's fork opens in the popover, and any other fork becomes the active chat.
+            for (isOwned, originalStays) in [(false, false), (false, true), (true, true)] {
+                let fixture = try await makeFixture()
+                defer { fixture.cleanup() }
+                let oracle = fixture.oracleViewModel
+                let chat = ChatSession(
+                    workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, agentModeSessionID: isOwned ? UUID() : nil, messages: []
+                )
+                let elsewhere = (0 ..< 2).map { _ in
+                    ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, messages: [StoredMessage(isUser: true, rawText: "?")])
+                }
+                oracle.sessions = [chat] + elsewhere
+                await oracle.switchToSession(chat.id)
+                let model = AIModel.openaiCustom(name: "Thinking")
+                let stream = installStreams(in: fixture, models: [model])[0]
+                defer { stream.finish() }
+                let answered = expectation(description: "The answer is complete")
+                let observation = oracle.$streamingSessions.dropFirst().first(where: \.isEmpty).sink { _ in answered.fulfill() }
+                defer { observation.cancel() }
+                await oracle.sendMessage("Question", sessionID: chat.id, overrideModel: model)
+                stream.yield(ChatStreamOutput(text: "Answer", reasoning: "Because", tokens: ChatTokenInfo()))
+                stream.yield(ChatStreamOutput(text: "", reasoning: nil, tokens: ChatTokenInfo(), terminalOutcome: .completed))
+                stream.finish()
+                await fulfillment(of: [answered], timeout: 5)
+                await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+
+                let answer = try XCTUnwrap(oracle.messagesSnapshot(for: chat.id).last)
+                func reasoning(in chatID: UUID) -> String {
+                    oracle.bindingForReasoningContent(of: answer.id, in: chatID).wrappedValue
+                }
+                let forked = await oracle.forkChatSession(from: answer.id, in: chat.id)
+                let fork = try XCTUnwrap(forked)
+                await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+                let label = "owned: \(isOwned), original stays: \(originalStays)"
+                XCTAssertEqual([chat.id, fork].map(reasoning), ["Because", "Because"], label)
+
+                let (kept, unloaded) = originalStays ? (chat.id, fork) : (fork, chat.id)
+                oracle.pinSession(kept)
+                // As when an agent continues the chat, which reads its file again.
+                let url = try XCTUnwrap(oracle.sessions.first { $0.id == kept }?.fileURL)
+                try await oracle.refreshOracleChat(oracle.chatData.loadChatSession(from: url))
+                XCTAssertEqual(reasoning(in: kept), "Because", label)
+                for other in elsewhere {
+                    await oracle.switchToSession(other.id)
+                    await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+                }
+                XCTAssertTrue(oracle.messagesSnapshot(for: unloaded).isEmpty, label)
+                XCTAssertEqual([kept, unloaded].map(reasoning), ["Because", ""], label)
+                await oracle.removeMessage(answer.id, from: kept)
+                XCTAssertEqual(reasoning(in: kept), "", label)
+                await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
+            }
+        }
+
         /// Detached token estimates can publish while the test is waiting for a word.
         @TaskLocal private static var inStream = false
 
@@ -1326,7 +1381,7 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                     XCTAssertEqual(message.content, "Start word")
                     XCTAssertFalse(message.isFinalized)
                     if reasoning {
-                        XCTAssertEqual(oracle.bindingForReasoningContent(of: message.id).wrappedValue, "thought")
+                        XCTAssertEqual(oracle.bindingForReasoningContent(of: message.id, in: chats[i].id).wrappedValue, "thought")
                     }
                 }
             }

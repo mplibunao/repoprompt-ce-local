@@ -154,82 +154,6 @@ enum ChatMode: String, Codable {
     }
 }
 
-/// Stores ephemeral message state that shouldn't be cleared when the messages array is cleared
-@MainActor
-class EphemeralMessageState {
-    /// Maps message IDs to their reasoning content
-    private var reasoningContentMap: [UUID: String] = [:]
-
-    /// Get reasoning content for a message with guard for nil UUID
-    func reasoningContent(for messageId: UUID?) -> String {
-        guard let id = messageId else {
-            #if DEBUG
-                print("Warning: Attempted to access reasoning content with nil messageId")
-            #endif
-            return ""
-        }
-        return reasoningContentMap[id] ?? ""
-    }
-
-    /// Set reasoning content for a message with guards for nil UUID and content
-    func setReasoningContent(_ content: String?, for messageId: UUID?) {
-        guard let id = messageId else {
-            #if DEBUG
-                print("Warning: Attempted to set reasoning content with nil messageId")
-            #endif
-            return
-        }
-
-        // If content is nil, treat it as removing the content
-        if content == nil {
-            reasoningContentMap.removeValue(forKey: id)
-            return
-        }
-
-        reasoningContentMap[id] = ReasoningTextFormatter.normalize(content!)
-    }
-
-    /// Append to existing reasoning content with guards
-    func appendReasoningContent(_ delta: String?, for messageId: UUID?) {
-        guard let id = messageId else {
-            #if DEBUG
-                print("Warning: Attempted to append reasoning content with nil messageId")
-            #endif
-            return
-        }
-
-        // Don't append nil or empty strings
-        guard let delta, !delta.isEmpty else {
-            return
-        }
-
-        let updated = reasoningContentMap[id, default: ""] + delta
-        reasoningContentMap[id] = ReasoningTextFormatter.normalize(updated)
-    }
-
-    /// Clear all ephemeral state (optional, for memory management)
-    func clearAll() {
-        reasoningContentMap.removeAll()
-    }
-
-    /// Clear state for a specific message with guard for nil UUID
-    func clear(for messageId: UUID?) {
-        guard let id = messageId else {
-            #if DEBUG
-                print("Warning: Attempted to clear reasoning content with nil messageId")
-            #endif
-            return
-        }
-        reasoningContentMap.removeValue(forKey: id)
-    }
-
-    /// Utility method to check if content exists for a message
-    func hasContent(for messageId: UUID?) -> Bool {
-        guard let id = messageId else { return false }
-        return reasoningContentMap[id] != nil
-    }
-}
-
 // MARK: - Message Finalisation Hub
 
 struct OracleMessageLifecycleActivityEvent: Equatable {
@@ -490,9 +414,6 @@ class OracleViewModel: ObservableObject {
 
     /// Maps AI message/query IDs to the underlying AIQueriesService stream IDs for targeted cancellation.
     private var streamIDsByQueryId: [UUID: ChatStreamID] = [:]
-
-    /// Stores ephemeral message state that persists even when messages array is cleared
-    let ephemeralState = EphemeralMessageState()
 
     /// Gradual message cleanup to prevent UI stalls
     private let messageReaper = MessageReaper()
@@ -1097,7 +1018,6 @@ class OracleViewModel: ObservableObject {
         streamIDsByQueryId.removeValue(forKey: messageId)
         cancelFinalizationWatchdog(for: messageId)
         clearStreamActivityTracking(for: messageId)
-        ephemeralState.clear(for: messageId)
     }
 
     @MainActor
@@ -1731,8 +1651,7 @@ class OracleViewModel: ObservableObject {
         sessionID: UUID,
         saveSession: (@MainActor (ChatSession) async throws -> URL)? = nil
     ) async throws {
-        guard sessionIDByMessageId[queryID] == sessionID,
-              let message = messageStore[sessionID]?.first(where: { $0.id == queryID && !$0.isUser }),
+        guard let message = messageStore[sessionID]?.first(where: { $0.id == queryID && !$0.isUser }),
               let workspaceID = sessions.first(where: { $0.id == sessionID })?.workspaceID
         else {
             throw OracleContextBuilderCompletionError.missingExactQuery
@@ -1753,8 +1672,7 @@ class OracleViewModel: ObservableObject {
         // Every suspension in this method can interleave with the user deleting or reordering
         // chats, or resending the turn, so the chat and the answer are re-resolved by id after
         // each one, never by a remembered position.
-        guard sessionIDByMessageId[queryID] == sessionID,
-              let liveMessages = messageStore[sessionID],
+        guard let liveMessages = messageStore[sessionID],
               liveMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized }),
               let rowIndex = sessions.firstIndex(where: { $0.id == sessionID })
         else {
@@ -1769,8 +1687,7 @@ class OracleViewModel: ObservableObject {
         }
         // The save suspended as well. If a resend replaced the answer meanwhile, the file now
         // holds a stale transcript: refresh it from the current one and report the miss.
-        guard sessionIDByMessageId[queryID] == sessionID,
-              let currentMessages = messageStore[sessionID],
+        guard let currentMessages = messageStore[sessionID],
               currentMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized })
         else {
             try await rewriteTranscriptAfterOwnershipMiss(sessionID: sessionID, saveSession: saveSession)
@@ -1783,8 +1700,7 @@ class OracleViewModel: ObservableObject {
         guard try await saveRow(at: sessionIndex, saveSession: saveSession) != nil else {
             throw OracleContextBuilderCompletionError.missingExactQuery
         }
-        guard sessionIDByMessageId[queryID] == sessionID,
-              let settledMessages = messageStore[sessionID],
+        guard let settledMessages = messageStore[sessionID],
               settledMessages.contains(where: { $0.id == queryID && !$0.isUser && $0.isFinalized })
         else {
             try await rewriteTranscriptAfterOwnershipMiss(sessionID: sessionID, saveSession: saveSession)
@@ -1879,8 +1795,7 @@ class OracleViewModel: ObservableObject {
     /// stripped), or `nil` while the message is still streaming or no longer belongs to the chat.
     @MainActor
     func finalizedAssistantContent(for queryID: UUID, in sessionID: UUID) -> String? {
-        guard sessionIDByMessageId[queryID] == sessionID,
-              let message = messageStore[sessionID]?.first(where: { $0.id == queryID && !$0.isUser }),
+        guard let message = messageStore[sessionID]?.first(where: { $0.id == queryID && !$0.isUser }),
               message.isFinalized
         else {
             return nil
@@ -2253,7 +2168,6 @@ class OracleViewModel: ObservableObject {
             #endif
             sessions.removeAll()
             dropMessagesSafely()
-            cleanupShadowHolders()
             clearAllSessionStorage()
             currentSessionID = nil
             #if DEBUG
@@ -2284,7 +2198,6 @@ class OracleViewModel: ObservableObject {
         #endif
         sessions.removeAll()
         dropMessagesSafely()
-        cleanupShadowHolders()
         clearAllSessionStorage()
         currentSessionID = nil
         #if DEBUG
@@ -2546,7 +2459,6 @@ class OracleViewModel: ObservableObject {
         ensureSessionStorage(newSession.id)
         if activateInUI {
             currentSessionID = newSession.id
-            // Clear messages but preserve ephemeral state
             dropMessagesSafely()
             setDisplayedSession(newSession.id)
             updateLatestTokenCounts()
@@ -2675,7 +2587,7 @@ class OracleViewModel: ObservableObject {
         guard sessions.contains(where: { $0.id == sessionID }) else { return nil }
 
         // Create the list of messages for the new session (up to and including the fork point)
-        let messagesToCopy = Self.storedMessages(from: Array(liveMessages.prefix(through: forkMessageIndex)))
+        let copiedMessages = Array(liveMessages.prefix(through: forkMessageIndex))
 
         // Determine a unique name for the forked session
         // First, extract the base name by removing any existing fork indicators
@@ -2720,7 +2632,7 @@ class OracleViewModel: ObservableObject {
             name: newName,
             savedAt: Date(),
             fileURL: nil, // New session, no file yet
-            messages: messagesToCopy,
+            messages: Self.storedMessages(from: copiedMessages),
             selectedFilePaths: originalSession.selectedFilePaths, // Or maybe capture current selection? Decide based on desired UX
             selectedPromptIDs: originalSession.selectedPromptIDs, // Same as above
             preferredAIModel: originalSession.preferredAIModel.map(promptViewModel.newChatModelRaw(copying:)),
@@ -2729,10 +2641,12 @@ class OracleViewModel: ObservableObject {
 
         // The fork is saved even if it doesn't become the active chat.
         sessions.append(newSession)
+        // No file holds the reasoning, so the fork takes the live messages.
+        installMessages(copiedMessages, for: newSession)
         saveSessionRow(newSession)
         guard newSession.agentModeSessionID == nil else {
-            // A send right after this needs the messages in memory. For the active chat, the switch loads them.
-            _ = await ensureSessionMessagesLoaded(newSession.id)
+            // The popover shows it next, or a message goes to it. Without this, its first save would unload it.
+            noteRecentlyDisplayedSession(newSession.id)
             return newSession.id
         }
         guard mayShow() else { return newSession.id }
@@ -2931,11 +2845,6 @@ class OracleViewModel: ObservableObject {
     }
 
     @MainActor
-    private func cleanupShadowHolders() {
-        ephemeralState.clearAll()
-    }
-
-    @MainActor
     private func unloadNonCurrentSessions() {
         guard let currentSessionID else { return }
         let pinnedSessions = Set(pinnedSessionRefCounts.keys)
@@ -3041,9 +2950,16 @@ class OracleViewModel: ObservableObject {
         for message in live ?? [] {
             sessionIDByMessageId.removeValue(forKey: message.id)
         }
+        // No file holds the reasoning, so an answer that stays the same keeps it.
+        var installed = newSortedMessages
+        for old in live ?? [] where !old.reasoningContent.isEmpty {
+            if let index = installed.firstIndex(where: { $0.id == old.id && $0.content == old.content && $0.reasoningContent.isEmpty }) {
+                installed[index].updateReasoningContent(old.reasoningContent)
+            }
+        }
         objectWillChange.send()
-        messageStore[session.id] = newSortedMessages
-        for msg in newSortedMessages {
+        messageStore[session.id] = installed
+        for msg in installed {
             registerMessage(msg.id, sessionID: session.id)
         }
         transcriptUpdates.send(session.id)
@@ -3072,7 +2988,7 @@ class OracleViewModel: ObservableObject {
     private func reloadSessionFromMemory(_ session: ChatSession, replacing original: [AIChatMessage] = []) async {
         let shouldAffectDisplayed = (session.id == currentSessionID)
         if shouldAffectDisplayed {
-            // Clear existing messages first but maintain ephemeral state
+            // This clears only the displayed copy. The stored messages stay, because `installMessages` takes the reasoning from them.
             isBatchLoadingMessages = true
             clearMessagesGradually()
         }
@@ -3764,9 +3680,6 @@ class OracleViewModel: ObservableObject {
                             self.hasSeenNonReasoningText.insert(aiResponseId)
                             self.lastTextStreamActivityAt[aiResponseId] = now
                         }
-                        // Store reasoning content in ephemeral state instead of message
-                        self.ephemeralState.setReasoningContent(reasoningBuffer, for: aiResponseId)
-
                         // Increment tick to force popover UI refresh when reasoning updates
                         if sawReasoning {
                             self.reasoningUpdateTick += 1
@@ -4166,7 +4079,6 @@ class OracleViewModel: ObservableObject {
             await deleteSession(session)
             return
         }
-        // Clear messages while preserving ephemeral state
         dropMessagesSafely()
         currentQueryId = nil
         isNewChat = true
@@ -4460,29 +4372,11 @@ class OracleViewModel: ObservableObject {
         return history
     }
 
-    func bindingForReasoningContent(of messageId: UUID) -> Binding<String> {
-        Binding<String>(
-            get: {
-                // Only access ephemeral state if message still exists
-                if self.getChatMessage(withId: messageId) != nil {
-                    return self.ephemeralState.reasoningContent(for: messageId)
-                } else {
-                    #if DEBUG
-                        print("Warning: Binding accessed reasoning for non-existent message: \(messageId)")
-                    #endif
-                    return ""
-                }
-            },
-            set: { newValue in
-                // Only update if message still exists
-                if self.getChatMessage(withId: messageId) != nil {
-                    self.ephemeralState.setReasoningContent(newValue, for: messageId)
-                } else {
-                    #if DEBUG
-                        print("Warning: Binding attempted to update reasoning for non-existent message: \(messageId)")
-                    #endif
-                }
-            }
+    /// Fork copies message IDs, so the message alone can't identify the chat. The popover only shows the text.
+    func bindingForReasoningContent(of messageID: UUID, in sessionID: UUID) -> Binding<String> {
+        Binding(
+            get: { self.messageStore[sessionID]?.first { $0.id == messageID }?.reasoningContent ?? "" },
+            set: { _ in }
         )
     }
 

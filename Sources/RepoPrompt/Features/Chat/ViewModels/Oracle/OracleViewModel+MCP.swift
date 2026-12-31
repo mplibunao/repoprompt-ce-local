@@ -497,22 +497,12 @@ extension OracleViewModel {
 
             let baseText = msg.content
 
-            var dict: [String: Value] = [
+            let dict: [String: Value] = [
                 "id": .string(msg.id.uuidString),
                 "role": .string(role),
                 "is_user": .bool(msg.isUser),
                 "text": .string(baseText)
             ]
-
-            /*
-             // Include reasoning when available (streaming, not persisted).
-             if !msg.isUser {
-             	let reasoning = ephemeralState.reasoningContent(for: msg.id)
-             	if !reasoning.isEmpty {
-             		dict["reasoning"] = .string(reasoning)
-             	}
-             }
-             */
             log.append(.object(dict))
         }
 
