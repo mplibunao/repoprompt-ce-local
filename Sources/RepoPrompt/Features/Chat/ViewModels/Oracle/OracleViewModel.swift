@@ -3361,6 +3361,24 @@ class OracleViewModel: ObservableObject {
             return nil
         }
 
+        // A chat in a group has its own Oracle, which the settings may no longer name. Without that Oracle, the edit is
+        // refused here, while the chat still has its history.
+        let editedLaneModel: AIModel?
+        if session.oracleGroup == nil {
+            editedLaneModel = nil
+        } else {
+            guard let member = session.validOracleGroup?.members.first(where: { $0.chatID == session.id }),
+                  case let .configured(model) = PromptViewModel.mcpOraclePlanningModelResolution(
+                      rawValue: member.modelRaw,
+                      isModelAvailable: promptViewModel.mcpOracleIsProviderConfigured
+                  )
+            else {
+                print("Error: The Oracle of the edited chat is not available")
+                return nil
+            }
+            editedLaneModel = model
+        }
+
         let workspaceID = workspaceManager.activeWorkspaceID
         let tabID = promptViewModel.activeComposeTabID
         // Whether the window still shows the edit's workspace and tab, with this chat in front.
@@ -3400,7 +3418,7 @@ class OracleViewModel: ObservableObject {
         }
 
         // Send the edited message (this creates a new user message and gets AI response)
-        await sendMessage(newContent, sessionID: target)
+        await sendMessage(newContent, sessionID: target, editedLaneModel: editedLaneModel)
         return target
     }
 
@@ -3464,12 +3482,16 @@ class OracleViewModel: ObservableObject {
         return message
     }
 
+    /// `editedLaneModel` is the Oracle of the group chat whose question was edited. It goes before the chat preset's model
+    /// and the window's. Unlike `overrideModel`, it leaves the send an ordinary one, which remembers the window's chat
+    /// controls.
     @MainActor
     @discardableResult
     func sendMessage(
         _ newUserMessage: String,
         sessionID: UUID? = nil,
         overrideModel: AIModel? = nil,
+        editedLaneModel: AIModel? = nil,
         overrideChatPresetID: UUID? = nil,
         overrideMode: PromptViewModel.PlanActMode? = nil,
         gitInclusionOverride: GitInclusion? = nil,
@@ -3514,7 +3536,7 @@ class OracleViewModel: ObservableObject {
               sessions.contains(where: { $0.id == targetSessionID }) else { return nil }
 
         let presetModel = promptViewModel.modelFromCurrentChatPreset()
-        let model = overrideModel ?? presetModel ?? promptViewModel.preferredAIModel
+        let model = overrideModel ?? editedLaneModel ?? presetModel ?? promptViewModel.preferredAIModel
         if !promptViewModel.isModelAvailable(model) {
             return await recordFailedTurn(
                 in: targetSessionID,
