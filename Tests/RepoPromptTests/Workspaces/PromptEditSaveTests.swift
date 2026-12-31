@@ -524,8 +524,21 @@ import XCTest
             try await runQuitRow("a failed creation") { row in
                 let created = row.manager.createWorkspace(name: "Created", repoPaths: [])
                 // The creation starts after this turn. A file where its folder belongs makes it fail.
-                try "in the way".write(to: row.manager.workspaceDirectory(for: created), atomically: true, encoding: .utf8)
+                let folder = row.manager.workspaceDirectory(for: created)
+                try "in the way".write(to: folder, atomically: true, encoding: .utf8)
                 try await waitUntil("the error") { row.manager.domainWorkspaceAuthorityIssue?.workspaceID == created.id }
+
+                // Now nothing is in the way of a later save, and another error has replaced the one of the creation.
+                try FileManager.default.removeItem(at: folder)
+                row.manager.reportDomainProjectionFailure(CocoaError(.coderReadCorrupt))
+                var tab = try XCTUnwrap(created.composeTabs.first)
+                tab.promptText = "typed"
+                XCTAssertTrue(row.manager.updateComposeTabStoredOnly(tab, inWorkspaceID: created.id))
+                let outcome = await row.manager.pollAndSaveStateWithOutcomeAsync(workspaceID: created.id)
+                XCTAssertEqual(outcome.normalizedFailureCategory, .workspaceChanged)
+                let found = await row.stage.runtime.workspaceStore.canonicalWorkspaceSnapshot(created.id)
+                XCTAssertNil(found, "the runtime after a later save")
+
                 _ = try await addUnshownWorkspace(on: row.stage)
                 XCTAssertNil(row.manager.workspace(withID: created.id))
             }
@@ -1302,6 +1315,96 @@ import XCTest
                     let found = await store.canonicalWorkspaceSnapshot(deleted.id)
                     XCTAssertNil(found, row.label)
                 }
+            }
+        }
+
+        /// The pinned tab keeps the deleted workspace in the window, so its saves still run.
+        func testSavingAfterDeletionKeepsPinnedEditsInTheWindowOnly() async throws {
+            let pinned = ComposeTabState(name: "One", isPinned: true, promptText: "First")
+            try await runQuitRow("a deleted workspace with a pinned tab", firstTab: pinned) { row in
+                let id = row.workspace.id
+                try await waitUntil("the window to link a chat") { row.storedTab(row.first)?.activeChatSessionID != nil }
+                try await waitForACleanVersion(row.manager)
+                await finishSaves(in: row)
+                XCTAssertNotNil(row.manager.baseDigest(of: id))
+                let deletion = await otherWriter(on: row.stage.runtime).delete(
+                    workspaceID: id,
+                    expectedCatalogRevision: nil,
+                    expectedWorkspaceRevision: nil
+                )
+                XCTAssertEqual(deletion.disposition, .applied)
+                try await waitUntil("the window to hear of the deletion") { row.manager.baseDigest(of: id) == nil }
+                // A later list lacks the workspace too, and by then the window has no base to compare with.
+                try await show(row.stage.runtime.workspaceStore.snapshot(), in: row)
+                XCTAssertEqual(row.manager.activeWorkspaceID, id)
+                XCTAssertEqual(row.storedTab(row.first)?.isPinned, true)
+
+                store("only here", in: row.second, of: row)
+                let savedVersion = try XCTUnwrap(row.manager.debugLastSavedVersionForWorkspace(id))
+                var notices: [WorkspaceSwitchBlockedNotice] = []
+                let subscription = row.manager.$pendingWorkspaceSwitchBlockedNotice.compactMap(\.self).sink { notices.append($0) }
+                defer { subscription.cancel() }
+                for (label, save, alerts) in [
+                    ("the timer's save", row.manager.test_firePollTimer, 0),
+                    ("a manual save", row.manager.saveWorkspaceManually, 1)
+                ] {
+                    save()
+                    await row.manager.waitForSaves()
+                    await finishQueuedMainWork()
+                    XCTAssertEqual(notices.count, alerts, label)
+                    let found = await row.stage.runtime.workspaceStore.canonicalWorkspaceSnapshot(id)
+                    XCTAssertNil(found, "\(label): the runtime")
+                    XCTAssertEqual(row.storedTab(row.second)?.promptText, "only here", label)
+                    XCTAssertEqual(row.manager.debugLastSavedVersionForWorkspace(id), savedVersion, label)
+                    XCTAssertGreaterThan(row.manager.debugStateVersionForWorkspace(id), savedVersion, label)
+                }
+                XCTAssertEqual(notices.first?.title, "Workspace Not Saved")
+                XCTAssertEqual(notices.first?.unsavedWorkspaceID, id)
+                XCTAssertEqual(notices.first?.message, """
+                "\(row.workspace.name)" was deleted. Your edits are still in this window. \
+                Copy them before switching workspaces or closing this window.
+                """)
+
+                // A failure that doesn't say why gets the same advice, because the window has no base.
+                row.manager.setWorkspacePersistenceOutcomeOverrideForTesting(.rejected(reason: "workspace_unavailable"))
+                row.manager.saveWorkspaceManually()
+                await row.manager.waitForSaves()
+                await finishQueuedMainWork()
+                XCTAssertEqual(notices.count, 2)
+                XCTAssertEqual(notices.last?.message, """
+                "\(row.workspace.name)" couldn't be saved. Your edits are still in this window. \
+                Copy them before switching workspaces or closing this window.
+                """)
+                row.manager.setWorkspacePersistenceOutcomeOverrideForTesting(nil)
+
+                // A damaged workspace list makes every workspace read-only, but this one is still gone after a repair.
+                row.manager.readOnlyWarningDelay = .zero
+                let (list, original) = try await damageCatalog(of: row.stage)
+                try await waitUntil("the window to hear of the damage") { row.manager.readOnlyWorkspaceWarning != nil }
+                let alerts: [(outcome: WorkspacePersistenceOutcome?, problem: String, advice: String)] = [
+                    (nil, "was deleted.", "Copy them before switching workspaces or closing this window."),
+                    (
+                        .rejected(reason: "workspace_unavailable"),
+                        "couldn't be saved. It's read-only because of a problem with its file.",
+                        "Copy them before you switch workspaces, close this window, or quit."
+                    )
+                ]
+                for (outcome, problem, advice) in alerts {
+                    row.manager.setWorkspacePersistenceOutcomeOverrideForTesting(outcome)
+                    row.manager.saveWorkspaceManually()
+                    await row.manager.waitForSaves()
+                    await finishQueuedMainWork()
+                    XCTAssertEqual(notices.last?.message, """
+                    "\(row.workspace.name)" \(problem) Your edits are still in this window. \(advice)
+                    """, "a read-only list")
+                }
+                row.manager.setWorkspacePersistenceOutcomeOverrideForTesting(nil)
+                try original.write(to: list)
+
+                _ = await row.stage.runtime.shutdown()
+                let catalog = try await startDomainRuntime(on: row.stage.storage).workspaceStore.snapshot()
+                XCTAssertTrue(catalog.isBootstrapped)
+                XCTAssertFalse(catalog.workspaces.contains { $0.document.workspaceID == id }, "after a restart")
             }
         }
 
