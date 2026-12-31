@@ -2359,17 +2359,34 @@ extension MCPServerViewModel {
             from: metadata,
             toolName: "file_tool_lookup_scope"
         )
-        return try await Self.withCurrentBinding(of: routed.snapshot, workspaceManager: workspaceManager) {
-            try await requiredFileToolLookupContext(for: routed, from: metadata, readinessTimeout: readinessTimeout)
+        return try await requiredFileToolAuthorityAndRoute(
+            from: metadata,
+            routed: routed,
+            readinessTimeout: readinessTimeout
+        ).authority
+    }
+
+    /// The file authority for a route that the caller has resolved, and the route to compare with when the caller
+    /// checks the binding again. That route is `routed` with the worktree bindings that the tab's Agent session has now.
+    /// If the connection's binding didn't have them yet, it also has the generation that this call started by storing them.
+    /// This window's bindings decide whether `routed` is still current.
+    @MainActor
+    func requiredFileToolAuthorityAndRoute(
+        from metadata: RequestMetadata,
+        routed: ResolvedTabContextSnapshot,
+        readinessTimeout: Duration = MCPTimeoutPolicy.fileToolAuthorityReadinessWaitTimeout
+    ) async throws -> (route: TabContextSnapshot, authority: FrozenFileToolAuthority) {
+        try await Self.withCurrentBinding(of: routed.snapshot, workspaceManager: workspaceManager) {
+            try await resolveFileToolAuthorityAndRoute(for: routed, from: metadata, readinessTimeout: readinessTimeout)
         }
     }
 
     @MainActor
-    private func requiredFileToolLookupContext(
+    private func resolveFileToolAuthorityAndRoute(
         for routed: ResolvedTabContextSnapshot,
         from metadata: RequestMetadata,
         readinessTimeout: Duration
-    ) async throws -> FrozenFileToolAuthority {
+    ) async throws -> (route: TabContextSnapshot, authority: FrozenFileToolAuthority) {
         if let frozenAuthority = routed.snapshot.frozenFileToolAuthority {
             let liveSourceSnapshot = liveFileToolSourceSnapshot(for: routed.snapshot)
             if frozenAuthority.sourceIdentity != liveSourceSnapshot?.fileToolAuthoritySourceIdentity {
@@ -2394,7 +2411,7 @@ extension MCPServerViewModel {
                 }
                 throw failure.attachingRouteContext(from: routed.snapshot)
             }
-            return frozenAuthority
+            return (routed.snapshot, frozenAuthority)
         }
         let bindingConnectionID = routed.bindingCurrencyConnectionID(from: metadata)
         var authoritySnapshot = routed.snapshot
@@ -2404,6 +2421,7 @@ extension MCPServerViewModel {
         ) else {
             throw FileToolAuthorityFailure.superseded
         }
+        try publishLoadedFileToolSource(of: &authoritySnapshot, routed: routed, connectionID: bindingConnectionID)
         guard let workspaceID = authoritySnapshot.workspaceID,
               let workspaceManager
         else {
@@ -2473,7 +2491,7 @@ extension MCPServerViewModel {
                   fileToolBindingSourceIsCurrent(authoritySource, for: authoritySnapshot)
             else { throw FileToolAuthorityFailure.superseded }
             MCPToolExecutionHandlerPhaseContext.report(.fileToolAuthorityValidation, transition: .completed)
-            return frozenAuthority
+            return (authoritySnapshot, frozenAuthority)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -2686,17 +2704,7 @@ extension MCPServerViewModel {
                || Self.fileToolLookupOwnerID(for: liveTab) != snapshot.worktreeOwnerID
             {
                 snapshot.applyFileToolLookupSource(fileToolLookupSource(forComposeTab: liveTab))
-                if let connectionID = metadata.connectionID,
-                   var bound = tabContextByConnectionID[connectionID],
-                   fileToolLookupRouteMatches(bound, snapshot)
-                {
-                    replaceFileToolBindingSource(
-                        connectionID: connectionID,
-                        context: &bound,
-                        source: snapshot.fileToolLookupSource
-                    )
-                    tabContextByConnectionID[connectionID] = bound
-                }
+                storeFileToolBindingSource(of: snapshot, connectionID: metadata.connectionID)
             }
 
             guard await hydrateFileToolLookupSnapshotIfNeeded(
@@ -2707,19 +2715,7 @@ extension MCPServerViewModel {
             }
 
             resolved?.snapshot = snapshot
-            if let connectionID = metadata.connectionID,
-               var bound = tabContextByConnectionID[connectionID],
-               fileToolLookupRouteMatches(bound, snapshot)
-            {
-                if bound.fileToolLookupSource != snapshot.fileToolLookupSource {
-                    replaceFileToolBindingSource(
-                        connectionID: connectionID,
-                        context: &bound,
-                        source: snapshot.fileToolLookupSource
-                    )
-                }
-                tabContextByConnectionID[connectionID] = bound
-            }
+            storeFileToolBindingSource(of: snapshot, connectionID: metadata.connectionID)
         }
 
         let baseScope = Self.resolveFileToolLookupRootScope(purpose: purpose, resolvedContext: resolved)
@@ -3057,6 +3053,56 @@ extension MCPServerViewModel {
         activateReadFileAutoSelection(&context)
         fileToolLookupContextCacheByConnectionID.removeValue(forKey: connectionID)
         supersedePendingFileToolLookupContextResolution(connectionID: connectionID)
+    }
+
+    /// Gives the connection's stored binding the lookup source of `snapshot`, unless the binding has moved to another
+    /// route since `snapshot` was resolved.
+    @MainActor
+    private func storeFileToolBindingSource(of snapshot: TabContextSnapshot, connectionID: UUID?) {
+        // Every file lookup of a bound tab gets here, and comparing identities builds a fingerprint of all worktree
+        // bindings for each side, so an equal source returns first.
+        guard let connectionID,
+              var bound = tabContextByConnectionID[connectionID],
+              fileToolLookupRouteMatches(bound, snapshot),
+              bound.fileToolLookupSource != snapshot.fileToolLookupSource
+        else { return }
+
+        replaceFileToolBindingSource(connectionID: connectionID, context: &bound, source: snapshot.fileToolLookupSource)
+        tabContextByConnectionID[connectionID] = bound
+    }
+
+    /// Stores the worktree bindings of an Agent session that wasn't loaded yet when its tab was bound, and gives `loaded`
+    /// the binding generation that starts with them. Every later check compares generations, so otherwise the call's own
+    /// update of the binding would supersede it. The generation is taken in the step that starts it, so a rebind from
+    /// anywhere else still supersedes the call, even one to the same tab.
+    @MainActor
+    private func publishLoadedFileToolSource(
+        of loaded: inout TabContextSnapshot,
+        routed: ResolvedTabContextSnapshot,
+        connectionID: UUID?
+    ) throws {
+        guard let connectionID,
+              routed.source == .explicitBinding,
+              routed.snapshot.runID == nil,
+              let sessionID = routed.snapshot.activeAgentSessionID,
+              routed.snapshot.worktreeOwnerID == sessionID,
+              routed.snapshot.worktreeBindingState == .unhydrated,
+              case .hydrated = loaded.worktreeBindingState
+        else { return }
+
+        // A new generation drops the binding's queued selection work, so a cancelled call must not start one.
+        try Task.checkCancellation()
+        guard fileToolLookupSnapshotIsCurrent(routed.snapshot, connectionID: connectionID),
+              fileToolBindingSourceIsCurrent(loaded.fileToolLookupSource, for: loaded),
+              var bound = tabContextByConnectionID[connectionID],
+              bound.fileToolLookupSource.identity == routed.snapshot.fileToolLookupSource.identity,
+              bound.frozenFileToolAuthority == nil
+        else { throw FileToolAuthorityFailure.superseded }
+
+        // The stored binding can have a newer prompt or selection than `routed`, so only its source changes.
+        replaceFileToolBindingSource(connectionID: connectionID, context: &bound, source: loaded.fileToolLookupSource)
+        tabContextByConnectionID[connectionID] = bound
+        loaded.readFileAutoSelectionGeneration = bound.readFileAutoSelectionGeneration
     }
 
     /// Hydrates an Agent session's binding state. A tab-owned scope already carries its bindings

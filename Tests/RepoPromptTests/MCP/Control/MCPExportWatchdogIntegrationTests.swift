@@ -2130,6 +2130,66 @@ import XCTest
             }
         }
 
+        /// A client selects a background tab whose Agent session isn't loaded yet and reads once. The read loads the session,
+        /// so it already answers from the session's worktree.
+        func testFirstReadAfterSelectingAnInactiveAgentTabSucceeds() async throws {
+            try await withLeasedFixture { fixture, endpoint in
+                let context = fixture.contextA
+                let server = context.window.mcpServer
+                let manager = context.window.workspaceManager
+                let tabID = UUID()
+                let worktreeMarker = "WORKTREE_OF_THE_INACTIVE_TAB"
+                let worktreeRoot = fixture.rootURL.appendingPathComponent("first-read-worktree", isDirectory: true)
+                let worktreeFile = worktreeRoot.appendingPathComponent("Sources/\(context.fileURL.lastPathComponent)")
+                try FileManager.default.createDirectory(
+                    at: worktreeFile.deletingLastPathComponent(), withIntermediateDirectories: true
+                )
+                try "\(worktreeMarker)\n".write(to: worktreeFile, atomically: true, encoding: .utf8)
+                let binding = Self.worktreeBinding(logicalRoot: context.rootURL, worktreeRoot: worktreeRoot)
+                try Self.appendBackgroundTab(tabID, to: context)
+                let sessionID = try attachUnhydratedAgentSession(to: tabID, in: context, hydratingTo: [binding])
+
+                @MainActor
+                func restore() async {
+                    await WorkspaceRootBindingProjectionMaterializer(store: context.window.workspaceFileContextStore)
+                        .release(sessionID: sessionID)
+                }
+
+                do {
+                    // A call has to name a window until its connection has one. This binds the active tab.
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+
+                    let selected = try await endpoint.callTool(
+                        name: MCPGlobalToolName.manageWorkspaces,
+                        arguments: [
+                            "action": "select_tab", "tab": tabID.uuidString,
+                            "window_id": context.window.windowID, "focus": false
+                        ]
+                    )
+                    XCTAssertFalse(selected.rawJSON.contains("\"isError\":true"), selected.rawJSON)
+                    let bound = try XCTUnwrap(server.tabContextByConnectionID[endpoint.connectionID], selected.rawJSON)
+                    XCTAssertEqual(bound.tabID, tabID)
+                    XCTAssertEqual(bound.worktreeBindingState, .unhydrated)
+                    XCTAssertNil(bound.frozenFileToolAuthority)
+
+                    let response = try await endpoint.callTool(
+                        name: MCPWindowToolName.readFile, arguments: ["path": context.fileURL.path]
+                    )
+                    let text = try Self.toolResultText(response)
+                    XCTAssertTrue(text.contains(worktreeMarker), text)
+                    XCTAssertFalse(text.contains(context.sentinel), text)
+                    XCTAssertEqual(server.tabContextByConnectionID[endpoint.connectionID]?.tabID, tabID)
+                    XCTAssertEqual(manager.composeTab(with: tabID)?.selection.selectedPaths, [context.fileURL.path])
+                    XCTAssertEqual(manager.composeTab(with: context.tabID)?.selection.selectedPaths, [])
+                    XCTAssertEqual(manager.activeWorkspace?.activeComposeTabID, context.tabID)
+                } catch {
+                    await restore()
+                    throw error
+                }
+                await restore()
+            }
+        }
+
         func testApplyEditsDeadlineDetachesHeldEditAndRefusesItsLateCommit() async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(
@@ -5742,13 +5802,20 @@ import XCTest
 
         /// Gives the tab an Agent session whose worktree bindings read as unhydrated until the
         /// window's resolver hydrates them, as a persisted session's bindings do after relaunch.
-        private func attachUnhydratedAgentSession(to tabID: UUID, in context: PersistentMCPTestContext) throws {
+        /// Returns the session's ID, under which a lookup registers the worktrees of `bindings`.
+        @discardableResult
+        private func attachUnhydratedAgentSession(
+            to tabID: UUID,
+            in context: PersistentMCPTestContext,
+            hydratingTo bindings: [AgentSessionWorktreeBinding] = []
+        ) throws -> UUID {
             let manager = context.window.workspaceManager
             let workspaceIndex = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == context.workspaceID })
             let tabIndex = try XCTUnwrap(
                 manager.workspaces[workspaceIndex].composeTabs.firstIndex { $0.id == tabID }
             )
-            manager.workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID = UUID()
+            let sessionID = UUID()
+            manager.workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID = sessionID
 
             let bindingState = AgentWorktreeBindingStateBox()
             let server = context.window.mcpServer
@@ -5756,13 +5823,29 @@ import XCTest
             let previousResolver = server.agentWorktreeBindingStateResolver
             server.agentWorktreeBindingStateProvider = { _, _ in bindingState.value }
             server.agentWorktreeBindingStateResolver = { _, _ in
-                bindingState.value = .hydrated([])
+                bindingState.value = .hydrated(bindings)
                 return bindingState.value
             }
             addTeardownBlock { @MainActor in
                 server.agentWorktreeBindingStateProvider = previousProvider
                 server.agentWorktreeBindingStateResolver = previousResolver
             }
+            return sessionID
+        }
+
+        private static func worktreeBinding(logicalRoot: URL, worktreeRoot: URL) -> AgentSessionWorktreeBinding {
+            AgentSessionWorktreeBinding(
+                id: "prompt-export-binding",
+                repositoryID: "prompt-export-repo",
+                repoKey: logicalRoot.path,
+                logicalRootPath: logicalRoot.path,
+                logicalRootName: logicalRoot.lastPathComponent,
+                worktreeID: "prompt-export-worktree",
+                worktreeRootPath: worktreeRoot.path,
+                worktreeName: worktreeRoot.lastPathComponent,
+                branch: "bugfix/prompt-export",
+                source: "test"
+            )
         }
 
         private static func seedSelection(
@@ -5935,18 +6018,7 @@ import XCTest
             workspaceManager.workspaces[workspaceIndex].repoPaths.append(logicalRoot.path)
             workspaceManager.workspaces[workspaceIndex].composeTabs[tabIndex].activeAgentSessionID = sessionID
 
-            let binding = AgentSessionWorktreeBinding(
-                id: "prompt-export-binding",
-                repositoryID: "prompt-export-repo",
-                repoKey: logicalRoot.path,
-                logicalRootPath: logicalRoot.path,
-                logicalRootName: logicalRoot.lastPathComponent,
-                worktreeID: "prompt-export-worktree",
-                worktreeRootPath: worktreeRoot.path,
-                worktreeName: worktreeRoot.lastPathComponent,
-                branch: "bugfix/prompt-export",
-                source: "test"
-            )
+            let binding = Self.worktreeBinding(logicalRoot: logicalRoot, worktreeRoot: worktreeRoot)
             let server = context.window.mcpServer
             let previousProvider = server.agentWorktreeBindingStateProvider
             let previousResolver = server.agentWorktreeBindingStateResolver
