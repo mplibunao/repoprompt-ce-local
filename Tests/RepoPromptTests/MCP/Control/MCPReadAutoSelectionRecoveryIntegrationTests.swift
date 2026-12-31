@@ -628,7 +628,7 @@ import XCTest
             ]
             // Each row removes the connection's binding, so each row gets its own fixture.
             for (tool, arguments) in rows {
-                try await withHeldCanonicalRead(label: tool) { held in
+                try await withHeldCanonicalRead(label: tool) { held, _ in
                     let waiting = held.probe.expect(.waiterRegistered, on: .canonical)
                     let endpoint = held.endpoint
                     let call = Task { @MainActor in
@@ -643,6 +643,32 @@ import XCTest
                     let text = try await Self.toolResultText(call.value)
                     XCTAssertTrue(text.hasPrefix("Error: selection_prerequisite_invalidated:"), "\(tool): \(text)")
                     XCTAssertEqual(held.storedSelection, held.expectedSelection, tool)
+                }
+            }
+        }
+
+        /// An Agent Mode read replies before the app has applied its selection. Clients are told to export after that
+        /// reply, so the export has to wait for the apply and use the selection it leaves.
+        func testAgentModeExportIncludesAReadWhoseSelectionTheAppIsStillApplying() async throws {
+            for tool in [MCPWindowToolName.prompt, MCPWindowToolName.workspaceContext] {
+                try await withHeldCanonicalRead(label: "export-\(tool)") { held, releaseApply in
+                    let exportURL = held.context.rootURL.appendingPathComponent("agent-mode-export.md")
+                    let waiting = held.probe.expect(.waiterRegistered, on: .canonical)
+                    let endpoint = held.endpoint
+                    let call = Task { @MainActor in
+                        try await endpoint.callTool(
+                            name: tool,
+                            arguments: ["op": "export", "path": exportURL.path, "copy_preset": "plan"],
+                            timeoutSeconds: 30
+                        )
+                    }
+                    // This records a failure instead of throwing, so an export that doesn't wait still ends before cleanup.
+                    _ = await Self.awaitEvent(waiting)
+                    await releaseApply()
+                    let reply = try await call.value
+                    XCTAssertFalse(reply.rawJSON.contains("\"isError\":true"), "\(tool): \(reply.rawJSON)")
+                    let content = try String(contentsOf: exportURL, encoding: .utf8)
+                    XCTAssertTrue(content.contains(held.context.sentinel), "\(tool): \(content)")
                 }
             }
         }
@@ -867,10 +893,11 @@ import XCTest
         }
 
         /// Runs `body` while a bound Agent Mode read's canonical apply is held, so its selection hasn't
-        /// landed and a canonical drain waits until the test resolves it.
+        /// landed and a canonical drain waits until the test resolves it. `body` can call its second argument to let the
+        /// apply finish; otherwise cleanup does.
         private func withHeldCanonicalRead(
             label: String,
-            _ body: @MainActor (HeldRead) async throws -> Void
+            _ body: @MainActor (HeldRead, @MainActor () async -> Void) async throws -> Void
         ) async throws {
             try await MCPSharedServerTestLease.shared.withLease { lease in
                 let fixture = try await PersistentMCPTestFixture.make(
@@ -886,12 +913,17 @@ import XCTest
                 var endpoint: PersistentMCPTestEndpoint?
                 var canonicalHeld = false
                 @MainActor
-                func releaseHeldRead() async {
+                func releaseApply() async {
+                    // The worker stops once, so only the release that ends a held apply waits for it.
+                    guard canonicalHeld else { return await canonicalGate.release() }
+                    canonicalHeld = false
                     let canonicalStopped = probe.expect(.workerStopped, on: .canonical)
                     await canonicalGate.release()
-                    if canonicalHeld {
-                        _ = await Self.awaitEvent(canonicalStopped)
-                    }
+                    _ = await Self.awaitEvent(canonicalStopped)
+                }
+                @MainActor
+                func releaseHeldRead() async {
+                    await releaseApply()
                     server.setReadFileAutoSelectionCanonicalApplyGateForTesting(nil)
                     MCPReadFileAutoSelectionDiagnosticTracer.setTestSink(nil)
                     if let endpoint {
@@ -932,7 +964,7 @@ import XCTest
                         endpoint: caller,
                         probe: probe,
                         expectedSelection: before
-                    ))
+                    ), releaseApply)
                     await releaseHeldRead()
                     try await fixture.assertCleanedUp()
                 } catch {
