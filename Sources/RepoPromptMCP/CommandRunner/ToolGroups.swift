@@ -95,7 +95,7 @@ public struct ToolGroupCatalog: Sendable {
         .explore: "File exploration and search (get_file_tree, get_code_structure, read_file, file_search, git)",
         .git: "Git and worktree management (git, manage_worktree)",
         .edit: "File editing and actions (apply_edits, file_actions)",
-        .conversation: "Oracle conversation, discovery helpers, and agent control (ask_oracle, oracle_utils, context_builder, agent_run, agent_manage)",
+        .conversation: "Oracle conversation, discovery helpers, and agent control (oracle_send, oracle_utils, context_builder, agent_run, agent_manage)",
         .settings: "App-wide RepoPrompt preferences (app_settings)"
     ]
 

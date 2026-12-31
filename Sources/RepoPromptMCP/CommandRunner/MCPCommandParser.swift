@@ -1116,150 +1116,8 @@ enum MCPCommandParser {
         case "edit", "replace":
             throw CommandParseError.jsonRequired("apply_edits")
 
-        // Chat: chat <message> [--mode chat|plan|review] [--model <model>] [--name <name>] [--chat-id <id>] [--paths <paths>] [--no-diffs]
-        case "chat":
-            let remaining = Array(parts.dropFirst())
-            let flags = parseFlagArgs(remaining)
-            let message = flags.positional.joined(separator: " ")
-            guard !message.isEmpty else {
-                throw CommandParseError.missingArgument("message")
-            }
-            var isNewChat = flags["new"] != nil
-            if let newChatValue = parseBoolFlag(flags["new-chat"] ?? flags["new_chat"]) {
-                isNewChat = newChatValue
-            }
-            let chatMode = flags["mode"] ?? "chat"
-            var args: [String: UncheckedSendableValue] = [
-                "message": UncheckedSendableValue(message),
-                "new_chat": UncheckedSendableValue(isNewChat),
-                "mode": UncheckedSendableValue(chatMode)
-            ]
-            if let model = flags["model"] ?? flags["m"] {
-                args["model"] = UncheckedSendableValue(model)
-            }
-            if let name = flags["chat-name"] ?? flags["chat_name"] ?? flags["name"] ?? flags["n"] {
-                args["chat_name"] = UncheckedSendableValue(name)
-            }
-            if let chatId = flags["chat-id"] ?? flags["chat_id"] ?? flags["c"] {
-                args["chat_id"] = UncheckedSendableValue(chatId)
-            }
-            if let includeDiffs = parseBoolFlag(flags["include-diffs"] ?? flags["include_diffs"]) {
-                args["include_diffs"] = UncheckedSendableValue(includeDiffs)
-            }
-            if flags["no-diffs"] != nil {
-                args["include_diffs"] = UncheckedSendableValue(false)
-            }
-            return .aliasCall(toolName: "oracle_send", args: args)
-
-        // New chat: newchat <message> [--model <model>] [--name <name>] [--mode chat|plan|review] [--paths <paths>] [--no-diffs]
-        case "newchat":
-            let remaining = Array(parts.dropFirst())
-            let flags = parseFlagArgs(remaining)
-            let message = flags.positional.joined(separator: " ")
-            guard !message.isEmpty else {
-                throw CommandParseError.missingArgument("message")
-            }
-            let chatMode = flags["mode"] ?? "chat"
-            var args: [String: UncheckedSendableValue] = [
-                "message": UncheckedSendableValue(message),
-                "new_chat": UncheckedSendableValue(true),
-                "mode": UncheckedSendableValue(chatMode)
-            ]
-            if let model = flags["model"] ?? flags["m"] {
-                args["model"] = UncheckedSendableValue(model)
-            }
-            if let name = flags["chat-name"] ?? flags["chat_name"] ?? flags["name"] ?? flags["n"] {
-                args["chat_name"] = UncheckedSendableValue(name)
-            }
-            if let chatId = flags["chat-id"] ?? flags["chat_id"] ?? flags["c"] {
-                args["chat_id"] = UncheckedSendableValue(chatId)
-            }
-            if let includeDiffs = parseBoolFlag(flags["include-diffs"] ?? flags["include_diffs"]) {
-                args["include_diffs"] = UncheckedSendableValue(includeDiffs)
-            }
-            if flags["no-diffs"] != nil {
-                args["include_diffs"] = UncheckedSendableValue(false)
-            }
-            if let newChatValue = parseBoolFlag(flags["new-chat"] ?? flags["new_chat"]) {
-                args["new_chat"] = UncheckedSendableValue(newChatValue)
-            }
-            return .aliasCall(toolName: "oracle_send", args: args)
-
-        // Plan: plan <message> [--model <model>] [--name <name>] [--chat-id <id>] [--continue] [--paths <paths>] [--no-diffs]
-        // Defaults to new_chat=true (starts fresh). Use --continue or --new-chat=false to continue existing chat.
-        case "plan":
-            let remaining = Array(parts.dropFirst())
-            let flags = parseFlagArgs(remaining)
-            let message = flags.positional.joined(separator: " ")
-            guard !message.isEmpty else {
-                throw CommandParseError.missingArgument("message")
-            }
-            var isNewChat = true // Default to new chat for plan mode
-            if flags["continue"] != nil || flags["c"] != nil {
-                isNewChat = false
-            }
-            if let newChatValue = parseBoolFlag(flags["new-chat"] ?? flags["new_chat"]) {
-                isNewChat = newChatValue
-            }
-            var args: [String: UncheckedSendableValue] = [
-                "message": UncheckedSendableValue(message),
-                "new_chat": UncheckedSendableValue(isNewChat),
-                "mode": UncheckedSendableValue("plan")
-            ]
-            if let model = flags["model"] ?? flags["m"] {
-                args["model"] = UncheckedSendableValue(model)
-            }
-            if let name = flags["chat-name"] ?? flags["chat_name"] ?? flags["name"] ?? flags["n"] {
-                args["chat_name"] = UncheckedSendableValue(name)
-            }
-            if let chatId = flags["chat-id"] ?? flags["chat_id"] ?? flags["c"] {
-                args["chat_id"] = UncheckedSendableValue(chatId)
-            }
-            if let includeDiffs = parseBoolFlag(flags["include-diffs"] ?? flags["include_diffs"]) {
-                args["include_diffs"] = UncheckedSendableValue(includeDiffs)
-            }
-            if flags["no-diffs"] != nil {
-                args["include_diffs"] = UncheckedSendableValue(false)
-            }
-            return .aliasCall(toolName: "oracle_send", args: args)
-
-        // Review: review <message> [--model <model>] [--name <name>] [--chat-id <id>] [--continue] [--paths <paths>] [--no-diffs]
-        // Code review mode - analyzes git diffs from selected files. Defaults to new_chat=true.
-        case "review":
-            let remaining = Array(parts.dropFirst())
-            let flags = parseFlagArgs(remaining)
-            let message = flags.positional.joined(separator: " ")
-            guard !message.isEmpty else {
-                throw CommandParseError.missingArgument("message")
-            }
-            var isNewChat = true // Default to new chat for review mode
-            if flags["continue"] != nil || flags["c"] != nil {
-                isNewChat = false
-            }
-            if let newChatValue = parseBoolFlag(flags["new-chat"] ?? flags["new_chat"]) {
-                isNewChat = newChatValue
-            }
-            var args: [String: UncheckedSendableValue] = [
-                "message": UncheckedSendableValue(message),
-                "new_chat": UncheckedSendableValue(isNewChat),
-                "mode": UncheckedSendableValue("review")
-            ]
-            if let model = flags["model"] ?? flags["m"] {
-                args["model"] = UncheckedSendableValue(model)
-            }
-            if let name = flags["chat-name"] ?? flags["chat_name"] ?? flags["name"] ?? flags["n"] {
-                args["chat_name"] = UncheckedSendableValue(name)
-            }
-            if let chatId = flags["chat-id"] ?? flags["chat_id"] ?? flags["c"] {
-                args["chat_id"] = UncheckedSendableValue(chatId)
-            }
-            if let includeDiffs = parseBoolFlag(flags["include-diffs"] ?? flags["include_diffs"]) {
-                args["include_diffs"] = UncheckedSendableValue(includeDiffs)
-            }
-            if flags["no-diffs"] != nil {
-                args["include_diffs"] = UncheckedSendableValue(false)
-            }
-            return .aliasCall(toolName: "oracle_send", args: args)
+        case "chat", "newchat", "plan", "review":
+            return try oracleSendAlias(command: first, parts: parts)
 
         // Chats: compatibility alias for live oracle session listing only.
         case "chats":
@@ -1934,6 +1792,66 @@ enum MCPCommandParser {
         default:
             throw CommandParseError.unknownCommand(first)
         }
+    }
+
+    /// Builds the `oracle_send` call of `chat`, `newchat`, `plan` and `review`.
+    ///
+    /// These flags work after the message:
+    /// - `--model <model>`, `-m <model>`
+    /// - `--chat-id <id>`, `-c <id>`
+    /// - `--new-chat=<bool>`, which overrides the command's own choice
+    /// - `--mode <mode>` in `chat` and `newchat`. `plan` and `review` keep their own mode.
+    /// - `--new` in `chat`
+    /// - `--continue`, or `-c` with or without an ID, in `plan` and `review`. Without an ID, the app continues the tab's
+    ///   current chat, or its latest one, and starts a chat when the tab has none.
+    ///
+    /// A flag for a chat name or for diffs is refused, because `oracle_send` has no field for it. Other flags are ignored.
+    private static func oracleSendAlias(command: String, parts: [String]) throws -> InteractiveCommand {
+        let flags = parseFlagArgs(Array(parts.dropFirst()))
+        // The parsed flags have no dashes, and `--n` is stored like `-n`.
+        func typed(_ name: String) -> String {
+            (name.count == 1 && parts.contains("-" + name) ? "-" : "--") + name
+        }
+        let unsupported = ["name", "chat-name", "chat_name", "n", "include-diffs", "include_diffs", "no-diffs", "no_diffs"]
+        if let name = unsupported.first(where: { flags.named[$0] != nil }) {
+            throw CommandParseError.invalidArgument("oracle_send does not support \(typed(name))")
+        }
+
+        let isPlanOrReview = command == "plan" || command == "review"
+        // `parseFlagArgs` stores "true" for a flag without a value.
+        let withValue = FlagParseResult(named: flags.named.filter { _, value in
+            value != "true" && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        })
+        let needValue = ["chat-id", "chat_id", "model", "m", "mode"] + (isPlanOrReview ? [] : ["c"])
+        if let name = needValue.first(where: { flags.named[$0] != nil && withValue.named[$0] == nil }) {
+            throw CommandParseError.missingArgument("value for \(typed(name))")
+        }
+        // This check comes last, because a flag before the message takes the message's first word as its value.
+        let message = flags.positional.joined(separator: " ")
+        guard !message.isEmpty else {
+            throw CommandParseError.missingArgument("message")
+        }
+
+        var isNewChat = command != "chat" || flags["new"] != nil
+        if isPlanOrReview, flags["continue"] != nil || flags["c"] != nil {
+            isNewChat = false
+        }
+        if let newChatValue = parseBoolFlag(flags["new-chat"]) {
+            isNewChat = newChatValue
+        }
+
+        var args: [String: UncheckedSendableValue] = [
+            "message": UncheckedSendableValue(message),
+            "new_chat": UncheckedSendableValue(isNewChat),
+            "mode": UncheckedSendableValue(isPlanOrReview ? command : withValue["mode"] ?? "chat")
+        ]
+        if let model = withValue["model"] ?? withValue["m"] {
+            args["model"] = UncheckedSendableValue(model)
+        }
+        if let chatID = withValue["chat-id"] ?? withValue["c"] {
+            args["chat_id"] = UncheckedSendableValue(chatID)
+        }
+        return .aliasCall(toolName: "oracle_send", args: args)
     }
 
     /// Result of parsing --flag value style arguments.
