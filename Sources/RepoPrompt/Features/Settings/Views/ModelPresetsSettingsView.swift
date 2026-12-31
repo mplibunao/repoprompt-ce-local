@@ -1,6 +1,10 @@
 import SwiftUI
 
 struct ModelPresetsSettingsView: View {
+    /// Shown wherever the presets for MCP can be switched off.
+    static let presetsOffDescription: LocalizedStringKey =
+        "For new chats, MCP asks the primary Oracle and any enabled additional Oracles by default."
+
     @ObservedObject var promptViewModel: PromptViewModel
     @ObservedObject var presetsManager = ModelPresetsManager.shared
 

@@ -364,7 +364,7 @@ struct MCPSettingsView: View {
                     }
                 }
             } else {
-                Text("MCP tools will use the current oracle model only")
+                Text(ModelPresetsSettingsView.presetsOffDescription)
                     .font(fontPreset.captionFont)
                     .foregroundColor(.secondary)
             }

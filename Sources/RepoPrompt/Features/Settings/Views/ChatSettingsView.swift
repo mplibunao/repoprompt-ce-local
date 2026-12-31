@@ -190,7 +190,7 @@ struct ChatSettingsView: View {
                     }
                 }
             } else {
-                Text("MCP tools will use the current oracle model only.")
+                Text(ModelPresetsSettingsView.presetsOffDescription)
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
