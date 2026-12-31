@@ -55,30 +55,26 @@ public enum ClaudeProviderJSONValue: Sendable, Equatable, Codable {
         switch value {
         case _ as NSNull:
             self = .null
-        case let value as Bool:
-            self = .bool(value)
-        case let value as Int:
-            self = .integer(value)
-        case let value as Double:
-            guard value.isFinite else {
-                throw JSONValueError.unsupportedValue(String(describing: value))
-            }
-            if let exactInteger = Int(exactly: value) {
+        // Swift's casts don't tell a Boolean from a number: Bool accepts 0 and 1, and Int accepts true
+        // and false. The type ID does, so it decides first. The cast to Int comes before the Double,
+        // because a Double can round integers above 2^53.
+        case let number as NSNumber:
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                self = .bool(number.boolValue)
+            } else if let exactInteger = number as? Int {
                 self = .integer(exactInteger)
             } else {
-                self = .double(value)
-            }
-        case let value as NSNumber:
-            if CFGetTypeID(value) == CFBooleanGetTypeID() {
-                self = .bool(value.boolValue)
-            } else if let exactInteger = Int(value.stringValue) {
-                self = .integer(exactInteger)
-            } else {
-                let double = value.doubleValue
+                let double = number.doubleValue
                 guard double.isFinite else {
-                    throw JSONValueError.unsupportedValue(value.stringValue)
+                    throw JSONValueError.unsupportedValue(number.stringValue)
                 }
-                self = .double(double)
+                // Long decimal literals such as 2517682166713237.98 arrive as NSDecimalNumber, which the cast
+                // to Int refuses even when the nearest Double is a whole number.
+                if let exactInteger = Int(exactly: double) {
+                    self = .integer(exactInteger)
+                } else {
+                    self = .double(double)
+                }
             }
         case let value as String:
             self = .string(value)

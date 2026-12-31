@@ -56,4 +56,33 @@ final class ClaudeSDKProtocolCodecTests: XCTestCase {
             "Delivery during a reply adds only a top-level priority, and a standard message has none"
         )
     }
+
+    func testToolInputKeepsNumbersAndBooleansThroughBothConversions() throws {
+        let line = Data(#"{"type":"control_request","request_id":"req-1","request":{"subtype":"can_use_tool","tool_name":"example_tool","input":{"offset":0,"limit":1,"values":[true,false,1.5,1234567890123456.5,9007199254740993,1e17]}}}"#.utf8)
+
+        guard case let .controlRequest(request) = try ClaudeSDKProtocolCodec.decodeLine(line) else {
+            XCTFail("Expected control request")
+            return
+        }
+        let input = try XCTUnwrap(request.request["input"])
+
+        // Compare enum cases, because Foundation treats 1 and true as equal.
+        XCTAssertEqual(input, .object([
+            "offset": .integer(0),
+            "limit": .integer(1),
+            "values": .array([
+                .bool(true),
+                .bool(false),
+                .double(1.5),
+                .double(1_234_567_890_123_456.5),
+                .integer(9_007_199_254_740_993),
+                .integer(100_000_000_000_000_000)
+            ])
+        ]))
+        XCTAssertEqual(
+            try ClaudeProviderJSONValue(any: input.foundationObject()),
+            input,
+            "Bool, Int and Double from foundationObject() keep value and type through Swift's bridge, as in the app's reply"
+        )
+    }
 }
