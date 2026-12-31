@@ -112,6 +112,22 @@ public enum GitRepositoryLayoutResolver {
         )
     }
 
+    /// The Git directory that all checkouts of one repository share, or nil if `folder` isn't the top of a checkout.
+    static func commonGitDirectory(ofCheckoutAt folder: URL) -> String? {
+        resolve(atWorkTreeRoot: folder).map { GitRepoRootAuthorization.canonicalPath($0.commonDir.path) }
+    }
+
+    /// The closest folder at or above `path` that is the top of a Git checkout.
+    static func checkoutFolder(containing path: String) -> URL? {
+        sequence(first: URL(fileURLWithPath: path)) { $0.path == "/" ? nil : $0.deletingLastPathComponent() }
+            .first { commonGitDirectory(ofCheckoutAt: $0) != nil }
+    }
+
+    /// Whether `worktree` belongs to the repository whose checkout is `folder`.
+    static func belongsToSameRepository(_ worktree: GitWorktreeDescriptor, asCheckoutAt folder: URL) -> Bool {
+        commonGitDirectory(ofCheckoutAt: folder) == GitRepoRootAuthorization.canonicalPath(worktree.repository.commonGitDir)
+    }
+
     // MARK: - Private Helpers
 
     /// Parse a gitfile to extract the git directory path.

@@ -3460,7 +3460,7 @@ extension MCPServerViewModel {
     /// The review target that a discovery run's exact tab snapshot imposes on `git` calls that
     /// name no repository. Runs started through `context_builder` always carry a frozen target.
     /// Runs started from the Context Builder panel carry none: in a tab without a worktree owner
-    /// they keep the first-root default (`nil`), and in an Agent session's tab or a tab with its
+    /// they keep the ordinary default (`nil`), and in an Agent session's tab or a tab with its
     /// own worktree scope they are refused.
     static func implicitContextBuilderGitTarget(
         for resolved: ResolvedTabContextSnapshot

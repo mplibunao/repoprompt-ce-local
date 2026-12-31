@@ -13,6 +13,14 @@ struct MCPContextBuilderGitReviewAdmission {
     let implicitRepositories: [GitRepoDescriptor]?
     let preferredDefaultRepository: GitRepoDescriptor?
     let publicationFence: MCPContextBuilderGitPublicationFence?
+
+    /// The default for a selector such as `@main` in a run with a frozen target, or nil without one. If the frozen
+    /// checkout is gone, no other repository replaces it.
+    func frozenDefaultRepository() throws -> GitRepoDescriptor? {
+        guard target != nil else { return nil }
+        guard let preferredDefaultRepository else { throw MCPContextBuilderGitReviewPolicyError.frozenDefaultUnavailable }
+        return preferredDefaultRepository
+    }
 }
 
 struct MCPContextBuilderGitPublishedOutcome {
@@ -26,6 +34,7 @@ enum MCPContextBuilderGitReviewPolicyError: Equatable, LocalizedError {
     /// The run froze no target, so only explicit calls that publish nothing are admitted.
     case targetNotFrozen(ContextBuilderReviewTargetUnavailableReason)
     case targetUnavailable(ContextBuilderReviewTargetUnavailableReason)
+    case frozenDefaultUnavailable
     case publicationOutsideFrozenTarget
     case implicitMultiRepositoryOperation
     case publishedRepositoryMismatch
@@ -41,6 +50,9 @@ enum MCPContextBuilderGitReviewPolicyError: Equatable, LocalizedError {
             "\(reason.localizedDescription) \(Self.explicitInspectionGuidance)"
         case let .targetUnavailable(reason):
             reason.localizedDescription
+        case .frozenDefaultUnavailable:
+            "\(ContextBuilderReviewTargetUnavailableReason.checkoutIdentityChanged.localizedDescription) "
+                + "Name a repository with repo_key, or with a root's name in repo_root, and omit artifacts."
         case .publicationOutsideFrozenTarget:
             "Context Builder Git artifacts may only be published for the frozen selected repository target."
         case .implicitMultiRepositoryOperation:
