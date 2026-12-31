@@ -128,14 +128,17 @@ final class AgentOraclePillRoutingTests: XCTestCase {
             AgentOraclePillLogic.latestSession(in: eligible, streamingSessionIDs: [])?.id,
             previous.id
         )
-        XCTAssertEqual(AgentOraclePillLogic.reconciledPresentedSessionID(
-            currentSessionID: previous.id,
-            isExplicit: false,
-            currentWorkspaceID: workspaceID,
-            sameTabSessions: sessions,
-            eligibleSessions: eligible,
-            streamingSessionIDs: []
-        ), previous.id)
+        // The popover keeps a finished chat without an owner, although only the agent's own chat is eligible.
+        for (shown, expected) in [(previous, previous), (legacy, legacy), (otherAgent, previous)] {
+            XCTAssertEqual(AgentOraclePillLogic.reconciledPresentedSessionID(
+                currentSessionID: shown.id,
+                isExplicit: false,
+                currentWorkspaceID: workspaceID,
+                sameTabSessions: sessions,
+                eligibleSessions: eligible,
+                streamingSessionIDs: []
+            ), expected.id, shown.name)
+        }
     }
 
     func testCurrentRunOracleDisplacesHistoryOnlyWhenRenderableOrStreaming() {
@@ -782,6 +785,53 @@ final class AgentOraclePillRoutingTests: XCTestCase {
         XCTAssertEqual(AgentOraclePillLogic.latestStreamingSession(in: chats, streamingSessionIDs: [other.id])?.id, primary.id)
     }
 
+    func testRunningUnownedChatsJoinTheAgentsOwnButItsRunningCardPrefersItsOwn() {
+        let agent = UUID()
+        let run = UUID()
+        let answer = [StoredMessage(isUser: false, rawText: "Answer")]
+        let group = OracleGroupMembership(groupID: UUID(), members: [UUID(), UUID()].map { .init(chatID: $0, modelRaw: "model") })
+        let primary = ChatSession(id: group.members[0].chatID, name: "Finished primary", messages: answer, oracleGroup: group)
+        let sibling = ChatSession(id: group.members[1].chatID, name: "Running sibling", oracleGroup: group)
+        let finished = ChatSession(name: "Finished", messages: answer)
+        let otherAgent = ChatSession(agentModeSessionID: UUID(), agentModeRunID: UUID(), name: "Other agent")
+        let otherRun = ChatSession(agentModeRunID: UUID(), name: "Other run")
+        let streaming = Set([sibling, otherAgent, otherRun].map(\.id))
+
+        let cases: [(name: String, agent: UUID?, historyRun: UUID?)] = [
+            ("this run's chat", agent, run),
+            ("an earlier run's chat", agent, UUID()),
+            ("a chat without a run", nil, nil)
+        ]
+        for item in cases {
+            let own = ChatSession(agentModeSessionID: agent, agentModeRunID: item.historyRun, name: "Own", savedAt: .distantPast, messages: answer)
+            func eligibleSessions(streaming: Set<UUID>) -> [ChatSession] {
+                AgentOraclePillLogic.eligibleSessions(
+                    sessions: [primary, finished, own, otherAgent, sibling, otherRun],
+                    streamingSessionIDs: streaming,
+                    liveMessageCount: { _ in nil },
+                    activeAgentSessionID: item.agent,
+                    activeRunID: run
+                )
+            }
+            let eligible = eligibleSessions(streaming: streaming)
+            XCTAssertEqual(eligible.map(\.name), ["Own", "Finished primary", "Running sibling"], item.name)
+            XCTAssertNil(AgentOraclePillLogic.runningCardSession(in: eligible, streamingSessionIDs: streaming), item.name)
+            // While the agent's chat and a client's newer one both run, the pill opens the client's, and a click on the
+            // agent's running card opens the agent's.
+            let bothStreaming = streaming.union([own.id])
+            let bothEligible = eligibleSessions(streaming: bothStreaming)
+            XCTAssertEqual(
+                AgentOraclePillLogic.latestSession(in: bothEligible, streamingSessionIDs: bothStreaming)?.id, primary.id, item.name
+            )
+            XCTAssertEqual(
+                AgentOraclePillLogic.runningCardSession(in: bothEligible, streamingSessionIDs: bothStreaming)?.id, own.id, item.name
+            )
+        }
+        XCTAssertEqual(
+            AgentOraclePillLogic.runningCardSession(in: [primary, sibling], streamingSessionIDs: streaming)?.id, primary.id, "No chat of the agent"
+        )
+    }
+
     func testLatestStreamingSessionDoesNotFallbackToStaleCompletedSession() {
         let workspaceID = UUID()
         let tabID = UUID()
@@ -1159,6 +1209,51 @@ final class AgentOraclePillRoutingTests: XCTestCase {
                 await stop()
                 XCTAssertEqual(oracle.activeQueryId(for: selected.id), replacement)
                 await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+            }
+        }
+
+        func testAClientsRunningAnswerIsInTheAgentsMenuUntilItStops() async throws {
+            for isGroup in [false, true] {
+                let fixture = try await makeFixture()
+                defer { fixture.cleanup() }
+                let oracle = fixture.oracleViewModel
+                let (pill, group) = installGroup(in: fixture)
+                // An MCP client's chats have no owner.
+                for index in oracle.sessions.indices {
+                    oracle.sessions[index].agentModeSessionID = nil
+                    oracle.sessions[index].agentModeRunID = nil
+                    if !isGroup {
+                        oracle.sessions[index].oracleGroup = nil
+                    }
+                }
+                let running = oracle.sessions[1]
+                let entry = oracle.sessions[isGroup ? 0 : 1].id
+                let own = ChatSession(
+                    workspaceID: fixture.workspace.id, composeTabID: fixture.tabID, agentModeSessionID: pill.activeAgentSessionID,
+                    agentModeRunID: pill.activeRunID, messages: running.messages
+                )
+                let otherTab = ChatSession(workspaceID: fixture.workspace.id, composeTabID: fixture.otherTabID, messages: [])
+                oracle.sessions += [own, otherTab]
+                XCTAssertEqual(pill.menuSessions(showing: own).map(\.id), [own.id])
+
+                let models = ["Client", "Other tab"].map { AIModel.openaiCustom(name: $0) }
+                let streams = installStreams(in: fixture, models: models)
+                defer { streams.forEach { $0.finish() } }
+                await oracle.sendMessage("Question", sessionID: running.id, overrideModel: models[0])
+                await oracle.sendMessage("Question", sessionID: otherTab.id, overrideModel: models[1])
+                XCTAssertEqual(oracle.streamingSessions, [running.id, otherTab.id])
+                XCTAssertEqual(Set(pill.menuSessions(showing: own).map(\.id)), [own.id, entry], "group: \(isGroup)")
+                XCTAssertEqual(pill.laneButtons(for: entry).lanes.map(\.id), isGroup ? group.members.map(\.chatID) : [])
+
+                let choice = AgentOraclePill.PopoverPresentation(anchor: running, isExplicit: false, route: .standard)
+                let stop = try XCTUnwrap(pill.stopAction(for: choice))
+                await stop()
+                XCTAssertEqual(oracle.streamingSessions, [otherTab.id])
+                XCTAssertEqual(pill.menuSessions(showing: own).map(\.id), [own.id], "group: \(isGroup)")
+                XCTAssertEqual(pill.presentedSession(for: choice)?.id, running.id, "The popover keeps the chat, group: \(isGroup)")
+                XCTAssertEqual(oracle.sessions.first { $0.id == own.id }?.messages, own.messages)
+                await oracle.cancelAllActiveSessionStreams(skipPartialParseAndSave: true)
+                await oracle.drainTrackedAutosaves(for: fixture.workspace.id)
             }
         }
 
