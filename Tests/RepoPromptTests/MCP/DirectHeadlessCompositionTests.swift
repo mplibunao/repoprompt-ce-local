@@ -713,4 +713,41 @@ final class DirectHeadlessCompositionTests: XCTestCase {
             XCTAssertTrue(String(describing: error).contains("endpoint identity changed"), String(describing: error))
         }
     }
+
+    /// The bound folder isn't a repository, so a call that passes the check gets an empty list.
+    func testHeadlessGitShowChecksTheRevisionFirst() async throws {
+        let sentence = "Invalid Git revision operand: expected a nonempty revision, not an option or control characters."
+        try await checkInstalledCalls(replies: [
+            ("git", ["op": "show"], #"{"op":"show","repositories":[]}"#)
+        ], refusals: [
+            ("git", ["op": "show", "ref": "--stat"], sentence),
+            ("git", ["op": "show", "ref": ""], sentence),
+            ("git", ["op": "show", "ref": "HEAD\n"], sentence)
+        ])
+    }
+
+    func testHeadlessGitShowReadsTheRequestedRevision() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "HeadlessGitShow")
+        defer { fixture.cleanup() }
+        try await withInstalledTools { folder, call in
+            try fixture.initializeRepository(at: folder)
+            for (contents, message) in [("one\n", "Initial commit"), ("one\ntwo\n", "Second commit")] {
+                try fixture.write(contents, to: "README.md", at: folder)
+                try fixture.stage("README.md", at: folder)
+                try fixture.commit(message, at: folder)
+            }
+            // With a file of the same name, `HEAD` must still be read as the revision.
+            try fixture.write("collision\n", to: "HEAD", at: folder)
+
+            let requests: [(arguments: [String: Value], message: String)] = [
+                (["op": "show", "ref": "HEAD"], "Second commit"),
+                (["op": "show"], "Second commit"),
+                (["op": "show", "ref": "HEAD~1"], "Initial commit")
+            ]
+            for (arguments, message) in requests {
+                let reply = try await String(decoding: JSONEncoder().encode(call("git", arguments)), as: UTF8.self)
+                XCTAssertTrue(reply.contains(message), "\(arguments) replied: \(reply)")
+            }
+        }
+    }
 }

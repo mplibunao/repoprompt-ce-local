@@ -245,7 +245,10 @@ actor DirectHeadlessVersionControlBackend: DomainVersionControlCapabilityBackend
         switch op {
         case "status": command = ["status", "--short", "--branch"]
         case "log": command = ["log", "--oneline", "-n", String(max(1, min(args["count"]?.intValue ?? 10, 100)))]
-        case "show": command = ["show", "--no-ext-diff", "--no-textconv", args["ref"]?.stringValue ?? "HEAD"]
+        case "show":
+            let ref = args["ref"]?.stringValue ?? "HEAD"
+            try GitRevisionArgument.validate(ref)
+            command = ["show", "--no-ext-diff", "--no-textconv", ref, "--"]
         case "blame":
             guard let path = args["path"]?.stringValue else { throw MCPError.invalidParams("blame requires path") }
             command = ["blame", "--", path]
