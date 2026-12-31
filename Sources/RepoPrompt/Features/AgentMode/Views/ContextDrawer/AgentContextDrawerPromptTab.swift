@@ -86,14 +86,9 @@ struct AgentContextDrawerPromptTab: View {
                 modelCoordinator.cancelLoading(keepLoadedModel: true)
             }
         }
-        .onReceive(exportContext.selectionChangesPublisher) { change in
-            guard !isSwitchBlankingSelectedFiles, !exportContext.promptManager.isSwitchingComposeTab else { return }
-            handleSelectionChange(change, isVisible: true)
-        }
-        .onChange(of: exportContext.modelRequestIdentity) { _, _ in
-            guard !isSwitchBlankingSelectedFiles, !exportContext.promptManager.isSwitchingComposeTab else { return }
-            resetOrRefresh(isVisible: true)
-        }
+        .onReceive(exportContext.selectionChangesPublisher) { change in handleSelectionChange(change) }
+        .onChange(of: exportContext.modelRequestIdentity) { _, _ in resetOrRefresh() }
+        .onChange(of: promptManager.isSwitchingComposeTab) { _, isSwitching in handleTabSwitchChange(isSwitching) }
         .onChange(of: state.selectedPresetID) { _, _ in
             guard !isSwitchBlankingSelectedFiles, !exportContext.promptManager.isSwitchingComposeTab else { return }
             copyStatus = .idle
@@ -136,20 +131,22 @@ struct AgentContextDrawerPromptTab: View {
         )
     }
 
-    private func resetOrRefresh(isVisible: Bool) {
+    private func resetOrRefresh() {
         guard !isSwitchBlankingSelectedFiles, !exportContext.promptManager.isSwitchingComposeTab else { return }
         modelCoordinator.invalidate()
-        if isVisible {
-            refreshIfNeeded(flushPendingUI: false)
-        }
+        refreshIfNeeded(flushPendingUI: false)
     }
 
-    private func handleSelectionChange(_ change: WorkspaceSelectionCoordinator.Change, isVisible: Bool) {
+    private func handleSelectionChange(_ change: WorkspaceSelectionCoordinator.Change) {
         guard exportContext.tabMatchesSelectionChange(change) else { return }
-        if isVisible {
-            refreshIfNeeded(force: true, preserveDisplayedModel: true, flushPendingUI: false)
-        } else {
-            modelCoordinator.invalidate()
+        refreshIfNeeded(force: true, preserveDisplayedModel: true, flushPendingUI: false)
+    }
+
+    private func handleTabSwitchChange(_ isSwitching: Bool) {
+        // Changes during the switch were ignored. The file view can lack files that weren't found, so storing what
+        // it shows would drop them.
+        if !isSwitching {
+            refreshIfNeeded(preserveDisplayedModel: true, flushPendingUI: false)
         }
     }
 

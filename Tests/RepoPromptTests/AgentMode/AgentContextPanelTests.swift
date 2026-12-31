@@ -39,6 +39,53 @@ import XCTest
             XCTAssertEqual(stage.storedFiles(of: tabs[0]), [files[0]])
         }
 
+        func testPromptCountsTheFilesSelectedJustBeforeATabSwitchEnds() async throws {
+            let stage = try await makeStage()
+            let (window, tab) = (stage.window, stage.workspace.composeTabs[1])
+            // An automatic count that starts early in the switch would be held in place of the final one.
+            let counter = window.promptManager.tokenCountingViewModel
+            counter.suspendAutomaticRecounts()
+            defer { counter.resumeAutomaticRecounts() }
+            window.promptManager.updateCodeMapUsage(.selected)
+            let list = AgentSelectedFilesModelCoordinator()
+            let (context, _) = openPanel(of: window, browseModel: makeBrowseModel(for: window), list: list, tab: .prompt)
+            try await waitUntil("the first tab's list") { list.completedModelMatches(context.modelRequestIdentity) }
+
+            // The drawer has to see both lists of files before the switch ends. Otherwise Prompt's ordinary change
+            // handler can pick up the new files after the switch.
+            let previous = AgentModePerfDiagnostics.debugProcessOverrideEnabled
+            AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(true)
+            defer { AgentModePerfDiagnostics.setDebugProcessOverrideEnabled(previous) }
+            func redrawPanel() async -> Bool {
+                func draws() -> Int {
+                    let counters = AgentModePerfDiagnostics.debugStateSnapshot(lineLimit: 1)["counters"] as? [String: Int]
+                    return counters?["ui.body.contextDrawer"] ?? 0
+                }
+                let before = draws()
+                window.promptManager.objectWillChange.send()
+                return await isTrueSoon { draws() > before }
+            }
+
+            let identity = WorkspaceSelectionIdentity(workspaceID: stage.workspace.id, tabID: tab.id)
+            let selection = StoredSelection(selectedPaths: stage.files)
+            await switchTab(to: tab, of: window, until: "Prompt has ignored the new selection") {
+                guard await self.isTrueSoon({ list.completedModelMatches(context.modelRequestIdentity) }),
+                      await redrawPanel() else { return false }
+                _ = await window.selectionCoordinator.persistSelection(selection, for: identity, source: .mcpTabContext)
+                guard await redrawPanel() else { return false }
+                // The drawer loads new files itself until it has drawn the first list. Then only Prompt is left to do it.
+                return !list.isLoading && !list.completedModelMatches(context.modelRequestIdentity)
+            }
+
+            let request = context.modelRequestIdentity
+            XCTAssertEqual(request.codeMapUsage, .selected)
+            XCTAssertEqual(request.exportContextIdentity.selection, selection)
+            try await waitUntil("Prompt to resolve both files in tab Two") { list.completedModelMatches(request) }
+            // Both files are plain text. Zero distinguishes a completed count from a dash.
+            XCTAssertEqual(list.displayedFileCodemapCountReadiness(for: request), .init(file: .known(2), codemap: .known(0)))
+            XCTAssertEqual(window.workspaceManager.composeTab(for: identity)?.selection, selection)
+        }
+
         /// The file view doesn't have a file that is gone for the moment. The panel must not store it over the tab.
         func testAFileThatIsGoneForTheMomentStaysSelectedAfterATabSwitch() async throws {
             let stage = try await makeStage(filesOfTabTwo: ["2.txt", "gone.txt"])
@@ -480,10 +527,10 @@ import XCTest
 
         private func openPanel(
             of window: WindowState, browseModel: AgentContextFileBrowseModel,
-            list: AgentSelectedFilesModelCoordinator? = nil
+            list: AgentSelectedFilesModelCoordinator? = nil, tab: AgentContextDrawerUIStore.Tab = .files
         ) -> (AgentContextExportViewContext, AgentContextDrawerDetailStore) {
             let store = AgentContextDrawerUIStore()
-            store.open(tab: .files)
+            store.open(tab: tab)
             store.detail.keepsAddActionForTesting = true
             let panel = NSHostingView(rootView: AgentContextControlDrawerView(
                 drawerStore: store,
