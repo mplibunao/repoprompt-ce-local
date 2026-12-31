@@ -559,6 +559,18 @@ final class AgentComposerSubmissionAttemptTests: XCTestCase {
         XCTAssertNil(effects.blockedMessage)
     }
 
+    func testDraftStillHoldsASentTextOnlyAtItsStartOrEnd() {
+        let cases: [(label: String, draft: String, sentText: String, expected: Bool)] = [
+            ("continued after the text", "Check the diff\nand the tests", " Check the diff\n", true),
+            ("continued before it", "First of all, check the diff ", "check the diff", true),
+            ("replaced, the text ends a longer word", "eyes", "yes", false),
+            ("replaced, the text is in the middle", "say yes now", "yes", false)
+        ]
+        for (label, draft, sentText, expected) in cases {
+            XCTAssertEqual(AgentComposerDraftRestorationReducer.draft(draft, stillHolds: sentText), expected, label)
+        }
+    }
+
     private func makeWindow() async throws -> WindowState {
         let previousAutoStart = GlobalSettingsStore.shared.mcpAutoStart()
         GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)

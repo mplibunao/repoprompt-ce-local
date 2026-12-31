@@ -3409,6 +3409,113 @@
             }
         }
 
+        // MARK: - First message with New worktree
+
+        /// The user closes the window while the new chat's tab opens. Only the tab where the message was
+        /// typed has it then, and that tab has no chat. The user has replaced the text there meanwhile, and
+        /// the new one happens to start with the same letters. Both must be kept.
+        func testInterruptedFirstWorktreeSendKeepsTheDraftDuringActivation() async throws {
+            try await withSavedTabFixture(savedFile: .missing, selectsTab: true, linksTab: false) { fixture in
+                let viewModel = fixture.viewModel
+                viewModel.storeEditorDraftText(for: fixture.tabID, " yes\n")
+                let opening = PreparationGate()
+                defer { opening.open() }
+                let send = try beginFirstWorktreeSend(in: fixture) {
+                    let newTabID = await viewModel.createAndActivateSessionTab()
+                    await opening.enterAndWait()
+                    return newTabID
+                }
+                await fulfillment(of: [opening.firstEntry], timeout: Self.waitTimeout)
+                viewModel.storeEditorDraftText(for: fixture.tabID, "yesterday's plan")
+                let message = AgentUnsentMessage(text: " yes\n\nyesterday's plan", images: [], taggedFiles: [], workflowID: nil)
+
+                fixture.window.beginClose()
+                opening.open()
+                let result = await send.value
+
+                XCTAssertFalse(result.isAcceptedSubmission)
+                XCTAssertNotNil(
+                    fixture.window.workspaceManager.activeAgentSessionID(forTabID: fixture.tabID, inWorkspaceID: fixture.workspace.id),
+                    "The tab needs a chat before the close cancels the running work."
+                )
+                XCTAssertEqual(viewModel.sessions[fixture.tabID]?.unsentMessage, message)
+                await fixture.window.tearDown()
+                try await assertTab(fixture.tabID, of: fixture, reopensWith: message)
+            }
+        }
+
+        /// The user confirms a switch while the app prepares the worktree. The message must be back in its tab
+        /// before the switch goes on and cancels the running work. The other workspace has a tab with the same
+        /// ID, whose chat must stay as it is.
+        func testInterruptedFirstWorktreeSendKeepsTheOriginalMessageWhenSwitchingWorkspaces() async throws {
+            try await withSavedTabFixture(savedFile: .missing, selectsTab: true, linksTab: false) { fixture in
+                let viewModel = fixture.viewModel
+                let tabID = fixture.tabID
+                let preparing = PreparationGate()
+                defer { preparing.open() }
+                let held = try await beginFirstWorktreeSendWithAttachments(
+                    in: fixture,
+                    draftText: "  Check the diff\n\nThen the tests \n",
+                    holdingAt: preparing
+                )
+                let source = viewModel.session(for: tabID)
+
+                let target = try await makeOtherWorkspace(fixture, withSameTabID: true)
+                let declined = try await requestSwitch(of: fixture, to: target, allow: false)
+                XCTAssertFalse(declined.didSwitch)
+                XCTAssertTrue(source.isComposerSubmissionInFlight, "Declining must leave the send alone.")
+                XCTAssertNil(source.activeAgentSessionID, "Declining must leave the send alone.")
+                let switched = try await requestSwitch(of: fixture, to: target, allow: true) {
+                    XCTAssertNotNil(
+                        fixture.window.workspaceManager.activeAgentSessionID(forTabID: tabID, inWorkspaceID: fixture.workspace.id),
+                        "The tab needs a chat before the switch cancels the running work."
+                    )
+                    XCTAssertFalse(source.isComposerSubmissionInFlight, "The send must end before the switch goes on.")
+                }
+                XCTAssertTrue(switched.didSwitch, "Precondition: the window switched. \(switched.message ?? "")")
+                try await waitUntil("Agent Mode drops the sessions") { !viewModel.hasPendingWorkspaceSwitchDiscard }
+                preparing.open()
+                let result = await held.send.value
+
+                XCTAssertFalse(result.isAcceptedSubmission)
+                let shown = await viewModel.ensureSessionReady(tabID: tabID)
+                XCTAssertEqual(shown.items.map(\.text), [Self.otherChatText], "The other workspace shows its own chat.")
+                XCTAssertNil(shown.unsentMessage, "The message must not turn up in the other workspace.")
+                try await assertTab(tabID, of: fixture, reopensWith: held.message)
+                try await assertTab(held.newTabID, of: fixture, reopensWith: nil, "the new chat")
+            }
+        }
+
+        /// The user closes the window while the app prepares the worktree. The new chat's tab has copies of
+        /// the attachments then. It keeps what the user adds there, also a workflow chosen again.
+        func testInterruptedFirstWorktreeSendKeepsTheOriginalMessageWhenClosingTheWindow() async throws {
+            try await withSavedTabFixture(savedFile: .missing, selectsTab: true, linksTab: false) { fixture in
+                let viewModel = fixture.viewModel
+                let preparing = PreparationGate()
+                defer { preparing.open() }
+                let held = try await beginFirstWorktreeSendWithAttachments(in: fixture, draftText: nil, holdingAt: preparing)
+
+                viewModel.storeEditorDraftText(for: held.newTabID, "Typed in the new chat")
+                viewModel.addPendingTaggedFile(tabID: held.newTabID, relativePath: "Package.swift")
+                viewModel.selectWorkflow(AgentWorkflow.review.definition)
+                let addedInNewTab = AgentUnsentMessage(
+                    text: "Typed in the new chat",
+                    images: [],
+                    taggedFiles: viewModel.session(for: held.newTabID).pendingTaggedFileAttachments
+                        .filter { $0.relativePath == "Package.swift" },
+                    workflowID: AgentWorkflow.review.definition.id
+                )
+                fixture.window.beginClose()
+                preparing.open()
+                let result = await held.send.value
+
+                XCTAssertFalse(result.isAcceptedSubmission)
+                await fixture.window.tearDown()
+                try await assertTab(fixture.tabID, of: fixture, reopensWith: held.message)
+                try await assertTab(held.newTabID, of: fixture, reopensWith: addedInNewTab, "the new chat")
+            }
+        }
+
         // MARK: - Leaving a chat that isn't saved yet
 
         /// A message sent just before a workspace switch is still waiting for its delayed save when
@@ -4586,11 +4693,7 @@
 
         /// With `withSameTabID`, the other workspace has a tab with the fixture's tab ID and a saved
         /// chat of its own.
-        private func switchToAnotherWorkspace(
-            _ fixture: SavedTabFixture,
-            withSameTabID: Bool = false,
-            openingTheGate: Bool = false
-        ) async throws -> WorkspaceModel {
+        private func makeOtherWorkspace(_ fixture: SavedTabFixture, withSameTabID: Bool) async throws -> WorkspaceModel {
             let manager = fixture.window.workspaceManager
             let target = addTemporaryWorkspace("Switch target", repoPaths: fixture.workspace.repoPaths, to: manager)
             if withSameTabID {
@@ -4601,8 +4704,127 @@
                 manager.workspaces[index].composeTabs = [ComposeTabState(id: fixture.tabID, name: "Other tab", activeAgentSessionID: chat.id)]
                 manager.workspaces[index].activeComposeTabID = fixture.tabID
             }
+            return target
+        }
+
+        private func switchToAnotherWorkspace(
+            _ fixture: SavedTabFixture,
+            withSameTabID: Bool = false,
+            openingTheGate: Bool = false
+        ) async throws -> WorkspaceModel {
+            let target = try await makeOtherWorkspace(fixture, withSameTabID: withSameTabID)
             try await switchWorkspace(of: fixture, to: target.id, openingTheGate: openingTheGate)
             return target
+        }
+
+        /// Asks for a switch as the user does while work is running, and answers the confirmation.
+        /// `onceAnswered` runs right after the answer, before the switch goes on.
+        private func requestSwitch(
+            of fixture: SavedTabFixture,
+            to target: WorkspaceModel,
+            allow: Bool,
+            onceAnswered check: () -> Void = {}
+        ) async throws -> WorkspaceSwitchResult {
+            let manager = fixture.window.workspaceManager
+            let workspace = try XCTUnwrap(manager.workspace(withID: target.id))
+            let request = Task { await manager.requestWorkspaceSwitch(to: workspace) }
+            defer { request.cancel() }
+            try await waitUntil("the switch asks for confirmation") { manager.pendingSwitchConfirmation != nil }
+            try manager.resolveSwitchConfirmation(id: XCTUnwrap(manager.pendingSwitchConfirmation).id, allow: allow)
+            check()
+            return await request.value
+        }
+
+        /// Sends what the fixture's tab holds as the first message of a new chat with New worktree, the way
+        /// the composer does. No turn may start.
+        private func beginFirstWorktreeSend(
+            in fixture: SavedTabFixture,
+            openingTab: @escaping @MainActor () async -> UUID?
+        ) throws -> Task<AgentModeViewModel.UserTurnSubmissionResult, Never> {
+            let viewModel = fixture.viewModel
+            let source = viewModel.session(for: fixture.tabID)
+            viewModel.selectInitialStartLocation(.newWorktree, for: fixture.tabID)
+            let target = try XCTUnwrap(viewModel.makeComposerSubmitTarget(tabID: fixture.tabID, session: source))
+            XCTAssertEqual(target.route, .createAgentSessionFromSourceTab, "Precondition: the tab has no chat.")
+            XCTAssertEqual(target.expectedInitialStartLocation, .newWorktree, "Precondition: New worktree is chosen.")
+            var latch = AgentComposerSubmissionLatch()
+            let attempt = try XCTUnwrap(latch.begin(target: target, rawDraftSnapshot: source.draftText))
+            guard case let .claimed(claim) = viewModel.claimComposerSubmitAttempt(attempt) else {
+                throw WaitTimeout(description: "The first send was refused before it could open a tab.")
+            }
+            viewModel.test_submitUserTurnResultOverride = { _, _, _ in
+                XCTFail("A withdrawn send must not start a turn.")
+                return .submitted
+            }
+            return Task {
+                await viewModel.executeComposerSubmitAttempt(
+                    text: attempt.rawDraftSnapshot.trimmingCharacters(in: .whitespacesAndNewlines),
+                    claim: claim,
+                    createAndActivateSessionTab: openingTab
+                )
+            }
+        }
+
+        /// Fills the fixture's tab with an image, a tagged file and a workflow, and `draftText` if there is one,
+        /// and sends that as the first message with New worktree. Returns once the new chat's tab is open and
+        /// holds the copies. The send then waits at `preparing`.
+        private func beginFirstWorktreeSendWithAttachments(
+            in fixture: SavedTabFixture,
+            draftText: String?,
+            holdingAt preparing: PreparationGate
+        ) async throws -> (
+            message: AgentUnsentMessage,
+            newTabID: UUID,
+            send: Task<AgentModeViewModel.UserTurnSubmissionResult, Never>
+        ) {
+            fixture.gate.open()
+            let viewModel = fixture.viewModel
+            let tabID = fixture.tabID
+            let source = viewModel.session(for: tabID)
+            let imageURL = fixture.rootURL.appendingPathComponent("first.png")
+            try Data("first".utf8).write(to: imageURL)
+            source.pendingImageAttachments = [AgentImageAttachment(source: .localFile(path: imageURL.path))]
+            viewModel.addPendingTaggedFile(tabID: tabID, relativePath: "README.md")
+            viewModel.selectWorkflow(AgentWorkflow.review.definition)
+            if let draftText {
+                viewModel.storeEditorDraftText(for: tabID, draftText)
+            }
+            let message = try XCTUnwrap(source.unsentMessage)
+            viewModel.test_beforeFirstSendDecision = { await preparing.enterAndWait() }
+            let send = try beginFirstWorktreeSend(in: fixture) { await viewModel.createAndActivateSessionTab() }
+            await fulfillment(of: [preparing.firstEntry], timeout: Self.waitTimeout)
+            let newTabID = try XCTUnwrap(viewModel.currentTabID)
+            XCTAssertNotEqual(newTabID, tabID, "Precondition: the new chat's tab is open.")
+            let destination = viewModel.session(for: newTabID)
+            XCTAssertEqual(destination.pendingImageAttachments, message.images, "Precondition: the new chat has the copies.")
+            return (message, newTabID, send)
+        }
+
+        /// Checks what the tab's message box holds once its workspace opens again: in the file of the chat
+        /// that the tab links to, and in another window whose editor shows the draft twice.
+        private func assertTab(
+            _ tabID: UUID,
+            of fixture: SavedTabFixture,
+            reopensWith message: AgentUnsentMessage?,
+            _ label: String = ""
+        ) async throws {
+            await AgentSavedChats.shared.waitForAllWrites()
+            let workspace = try XCTUnwrap(fixture.window.workspaceManager.workspace(withID: fixture.workspace.id))
+            guard let chatID = workspace.composeTabs.first(where: { $0.id == tabID })?.activeAgentSessionID else {
+                return XCTFail("The tab has no chat, so its message is lost: \(label).")
+            }
+            let saved = try await AgentSessionDataService.shared.loadAgentSession(id: chatID, for: workspace)
+            XCTAssertEqual(saved?.unsentMessage, message, label)
+            XCTAssertEqual(saved?.transcript?.turns.count ?? 0, 0, "Nothing was sent: \(label).")
+            await withSecondWindow(fixture, opening: workspace) { second in
+                let viewModel = second.agentModeViewModel
+                let reopened = await viewModel.ensureSessionReady(tabID: tabID)
+                let text = message?.text ?? ""
+                XCTAssertEqual(viewModel.mergeDraftForEditor(tabID: tabID, editorText: nil), text, label)
+                XCTAssertEqual(viewModel.mergeDraftForEditor(tabID: tabID, editorText: text), text, label)
+                XCTAssertEqual(reopened.unsentMessage, message, label)
+                XCTAssertTrue(reopened.items.isEmpty, "Nothing was sent: \(label).")
+            }
         }
 
         /// Switches the fixture's window and waits until Agent Mode has dropped the sessions of the
@@ -4672,22 +4894,25 @@
             return session
         }
 
-        /// Opens another window on the fixture's workspace and tab for `body`, then closes it.
+        /// Opens another window on the fixture's workspace for `body`, then closes it. The window shows the
+        /// workspace as the fixture made it, or `later`, the same workspace with the changes made since.
         private func withSecondWindow(
             _ fixture: SavedTabFixture,
+            opening later: WorkspaceModel? = nil,
             _ body: (WindowState) async throws -> Void
         ) async {
+            let workspace = later ?? fixture.workspace
             let previous = GlobalSettingsStore.shared.mcpAutoStart()
             GlobalSettingsStore.shared.setMCPAutoStart(false, commit: false)
             let second = WindowState()
             WindowStatesManager.shared.registerWindowState(second)
             GlobalSettingsStore.shared.setMCPAutoStart(previous, commit: false)
             await second.workspaceManager.awaitInitialized()
-            second.workspaceManager.workspaces = [fixture.workspace]
-            second.workspaceManager.activeWorkspace = fixture.workspace
+            second.workspaceManager.workspaces = [workspace]
+            second.workspaceManager.activeWorkspace = workspace
             second.promptManager.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
-                fixture.workspace.composeTabs,
-                activeComposeTabID: fixture.tabID
+                workspace.composeTabs,
+                activeComposeTabID: workspace.activeComposeTabID
             )
             do {
                 try await body(second)
@@ -4710,13 +4935,7 @@
             let folder = fixture.savedFileURL.deletingLastPathComponent()
             await AgentSessionDataService.shared.test_clearMetadataIndexCache(forAgentSessionsFolder: folder)
             try FileManager.default.removeItem(at: folder.appendingPathComponent("AgentSessionIndex.json"))
-            await withSecondWindow(fixture) { second in
-                second.workspaceManager.workspaces = [workspace]
-                second.workspaceManager.activeWorkspace = workspace
-                second.promptManager.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
-                    workspace.composeTabs,
-                    activeComposeTabID: workspace.activeComposeTabID
-                )
+            await withSecondWindow(fixture, opening: workspace) { second in
                 await second.agentModeViewModel.handleWorkspaceSwitch(workspace)
                 await second.agentModeViewModel.test_waitForSessionListCacheRefresh()
                 try await body(second)

@@ -727,6 +727,11 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     private var saveCompletionWaitersBySessionID: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private let savedChats = AgentSavedChats.shared
     private var bypassesAgentSessionPersistenceSuppressionForTesting = false
+    private var savesChats: Bool {
+        !AppLaunchConfiguration.current.suppressesAgentSessionPersistence
+            || bypassesAgentSessionPersistenceSuppressionForTesting
+    }
+
     private var agentSessionSaver: AgentSessionSaver = { session, workspace, canonicalItemCount in
         try await AgentSessionDataService.shared.saveAgentSession(
             session,
@@ -878,8 +883,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_beforePersistedHydrationPrepare: (@MainActor (UUID) async -> Void)?
         /// Runs after the last wait of a rebind, before the checks that decide it.
         var test_beforeRebindDecision: (@MainActor () async -> Void)?
-        /// Runs after the last wait of a first send that opens a new chat, before the checks that
-        /// decide it.
+        /// Runs in a first send that opens a new chat, once that chat holds copies of the input and before
+        /// its start location is prepared. A local send has no wait left before the checks that decide it.
         var test_beforeFirstSendDecision: (@MainActor () async -> Void)?
         /// Runs once a rebind has released the replaced chat's worktree roots or decided to keep them.
         var test_afterReplacedChatRootsDecision: (@MainActor () -> Void)?
@@ -16519,9 +16524,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             let diagnosticsStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
             AgentModePerfDiagnostics.increment("save.session.invoked", tabID: tabID)
         #endif
-        guard !AppLaunchConfiguration.current.suppressesAgentSessionPersistence
-            || bypassesAgentSessionPersistenceSuppressionForTesting
-        else {
+        guard savesChats else {
             #if DEBUG
                 AgentModePerfDiagnostics.event("save.session.skipped", tabID: tabID, fields: ["reason": "suppressed"])
             #endif
@@ -16936,10 +16939,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // `needsSave` compares the composer with the file from before a running save, and that save
         // may be writing other text.
         let saveIsRunning = session.activeAgentSessionID.map { saveInFlightSessionIDs.contains($0) } ?? false
-        guard !AppLaunchConfiguration.current.suppressesAgentSessionPersistence
-            || bypassesAgentSessionPersistenceSuppressionForTesting,
-            session.needsSave || saveIsRunning, mayWriteChat(of: session),
-            session.activeAgentSessionID != nil || !session.items.isEmpty
+        guard savesChats,
+              session.needsSave || saveIsRunning, mayWriteChat(of: session),
+              session.activeAgentSessionID != nil || !session.items.isEmpty
         else { return }
         guard let workspace = workspaceForSaving(session), let sessionID = ensureSessionBoundToTab(session) else {
             print("[AgentModeVM] Failed to save session: the chat's workspace is unavailable.")
@@ -17278,7 +17280,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 syncComposerUIState(tabID: target.tabID)
                 syncStatusPillsUIState()
             }
+            let createsWorktree = pendingState.initialStartLocation == .newWorktree
+            if createsWorktree {
+                sourceSession.firstWorktreeSend = .init(
+                    attemptID: claim.attempt.id,
+                    input: pendingState,
+                    workflowMutationGeneration: sourceSession.userWorkflowSelectionMutationGeneration
+                )
+            }
+            var inputWasReturnedToSourceTab: Bool {
+                createsWorktree && sourceSession.firstWorktreeSend?.attemptID != claim.attempt.id
+            }
             defer {
+                if !inputWasReturnedToSourceTab {
+                    sourceSession.firstWorktreeSend = nil
+                }
                 if preparesExecutionLocation {
                     sourceSession.isPreparingInitialWorktree = false
                     if target.tabID == currentTabID {
@@ -17354,12 +17370,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 await discardFreshFirstSendDestinationIfPossible(destinationTabID)
                 return blocked
             }
+            sourceSession.firstWorktreeSend?.destination = .init(
+                session: destinationSession,
+                binding: destinationSession.persistentSessionBindingIdentity,
+                workflowMutationGeneration: destinationSession.userWorkflowSelectionMutationGeneration
+            )
             // The store holds the new chat's setting before the message is submitted.
             await applyEditsApprovalStore.setAutoEditEnabled(
                 destinationSession.autoEditEnabled,
                 for: applyEditsScope(for: destinationTabID),
                 updateGlobalDefault: false
             )
+            #if DEBUG
+                await test_beforeFirstSendDecision?()
+            #endif
             if preparesExecutionLocation {
                 do {
                     try await prepareInitialExecutionLocation(pendingState.initialStartLocation, for: destinationSession) {
@@ -17371,14 +17395,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                             && Self.pendingUserTurnState(from: destinationSession) == pendingState
                     }
                 } catch {
-                    removeCopiedPendingUserTurnState(pendingState, from: destinationSession)
-                    await discardFreshFirstSendDestinationIfPossible(destinationTabID)
+                    if !inputWasReturnedToSourceTab {
+                        removeCopiedPendingUserTurnState(pendingState, from: destinationSession)
+                        await discardFreshFirstSendDestinationIfPossible(destinationTabID)
+                    }
                     return .blocked(message: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
                 }
             }
-            #if DEBUG
-                await test_beforeFirstSendDecision?()
-            #endif
             guard !Task.isCancelled,
                   composerSubmitClaimIsCurrent(claim),
                   sessions[destinationTabID] === destinationSession,
@@ -17387,7 +17410,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                   Self.pendingUserTurnState(from: destinationSession) == pendingState,
                   submitTargetRejectionReason(target, session: sourceSession, validateSubmissionToken: false) == nil
             else {
-                resetRefusedFirstSendDestination(destinationSession, copied: pendingState)
+                if !inputWasReturnedToSourceTab {
+                    resetRefusedFirstSendDestination(destinationSession, copied: pendingState)
+                }
                 return .blocked(message: Self.staleComposerSubmitTargetMessage)
             }
             if let blocked = preflightInitialUserTurn(text: text, session: destinationSession) {
@@ -17414,6 +17439,67 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             clearComposerDraftIfUnchanged(for: claim)
             return result
         }
+    }
+
+    /// The user confirmed a workspace switch or a window close. A first send that still prepares its
+    /// worktree won't go out, and its message is saved only with a chat, which its tab doesn't have. So the
+    /// message goes back to that tab, and the tab gets a chat before the workspace is saved. This can't
+    /// wait for the cancellation that follows, because the send can fail before it and give up its claim.
+    func withdrawFirstWorktreeSends() {
+        for source in Array(sessions.values) {
+            guard let send = source.firstWorktreeSend,
+                  let claim = activeComposerSubmitClaim(of: source), claim.attempt.id == send.attemptID
+            else { continue }
+            returnInput(of: send, claimedBy: claim)
+            releaseComposerSubmitClaim(claim)
+        }
+    }
+
+    /// Keeps the send's record if the tab isn't open in this workspace any more or got a chat since. The
+    /// send then cleans up after itself, as after any other refusal.
+    private func returnInput(of send: TabSession.FirstWorktreeSend, claimedBy claim: AgentComposerSubmitClaim) {
+        let source = claim.sourceSession
+        guard composerSubmitClaimIsCurrent(claim), savesChats,
+              source.activeAgentSessionID == nil,
+              source.bindingTransitionGeneration == claim.attempt.target.expectedBindingTransitionGeneration,
+              let workspace = workspaceManager?.activeWorkspace,
+              source.workspaceID ?? workspace.id == workspace.id,
+              workspace.composeTabs.contains(where: { $0.id == source.tabID && $0.activeAgentSessionID == nil })
+        else { return }
+        source.firstWorktreeSend = nil
+        let stillHasSentText = AgentComposerDraftRestorationReducer.draft(
+            source.draftText,
+            stillHolds: claim.attempt.rawDraftSnapshot
+        )
+        restoreRejectedManualSubmissionComposerState(
+            tabID: source.tabID,
+            session: source,
+            draftText: stillHasSentText ? "" : claim.attempt.rawDraftSnapshot,
+            images: send.input.imageAttachments,
+            taggedFiles: send.input.taggedFileAttachments,
+            selectedWorkflow: send.input.workflow,
+            selectedWorkflowMutationGeneration: send.workflowMutationGeneration,
+            message: ""
+        )
+        guard source.unsentMessage?.hasContent == true else { return }
+        guard ensureSessionBoundToTab(source) != nil else {
+            // The new chat keeps its copies, because they are the only ones that get saved.
+            print("[AgentModeVM] Failed to save session: the tab of an interrupted first message couldn't get a chat.")
+            return
+        }
+        if source.tabID == currentTabID {
+            applySessionToBindings(source)
+        }
+
+        guard let destination = send.destination, let newChat = destination.session,
+              sessions[newChat.tabID] === newChat, newChat.persistentSessionBindingIdentity == destination.binding
+        else { return }
+        let hasNewerWorkflowChoice = newChat.userWorkflowSelectionMutationGeneration != destination.workflowMutationGeneration
+        var copied = send.input
+        if hasNewerWorkflowChoice {
+            copied.workflow = nil
+        }
+        resetRefusedFirstSendDestination(newChat, copied: copied)
     }
 
     @discardableResult
@@ -21416,6 +21502,14 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         return ObjectIdentifier(claim.sourceSession) == attempt.sourceTabSessionIdentity
             && sessions[attempt.sourceTabID] === claim.sourceSession
             && claim.sourceSession.activeComposerSubmitAttempt?.id == attempt.id
+    }
+
+    /// The claim of the send in progress from this tab, for code outside that send that ends it. It carries the
+    /// session's current draft generation, not the one the send claimed with, so it is only good for ending the send.
+    func activeComposerSubmitClaim(of source: TabSession) -> AgentComposerSubmitClaim? {
+        source.activeComposerSubmitAttempt.map {
+            .init(attempt: $0, sourceSession: source, draftMutationGeneration: source.draftMutationGeneration)
+        }
     }
 
     @discardableResult
