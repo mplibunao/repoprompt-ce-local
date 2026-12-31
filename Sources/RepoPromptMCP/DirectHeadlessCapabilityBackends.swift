@@ -240,23 +240,29 @@ actor DirectHeadlessVersionControlBackend: DomainVersionControlCapabilityBackend
 
     func inspectGit(_ request: DomainPhysicalReadRequest) async throws -> DomainPhysicalToolResult {
         let args = try request.request.mcpArguments()
+        let op = args["op"]?.stringValue ?? "status"
+        let command: [String]
+        switch op {
+        case "status": command = ["status", "--short", "--branch"]
+        case "log": command = ["log", "--oneline", "-n", String(max(1, min(args["count"]?.intValue ?? 10, 100)))]
+        case "show": command = ["show", "--no-ext-diff", "--no-textconv", args["ref"]?.stringValue ?? "HEAD"]
+        case "blame":
+            guard let path = args["path"]?.stringValue else { throw MCPError.invalidParams("blame requires path") }
+            command = ["blame", "--", path]
+        case "diff":
+            // `MCPDomainReadToolProvider` has already trimmed and lowercased the scope.
+            guard args["artifacts"]?.boolValue != true, args["scope"]?.stringValue != "selected" else {
+                throw MCPError.invalidParams(
+                    "git diff with artifacts=true or scope=selected is unavailable with --backend headless. Omit both for a plain diff."
+                )
+            }
+            command = ["diff", "--no-ext-diff", "--no-textconv", "--color=never"]
+        default: throw MCPError.invalidParams("unknown git op: \(op)")
+        }
         let snapshot = try await context.snapshot(for: request)
         let roots = try resolveGitRoots(args: args, snapshot: snapshot)
-        let op = args["op"]?.stringValue ?? "status"
         var outputs: [Value] = []
         for root in roots {
-            let command: [String]
-            switch op {
-            case "status": command = ["status", "--short", "--branch"]
-            case "log": command = ["log", "--oneline", "-n", String(max(1, min(args["count"]?.intValue ?? 10, 100)))]
-            case "show": command = ["show", "--no-ext-diff", "--no-textconv", args["ref"]?.stringValue ?? "HEAD"]
-            case "blame":
-                guard let path = args["path"]?.stringValue else { throw MCPError.invalidParams("blame requires path") }
-                command = ["blame", "--", path]
-            case "diff":
-                command = ["diff", "--no-ext-diff", "--no-textconv", "--color=never"]
-            default: throw MCPError.invalidParams("unknown git op: \(op)")
-            }
             let output = try await DirectProcess.run("/usr/bin/git", arguments: ["-C", root.path] + command)
             outputs.append(.object(["repo_root": .string(root.path), "output": .string(output)]))
         }
@@ -692,7 +698,10 @@ actor DirectHeadlessConversationBackend: DomainConversationCapabilityBackend {
 
     func accessOracleUtilities(_ request: DomainPhysicalToolRequest) async throws -> DomainPhysicalToolResult {
         let args = try request.mcpArguments()
-        let op = args["op"]?.stringValue ?? "models"
+        let op = args["op"]?.stringValue ?? ""
+        guard op == "models" else {
+            throw MCPError.invalidParams("oracle_utils op '\(op)' is unavailable with --backend headless. Use models.")
+        }
         let providers = await coordinator.providerCatalog().map(\.value)
         return try .object([
             "op": .string(op),
@@ -979,7 +988,7 @@ actor DirectHeadlessHistoryBackend: DomainHistoryCapabilityBackend {
                 "scan_truncated": .bool(false)
             ])
         default:
-            throw MCPError.invalidParams("unknown history op: \(op)")
+            throw MCPError.invalidParams("unknown history op: \(op). Use list_sessions, search, time, or get_session.")
         }
     }
 

@@ -195,9 +195,13 @@ package enum MCPDomainStandaloneToolInstaller {
         }
 
         let decorated = rawBindings.map { binding in
-            runtime.protectedMutationProvider.protectedBinding(
+            let checked = runtime.protectedMutationProvider.protectedBinding(
                 runtime.longRunningToolProvider.wrapping(binding)
             )
+            // Outermost, so that both wrappers and the handler get the same operation.
+            return MCPDomainToolBinding(definition: checked.definition) { arguments in
+                try await checked(operationArguments(toolName: checked.definition.name, arguments: arguments))
+            }
         }
         let byName = Dictionary(uniqueKeysWithValues: decorated.map { ($0.definition.name, $0) })
         let globalBindings = MCPGlobalToolName.orderedToolNames.compactMap { byName[$0] }
@@ -223,6 +227,23 @@ package enum MCPDomainStandaloneToolInstaller {
             _ = await runtime.toolRegistry.unregister(globalRegistration)
             throw error
         }
+    }
+
+    /// The arguments with the operation from `MCPDomainToolCatalog.handlerOperation`. Every other argument stays as
+    /// the client sent it.
+    package static func operationArguments(
+        toolName: String,
+        arguments: [String: Value]
+    ) throws -> [String: Value] {
+        guard let key = MCPDomainToolCatalog.operationArgumentKey(for: toolName) else { return arguments }
+        guard let operation = MCPDomainToolCatalog.handlerOperation(for: toolName, input: arguments[key]?.stringValue) else {
+            throw MCPError.invalidParams(
+                "\(toolName) requires a string '\(key)'. The tool's schema lists the operations."
+            )
+        }
+        var arguments = arguments
+        arguments[key] = .string(operation)
+        return arguments
     }
 
     package static func uninstall(

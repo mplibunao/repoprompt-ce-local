@@ -190,19 +190,23 @@ private struct MCPDomainToolOperationPolicy: Hashable, Sendable {
         case .missing:
             return defaultOperation ?? MCPDomainToolOperationIdentity.unknownOperation
         case let .value(rawValue):
-            candidate = switch normalization {
-            case .exact:
-                rawValue
-            case .lowercased:
-                rawValue.lowercased()
-            case .trimmedLowercased:
-                rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            }
+            candidate = spelling(of: rawValue)
         case .malformed:
             return MCPDomainToolOperationIdentity.unknownOperation
         }
         return canonicalOperationByInput[candidate]
             ?? MCPDomainToolOperationIdentity.unknownOperation
+    }
+
+    func spelling(of rawValue: String) -> String {
+        switch normalization {
+        case .exact:
+            rawValue
+        case .lowercased:
+            rawValue.lowercased()
+        case .trimmedLowercased:
+            rawValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
     }
 }
 
@@ -370,6 +374,18 @@ package enum MCPDomainToolCatalog {
             normalizedOperation: entry.operationPolicy?.normalizedOperation(for: input)
                 ?? MCPDomainToolOperationIdentity.callOperation
         )
+    }
+
+    /// The operation for a tool's handler: the client's word in the tool's spelling, or the app's default
+    /// if the client sends no string. Nil if there is no default, because the tool requires an operation
+    /// or doesn't have one.
+    ///
+    /// An alias or an unknown word is passed on, so that the handler refuses what it doesn't support.
+    /// For the diagnostics, `operationIdentity` replaces an alias with its operation and an unknown word
+    /// with `unknown`.
+    package static func handlerOperation(for toolName: String, input: String?) -> String? {
+        guard let policy = entry(named: toolName)?.operationPolicy else { return nil }
+        return input.map(policy.spelling(of:)) ?? policy.defaultOperation
     }
 
     package static func configuredLimits(for toolName: String) -> MCPDomainToolConfiguredLimits? {
