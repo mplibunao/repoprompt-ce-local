@@ -2986,7 +2986,7 @@ func printUsage() {
         The tab's file selection is part of the current context. Use `manage_selection`
         to mutate it and `workspace_context` to inspect or export it.
 
-        Manual:   manage_selection op=set paths=["src/"] && ask_oracle message="..."
+        Manual:   manage_selection op=set paths=["src/"] && oracle_send message="..."
         Auto:     context_builder task="..." response_type=question  → chat
                   context_builder task="..." response_type=plan      → plan
                   builder "..." --response-type plan --export       → plan file
@@ -3020,7 +3020,7 @@ func printUsage() {
           builder "how does auth work?" --response-type question
           After builder, use chat to continue: chat "explain more" --chat-id <returned-id>
 
-        ask_oracle (chat, plan, review) - Send/continue an oracle conversation
+        oracle_send (chat, newchat, plan, review) - Send/continue an oracle conversation
           Aliases: chat "msg" continues current chat (--new to start fresh)
                    plan "msg"   → new_chat=true mode=plan
                    review "msg" → new_chat=true mode=review (includes git diff)
@@ -3028,7 +3028,7 @@ func printUsage() {
           chat "Explain auth" --new                    Start new chat
           plan "Design user system"                    New chat in plan mode
           review "What changed?"                       Review git diff of selected files
-          ask_oracle message="Review plan" mode=plan new_chat=true
+          oracle_send message="Review plan" mode=plan new_chat=true
 
         read_file (read, cat) - Read file contents
           read src/main.swift                          Read entire file
@@ -3207,7 +3207,7 @@ func printUsage() {
     TOOL SCHEMAS - Use -d <tool> to see complete parameter documentation:
         __RPCE_CLI__ -d manage_selection    Show selection params
         __RPCE_CLI__ -d file_search         See filter options and valid values
-        __RPCE_CLI__ -d ask_oracle          See mode options and chat workflow
+        __RPCE_CLI__ -d oracle_send         See mode options and chat workflow
         __RPCE_CLI__ -d app_settings        App-wide preferences operations
         __RPCE_CLI__ -d manage_worktree     Worktree management and merge operations
         __RPCE_CLI__ -d agent_run           Agent run control operations
@@ -3366,7 +3366,7 @@ func printScriptingUsage() {
         --tool-timeout <s>       CLI response timeout in seconds. 0 disables it.
                                  Ordinary calls default to 300 seconds.
                                  Tools with their own waits can differ.
-                                 oracle_send, ask_oracle and context_builder
+                                 oracle_send and context_builder
                                  have no default CLI timeout.
         --fail-fast              Stop on first command failure
         -q, --quiet              Suppress non-essential output
