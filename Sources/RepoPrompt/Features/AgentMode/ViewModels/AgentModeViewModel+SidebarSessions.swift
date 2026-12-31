@@ -655,13 +655,21 @@ extension AgentModeViewModel {
     }
 
     func clearArchiveConfirmation(for projection: SidebarListProjection) -> SidebarDeleteConfirmation? {
-        let tabs = projection.archivedSessionTabsForHeader
+        var tabs = projection.archivedSessionTabsForHeader
         guard let workspaceID = projection.workspaceID, !tabs.isEmpty,
               canPerformDirectSidebarCommand(workspaceID: workspaceID),
               let resolve = promptManager?.agentSessionCascadeSnapshotResolver
         else { return nil }
 
-        let ids = projection.archivedSessionIDByStashedTabID
+        var ids = projection.archivedSessionIDByStashedTabID
+        // A search can hide one of two archived chats that share a tab ID. With both among the targets, Clear refuses them.
+        let listed = Set(tabs.map(\.id))
+        let listedTabIDs = Set(tabs.map(\.tab.id))
+        for stash in workspaceManager?.activeWorkspace?.stashedTabs ?? [] where listedTabIDs.contains(stash.tab.id) && !listed.contains(stash.id) {
+            guard let id = archivedSessionID(for: stash.tab) else { continue }
+            tabs.append(stash)
+            ids[stash.id] = id
+        }
         var archived: Set<PromptViewModel.ArchivedTabMutationTarget> = []
         var sessionIDs: [AgentSidebarSelectionIdentity: UUID?] = [:]
         for tab in tabs {

@@ -15856,7 +15856,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             return false
         }
         if let explicitSessionID = activeSessionIndexRefreshBoundSessionIDByTabID[entry.tabID] {
-            return explicitSessionID == entry.id
+            // Archived tabs can share an ID, for example after two copies of a workspace were merged. Each has its own chat.
+            return explicitSessionID == entry.id || activeSessionIndexRefreshWorkspace?.stashedTabs.contains {
+                $0.tab.id == entry.tabID && $0.tab.activeAgentSessionID == entry.id
+            } == true
         }
         if activeSessionIndexRefreshBoundSessionIDByTabID.contains(where: { tabID, sessionID in
             sessionID == entry.id && tabID != entry.tabID

@@ -816,6 +816,60 @@
             }
         }
 
+        /// Merging two copies of a workspace can leave two archived tabs with one ID and different chats.
+        func testTwoArchivedChatsThatShareATabAreListedAndDeletedOneAtATime() async throws {
+            // A chat's file can still name the tab that the chat had before.
+            for fileNamesTab in [true, false] {
+                try await withSavedTabFixture(linksTab: false) { fixture in
+                    let manager = fixture.window.workspaceManager
+                    let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                    let shared = UUID()
+                    var files: [String: URL] = [:]
+                    var stashes: [StashedTab] = []
+                    for (name, tabID) in [("First", shared), ("Second", shared), ("Unrelated", UUID())] {
+                        let row = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: name)
+                        let savedTabID = name == "First" && !fileNamesTab ? UUID() : tabID
+                        let chat = AgentSession(workspaceID: fixture.workspace.id, composeTabID: savedTabID, name: name).withItems([row])
+                        files[name] = try await AgentSessionDataService.shared.saveAgentSession(chat, for: fixture.workspace)
+                        stashes.append(StashedTab(tab: ComposeTabState(id: tabID, name: name, activeAgentSessionID: chat.id)))
+                    }
+                    manager.workspaces[index].stashedTabs = stashes
+
+                    try await withWindowAfterIndexRebuild(fixture) { second in
+                        let model = second.agentModeViewModel
+                        @MainActor func listed(_ search: String? = nil) -> [String] {
+                            model.filteredArchivedSessionTabs(second.workspaceManager.activeWorkspace?.stashedTabs ?? [], searchText: search).map(\.tab.name)
+                        }
+                        @MainActor func savedFiles() -> Set<String> {
+                            Set(files.filter { FileManager.default.fileExists(atPath: $0.value.path) }.keys)
+                        }
+                        XCTAssertEqual(listed(), ["First", "Second", "Unrelated"], "List both chats of the tab (file names it: \(fileNamesTab))")
+                        XCTAssertEqual(listed("First"), ["First"], "Find a chat by its own name (file names the tab: \(fileNamesTab))")
+
+                        let workspace = try XCTUnwrap(second.workspaceManager.activeWorkspace)
+                        let clear = try XCTUnwrap(model.clearArchiveConfirmation(for: model.sidebarListProjection(
+                            workspaceID: workspace.id, composeTabs: workspace.composeTabs, stashedTabs: workspace.stashedTabs,
+                            currentTabID: workspace.activeComposeTabID, sidebarSnapshot: model.ui.sessionSidebar.snapshot,
+                            archivedSessionsExpanded: true, showComposeTabsWithoutAgentSessions: true
+                        )))
+                        XCTAssertEqual(clear.targets.archivedDeleteTargets.count, 3)
+                        await model.performSidebarBulkAction(
+                            .delete, origin: .command, commandProgressPlacement: .archivedHeader, targets: clear.targets, promptManager: second.promptManager
+                        )
+                        XCTAssertEqual(savedFiles(), ["First", "Second", "Unrelated"], "Clear must keep both chats")
+                        XCTAssertTrue(model.ui.sessionSidebar.selectionState.notice?.message.contains("one at a time") == true)
+
+                        let report = await second.promptManager.deleteComposeAndStashedTabs(
+                            composeTabIDs: [], archivedTargets: [.init(stashedTabID: stashes[1].id, tabID: shared)]
+                        )
+                        XCTAssertTrue(report.rejections.isEmpty && report.cleanupIssues.isEmpty, "\(report)")
+                        XCTAssertEqual(listed(), ["First", "Unrelated"], "The other chat must stay listed (file names the tab: \(fileNamesTab))")
+                        XCTAssertEqual(savedFiles(), ["First", "Unrelated"])
+                    }
+                }
+            }
+        }
+
         func testMCPCleanupDeletesOneCopyOfEachRequestedChat() async throws {
             try await withSavedTabFixture(selectsTab: true, savedUnderPreviousName: true) { fixture in
                 let primary = try registerOriginalFolder(fixture)

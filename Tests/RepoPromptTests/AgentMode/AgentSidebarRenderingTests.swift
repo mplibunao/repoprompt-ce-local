@@ -419,30 +419,37 @@
         }
 
         func testClearRefusesDifferentChatsSharingOneArchivedTab() async throws {
-            let fixture = Fixture(chatCount: 2)
-            fixture.enableRemoval()
-            let first = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
-            var second = StashedTab(tab: first.tab)
-            let id = UUID()
-            second.tab.activeAgentSessionID = id
-            var entries = fixture.viewModel.ownerValidatedSessionIndex
-            entries[id] = indexedChat(id, tabID: first.tab.id, at: Date())
-            fixture.installIndex(entries)
-            fixture.workspace.stashedTabs = [first, second]
-            fixture.publishTabs()
-            let vm = fixture.viewModel
-            let clear = try XCTUnwrap(vm.clearArchiveConfirmation(for: fixture.projection()))
-            var deleted: [UUID] = []
-            vm.test_setAgentSessionDeleter { id, _ in deleted.append(id) }
+            for hidesSecond in [false, true] {
+                let fixture = Fixture(chatCount: 2)
+                fixture.enableRemoval()
+                let first = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+                var second = StashedTab(tab: first.tab)
+                let id = UUID()
+                second.tab.activeAgentSessionID = id
+                var entries = fixture.viewModel.ownerValidatedSessionIndex
+                entries[id] = indexedChat(id, tabID: first.tab.id, at: Date())
+                fixture.installIndex(entries)
+                fixture.workspace.stashedTabs = [first, second]
+                let vm = fixture.viewModel
+                if hidesSecond {
+                    vm.setSessionSidebarSearchText("\"\(first.tab.name)\"")
+                }
+                fixture.publishTabs()
+                XCTAssertEqual(Set(fixture.projection().archivedSessionTabsForHeader.map(\.id)), hidesSecond ? [first.id] : [first.id, second.id])
+                let clear = try XCTUnwrap(vm.clearArchiveConfirmation(for: fixture.projection()))
+                vm.clearSessionSidebarSearchText()
+                var deleted: [UUID] = []
+                vm.test_setAgentSessionDeleter { id, _ in deleted.append(id) }
 
-            await vm.performSidebarBulkAction(.delete, origin: .command, commandProgressPlacement: .archivedHeader, targets: clear.targets, promptManager: fixture.prompt)
+                await vm.performSidebarBulkAction(.delete, origin: .command, commandProgressPlacement: .archivedHeader, targets: clear.targets, promptManager: fixture.prompt)
 
-            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [first, second], "Clear must refuse conflicting stashes before removing rows")
-            XCTAssertTrue(deleted.isEmpty)
-            XCTAssertTrue(vm.ui.sessionSidebar.selectionState.notice?.message.contains("one at a time") == true)
-            try await deleteArchivedRow(second, chatID: id, in: fixture)
-            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [first])
-            XCTAssertEqual(deleted, [id], "Deleting one stash must remove its own file")
+                XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [first, second], "Clear must refuse conflicting stashes before removing rows (one hidden \(hidesSecond))")
+                XCTAssertTrue(deleted.isEmpty)
+                XCTAssertTrue(vm.ui.sessionSidebar.selectionState.notice?.message.contains("one at a time") == true)
+                try await deleteArchivedRow(second, chatID: id, in: fixture)
+                XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [first])
+                XCTAssertEqual(deleted, [id], "Deleting one stash must remove its own file")
+            }
         }
 
         func testClearKeepsChatsArchivedAfterConfirmationOpened() async throws {

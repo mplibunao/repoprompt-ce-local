@@ -6,6 +6,7 @@
 | Remove only the tab that shows each related chat | Implemented | Chat deletion, part 2 | `fix(sidebar): remove only the tab that shows each related chat` |
 | Delete only the file a command identified, and check Clear before each step | Implemented | Chat deletion, part 2 | `fix(agent-mode): delete only the chat file a command identified` |
 | Delete only the file a cleanup request read, and report refused closes | Implemented | Chat deletion, part 2 | `fix(mcp): delete only the file a cleanup request read for each chat` |
+| List both archived chats that share a tab ID | Implemented | Chat deletion, after the debug app round | `fix(sidebar): list both archived chats that share a tab ID` |
 
 ## Chat files and Clear
 
@@ -30,6 +31,13 @@ After a workspace rename, a chat can have a file in the old and the new folder. 
 Right before each deletion, cleanup looks for another tab or archive entry with the same chat. If there is one, it keeps the file and reports the chat.
 
 Clear finishes the saves of both groups before it closes the first tab. Before it empties the archive, it resolves the related chats again from the rows that matched, and stops if one has left the tree. It refuses archived chats with different IDs and the same tab ID, and asks the user to delete them one at a time.
+
+## Archived tabs that share an ID
+
+Merging two copies of a workspace can leave two archived tabs with one ID and different chats. Loading the sidebar's index kept one chat per tab ID, so the other chat had no entry. On `main` its row borrows the details of the first chat. An earlier commit of this change stopped lending details between chats, which hid the row. In the debug app, Clear then deleted the listed chat of the two and didn't mention the other.
+
+- Decision: loading the index keeps an entry for every chat that an archived tab links to, under that tab's name. Both rows are listed. A deletion doesn't reload the index, so its own entry also keeps the second row in the list after the first chat is deleted. Source: request for the two rows, agent judgment for the index.
+- Decision: if a search hides one of the two, Clear takes it along. The command then refuses both, and the sidebar says to delete them one at a time. Source: request.
 
 ## MCP requests
 

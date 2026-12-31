@@ -468,8 +468,14 @@ extension AgentSessionDataService {
 
         let explicitlyBoundTabIDs = Set(preferredEntryByTabID.keys)
         var fallbackPreferredCandidates: [AgentSessionIndexEntry] = []
+        // `boundSessionIDByTabID` holds one chat per tab ID, and archived tabs can share an ID.
+        let archivedTabBySessionID = Dictionary(
+            request.workspace.stashedTabs.compactMap { stash in stash.tab.activeAgentSessionID.map { ($0, stash.tab) } },
+            uniquingKeysWith: { first, _ in first }
+        )
         for record in sortedRecords {
-            guard let tabID = record.composeTabID,
+            let archivedTab = archivedTabBySessionID[record.id]
+            guard let tabID = archivedTab?.id ?? record.composeTabID,
                   request.validTabIDs.contains(tabID)
             else {
                 continue
@@ -482,7 +488,7 @@ extension AgentSessionDataService {
             }
             guard let entry = record.sidebarEntry(
                 tabID: tabID,
-                displayName: request.tabNameByID[tabID] ?? record.name
+                displayName: archivedTab?.name ?? request.tabNameByID[tabID] ?? record.name
             ) else {
                 continue
             }
