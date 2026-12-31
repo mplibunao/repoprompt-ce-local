@@ -1896,6 +1896,12 @@ final class MCPServerViewModel: ObservableObject {
             guard let self else { return AgentWorkspaceLookupContextResolver.failClosedLookupContext }
             return await lookupContext(for: tab)
         },
+        requireRepositoryScope: { [weak self] lookupContext, route in
+            guard let self else {
+                throw MCPError.internalError("Window deallocated while checking the calling tab's worktrees")
+            }
+            try await requireRepositoryScope(lookupContext, route: route)
+        },
         requiredFileToolLookupContext: { [weak self] metadata in
             guard let self else {
                 throw MCPError.internalError("Window deallocated while resolving file-tool authority")

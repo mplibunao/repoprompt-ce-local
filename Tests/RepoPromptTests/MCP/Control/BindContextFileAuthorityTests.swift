@@ -1204,6 +1204,13 @@ import XCTest
                     "action": .string("create"), "path": .string("Created.txt"), "content": .string("created")
                 ])
             ]
+            // These find no repository after the new bind, because the fixture's folders aren't checkouts.
+            let repositoryCalls: [(tool: String, arguments: [String: Value])] = [
+                (MCPWindowToolName.git, ["op": .string("status")]),
+                (MCPWindowToolName.manageWorktree, ["op": .string("list")])
+            ]
+            // These throw their refusal, which carries no code.
+            let throwingTools: Set = [MCPWindowToolName.manageSelection, MCPWindowToolName.git, MCPWindowToolName.manageWorktree]
             // The reply's text and its top-level fields.
             func send(_ call: (tool: String, arguments: [String: Value])) async throws -> (text: String, fields: [String: Any]) {
                 let arguments = call.arguments.merging(["_rawJSON": .bool(true)]) { $1 }
@@ -1212,15 +1219,14 @@ import XCTest
                 return try (text, XCTUnwrap(fields, "\(call.tool): \(text)"))
             }
             func assertEveryCallAsksForANewBind(_ shown: String) async throws {
-                for call in calls {
+                for call in calls + repositoryCalls {
                     let (text, fields) = try await send(call)
                     let label = "\(call.tool), \(binding), \(shown) shown: \(text)"
                     let guidance = fields.values.compactMap { $0 as? String }.joined(separator: "\n")
                     XCTAssertTrue(guidance.contains(bindCall(for: tab.id)), label)
                     XCTAssertFalse(guidance.contains("worktree"), label)
                     XCTAssertFalse(text.contains(otherContent) || text.contains(otherRoot.lastPathComponent), label)
-                    // `manage_selection` throws its refusal, which carries no code.
-                    guard call.tool != MCPWindowToolName.manageSelection else { continue }
+                    guard !throwingTools.contains(call.tool) else { continue }
                     XCTAssertEqual(fields["error_code"] as? String, "workspace_binding_outdated", label)
                     XCTAssertEqual(fields["retryable"] as? Bool, false, label)
                 }

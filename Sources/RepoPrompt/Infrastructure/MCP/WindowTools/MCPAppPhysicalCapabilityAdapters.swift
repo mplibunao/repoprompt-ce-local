@@ -202,6 +202,10 @@ enum MCPAppPhysicalCapabilityAdapters {
     typealias ParseManageSelectionInputs = @Sendable (_ rawPaths: [String], _ slicesValue: Value?) -> MCPServerViewModel.ManageSelectionInputs
     typealias ResolveFileToolLookupContext = @MainActor @Sendable (_ metadata: MCPServerViewModel.RequestMetadata) async -> WorkspaceLookupContext
     typealias LookupContextForTab = @MainActor @Sendable (_ tab: MCPServerViewModel.TabContextSnapshot) async -> WorkspaceLookupContext
+    typealias RequireRepositoryScope = @MainActor @Sendable (
+        _ lookupContext: WorkspaceLookupContext,
+        _ route: MCPServerViewModel.TabContextSnapshot?
+    ) async throws -> Void
     typealias RequiredFileToolLookupContext = @MainActor @Sendable (_ metadata: MCPServerViewModel.RequestMetadata) async throws -> MCPServerViewModel.FrozenFileToolAuthority
     typealias ResolveMutationFileToolContext = @MainActor @Sendable (
         _ metadata: MCPServerViewModel.RequestMetadata,
@@ -427,6 +431,7 @@ enum MCPAppPhysicalCapabilityAdapters {
         let parseManageSelectionInputs: ParseManageSelectionInputs
         let resolveFileToolLookupContext: ResolveFileToolLookupContext
         let lookupContext: LookupContextForTab
+        let requireRepositoryScope: RequireRepositoryScope
         let requiredFileToolLookupContext: RequiredFileToolLookupContext
         let resolveMutationFileToolContext: ResolveMutationFileToolContext
         let stabilizedVirtualSelection: StabilizedVirtualSelection
