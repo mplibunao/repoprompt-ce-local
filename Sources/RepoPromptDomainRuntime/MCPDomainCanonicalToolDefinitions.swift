@@ -1133,6 +1133,12 @@ package enum MCPDomainCanonicalToolDefinitions {
             }
             path["description"] = .string(pathDescription + ". " + exportPathWorktreeDestination)
             properties["path"] = .object(path)
+            if case var .object(op)? = properties["op"],
+               case let .string(opDescription)? = op["description"]
+            {
+                op["description"] = .string(opDescription + ". " + exportSelectionOrder)
+                properties["op"] = .object(op)
+            }
             schema["properties"] = .object(properties)
             return MCPDomainToolDefinition(
                 name: definition.name,
@@ -1239,6 +1245,11 @@ package enum MCPDomainCanonicalToolDefinitions {
             isEnabledByDefault: definition.isEnabledByDefault
         )
     }
+
+    /// An export can't wait for a read that is still fetching, because the domain queue learns of the read's selection
+    /// update only when the read submits it.
+    private static let exportSelectionOrder =
+        "In the app, export waits only for selection updates already submitted. Wait for `read_file` or `file_search` to reply, then export on the same connection without rebinding. For file contents, use a `copy_preset` that includes files."
 
     private static let exportPathWorktreeDestination =
         "In the app, under a worktree-bound root, the file is written into the worktree and the reply shows its logical path."
