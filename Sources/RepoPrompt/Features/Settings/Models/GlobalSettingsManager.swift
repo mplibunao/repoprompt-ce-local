@@ -1883,16 +1883,15 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
             )
     }
 
-    @discardableResult
-    func ensureWorktreeVisualIdentity(
+    /// The saved identity with the requested values in place of its own. Checks the values and saves nothing.
+    func mergedWorktreeVisualIdentity(
         repositoryID: String,
         worktreeID: String,
-        label: String? = nil,
-        colorHex: String? = nil,
-        iconName: String? = nil,
-        markerStyle: WorktreeVisualMarkerStyle? = nil,
-        updatedAt: Date = Date(),
-        commit: Bool = true
+        label: String?,
+        colorHex: String?,
+        iconName: String?,
+        markerStyle: WorktreeVisualMarkerStyle?,
+        updatedAt: Date = Date()
     ) throws -> WorktreeVisualIdentity {
         let repositoryID = normalizedWorktreeIdentityKey(repositoryID)
         let worktreeID = normalizedWorktreeIdentityKey(worktreeID)
@@ -1910,14 +1909,36 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         let normalizedColor = requestedColor
             ?? existing?.colorHex
             ?? Self.deterministicWorktreeColorHex(repositoryID: repositoryID, worktreeID: worktreeID)
-        let identity = WorktreeVisualIdentity(
+        return WorktreeVisualIdentity(
             label: normalizedLabel,
             colorHex: normalizedColor,
             iconName: requestedIconName ?? existing?.iconName ?? WorktreeVisualIdentity.defaultIconName,
             markerStyle: markerStyle ?? existing?.markerStyle ?? WorktreeVisualIdentity.defaultMarkerStyle,
             updatedAt: updatedAt
         )
-        guard existing != identity else { return identity }
+    }
+
+    @discardableResult
+    func ensureWorktreeVisualIdentity(
+        repositoryID: String,
+        worktreeID: String,
+        label: String? = nil,
+        colorHex: String? = nil,
+        iconName: String? = nil,
+        markerStyle: WorktreeVisualMarkerStyle? = nil,
+        updatedAt: Date = Date(),
+        commit: Bool = true
+    ) throws -> WorktreeVisualIdentity {
+        let identity = try mergedWorktreeVisualIdentity(
+            repositoryID: repositoryID,
+            worktreeID: worktreeID,
+            label: label,
+            colorHex: colorHex,
+            iconName: iconName,
+            markerStyle: markerStyle,
+            updatedAt: updatedAt
+        )
+        guard worktreeVisualIdentity(repositoryID: repositoryID, worktreeID: worktreeID) != identity else { return identity }
         setValidatedWorktreeVisualIdentity(identity, repositoryID: repositoryID, worktreeID: worktreeID, commit: commit)
         return identity
     }
@@ -1948,12 +1969,15 @@ class GlobalSettingsStore: ObservableObject, CodexHookApprovalSettingsProviding 
         )
     }
 
+    /// Saves an identity whose values are already checked, such as one from `mergedWorktreeVisualIdentity`.
     private func setValidatedWorktreeVisualIdentity(
         _ identity: WorktreeVisualIdentity,
         repositoryID: String,
         worktreeID: String,
         commit: Bool
     ) {
+        let repositoryID = normalizedWorktreeIdentityKey(repositoryID)
+        let worktreeID = normalizedWorktreeIdentityKey(worktreeID)
         var repositories = globalDefaults.worktreeVisualIdentitiesByRepositoryID ?? [:]
         var bucket = repositories[repositoryID] ?? WorktreeVisualIdentityRepositoryBucket()
         bucket.identitiesByWorktreeID[worktreeID] = identity

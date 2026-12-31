@@ -703,6 +703,30 @@ import XCTest
             guard case .blocked = result else { return XCTFail("The earlier confirmation changed the follow-up's worktree") }
         }
 
+        /// A branch switch updates the session's bindings while `willCommit` runs. The worktree change is refused then,
+        /// also for a root that isn't the workspace's first, and the update stays.
+        func testAWorktreeChangeKeepsABranchSwitchDuringWillCommit() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+            let binding = AgentSessionWorktreeBinding(
+                id: "binding", repositoryID: "repo", repoKey: "repo", logicalRootPath: storageRoot.appendingPathComponent("second").path,
+                worktreeID: "worktree", worktreeRootPath: storageRoot.appendingPathComponent("worktree").path, source: "test"
+            )
+            session.worktreeBindings = [binding]
+            let switched = binding.updatingCheckout(branch: "switched", head: nil)
+            do {
+                _ = try await fixture.viewModel.transitionWorktreeBindings(
+                    [], forSessionID: fixture.sessionID, intent: .externalManagement,
+                    willCommit: { session.worktreeBindings = [switched] }
+                )
+                XCTFail("The worktree change overwrote the branch switch")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("The thread changed"), "\(error)")
+            }
+            XCTAssertEqual(session.worktreeBindings, [switched])
+        }
+
         func testQueuedWorkflowFollowUpRestoredByAnExecutionLocationChangeReturnsWhatTheUserTyped() async throws {
             let claude = StartupTestClaudeRecorder()
             let fixture = makeFixture(claude: claude)
