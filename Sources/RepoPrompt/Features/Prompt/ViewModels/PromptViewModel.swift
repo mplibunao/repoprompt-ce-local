@@ -2813,11 +2813,40 @@ class PromptViewModel: ObservableObject {
 
     @MainActor
     func loadComposeTabsFromWorkspace(_ workspace: WorkspaceModel) {
+        publishComposeTabs(of: workspace)
+        updateActiveTabDirtyState()
+    }
+
+    /// After a merge, publishes the open and archived tabs if an ID, a name, a pin, a linked chat or the order differs
+    /// from the lists the sidebar has. A new tab in front publishes the lists when it loads. If the same tab stays in
+    /// front, the sidebar still needs the other window's tabs, but typing and selecting files there shouldn't publish
+    /// the lists again.
+    @MainActor
+    func publishTabsAfterMerge(of workspace: WorkspaceModel) {
+        guard workspace.activeComposeTabID == activeComposeTabID,
+              let published = sidebarWorkspaceSnapshot, published.workspaceID == workspace.id
+        else { return }
+        func sameTab(_ lhs: ComposeTabState, _ rhs: ComposeTabState) -> Bool {
+            lhs.id == rhs.id && lhs.name == rhs.name && lhs.isPinned == rhs.isPinned
+                && lhs.activeAgentSessionID == rhs.activeAgentSessionID && lhs.activeChatSessionID == rhs.activeChatSessionID
+        }
+        let sameArchives = workspace.stashedTabs.elementsEqual(published.stashedTabs) {
+            $0.id == $1.id && sameTab($0.tab, $1.tab)
+        }
+        if !sameArchives || !workspace.composeTabs.elementsEqual(published.composeTabs, by: sameTab) {
+            publishComposeTabs(of: workspace)
+        }
+    }
+
+    /// Publishes the open and archived tabs without looking for edits in the tab in front. After a merge, the stored
+    /// tab can have the other window's open folders while the file view still shows the old ones. That isn't an edit
+    /// of this window, and saving it as one would undo the other window's change.
+    @MainActor
+    private func publishComposeTabs(of workspace: WorkspaceModel) {
         currentComposeTabs = workspace.composeTabs
         activeComposeTabID = workspace.activeComposeTabID ?? workspace.composeTabs.first?.id
         let validIDs = Set(workspace.composeTabs.map(\.id))
         dirtyTabIDs = dirtyTabIDs.intersection(validIDs)
-        updateActiveTabDirtyState()
         currentStashedTabs = workspace.stashedTabs
         sidebarWorkspaceSnapshot = SidebarWorkspaceSnapshot(
             workspaceID: workspace.id,
