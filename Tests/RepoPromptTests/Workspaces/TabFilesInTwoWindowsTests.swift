@@ -54,6 +54,81 @@ import XCTest
             try await assertFiles([stage.files[1]], ofTab: stage.tabs[1], in: stage)
         }
 
+        func testTheSidebarFollowsAnotherWindowsTabsWithoutReloadingTheTabInFront() async throws {
+            let stage = try await makeStage()
+            let (first, second) = (stage.first.promptManager, stage.second.promptManager)
+            let manager = stage.second.workspaceManager
+            let front = stage.tabs[0]
+            try await typeAndSave(in: stage.second, tab: front, of: stage)
+            let text = second.promptText
+            try await waitUntil("the first window to receive the edit") {
+                stage.storedTab(front, in: stage.first)?.promptText == text
+            }
+            var loads = 0
+            manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting { _ in loads += 1 }
+            defer { manager.setComposeTabHeavyFileStateWillApplyHandlerForTesting(nil) }
+
+            let created = await first.createBackgroundComposeTab(strategy: .blank, name: "Draft")
+            let tab = try XCTUnwrap(created)
+            func checkTabInFront() {
+                XCTAssertEqual(second.activeComposeTabID, front.id)
+                XCTAssertEqual(second.promptText, text)
+                XCTAssertEqual(shownFiles(in: stage.second), [stage.files[0]])
+                XCTAssertEqual(loads, 0)
+            }
+            func checkSidebar(_ name: String?) async throws {
+                try await save(stage.first)
+                try await waitUntil("the second window to accept the change to the background tab") {
+                    stage.storedTab(tab, in: stage.second)?.name == name
+                }
+                let snapshot = try XCTUnwrap(second.sidebarWorkspaceSnapshot)
+                let rows = stage.second.agentModeViewModel.agentChatsSidebarSessions(for: snapshot.composeTabs)
+                XCTAssertEqual(snapshot.workspaceID, stage.workspaceID)
+                XCTAssertEqual(rows.first { $0.tabID == tab.id }?.title, name, "sidebar row")
+                XCTAssertEqual(second.currentComposeTabs.first { $0.id == tab.id }?.name, name, "open tab")
+                checkTabInFront()
+            }
+
+            try await checkSidebar("Draft")
+            XCTAssertTrue(first.renameComposeTab(tab.id, to: "Notes"))
+            try await checkSidebar("Notes")
+            _ = await first.closeComposeTab(tab.id)
+            try await checkSidebar(nil)
+
+            // By default, the sidebar only lists tabs that are linked to an Agent chat.
+            let (background, chatID) = (stage.tabs[1], UUID())
+            XCTAssertTrue(stage.first.workspaceManager.compareAndSetActiveAgentSessionID(
+                expected: nil, replacement: chatID, forTabID: background.id, inWorkspaceID: stage.workspaceID
+            ))
+            try await save(stage.first)
+            try await waitUntil("the second window to accept the link to the chat") {
+                stage.storedTab(background, in: stage.second)?.activeAgentSessionID == chatID
+            }
+            let published = try XCTUnwrap(second.sidebarWorkspaceSnapshot).composeTabs
+            let linkedRows = stage.second.agentModeViewModel.sidebarSessions(for: published)
+            XCTAssertEqual(linkedRows.first { $0.tabID == background.id }?.sessionID, chatID, "linked sidebar row")
+            checkTabInFront()
+        }
+
+        func testDeletingAnArchivedTabInOneWindowUpdatesTheOtherWindowsArchive() async throws {
+            let stage = try await makeStage()
+            let (first, second) = (stage.first.promptManager, stage.second.promptManager)
+            _ = await first.stashTab(stage.tabs[1].id)
+            try await save(stage.first)
+            let archive = try XCTUnwrap(first.currentStashedTabs.first)
+            try await waitUntil("the archived tab in the second window") {
+                second.sidebarWorkspaceSnapshot?.stashedTabs.map(\.id) == [archive.id]
+            }
+
+            _ = await first.deleteStashedTab(archive.id)
+            try await save(stage.first)
+            try await waitUntil("the second window to accept the deletion") {
+                stage.second.workspaceManager.activeWorkspace?.stashedTabs.isEmpty == true
+            }
+            XCTAssertEqual(second.sidebarWorkspaceSnapshot?.stashedTabs, [], "sidebar archive")
+            XCTAssertEqual(second.currentStashedTabs, [])
+        }
+
         func testFilesChangedInOneWindowAreShownInTheOtherUnlessItChangedThemToo() async throws {
             for changesBoth in [false, true] {
                 let stage = try await makeStage()

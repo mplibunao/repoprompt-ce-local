@@ -6009,6 +6009,10 @@ class WorkspaceManagerViewModel: ObservableObject {
         if let changedTab {
             selectionCoordinator?.announceStoredSelection(for: changedTab)
         }
+        // A copy that was replaced without a merge can list a tab twice, and the sidebar would crash on that.
+        if let workspace = activeWorkspace, merged.contains(workspace.id) {
+            promptViewModel.publishTabsAfterMerge(of: workspace)
+        }
         for workspaceID in unsaved.union(lifecycleProjection?.protectedWorkspaceIDs ?? []) {
             bumpStateVersion(for: workspaceID)
         }
