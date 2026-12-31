@@ -195,7 +195,10 @@ final class MCPSelectionToolProvider: MCPAppToolProviding {
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
         try Task.checkCancellation()
         guard (op == "clear" && mode != "codemap_only") || lookupContext != AgentWorkspaceLookupContextResolver.failClosedLookupContext else {
-            throw MCPServerViewModel.FileToolAuthorityFailure.worktreeScopeUnavailable
+            throw MCPServerViewModel.outdatedBindingFailure(
+                for: resolvedContext.snapshot,
+                workspaceManager: dependencies.context.workspaceManager
+            ) ?? .worktreeScopeUnavailable
         }
         let lookupRootScope = lookupContext.rootScope
         if op != "get" {

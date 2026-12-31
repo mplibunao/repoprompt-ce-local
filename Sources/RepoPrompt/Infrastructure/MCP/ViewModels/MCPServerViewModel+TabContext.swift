@@ -2339,8 +2339,15 @@ extension MCPServerViewModel {
     func resolveFileToolLookupContext(
         from metadata: RequestMetadata
     ) async -> WorkspaceLookupContext {
-        await (try? resolveFileToolLookupContext(from: metadata, rootCatalogSnapshot: nil))
-            ?? AgentWorkspaceLookupContextResolver.failClosedLookupContext
+        let route = try? resolveTabContextSnapshot(from: metadata, toolName: "file_tool_lookup_scope")
+        return await (try? Self.withCurrentBinding(of: route?.snapshot, workspaceManager: workspaceManager) {
+            try await resolveFileToolLookupContext(
+                from: metadata,
+                rootCatalogSnapshot: nil,
+                route: route,
+                followsLiveSource: true
+            )
+        }) ?? AgentWorkspaceLookupContextResolver.failClosedLookupContext
     }
 
     @MainActor
@@ -2352,6 +2359,17 @@ extension MCPServerViewModel {
             from: metadata,
             toolName: "file_tool_lookup_scope"
         )
+        return try await Self.withCurrentBinding(of: routed.snapshot, workspaceManager: workspaceManager) {
+            try await requiredFileToolLookupContext(for: routed, from: metadata, readinessTimeout: readinessTimeout)
+        }
+    }
+
+    @MainActor
+    private func requiredFileToolLookupContext(
+        for routed: ResolvedTabContextSnapshot,
+        from metadata: RequestMetadata,
+        readinessTimeout: Duration
+    ) async throws -> FrozenFileToolAuthority {
         if let frozenAuthority = routed.snapshot.frozenFileToolAuthority {
             let liveSourceSnapshot = liveFileToolSourceSnapshot(for: routed.snapshot)
             if frozenAuthority.sourceIdentity != liveSourceSnapshot?.fileToolAuthoritySourceIdentity {
@@ -2423,7 +2441,8 @@ extension MCPServerViewModel {
             let lookupContext = try await resolveFileToolLookupContext(
                 from: metadata,
                 rootCatalogSnapshot: rootCatalogSnapshot,
-                capturedRoute: capturedRoute
+                route: capturedRoute,
+                followsLiveSource: false
             )
             guard lookupContext != AgentWorkspaceLookupContextResolver.failClosedLookupContext,
                   fileToolRootCatalogSnapshotIsCurrent(rootCatalogSnapshot)
@@ -2540,6 +2559,62 @@ extension MCPServerViewModel {
         }
     }
 
+    /// The refusal for a client that has to bind its tab again before its call can use files. Nil for a tab that
+    /// a call only names, and for a run, whose agent can't call `bind_context`.
+    ///
+    /// A binding is current while the window shows the tab's workspace with the tab's roots. With stored file
+    /// access, the window still has the stored ticket, which a switch or reload replaces for good. Without it, the
+    /// window has a ticket for the workspace and has finished activating it. Until then, and in a window without a
+    /// ticket, the loaded roots can be those of another workspace. The active workspace is compared too, because a
+    /// window whose workspace is deleted or merged moves on to another one and keeps its ticket.
+    @MainActor
+    static func outdatedBindingFailure(
+        for snapshot: TabContextSnapshot,
+        workspaceManager: WorkspaceManagerViewModel?
+    ) -> FileToolAuthorityFailure? {
+        guard snapshot.explicitlyBound, snapshot.runID == nil,
+              let workspaceManager, let workspaceID = snapshot.workspaceID
+        else { return nil }
+        let readiness = workspaceManager.workspaceSearchReadinessState
+        let showsTabRoots = if let storedAuthority = snapshot.frozenFileToolAuthority {
+            readiness.ticket == storedAuthority.rootCatalogSnapshot.ticket
+        } else if case .activating = readiness {
+            false
+        } else {
+            readiness.ticket?.workspaceID == workspaceID
+        }
+        return workspaceManager.activeWorkspaceID == workspaceID && showsTabRoots
+            ? nil : .bindingOutdated(contextID: snapshot.tabID)
+    }
+
+    /// Runs a file lookup for a call of `snapshot`'s tab. Throws the refusal when the client has to bind the tab
+    /// again. That can also start during the lookup, which can wait for an Agent session or for the window's roots,
+    /// and then the refusal replaces the lookup's result or error.
+    @MainActor
+    static func withCurrentBinding<FileAccess>(
+        of snapshot: TabContextSnapshot?,
+        workspaceManager: WorkspaceManagerViewModel?,
+        _ lookup: @MainActor () async throws -> FileAccess
+    ) async throws -> FileAccess {
+        func requireCurrentBinding() throws {
+            guard let snapshot, let failure = outdatedBindingFailure(for: snapshot, workspaceManager: workspaceManager)
+            else { return }
+            throw failure
+        }
+        // A refused call doesn't wait for the window's roots, and doesn't load the tab's Agent session.
+        try requireCurrentBinding()
+        do {
+            let fileAccess = try await lookup()
+            try requireCurrentBinding()
+            return fileAccess
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try requireCurrentBinding()
+            throw error
+        }
+    }
+
     /// Whether the live tab replaces the same logical roots with the same worktrees as the authority, whichever
     /// Agent session it runs. A tab that is gone, or has unknown or unclear bindings, doesn't match.
     @MainActor
@@ -2588,19 +2663,20 @@ extension MCPServerViewModel {
         return AgentWorkspaceLookupContextResolver.failClosedLookupContext
     }
 
+    /// `route` is nil when the caller couldn't resolve one. Then a call for one tab gets no files, and any other
+    /// call gets the window's roots. A caller that freezes an authority passes false for `followsLiveSource`,
+    /// because the authority has to describe the source that the caller captured in `route`.
     @MainActor
     private func resolveFileToolLookupContext(
         from metadata: RequestMetadata,
         rootCatalogSnapshot: WorkspaceRootCatalogSnapshot?,
-        capturedRoute: ResolvedTabContextSnapshot? = nil
+        route: ResolvedTabContextSnapshot?,
+        followsLiveSource: Bool
     ) async throws -> WorkspaceLookupContext {
         let purpose = metadata.runPurpose ?? .unknown
-        var resolved = capturedRoute ?? (try? resolveTabContextSnapshot(
-            from: metadata,
-            toolName: "file_tool_lookup_scope"
-        ))
+        var resolved = route
         if var snapshot = resolved?.snapshot {
-            if capturedRoute == nil,
+            if followsLiveSource,
                snapshot.runID == nil,
                let workspaceID = snapshot.workspaceID,
                let liveTab = workspaceManager?.composeTab(

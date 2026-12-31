@@ -371,10 +371,10 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
         )
     }
 
-    /// Only the missing-worktree refusal, whose issues are all non-retryable `workspace_authority` failures,
-    /// prints its message whole with no generic retry line. Every other unavailable reply keeps the generic
-    /// "Resolve the reported issue, then retry." line and prints the first issue's message without its final period.
-    func testCodeStructureDropsTheRetryLineOnlyForTheMissingWorktreeRefusal() throws {
+    /// Only a final refusal, whose issues are all non-retryable `workspace_authority` failures, prints its message
+    /// whole with no generic retry line. Every other unavailable reply keeps the generic "Resolve the reported
+    /// issue, then retry." line and prints the first issue's message without its final period.
+    func testCodeStructureDropsTheRetryLineOnlyForAFinalRefusal() throws {
         func issue(
             _ code: String,
             phase: String = "workspace_authority",
@@ -417,7 +417,7 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
             try formatted([transient]),
             "## Code Structure ❌ unavailable — Workspace authority unavailable\n- Resolve the reported issue, then retry."
         )
-        // A non-retryable issue from another phase is not a worktree refusal, so it keeps the generic retry
+        // A non-retryable issue from another phase is not a final refusal, so it keeps the generic retry
         // line and drops its final period.
         XCTAssertEqual(
             try formatted([issue("empty_seeds", phase: "seed_resolution", retryable: false, message: "No usable seed files were supplied.")]),

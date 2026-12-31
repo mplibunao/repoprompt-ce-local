@@ -375,6 +375,9 @@ final class MCPServerViewModel: ObservableObject {
         case worktreeScopeUnavailable
         /// The bound worktree's folder is confirmed missing. Retrying unchanged can't restore it.
         case unavailableWorktree(MCPUnavailableWorktreeDiagnostic)
+        /// The connection's window switched or reloaded workspaces since the bind. The client has to bind the
+        /// tab again.
+        case bindingOutdated(contextID: UUID)
 
         private static let defaultRetryAfterMilliseconds = 1000
 
@@ -385,6 +388,24 @@ final class MCPServerViewModel: ObservableObject {
             case .superseded: "workspace_authority_superseded"
             case .mismatchedProjection: "workspace_authority_mismatch"
             case .worktreeScopeUnavailable, .unavailableWorktree: "worktree_scope_unavailable"
+            case .bindingOutdated: "workspace_binding_outdated"
+            }
+        }
+
+        /// What happened and what the client can do next, for a failure that an unchanged retry can't fix.
+        var refusal: (summary: String, recovery: String)? {
+            switch self {
+            case .unavailable, .timedOut, .superseded, .mismatchedProjection, .worktreeScopeUnavailable:
+                nil
+            case let .unavailableWorktree(diagnostic):
+                (diagnostic.summary, diagnostic.recovery)
+            case let .bindingOutdated(contextID):
+                (
+                    "This connection's binding to tab \(contextID) is out of date, because its window switched or "
+                        + "reloaded workspaces after the bind. The call was refused.",
+                    "With that tab's workspace open in the window, call bind_context with "
+                        + #"{"op":"bind","context_id":"\#(contextID)"}, and retry only if that succeeds."#
+                )
             }
         }
 
@@ -400,16 +421,13 @@ final class MCPServerViewModel: ObservableObject {
                 "The workspace root catalog no longer matches the loaded roots. No canonical checkout was used."
             case .worktreeScopeUnavailable:
                 "The bound worktree scope is unavailable. No canonical checkout was used."
-            case let .unavailableWorktree(diagnostic):
-                diagnostic.message
+            case .unavailableWorktree, .bindingOutdated:
+                refusal.map { "\($0.summary) \($0.recovery)" }
             }
         }
 
         var retryable: Bool {
-            if case .unavailableWorktree = self {
-                return false
-            }
-            return true
+            refusal == nil
         }
 
         var retryAfterMilliseconds: Int? {
@@ -7268,14 +7286,10 @@ final class MCPServerViewModel: ObservableObject {
             from: metadata,
             toolName: MCPWindowToolName.fileActions
         )
-        if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(
-            for: resolvedContext.snapshot
-        ) {
-            throw failure
-        }
         if let failure = await MCPMutationRetryableFailure.mutationScopeFailure(
             for: lookupContext,
             routedSnapshot: resolvedContext.snapshot,
+            workspaceManager: workspaceManager,
             store: promptVM.workspaceFileContextStore
         ) {
             throw failure

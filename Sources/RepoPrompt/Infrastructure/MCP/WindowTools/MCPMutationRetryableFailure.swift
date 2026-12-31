@@ -19,6 +19,24 @@ struct MCPMutationRetryableFailure: Error, Equatable {
         )
     }
 
+    /// The refusal for a client that has to bind its tab again, or nil when its binding isn't outdated.
+    @MainActor
+    private static func outdatedBinding(
+        for snapshot: MCPServerViewModel.TabContextSnapshot,
+        workspaceManager: WorkspaceManagerViewModel?
+    ) -> MCPMutationRetryableFailure? {
+        guard let failure = MCPServerViewModel.outdatedBindingFailure(for: snapshot, workspaceManager: workspaceManager),
+              let refusal = failure.refusal
+        else { return nil }
+        return MCPMutationRetryableFailure(
+            errorCode: failure.errorCode,
+            errorMessage: refusal.summary,
+            retryable: failure.retryable,
+            retryAfterMilliseconds: failure.retryAfterMilliseconds,
+            suggestion: refusal.recovery
+        )
+    }
+
     static func worktreeScopeUnavailable(missingPhysicalRootPaths: [String]) -> MCPMutationRetryableFailure {
         let message: String
         if missingPhysicalRootPaths.isEmpty {
@@ -67,27 +85,27 @@ struct MCPMutationRetryableFailure: Error, Equatable {
         )
     }
 
-    static func unresolvedRouteFailure(
-        for snapshot: MCPServerViewModel.TabContextSnapshot
-    ) -> MCPMutationRetryableFailure? {
-        guard snapshot.activeAgentSessionID != nil, case .unhydrated = snapshot.worktreeBindingState else { return nil }
-        return .worktreeScopeHydrating()
-    }
-
-    /// Refuses a mutation whose Agent session worktree scope is unavailable. A binding whose folder
-    /// is confirmed missing gets the detailed, non-retryable refusal; every other cause keeps the
-    /// generic retryable one. A usable scope returns `nil` without any extra directory check.
+    /// Refuses a mutation whose file access is unavailable. An outdated binding and a
+    /// worktree binding whose folder is confirmed missing each get a detailed, non-retryable refusal;
+    /// a tab whose Agent session is still loading and every other cause get a retryable one. A usable
+    /// scope returns `nil` without any extra directory check.
     @MainActor
     static func mutationScopeFailure(
         for lookupContext: WorkspaceLookupContext,
         routedSnapshot: MCPServerViewModel.TabContextSnapshot,
+        workspaceManager: WorkspaceManagerViewModel?,
         store: WorkspaceFileContextStore
     ) async -> MCPMutationRetryableFailure? {
-        if lookupContext == AgentWorkspaceLookupContextResolver.failClosedLookupContext {
-            return unavailableWorktreeFailure(
-                bindings: routedSnapshot.worktreeBindings,
-                routedSnapshot: routedSnapshot
-            ) ?? .worktreeScopeUnavailable(missingPhysicalRootPaths: [])
+        let isClosed = lookupContext == AgentWorkspaceLookupContextResolver.failClosedLookupContext
+        if isClosed, let failure = outdatedBinding(for: routedSnapshot, workspaceManager: workspaceManager) {
+            return failure
+        }
+        if routedSnapshot.activeAgentSessionID != nil, case .unhydrated = routedSnapshot.worktreeBindingState {
+            return .worktreeScopeHydrating()
+        }
+        if isClosed {
+            return unavailableWorktreeFailure(bindings: routedSnapshot.worktreeBindings, routedSnapshot: routedSnapshot)
+                ?? .worktreeScopeUnavailable(missingPhysicalRootPaths: [])
         }
         switch await store.rootScopeAvailability(lookupContext.rootScope) {
         case .available:
