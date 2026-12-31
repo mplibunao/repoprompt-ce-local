@@ -145,8 +145,8 @@ extension AgentModeViewModel {
             && !selectionState.showsSelectionPresentation
     }
 
-    func archivedSessionID(for tab: ComposeTabState) -> UUID? {
-        tab.activeAgentSessionID ?? preferredSidebarEntry(for: tab.id, tabName: tab.name)?.id
+    func archivedSessionID(for stash: StashedTab) -> UUID? {
+        stash.tab.activeAgentSessionID ?? archivedSessionIDs(for: [stash])[stash.id]
     }
 
     func sidebarRowIsCurrent(_ identity: AgentSidebarSelectionIdentity, workspaceID: UUID?, sessionID: UUID?) -> Bool {
@@ -160,7 +160,7 @@ extension AgentModeViewModel {
             return boundSessionID(for: tabID) == sessionID
         case let .archived(stashedTabID, tabID):
             guard let stashed = workspace.stashedTabs.first(where: { $0.id == stashedTabID && $0.tab.id == tabID }) else { return false }
-            return archivedSessionID(for: stashed.tab) == sessionID
+            return archivedSessionID(for: stashed) == sessionID
         }
     }
 

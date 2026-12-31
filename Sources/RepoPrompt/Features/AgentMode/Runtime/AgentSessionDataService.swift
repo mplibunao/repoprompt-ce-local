@@ -2,13 +2,18 @@ import Foundation
 
 // MARK: - Agent Session Data Error
 
-enum AgentSessionDataError: Error {
+enum AgentSessionDataError: LocalizedError {
     case invalidFilename(String)
     case decodingFailed(Error)
     case loadFailed(Error)
     case saveFailed(Error)
     case sessionDeleted(UUID)
     case noActiveWorkspace
+
+    var errorDescription: String? {
+        guard case .sessionDeleted = self else { return nil }
+        return "The chat's file was deleted, or another copy has replaced it."
+    }
 }
 
 // MARK: - Agent Session Metadata

@@ -1008,6 +1008,10 @@ extension AgentModeViewModel {
         var composeTabIDs: Set<UUID> = []
         var stashedTabIDs: Set<UUID> = []
         var hasConflictingBinding = false
+
+        var hasTab: Bool {
+            !composeTabIDs.isEmpty || !stashedTabIDs.isEmpty
+        }
     }
 
     struct AgentExecutionWorktreeSelection: Equatable, Identifiable {

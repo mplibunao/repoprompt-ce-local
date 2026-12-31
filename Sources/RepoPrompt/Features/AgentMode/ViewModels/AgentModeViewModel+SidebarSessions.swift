@@ -45,10 +45,11 @@ extension AgentModeViewModel {
         let entriesByTabID: [UUID: [AgentSessionIndexEntry]]
         let unreadableSessionIDs: Set<UUID>
 
-        init(sessionIndex: [UUID: AgentSessionIndexEntry], unreadableSessionIDs: Set<UUID>) {
+        init(sessionIndex: [UUID: AgentSessionIndexEntry], linkedSessionIDs: Set<UUID>, unreadableSessionIDs: Set<UUID>) {
             self.unreadableSessionIDs = unreadableSessionIDs
             entriesByExplicitSessionID = sessionIndex
-            entriesByTabID = Dictionary(grouping: sessionIndex.values, by: \.tabID)
+            // Only a tab without a link looks its chat up by tab ID, so a linked chat always belongs to another tab.
+            entriesByTabID = Dictionary(grouping: sessionIndex.values.filter { !linkedSessionIDs.contains($0.id) }, by: \.tabID)
         }
 
         func explicitEntry(for sessionID: UUID?) -> AgentSessionIndexEntry? {
@@ -68,6 +69,7 @@ extension AgentModeViewModel {
     private func archivedSidebarSessionLookup() -> ArchivedSidebarSessionLookup {
         ArchivedSidebarSessionLookup(
             sessionIndex: ownerValidatedSessionIndex,
+            linkedSessionIDs: linkedSessionIDs,
             unreadableSessionIDs: sessionIndexStore.unreadableSessionIDs
         )
     }
@@ -211,6 +213,11 @@ extension AgentModeViewModel {
             dateInfoByStashedTabID: dateInfoByStashedTabID,
             sessionIDByStashedTabID: sessionIDByStashedTabID
         )
+    }
+
+    /// The chat that the row of each archived tab stands for.
+    func archivedSessionIDs(for stashedTabs: [StashedTab]) -> [UUID: UUID] {
+        archivedSidebarSessionMetadata(for: stashedTabs, lookup: archivedSidebarSessionLookup()).sessionIDByStashedTabID
     }
 
     func archivedSessionTabsForSidebarSnapshot(
@@ -662,12 +669,15 @@ extension AgentModeViewModel {
         else { return nil }
 
         var ids = projection.archivedSessionIDByStashedTabID
-        // A search can hide one of two archived chats that share a tab ID. With both among the targets, Clear refuses them.
+        // A search can hide one of two archived chats that share a tab ID, or both if Clear takes one along with its parent.
+        // With both among the targets, Clear refuses them.
         // An empty chat or one whose file is gone has no row to delete. Clear leaves its archived tab alone.
-        let listed = Set(tabs.map(\.id))
-        let listedTabIDs = Set(tabs.map(\.tab.id))
-        for stash in workspaceManager?.activeWorkspace?.stashedTabs ?? [] where listedTabIDs.contains(stash.tab.id) && !listed.contains(stash.id) {
-            guard shouldShowArchivedSession(for: stash), let id = archivedSessionID(for: stash.tab) else { continue }
+        let matches = Set(tabs.map { PromptViewModel.ArchivedTabMutationTarget(stashedTabID: $0.id, tabID: $0.tab.id) })
+        let taken = matches.union(resolve([], matches, .close, .sidebar).archivedTargets)
+        let takenStashIDs = Set(taken.map(\.stashedTabID))
+        let takenTabIDs = Set(taken.map(\.tabID))
+        for stash in workspaceManager?.activeWorkspace?.stashedTabs ?? [] where takenTabIDs.contains(stash.tab.id) && !takenStashIDs.contains(stash.id) {
+            guard shouldShowArchivedSession(for: stash), let id = archivedSessionID(for: stash) else { continue }
             tabs.append(stash)
             ids[stash.id] = id
         }

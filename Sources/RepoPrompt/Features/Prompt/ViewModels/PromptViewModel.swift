@@ -4084,9 +4084,6 @@ class PromptViewModel: ObservableObject {
         guard !ids.isEmpty || !archivedRoots.isEmpty else {
             return ComposeTabMutationReport(noOpReasons: [reason])
         }
-        // A workspace save just before this command has queued a save of the open chat. Let it start
-        // first. During the save below, it would make that save count as out of date and refuse the command.
-        await Task.yield()
         guard
             let manager = workspaceManager,
             let workspace = manager.activeWorkspace,
@@ -4157,6 +4154,9 @@ class PromptViewModel: ObservableObject {
                 ArchivedTabMutationTarget(stashedTabID: $0.id, tabID: $0.tab.id)
             }))
         }
+        // A workspace save just before this command has queued a save of the open chat. Let it start
+        // first. During the save below, it would make that save count as out of date and refuse the command.
+        await Task.yield()
         guard mutationContextIsCurrent(), archiveIsCurrent() else {
             return rejection(.mutationContextChanged, message: "The workspace or related chats changed before removal.")
         }

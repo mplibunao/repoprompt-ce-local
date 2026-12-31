@@ -419,23 +419,35 @@
         }
 
         func testClearRefusesDifferentChatsSharingOneArchivedTab() async throws {
-            for hidesSecond in [false, true] {
-                let fixture = Fixture(chatCount: 2)
+            enum Hidden: CaseIterable { case none, second, both }
+            for hidden in Hidden.allCases {
+                let fixture = Fixture(chatCount: 3)
                 fixture.enableRemoval()
                 let first = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+                let parent = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
                 var second = StashedTab(tab: first.tab)
                 let id = UUID()
                 second.tab.activeAgentSessionID = id
                 var entries = fixture.viewModel.ownerValidatedSessionIndex
                 entries[id] = indexedChat(id, tabID: first.tab.id, at: Date())
+                try entries[XCTUnwrap(first.tab.activeAgentSessionID)]?.parentSessionID = parent.tab.activeAgentSessionID
                 fixture.installIndex(entries)
-                fixture.workspace.stashedTabs = [first, second]
+                fixture.workspace.stashedTabs = [parent, first, second]
                 let vm = fixture.viewModel
-                if hidesSecond {
+                let matches: Set<UUID>
+                switch hidden {
+                case .none:
+                    matches = [parent.id, first.id, second.id]
+                case .second:
                     vm.setSessionSidebarSearchText("\"\(first.tab.name)\"")
+                    matches = [first.id]
+                case .both:
+                    // Clear takes the first chat along with its parent.
+                    vm.setSessionSidebarSearchText("\"\(parent.tab.name)\"")
+                    matches = [parent.id]
                 }
                 fixture.publishTabs()
-                XCTAssertEqual(Set(fixture.projection().archivedSessionTabsForHeader.map(\.id)), hidesSecond ? [first.id] : [first.id, second.id])
+                XCTAssertEqual(Set(fixture.projection().archivedSessionTabsForHeader.map(\.id)), matches)
                 let clear = try XCTUnwrap(vm.clearArchiveConfirmation(for: fixture.projection()))
                 vm.clearSessionSidebarSearchText()
                 var deleted: [UUID] = []
@@ -443,11 +455,14 @@
 
                 await vm.performSidebarBulkAction(.delete, origin: .command, commandProgressPlacement: .archivedHeader, targets: clear.targets, promptManager: fixture.prompt)
 
-                XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [first, second], "Clear must refuse conflicting stashes before removing rows (one hidden \(hidesSecond))")
+                XCTAssertEqual(
+                    fixture.manager.activeWorkspace?.stashedTabs, [parent, first, second],
+                    "Clear must refuse conflicting stashes before removing rows (hidden \(hidden))"
+                )
                 XCTAssertTrue(deleted.isEmpty)
                 XCTAssertTrue(vm.ui.sessionSidebar.selectionState.notice?.message.contains("one at a time") == true)
                 try await deleteArchivedRow(second, chatID: id, in: fixture)
-                XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [first])
+                XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [parent, first])
                 XCTAssertEqual(deleted, [id], "Deleting one stash must remove its own file")
             }
         }
@@ -705,23 +720,116 @@
             }
         }
 
-        func testDeletingAnIndexedArchiveRowSparesTheOpenTabWithThatChat() async throws {
+        func testDeletingAnIndexedOpenRowSparesTheArchivedTabWithThatChat() async throws {
             let fixture = Fixture(chatCount: 3)
-            fixture.enableRowCommands()
-            fixture.viewModel.test_setSidebarAutoArchiveDependencies(promptManager: fixture.prompt, workspaceManager: fixture.manager)
+            fixture.enableRemoval()
+            let archived = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+            let chatID = try XCTUnwrap(archived.tab.activeAgentSessionID)
+            fixture.workspace.stashedTabs = [archived]
+            fixture.workspace.composeTabs[1].activeAgentSessionID = nil
+            let open = fixture.workspace.composeTabs[1]
+            fixture.installIndex([chatID: indexedChat(chatID, tabID: open.id, at: Date())])
+            fixture.publishTabs()
+            XCTAssertEqual(fixture.projection().pagedSessions.first { $0.tabID == open.id }?.sessionID, chatID)
+            fixture.viewModel.test_setAgentSessionDeleter { _, _ in }
+
+            let targets = AgentModeViewModel.SidebarBulkMutationTargets(
+                workspaceID: fixture.workspace.id, activeDeleteTabIDs: [open.id], archivedDeleteTargets: [],
+                stashTabIDs: [], pinTabIDs: [], unpinTabIDs: [], sessionIDs: [.active(tabID: open.id): chatID]
+            )
+            try await perform(.delete, targets: targets, in: fixture, origin: .command)
+            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [archived], "Deleting an indexed open row must spare the archived tab")
+            XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.last?.id, open.id)
+            XCTAssertEqual(fixture.viewModel.ui.sessionSidebar.selectionState.notice?.severity, .warning)
+        }
+
+        func testAnArchivedTabWithoutALinkLeavesAnOpenTabsChatAlone() async throws {
+            let fixture = Fixture(chatCount: 3)
+            fixture.enableRemoval()
             var archived = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+            let unlinked = try XCTUnwrap(archived.tab.activeAgentSessionID)
             archived.tab.activeAgentSessionID = nil
             fixture.workspace.stashedTabs = [archived]
             let open = fixture.workspace.composeTabs[1]
             let chatID = try XCTUnwrap(open.activeAgentSessionID)
-            fixture.installIndex([chatID: indexedChat(chatID, tabID: archived.tab.id, at: Date())])
+            var entries = fixture.viewModel.ownerValidatedSessionIndex
+            // The open tab's chat used the archived tab before, and is the newer one of the two.
+            entries[chatID] = indexedChat(chatID, tabID: archived.tab.id, at: .distantFuture)
+            fixture.installIndex(entries)
             fixture.publishTabs()
-            XCTAssertEqual(fixture.projection().archivedSessionIDByStashedTabID[archived.id], chatID)
+            XCTAssertEqual(fixture.projection().archivedSessionIDByStashedTabID, [archived.id: unlinked], "The archived row must show its own chat")
+            var deleted: [UUID] = []
+            fixture.viewModel.test_setAgentSessionDeleter { id, _ in deleted.append(id) }
 
-            try await deleteArchivedRow(archived, chatID: chatID, in: fixture)
-            XCTAssertEqual(fixture.manager.activeWorkspace?.composeTabs.last?.id, open.id, "Deleting an indexed archive row must spare the open tab")
-            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs.map(\.id), [archived.id])
-            XCTAssertEqual(fixture.viewModel.ui.sessionSidebar.selectionState.notice?.severity, .warning)
+            let report = await fixture.prompt.closeComposeTab(open.id)
+            XCTAssertEqual(report.rejections.map(\.message), [])
+            XCTAssertEqual(deleted, [chatID])
+            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [archived], "Deleting the open chat must leave the archived tab alone")
+        }
+
+        func testAnOpenChatIsDeletedWhileAnArchivedTabKeepsItsTabID() async {
+            let fixture = Fixture(chatCount: 2)
+            fixture.enableRemoval()
+            let open = fixture.workspace.composeTabs[1]
+            // Restoring one of two archived tabs with the same ID leaves the other one in the archive.
+            let archived = StashedTab(tab: ComposeTabState(id: open.id, name: "Blank"))
+            fixture.workspace.stashedTabs = [archived]
+            fixture.publishTabs()
+            var deleted: [UUID?] = []
+            fixture.viewModel.test_setAgentSessionDeleter { id, _ in deleted.append(id) }
+
+            let report = await fixture.prompt.closeComposeTab(open.id)
+            XCTAssertEqual(report.cleanupIssues.map(\.message), [], "The archived tab must not stand for the deleted chat")
+            XCTAssertEqual(deleted, [open.activeAgentSessionID])
+            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [archived])
+        }
+
+        func testACommandActsOnTheWorkspaceItStartedIn() async {
+            let fixture = Fixture(chatCount: 2)
+            fixture.enableRemoval()
+            var tab = fixture.workspace.composeTabs[1]
+            tab.activeAgentSessionID = UUID()
+            // Two workspaces can have a tab with the same ID and different chats.
+            let other = WorkspaceModel(
+                name: "Other", repoPaths: [], ephemeralFlag: true, composeTabs: [fixture.workspace.composeTabs[0], tab], activeComposeTabID: tab.id
+            )
+            fixture.manager.workspaces.append(other)
+            var deleted: [UUID] = []
+            fixture.viewModel.test_setAgentSessionDeleter { id, _ in deleted.append(id) }
+
+            // Runs when the command first waits.
+            Task { fixture.manager.activeWorkspace = other }
+            let report = await fixture.prompt.closeComposeTab(tab.id)
+
+            XCTAssertEqual(fixture.manager.activeWorkspaceID, other.id, "Precondition: the other workspace opened")
+            XCTAssertEqual(deleted, [], "Keep the chat of the workspace that opened")
+            XCTAssertEqual(fixture.manager.workspaces.map(\.composeTabs.count), [2, 2])
+            XCTAssertEqual(report.rejections.map(\.reason), [.mutationContextChanged])
+        }
+
+        func testDeletingAnOpenChatAlsoDeletesItsArchivedCopyAndOlderChildren() async throws {
+            let fixture = Fixture(chatCount: 3)
+            fixture.enableRemoval()
+            let tabs = fixture.workspace.composeTabs
+            let parent = try XCTUnwrap(tabs[1].activeAgentSessionID)
+            var copy = StashedTab(tab: fixture.workspace.composeTabs.removeLast())
+            copy.tab.activeAgentSessionID = parent
+            fixture.workspace.stashedTabs = [copy]
+            var entries = fixture.viewModel.ownerValidatedSessionIndex
+            // The order of a dictionary varies. With many children, one of them almost always comes before the parent.
+            let children = (0 ..< 12).map { _ in UUID() }
+            for child in children {
+                entries[child] = indexedChat(child, tabID: tabs[0].id, at: .distantPast, parent: parent)
+            }
+            fixture.installIndex(entries)
+            fixture.publishTabs()
+            var deleted: Set<UUID> = []
+            fixture.viewModel.test_setAgentSessionDeleter { id, _ in deleted.insert(id) }
+
+            let report = await fixture.prompt.closeComposeTab(tabs[1].id)
+            XCTAssertEqual(report.rejections.map(\.message), [], "The archived copy must go with the open one")
+            XCTAssertEqual(fixture.manager.activeWorkspace?.stashedTabs, [])
+            XCTAssertEqual(deleted, Set(children).union([parent]))
         }
 
         func testDeleteRemovesOpenAndArchivedCopiesOfTheSameChatOnce() async throws {

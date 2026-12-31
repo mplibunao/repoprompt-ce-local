@@ -1356,6 +1356,18 @@ struct AgentManageMCPToolService {
                     #endif
                     providerCleanupOutcome = await agentModeVM.cleanupProviderConversationForPersistedAgentSession(persistedSession)
                 }
+                var notes: [String] = []
+                if let failure = deletion.closeFailures[sessionID] {
+                    notes.append("The chat file was deleted. \(failure)")
+                }
+                do {
+                    // After a rename, two folders can have the chat. The request deletes only the file it read.
+                    if let read = try await cleanupDependencies.loadPersistedMetadata(sessionID, workspace), read.source != deletion.sources[sessionID] {
+                        notes.append("A copy of this chat in another folder of the workspace stays, so list_sessions still shows it.")
+                    }
+                } catch {
+                    notes.append("Couldn't check for a copy of this chat in another folder of the workspace: \(error.localizedDescription)")
+                }
                 var cancelledAfterCommittedDeletion = providerCleanupOutcome?.isCancelled == true
                 if !cancelledAfterCommittedDeletion {
                     do {
@@ -1378,12 +1390,11 @@ struct AgentManageMCPToolService {
                     }
                     deletedSession["provider_cleanup"] = .object(cleanupObject)
                 }
-                if let failure = deletion.closeFailures[sessionID] {
+                if deletion.closeFailures[sessionID] != nil {
                     deletedSession["local_cleanup_completed"] = .bool(false)
-                    deletedSession["message"] = .string("The chat file was deleted. \(failure)")
-                } else if let read = try? await cleanupDependencies.loadPersistedMetadata(sessionID, workspace), read.source != deletion.sources[sessionID] {
-                    // After a rename, two folders can have the chat. The request deletes only the file it read.
-                    deletedSession["message"] = .string("A copy of this chat in another folder of the workspace stays, so list_sessions still shows it.")
+                }
+                if !notes.isEmpty {
+                    deletedSession["message"] = .string(notes.joined(separator: "\n"))
                 }
                 deletedSessions.append(deletedSession)
                 if cancelledAfterCommittedDeletion {
