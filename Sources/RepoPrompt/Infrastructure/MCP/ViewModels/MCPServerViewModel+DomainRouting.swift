@@ -538,22 +538,20 @@ extension MCPServerViewModel {
             refreshesDomainRouting: false
         )
         let targetServer = WindowStatesManager.shared.window(withID: context.windowID)?.mcpServer ?? self
-        let frozenFileToolAuthority: FrozenFileToolAuthority? = if requiresFrozenFileAuthority(toolName: toolName) {
-            try await targetServer.requiredFileToolLookupContext(from: metadata)
-        } else {
-            nil
-        }
-        let lookupContext = if let frozenFileToolAuthority {
-            frozenFileToolAuthority.lookupContext
-        } else {
-            await targetServer.lookupContext(for: context)
-        }
+        let frozenFileToolAuthority: FrozenFileToolAuthority?
+        let lookupContext: WorkspaceLookupContext
         if requiresFrozenFileAuthority(toolName: toolName) {
+            let (route, authority) = try await targetServer.requiredFileToolAuthorityAndRoute(
+                from: metadata,
+                routed: resolved
+            )
+            frozenFileToolAuthority = authority
+            lookupContext = authority.lookupContext
             let currentResolved = try targetServer.resolveTabContextSnapshot(
                 from: metadata,
                 toolName: toolName
             )
-            guard targetServer.fileToolLookupSnapshotMatches(context, currentResolved.snapshot) else {
+            guard targetServer.fileToolLookupSnapshotMatches(route, currentResolved.snapshot) else {
                 return try domainReadUnavailable(
                     toolName: toolName,
                     requirement: requirement,
@@ -561,6 +559,9 @@ extension MCPServerViewModel {
                     diagnostic: "fallback context changed while file authority was resolving"
                 )
             }
+        } else {
+            frozenFileToolAuthority = nil
+            lookupContext = await targetServer.lookupContext(for: context)
         }
         domainReadAppExecutionContexts[invocation.invocationID] = await DomainReadAppExecutionContext(
             metadata: metadata,

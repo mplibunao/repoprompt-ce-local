@@ -256,30 +256,53 @@ import XCTest
                 additionalTabIDs: [replacementTabID]
             )
             let server = fixture.window.mcpServer
-            try server.bindTabForConnection(
-                connectionID: fixture.connectionID,
-                clientName: nil,
-                tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id,
-                windowID: fixture.window.windowID
-            )
-            installWorktreeBindingHydration(on: server) {
-                try? server.bindTabForConnection(
-                    connectionID: fixture.connectionID,
-                    clientName: nil,
-                    tabID: replacementTabID,
-                    workspaceID: fixture.workspace.id,
-                    windowID: fixture.window.windowID
-                )
-            }
-            let staleCompletionsBefore = server.fileToolLookupContextStaleCompletionCount
+            for tabID in [replacementTabID, fixture.contextID] {
+                var replacementGeneration: UInt64?
+                installWorktreeBindingHydration(on: server) {
+                    replacementGeneration = self.replaceBinding(with: tabID, in: fixture)
+                }
+                try bind(fixture.contextID, in: fixture)
+                let staleCompletionsBefore = server.fileToolLookupContextStaleCompletionCount
+                let label = tabID == fixture.contextID ? "bound to the same tab again" : "bound to another tab"
 
-            await assertSuperseded {
-                _ = try await server.requiredFileToolLookupContext(from: metadata(for: fixture))
+                await assertSuperseded(label) {
+                    _ = try await server.requiredFileToolLookupContext(from: metadata(for: fixture))
+                }
+                try assertBinding(in: fixture, isStill: tabID, generation: replacementGeneration, label)
+                // Pins the failure to the post-hydration binding check, the only stale completion on this path.
+                XCTAssertEqual(server.fileToolLookupContextStaleCompletionCount, staleCompletionsBefore + 1, label)
             }
-            XCTAssertEqual(server.boundTabID(forConnection: fixture.connectionID), replacementTabID)
-            // Pins the failure to the post-hydration binding check, the only stale completion on this path.
-            XCTAssertEqual(server.fileToolLookupContextStaleCompletionCount, staleCompletionsBefore + 1)
+        }
+
+        /// A window without a routing coordinator still serves a read whose tab's Agent session only that read loads.
+        /// A change to the bound tab during the load is kept.
+        @MainActor
+        func testFallbackReadUsesTheBindingHydratedByThatRead() async throws {
+            let root = try makeTemporaryRoot()
+            let fixture = try await makeFixture(rootPaths: [root.path], activeAgentSessionID: UUID())
+            let server = fixture.window.mcpServer
+            XCTAssertNil(server.domainRoutingCoordinator)
+            installWorktreeBindingHydration(on: server) {
+                server.tabContextByConnectionID[fixture.connectionID]?.promptText = "Edited during the load"
+            }
+            try bind(fixture.contextID, in: fixture)
+            let selected = try XCTUnwrap(server.tabContextByConnectionID[fixture.connectionID])
+            XCTAssertEqual(selected.worktreeBindingState, .unhydrated)
+            XCTAssertNil(selected.frozenFileToolAuthority)
+            server.setRequestMetadataOverrideForTesting(metadata(for: fixture))
+            defer { server.setRequestMetadataOverrideForTesting(nil) }
+
+            let read = try await server.resolveDomainReadContext(
+                toolName: MCPWindowToolName.readFile, requirement: .workspaceRequired
+            )
+            defer { server.releaseDomainReadAppExecutionContext(for: read) }
+
+            let lookup = try XCTUnwrap(server.domainReadAppExecutionContext(for: read)).lookupContext
+            let roots = await fixture.window.promptManager.workspaceFileContextStore.rootRefs(scope: lookup.rootScope)
+            XCTAssertEqual(roots.map(\.standardizedFullPath), [StandardizedPath.absolute(root.path)])
+            let bound = try XCTUnwrap(server.tabContextByConnectionID[fixture.connectionID])
+            XCTAssertEqual(bound.worktreeBindingState, .hydrated([]))
+            XCTAssertEqual(bound.promptText, "Edited during the load")
         }
 
         @MainActor
@@ -618,33 +641,33 @@ import XCTest
 
         @MainActor
         func testBoundRouteReplacedDuringRootCatalogWaitIsSuperseded() async throws {
-            let replacementTabID = UUID()
-            let fixture = try await makeFixture(
-                rootPaths: [makeTemporaryRoot().path],
-                additionalTabIDs: [replacementTabID]
-            )
-            let server = fixture.window.mcpServer
-            try server.bindTabForConnection(
-                connectionID: fixture.connectionID,
-                clientName: nil,
-                tabID: fixture.contextID,
-                workspaceID: fixture.workspace.id,
-                windowID: fixture.window.windowID
-            )
-            installRootCatalogCaptureHook(on: fixture) {
-                try? server.bindTabForConnection(
-                    connectionID: fixture.connectionID,
-                    clientName: nil,
-                    tabID: replacementTabID,
-                    workspaceID: fixture.workspace.id,
-                    windowID: fixture.window.windowID
+            // The read that keeps its tab has just loaded the tab's Agent session, so only the generation shows the rebind.
+            for (label, keepsTab) in [
+                ("bound to another tab", false),
+                ("bound to the same tab again after its session loaded", true)
+            ] {
+                let replacementTabID = UUID()
+                let fixture = try await makeFixture(
+                    rootPaths: [makeTemporaryRoot().path],
+                    activeAgentSessionID: keepsTab ? UUID() : nil,
+                    additionalTabIDs: [replacementTabID]
                 )
-            }
+                let server = fixture.window.mcpServer
+                let tabID = keepsTab ? fixture.contextID : replacementTabID
+                if keepsTab {
+                    installWorktreeBindingHydration(on: server)
+                }
+                try bind(fixture.contextID, in: fixture)
+                var replacementGeneration: UInt64?
+                installRootCatalogCaptureHook(on: fixture) {
+                    replacementGeneration = self.replaceBinding(with: tabID, in: fixture)
+                }
 
-            await assertSuperseded {
-                _ = try await server.requiredFileToolLookupContext(from: metadata(for: fixture))
+                await assertSuperseded(label) {
+                    _ = try await server.requiredFileToolLookupContext(from: metadata(for: fixture))
+                }
+                try assertBinding(in: fixture, isStill: tabID, generation: replacementGeneration, label)
             }
-            XCTAssertEqual(server.boundTabID(forConnection: fixture.connectionID), replacementTabID)
         }
 
         @MainActor
@@ -1094,11 +1117,11 @@ import XCTest
                 // The switch replaced the ticket that the binding stored.
                 (false, true, .refused),
                 // Without a stored ticket, the binding is current again.
-                (false, false, .works(retries: 0)),
+                (false, false, .works),
                 // Refused, unless the session's unload dropped the stored access. Then it's like the next row.
                 (true, true, .refusedOrWorks),
-                // The read that loads the session changes what the binding reads through, and can ask for a retry.
-                (true, false, .works(retries: 1))
+                // The binding is current again here too, and the first read loads the session and answers.
+                (true, false, .works)
             ]
             for row in rows {
                 try await assertAnOutdatedBindingAsksForANewBind(
@@ -1206,13 +1229,9 @@ import XCTest
                     try FileManager.default.contentsOfDirectory(atPath: root.path), ["Shared.txt"], "\(binding), \(shown)"
                 )
             }
-            func readSharedFile(retries: Int) async throws -> ToolResultDTOs.ReadFileReply {
-                var read = try await readFile("Shared.txt", over: connection)
+            func readSharedFile() async throws -> ToolResultDTOs.ReadFileReply {
+                let read = try await readFile("Shared.txt", over: connection)
                 XCTAssertFalse(read.content.contains(otherContent), binding)
-                for _ in 0 ..< retries where read.retryable == true {
-                    read = try await readFile("Shared.txt", over: connection)
-                    XCTAssertFalse(read.content.contains(otherContent), binding)
-                }
                 return read
             }
             func assertTheOtherWorkspaceIsUntouched() throws {
@@ -1238,11 +1257,11 @@ import XCTest
             switch afterReturn {
             case .refused:
                 try await assertEveryCallAsksForANewBind("bound workspace")
-            case let .works(retries):
-                let read = try await readSharedFile(retries: retries)
+            case .works:
+                let read = try await readSharedFile()
                 XCTAssertTrue(read.content.contains(content), "\(binding): \(read.errorMessage ?? read.content)")
             case .refusedOrWorks:
-                let read = try await readSharedFile(retries: 1)
+                let read = try await readSharedFile()
                 if let errorCode = read.errorCode {
                     XCTAssertEqual(errorCode, "workspace_binding_outdated", "\(binding): \(read.errorMessage ?? "")")
                     XCTAssertEqual(read.content, "", binding)
@@ -1993,11 +2012,12 @@ import XCTest
 
         @MainActor
         private func assertSuperseded(
+            _ label: String = "",
             _ operation: @MainActor () async throws -> Void,
             file: StaticString = #filePath,
             line: UInt = #line
         ) async {
-            await assertRefused(as: .superseded, operation, file: file, line: line)
+            await assertRefused(as: .superseded, operation, file: file, line: line, label: label)
         }
 
         @MainActor
@@ -2014,15 +2034,16 @@ import XCTest
             as expected: MCPServerViewModel.FileToolAuthorityFailure,
             _ operation: @MainActor () async throws -> Void,
             file: StaticString,
-            line: UInt
+            line: UInt,
+            label: String = ""
         ) async {
             do {
                 try await operation()
-                XCTFail("Expected \(expected)", file: file, line: line)
+                XCTFail("Expected \(expected) \(label)", file: file, line: line)
             } catch let failure as MCPServerViewModel.FileToolAuthorityFailure {
-                XCTAssertEqual(failure, expected, file: file, line: line)
+                XCTAssertEqual(failure, expected, label, file: file, line: line)
             } catch {
-                XCTFail("Unexpected error: \(error)", file: file, line: line)
+                XCTFail("Unexpected error: \(error) \(label)", file: file, line: line)
             }
         }
 
@@ -2132,6 +2153,22 @@ import XCTest
             )
         }
 
+        /// Binds the fixture's connection while one of its calls is running, and returns the new binding's generation.
+        @MainActor
+        private func replaceBinding(with tabID: UUID, in fixture: Fixture) -> UInt64? {
+            XCTAssertNoThrow(try bind(tabID, in: fixture))
+            return fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID]?.readFileAutoSelectionGeneration
+        }
+
+        @MainActor
+        private func assertBinding(
+            in fixture: Fixture, isStill tabID: UUID, generation: UInt64?, _ label: String, line: UInt = #line
+        ) throws {
+            let bound = try XCTUnwrap(fixture.window.mcpServer.tabContextByConnectionID[fixture.connectionID], label, line: line)
+            XCTAssertEqual(bound.tabID, tabID, label, line: line)
+            XCTAssertEqual(bound.readFileAutoSelectionGeneration, try XCTUnwrap(generation, label, line: line), label, line: line)
+        }
+
         @MainActor
         private func hintMetadata(for fixture: Fixture) -> MCPServerViewModel.RequestMetadata {
             MCPServerViewModel.RequestMetadata(
@@ -2231,7 +2268,7 @@ import XCTest
 
     /// What a read over the binding gets once its window shows the bound workspace again.
     private enum AnswerAfterReturn {
-        case refused, works(retries: Int), refusedOrWorks
+        case refused, works, refusedOrWorks
     }
 
     private enum AffinityFailure: Error {
