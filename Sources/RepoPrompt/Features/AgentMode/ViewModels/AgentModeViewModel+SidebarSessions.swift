@@ -45,10 +45,11 @@ extension AgentModeViewModel {
         let entriesByTabID: [UUID: [AgentSessionIndexEntry]]
         let unreadableSessionIDs: Set<UUID>
 
-        init(sessionIndex: [UUID: AgentSessionIndexEntry], unreadableSessionIDs: Set<UUID>) {
+        init(sessionIndex: [UUID: AgentSessionIndexEntry], linkedSessionIDs: Set<UUID>, unreadableSessionIDs: Set<UUID>) {
             self.unreadableSessionIDs = unreadableSessionIDs
             entriesByExplicitSessionID = sessionIndex
-            entriesByTabID = Dictionary(grouping: sessionIndex.values, by: \.tabID)
+            // Only a tab without a link looks its chat up by tab ID, so a linked chat always belongs to another tab.
+            entriesByTabID = Dictionary(grouping: sessionIndex.values.filter { !linkedSessionIDs.contains($0.id) }, by: \.tabID)
         }
 
         func explicitEntry(for sessionID: UUID?) -> AgentSessionIndexEntry? {
@@ -59,10 +60,6 @@ extension AgentModeViewModel {
         func entries(for tabID: UUID) -> [AgentSessionIndexEntry] {
             entriesByTabID[tabID] ?? []
         }
-
-        func hasEntries(for tabID: UUID) -> Bool {
-            entriesByTabID[tabID]?.isEmpty == false
-        }
     }
 
     private func sessionIndexEntryHasContent(_ entry: AgentSessionIndexEntry) -> Bool {
@@ -72,6 +69,7 @@ extension AgentModeViewModel {
     private func archivedSidebarSessionLookup() -> ArchivedSidebarSessionLookup {
         ArchivedSidebarSessionLookup(
             sessionIndex: ownerValidatedSessionIndex,
+            linkedSessionIDs: linkedSessionIDs,
             unreadableSessionIDs: sessionIndexStore.unreadableSessionIDs
         )
     }
@@ -92,8 +90,27 @@ extension AgentModeViewModel {
         for stashedTab: StashedTab,
         lookup: ArchivedSidebarSessionLookup
     ) -> AgentSessionIndexEntry? {
-        lookup.explicitEntry(for: stashedTab.tab.activeAgentSessionID)
-            ?? preferredArchivedSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name, lookup: lookup)
+        if let id = stashedTab.tab.activeAgentSessionID {
+            return lookup.explicitEntry(for: id)
+        }
+        return preferredArchivedSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name, lookup: lookup)
+    }
+
+    /// The chat that an archived tab's row stands for. `entry` comes from `archivedSidebarEntry(for:lookup:)`.
+    /// A link counts even when the chat isn't in the index or its file can't be read.
+    private func archivedSessionID(
+        for stashedTab: StashedTab,
+        entry: @autoclosure () -> AgentSessionIndexEntry?
+    ) -> UUID? {
+        stashedTab.tab.activeAgentSessionID ?? entry()?.id
+    }
+
+    private func archivedSessionID(for stashedTab: StashedTab, lookup: ArchivedSidebarSessionLookup) -> UUID? {
+        archivedSessionID(for: stashedTab, entry: archivedSidebarEntry(for: stashedTab, lookup: lookup))
+    }
+
+    func archivedSessionID(for stash: StashedTab) -> UUID? {
+        archivedSessionID(for: stash, entry: archivedSidebarEntry(for: stash, lookup: archivedSidebarSessionLookup()))
     }
 
     private func archivedSidebarSearchFields(
@@ -107,7 +124,7 @@ extension AgentModeViewModel {
             isMCPControlled: entry?.isMCPOriginated == true,
             worktree: nil,
             mergeAttention: nil,
-            sessionID: stashedTab.tab.activeAgentSessionID ?? entry?.id,
+            sessionID: archivedSessionID(for: stashedTab, entry: entry),
             tabID: stashedTab.tab.id
         )
     }
@@ -138,16 +155,11 @@ extension AgentModeViewModel {
         for stashedTab: StashedTab,
         lookup: ArchivedSidebarSessionLookup
     ) -> Bool {
-        if let explicitEntry = lookup.explicitEntry(for: stashedTab.tab.activeAgentSessionID) {
-            return sessionIndexEntryHasContent(explicitEntry)
+        if let entry = archivedSidebarEntry(for: stashedTab, lookup: lookup) {
+            return sessionIndexEntryHasContent(entry)
         }
-        if let sessionID = stashedTab.tab.activeAgentSessionID, lookup.unreadableSessionIDs.contains(sessionID) {
-            return true
-        }
-        guard stashedTab.tab.activeAgentSessionID != nil || lookup.hasEntries(for: stashedTab.tab.id), let entry = preferredArchivedSidebarEntry(for: stashedTab.tab.id, tabName: stashedTab.tab.name, lookup: lookup) else {
-            return false
-        }
-        return sessionIndexEntryHasContent(entry)
+        guard let id = stashedTab.tab.activeAgentSessionID else { return false }
+        return lookup.unreadableSessionIDs.contains(id)
     }
 
     func archivedSessionDateInfo(for stashedTab: StashedTab) -> SidebarSessionDateInfo {
@@ -211,13 +223,24 @@ extension AgentModeViewModel {
         for stashedTab in stashedTabs {
             let entry = archivedSidebarEntry(for: stashedTab, lookup: lookup)
             dateInfoByStashedTabID[stashedTab.id] = archivedSessionDateInfo(for: stashedTab, entry: entry)
-            sessionIDByStashedTabID[stashedTab.id] = stashedTab.tab.activeAgentSessionID ?? entry?.id
+            sessionIDByStashedTabID[stashedTab.id] = archivedSessionID(for: stashedTab, entry: entry)
         }
 
         return ArchivedSidebarSessionMetadata(
             dateInfoByStashedTabID: dateInfoByStashedTabID,
             sessionIDByStashedTabID: sessionIDByStashedTabID
         )
+    }
+
+    /// The chat that the row of each archived tab stands for.
+    func archivedSessionIDs(for stashedTabs: [StashedTab]) -> [UUID: UUID] {
+        let lookup = archivedSidebarSessionLookup()
+        var ids: [UUID: UUID] = [:]
+        ids.reserveCapacity(stashedTabs.count)
+        for stashedTab in stashedTabs {
+            ids[stashedTab.id] = archivedSessionID(for: stashedTab, lookup: lookup)
+        }
+        return ids
     }
 
     func archivedSessionTabsForSidebarSnapshot(
@@ -232,15 +255,15 @@ extension AgentModeViewModel {
             searchText: searchText,
             lookup: lookup
         )
+        let metadata = archivedSidebarSessionMetadata(for: filteredTabs, lookup: lookup)
         guard prepareSortedRows else {
             return ArchivedSidebarSessionTabsSnapshot(
                 filteredTabs: filteredTabs,
                 sortedTabs: [],
                 dateInfoByStashedTabID: [:],
-                sessionIDByStashedTabID: [:]
+                sessionIDByStashedTabID: metadata.sessionIDByStashedTabID
             )
         }
-        let metadata = archivedSidebarSessionMetadata(for: filteredTabs, lookup: lookup)
         let sortedTabs = sortedFilteredArchivedSessionTabs(
             filteredTabs,
             diagnosticInputStashedCount: stashedTabs.count,
@@ -659,6 +682,50 @@ extension AgentModeViewModel {
             test_sidebarListProjectionBuildCount &+= 1
         #endif
         return projection
+    }
+
+    func clearArchiveConfirmation(for projection: SidebarListProjection) -> SidebarDeleteConfirmation? {
+        let header = projection.archivedSessionTabsForHeader
+        guard let workspaceID = projection.workspaceID, !header.isEmpty,
+              canPerformDirectSidebarCommand(workspaceID: workspaceID),
+              let resolve = promptManager?.agentSessionCascadeSnapshotResolver
+        else { return nil }
+
+        var ids = projection.archivedSessionIDByStashedTabID
+        // A search can hide one of two archived chats that share a tab ID, or both if Clear takes one along with its parent.
+        // With both among the targets, Clear refuses them.
+        // An empty chat or one whose file is gone has no row to delete. Clear leaves its archived tab alone.
+        let matches = Set(header.map { PromptViewModel.ArchivedTabMutationTarget(stashedTabID: $0.id, tabID: $0.tab.id) })
+        let matchesCascade = resolve([], matches, .close, .sidebar)
+        let taken = matches.union(matchesCascade.archivedTargets)
+        let takenStashIDs = Set(taken.map(\.stashedTabID))
+        let takenTabIDs = Set(taken.map(\.tabID))
+        // Only the matches and the hidden chats are targets. A child that the cascade adds is not, so Clear stops if it leaves its parent.
+        var archived = matches
+        let lookup = archivedSidebarSessionLookup()
+        for stash in workspaceManager?.activeWorkspace?.stashedTabs ?? [] where takenTabIDs.contains(stash.tab.id) && !takenStashIDs.contains(stash.id) {
+            guard shouldShowArchivedSession(for: stash, lookup: lookup),
+                  let id = archivedSessionID(for: stash, lookup: lookup)
+            else { continue }
+            archived.insert(.init(stashedTabID: stash.id, tabID: stash.tab.id))
+            ids[stash.id] = id
+        }
+        var sessionIDs: [AgentSidebarSelectionIdentity: UUID?] = [:]
+        for target in archived {
+            sessionIDs.updateValue(ids[target.stashedTabID], forKey: .archived(stashedTabID: target.stashedTabID, tabID: target.tabID))
+        }
+        let cascade = archived == matches ? matchesCascade : resolve([], archived, .close, .sidebar)
+        guard archived.allSatisfy({ cascade.archivedChats[$0]?.id == ids[$0.stashedTabID] }) else { return nil }
+        return SidebarDeleteConfirmation(targets: .init(
+            workspaceID: workspaceID,
+            activeDeleteTabIDs: [],
+            archivedDeleteTargets: archived,
+            stashTabIDs: [],
+            pinTabIDs: [],
+            unpinTabIDs: [],
+            sessionIDs: sessionIDs,
+            confirmedCascade: cascade
+        ))
     }
 
     func sidebarBulkMutationTargets(

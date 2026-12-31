@@ -7203,9 +7203,11 @@ class WorkspaceManagerViewModel: ObservableObject {
                 return true
             }
 
-            if let stashedIndex = workspaces[workspaceIndex].stashedTabs.firstIndex(where: { $0.tab.id == tabID }) {
-                guard workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.activeAgentSessionID == expectedSessionID,
-                      sessionID == nil || workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.worktreeScope == nil
+            // Archived tabs can share an ID after two copies of a workspace were merged.
+            if let stashedIndex = workspaces[workspaceIndex].stashedTabs.firstIndex(where: {
+                $0.tab.id == tabID && $0.tab.activeAgentSessionID == expectedSessionID
+            }) {
+                guard sessionID == nil || workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.worktreeScope == nil
                 else { return false }
                 workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.activeAgentSessionID = sessionID
                 workspaces[workspaceIndex].stashedTabs[stashedIndex].tab.lastModified = Date()

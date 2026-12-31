@@ -179,10 +179,14 @@ final class AgentSessionSidebarUIStore: ObservableObject {
     }
 
     func showStaleChatNotice() {
+        showNotice(.init(severity: .warning, title: "No chats were changed", message: "The chat changed before the action could be applied."))
+    }
+
+    func showNotice(_ notice: AgentSidebarBulkActionNotice) {
         var next = selectionState
-        next.notice = .init(severity: .warning, title: "No chats were changed", message: "The chat changed before the action could be applied.")
+        next.notice = notice
         next.revision &+= 1
-        publishSelection(next, eventName: "sessionSidebar.selection.staleChat")
+        publishSelection(next, eventName: "sessionSidebar.selection.notice")
     }
 
     func dismissBulkActionNotice() {

@@ -2,13 +2,18 @@ import Foundation
 
 // MARK: - Agent Session Data Error
 
-enum AgentSessionDataError: Error {
+enum AgentSessionDataError: LocalizedError {
     case invalidFilename(String)
     case decodingFailed(Error)
     case loadFailed(Error)
     case saveFailed(Error)
     case sessionDeleted(UUID)
     case noActiveWorkspace
+
+    var errorDescription: String? {
+        guard case .sessionDeleted = self else { return nil }
+        return "The chat's file was deleted, or another copy has replaced it."
+    }
 }
 
 // MARK: - Agent Session Metadata
@@ -911,11 +916,15 @@ actor AgentSessionDataService {
     }
 
     func metadataRecordForSessionID(_ id: UUID, for workspace: WorkspaceModel) async throws -> AgentSessionMetadataRecord? {
+        try await metadataWithSource(id, for: workspace)?.record
+    }
+
+    func metadataWithSource(_ id: UUID, for workspace: WorkspaceModel) async throws -> (record: AgentSessionMetadataRecord, source: URL)? {
         let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL())
         guard let fileURL = try location.selectedFiles(id: id)[id] else { return nil }
         let stub = try await loadAgentSessionStub(from: fileURL)
         guard stub.workspaceID == nil || stub.workspaceID == workspace.id else { throw CocoaError(.fileReadCorruptFile) }
-        return metadataRecord(from: stub, fileURL: fileURL)
+        return (metadataRecord(from: stub, fileURL: fileURL), fileURL)
     }
 
     private func metadataRecords(
@@ -1350,6 +1359,15 @@ actor AgentSessionDataService {
         }
 
         return nil
+    }
+
+    func deletionSources(for ids: Set<UUID>, in workspace: WorkspaceModel) throws -> [UUID: URL] {
+        let location = try WorkspaceSessionLocation(workspace, root: workspaceRootURL())
+        var files: [UUID: URL] = [:]
+        for id in ids {
+            files[id] = try location.selectedFiles(id: id)[id] ?? agentSessionFileURL(id: id, in: location.primary)
+        }
+        return files
     }
 
     func deleteAgentSession(id: UUID, for workspace: WorkspaceModel, source: URL? = nil) async throws {

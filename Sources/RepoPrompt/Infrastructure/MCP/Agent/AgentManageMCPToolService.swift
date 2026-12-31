@@ -9,14 +9,8 @@ struct AgentManageMCPToolService {
     static let maxCleanupSessionIDs = 256
 
     struct CleanupDependencies {
-        let loadPersistedMetadata: @MainActor (_ sessionID: UUID, _ workspace: WorkspaceModel) async throws -> AgentSessionMeta?
+        let loadPersistedMetadata: @MainActor (_ sessionID: UUID, _ workspace: WorkspaceModel) async throws -> (meta: AgentSessionMeta, source: URL)?
         let loadPersistedSession: @MainActor (_ sessionID: UUID, _ workspace: WorkspaceModel) async throws -> AgentSession?
-        let deleteOpenSession: @MainActor (
-            _ viewModel: AgentModeViewModel,
-            _ tabID: UUID,
-            _ workspace: WorkspaceModel
-        ) async throws -> ProviderConversationCleanupOutcome?
-        let deletePersistedSession: @MainActor (_ sessionID: UUID, _ workspace: WorkspaceModel) async throws -> Void
         let finalizePersistedReferences: @MainActor (
             _ viewModel: AgentModeViewModel,
             _ sessionID: UUID,
@@ -27,19 +21,12 @@ struct AgentManageMCPToolService {
         static let live = CleanupDependencies(
             loadPersistedMetadata: { sessionID, workspace in
                 await AgentSavedChats.shared.waitForWrites(sessionID: sessionID)
-                return try await AgentSessionDataService.shared
-                    .metadataRecordForSessionID(sessionID, for: workspace)?
-                    .agentSessionMeta()
+                guard let read = try await AgentSessionDataService.shared.metadataWithSource(sessionID, for: workspace) else { return nil }
+                return (read.record.agentSessionMeta(), read.source)
             },
             loadPersistedSession: { sessionID, workspace in
                 await AgentSavedChats.shared.waitForWrites(sessionID: sessionID)
                 return try await AgentSessionDataService.shared.loadAgentSession(id: sessionID, for: workspace)
-            },
-            deleteOpenSession: { viewModel, tabID, workspace in
-                try await viewModel.deleteSession(tabID: tabID, workspace: workspace)
-            },
-            deletePersistedSession: { sessionID, workspace in
-                try await AgentSessionDataService.shared.deleteAgentSession(id: sessionID, for: workspace)
             },
             finalizePersistedReferences: { viewModel, sessionID, workspaceID in
                 let result = await viewModel.finalizeDeletedAgentSessionReferences(
@@ -1120,6 +1107,17 @@ struct AgentManageMCPToolService {
         var retrySessionIDs: [UUID] = []
         var wasCancelled = false
 
+        let deletion = PromptViewModel.ChatDeletion(skipReason: { id in
+            if let session = agentModeVM.sessions.values.first(where: { $0.activeAgentSessionID == id }) {
+                if session.hasLoadedPersistedState, !session.isMCPOriginated {
+                    return "not_mcp_originated"
+                }
+                if isEffectivelyActive(session, in: agentModeVM) {
+                    return "skipped_active"
+                }
+            }
+            return cleanupSkipReasonFromWindows(sessionID: id, targetWindow: targetWindow)
+        })
         for (index, sessionID) in requestedIDs.enumerated() {
             do {
                 try cleanupDependencies.checkCancellation()
@@ -1143,6 +1141,7 @@ struct AgentManageMCPToolService {
                 if let liveSession = try agentModeVM.authoritativeLiveSession(for: sessionID) {
                     if !liveSession.hasLoadedPersistedState {
                         unloadedChat = try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
+                        deletion.sources[sessionID] = unloadedChat?.fileURL
                     }
                     candidate = CleanupSessionCandidate(
                         sessionID: sessionID,
@@ -1157,7 +1156,9 @@ struct AgentManageMCPToolService {
                     #if DEBUG
                         let persistedLoadStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
                     #endif
-                    let meta = try await cleanupDependencies.loadPersistedMetadata(sessionID, workspace)
+                    let read = try await cleanupDependencies.loadPersistedMetadata(sessionID, workspace)
+                    deletion.sources[sessionID] = read?.source
+                    let meta = read?.meta
                     #if DEBUG
                         AgentModePerfDiagnostics.durationEvent(
                             "cleanup.sessions.loadPersistedMeta",
@@ -1249,9 +1250,6 @@ struct AgentManageMCPToolService {
                 continue
             }
 
-            // For a chat that has a tab here, this is the last check. The deletion still waits for the
-            // actor that stores chats and for its disk writer. The other path reads the file first and
-            // then asks again.
             let skipReason = candidate.isEffectivelyActive
                 ? "skipped_active"
                 : cleanupSkipReasonFromWindows(sessionID: sessionID, targetWindow: targetWindow)
@@ -1288,10 +1286,8 @@ struct AgentManageMCPToolService {
                         let deleteOpenStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
                     #endif
                     mutationStarted = true
-                    providerCleanupOutcome = try await cleanupDependencies.deleteOpenSession(
-                        agentModeVM,
-                        openTabID,
-                        workspace
+                    providerCleanupOutcome = try await agentModeVM.deleteSession(
+                        tabID: openTabID, sessionID: sessionID, workspace: workspace, deletion: deletion
                     )
                     durableDeletionCommitted = true
                     if let unloadedChat {
@@ -1314,20 +1310,22 @@ struct AgentManageMCPToolService {
                 } else {
                     let persistedSession = try await cleanupDependencies.loadPersistedSession(sessionID, workspace)
                     try cleanupDependencies.checkCancellation()
-                    // A window can have opened the chat while its file was read.
-                    if let skipReason = cleanupSkipReasonFromWindows(sessionID: sessionID, targetWindow: targetWindow) {
-                        skippedSessions.append([
-                            "session_id": .string(sessionID.uuidString),
-                            "name": .string(candidate.name),
-                            "reason": .string(skipReason)
-                        ])
-                        continue
+                    guard let persistedSession, persistedSession.fileURL == deletion.sources[sessionID] else {
+                        throw AgentSessionDataError.sessionDeleted(sessionID)
+                    }
+                    guard persistedSession.isMCPOriginated else {
+                        throw PromptViewModel.ChatDeletion.Skipped(reason: "not_mcp_originated")
+                    }
+                    if persistedSession.lastRunState.flatMap(AgentSessionRunState.init(rawValue:))?.isActive == true {
+                        throw PromptViewModel.ChatDeletion.Skipped(reason: "skipped_active")
                     }
                     #if DEBUG
                         let deletePersistedStartMS = AgentModePerfDiagnostics.timestampMSIfEnabled()
                     #endif
                     mutationStarted = true
-                    try await cleanupDependencies.deletePersistedSession(sessionID, workspace)
+                    try await agentModeVM.deleteConfirmedChat(
+                        sessionID, tabID: candidate.tabID ?? sessionID, workspaceID: workspace.id, deletion: deletion
+                    )
                     durableDeletionCommitted = true
                     #if DEBUG
                         AgentModePerfDiagnostics.durationEvent(
@@ -1356,9 +1354,19 @@ struct AgentManageMCPToolService {
                             ]
                         )
                     #endif
-                    if let persistedSession {
-                        providerCleanupOutcome = await agentModeVM.cleanupProviderConversationForPersistedAgentSession(persistedSession)
+                    providerCleanupOutcome = await agentModeVM.cleanupProviderConversationForPersistedAgentSession(persistedSession)
+                }
+                var notes: [String] = []
+                if let failure = deletion.closeFailures[sessionID] {
+                    notes.append("The chat file was deleted. \(failure)")
+                }
+                do {
+                    // After a rename, two folders can have the chat. The request deletes only the file it read.
+                    if let read = try await cleanupDependencies.loadPersistedMetadata(sessionID, workspace), read.source != deletion.sources[sessionID] {
+                        notes.append("A copy of this chat in another folder of the workspace stays, so list_sessions still shows it.")
                     }
+                } catch {
+                    notes.append("Couldn't check for a copy of this chat in another folder of the workspace: \(error.localizedDescription)")
                 }
                 var cancelledAfterCommittedDeletion = providerCleanupOutcome?.isCancelled == true
                 if !cancelledAfterCommittedDeletion {
@@ -1382,6 +1390,12 @@ struct AgentManageMCPToolService {
                     }
                     deletedSession["provider_cleanup"] = .object(cleanupObject)
                 }
+                if deletion.closeFailures[sessionID] != nil {
+                    deletedSession["local_cleanup_completed"] = .bool(false)
+                }
+                if !notes.isEmpty {
+                    deletedSession["message"] = .string(notes.joined(separator: "\n"))
+                }
                 deletedSessions.append(deletedSession)
                 if cancelledAfterCommittedDeletion {
                     wasCancelled = true
@@ -1395,6 +1409,12 @@ struct AgentManageMCPToolService {
                     retrySessionIDs.append(contentsOf: remainingIDs)
                     break
                 }
+            } catch let skip as PromptViewModel.ChatDeletion.Skipped {
+                skippedSessions.append([
+                    "session_id": .string(sessionID.uuidString),
+                    "name": .string(candidate.name),
+                    "reason": .string(skip.reason)
+                ])
             } catch is CancellationError {
                 wasCancelled = true
                 let remainingIDs = requestedIDs.dropFirst(index + 1)
@@ -1494,7 +1514,7 @@ struct AgentManageMCPToolService {
         #endif
         let status = if wasCancelled {
             "cancelled"
-        } else if skippedSessions.allSatisfy({ $0["reason"]?.stringValue == "already_absent" }) {
+        } else if deletion.closeFailures.isEmpty, skippedSessions.allSatisfy({ $0["reason"]?.stringValue == "already_absent" }) {
             "completed"
         } else {
             "partial"

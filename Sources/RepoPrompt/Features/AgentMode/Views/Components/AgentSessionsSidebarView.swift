@@ -360,7 +360,7 @@ struct AgentModeSessionsListView: View, Equatable {
     @State private var rowActions = AgentSidebarRowActions()
     @State private var sectionDay: Date
     @State private var archivedSessionsExpanded = false
-    @State private var showingClearArchivedConfirmation = false
+    @State private var clearConfirmation: AgentModeViewModel.SidebarDeleteConfirmation?
     @State private var showingBulkDeleteConfirmation = false
     @AppStorage(SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
     private var showComposeTabsWithoutAgentSessions = false
@@ -605,48 +605,33 @@ struct AgentModeSessionsListView: View, Equatable {
                                     .accessibilityLabel("Clearing archived sessions")
                                 } else {
                                     Button("Clear…") {
-                                        showingClearArchivedConfirmation = true
+                                        clearConfirmation = agentModeVM.clearArchiveConfirmation(for: snapshot)
                                     }
                                     .buttonStyle(.plain)
                                     .font(fontPreset.swiftUIFont(sizeAtNormal: 11, weight: .medium))
                                     .foregroundStyle(.tertiary)
                                     .disabled(!allowsDirectMutations)
-                                    .popover(isPresented: $showingClearArchivedConfirmation, arrowEdge: .bottom) {
+                                    .popover(item: $clearConfirmation, arrowEdge: .bottom) { confirmation in
                                         VStack(alignment: .leading, spacing: 12) {
                                             Text("Clear archived sessions?")
                                                 .font(.headline)
-                                            Text("This permanently deletes \(snapshot.archivedSessionTabsForHeader.count) archived sessions. Related active and archived sub-agent chats may also be deleted.")
+                                            Text("This permanently deletes \(confirmation.targets.archivedDeleteTargets.count) archived sessions. Related active and archived sub-agent chats may also be deleted.")
                                                 .font(.subheadline)
                                                 .foregroundStyle(.secondary)
                                             HStack {
                                                 Spacer()
                                                 Button("Cancel") {
-                                                    showingClearArchivedConfirmation = false
+                                                    clearConfirmation = nil
                                                 }
                                                 Button("Clear") {
-                                                    showingClearArchivedConfirmation = false
-                                                    guard let workspaceID = snapshot.workspaceID,
-                                                          agentModeVM.canPerformDirectSidebarCommand(workspaceID: workspaceID)
-                                                    else { return }
-                                                    let archivedTargets = Set(snapshot.archivedSessionTabsForHeader.map {
-                                                        PromptViewModel.ArchivedTabMutationTarget(
-                                                            stashedTabID: $0.id,
-                                                            tabID: $0.tab.id
-                                                        )
-                                                    })
-                                                    guard !archivedTargets.isEmpty else { return }
+                                                    clearConfirmation = nil
+                                                    let targets = confirmation.targets
+                                                    guard agentModeVM.canPerformDirectSidebarCommand(workspaceID: targets.workspaceID) else { return }
                                                     rowActions.performBulkAction(
                                                         .delete,
                                                         origin: .command,
                                                         commandProgressPlacement: .archivedHeader,
-                                                        targets: .init(
-                                                            workspaceID: workspaceID,
-                                                            activeDeleteTabIDs: [],
-                                                            archivedDeleteTargets: archivedTargets,
-                                                            stashTabIDs: [],
-                                                            pinTabIDs: [],
-                                                            unpinTabIDs: []
-                                                        )
+                                                        targets: targets
                                                     )
                                                 }
                                                 .keyboardShortcut(.defaultAction)
@@ -703,12 +688,12 @@ struct AgentModeSessionsListView: View, Equatable {
             workspaceSnapshot = next
         }
         .task(id: activeWorkspaceID) {
-            showingClearArchivedConfirmation = false
+            clearConfirmation = nil
             showingBulkDeleteConfirmation = false
         }
         .task(id: selectionState.inFlightAction?.token) {
             guard selectionState.inFlightAction != nil else { return }
-            showingClearArchivedConfirmation = false
+            clearConfirmation = nil
             showingBulkDeleteConfirmation = false
         }
         .task(id: defaultCollapseSeedKeys) {

@@ -156,8 +156,7 @@ extension AgentModeViewModel {
             return boundSessionID(for: tabID) == sessionID
         case let .archived(stashedTabID, tabID):
             guard let stashed = workspace.stashedTabs.first(where: { $0.id == stashedTabID && $0.tab.id == tabID }) else { return false }
-            let currentID = stashed.tab.activeAgentSessionID ?? preferredSidebarEntry(for: tabID, tabName: stashed.tab.name)?.id
-            return currentID == sessionID
+            return archivedSessionID(for: stashed) == sessionID
         }
     }
 
@@ -182,32 +181,27 @@ extension AgentModeViewModel {
         ) else { return }
 
         let workspaceID = targets.workspaceID
-        var pendingRows: [(row: AgentSidebarSelectionIdentity, sessionID: UUID?)] = commandProgressPlacement == .archivedHeader
-            ? [] : presentationTargets.map { ($0, targets.sessionIDs[$0] ?? nil) }
+        var pendingRows = presentationTargets.map { (row: $0, sessionID: targets.sessionIDs[$0] ?? nil) }
+        var resolved: PromptViewModel.AgentSessionCascadePlan?
         let onCascadeResolved: @MainActor (PromptViewModel.AgentSessionCascadePlan) -> Void = { plan in
-            for (tabID, sessionIDs) in plan.composeSessionIDs {
-                for id in sessionIDs {
-                    pendingRows.append((.active(tabID: tabID), id))
-                }
-            }
-            for target in plan.archivedTargets {
-                let row = AgentSidebarSelectionIdentity.archived(stashedTabID: target.stashedTabID, tabID: target.tabID)
-                pendingRows.append((row, plan.stashedSessionIDs[target.stashedTabID]))
-            }
+            resolved = plan
         }
         let contextIsCurrent: @MainActor () -> Bool = { [weak self] in
+            if let resolved, let confirmed = targets.confirmedCascade, resolved != confirmed {
+                return false
+            }
             guard let self, let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID,
                   ui.sessionSidebar.isCurrentBulkAction(token: token, workspaceID: workspaceID)
             else { return false }
             return pendingRows.allSatisfy { row, sessionID in
-                guard self.sidebarRowIsCurrent(row, workspaceID: workspaceID, sessionID: sessionID) else { return false }
-                guard action == .delete || action == .stash, let sessionID else { return true }
-                let ownsChat: (ComposeTabState) -> Bool = { self.authoritativeSessionID(for: $0) == sessionID }
-                let explicit = switch row {
-                case let .active(id): workspace.composeTabs.contains { $0.id == id && ownsChat($0) }
-                case let .archived(id, _): workspace.stashedTabs.contains { $0.id == id && ownsChat($0.tab) }
+                if action == .delete || action == .stash, case let .active(id) = row,
+                   let tab = workspace.composeTabs.first(where: { $0.id == id }), self.authoritativeSessionID(for: tab) == nil
+                {
+                    // The plan excludes indexed chats that moved to another tab. Preflight rechecks it.
+                    guard let resolved else { return true }
+                    return resolved.composeChats[id]?.id == sessionID
                 }
-                return explicit || (!workspace.composeTabs.contains(where: ownsChat) && !workspace.stashedTabs.contains { ownsChat($0.tab) })
+                return self.sidebarRowIsCurrent(row, workspaceID: workspaceID, sessionID: sessionID)
             }
         }
         let onProjectionRemovalCommitted: PromptViewModel.ComposeTabsProjectionRemovalCallback = { [weak self] tabIDs in
@@ -279,7 +273,7 @@ extension AgentModeViewModel {
                 )
             }
         }
-        if notice != nil, origin == .selection,
+        if notice != nil, origin == .selection || commandProgressPlacement == .archivedHeader,
            let workspace = workspaceManager?.activeWorkspace, workspace.id == workspaceID
         {
             promptManager.loadComposeTabsFromWorkspace(workspace)
@@ -315,10 +309,11 @@ extension AgentModeViewModel {
             )
         }
         if report.didMutateProjection, !report.rejections.isEmpty {
+            let count = report.removedComposeTabIDs.count
             return AgentSidebarBulkActionNotice(
                 severity: .warning,
                 title: partialTitle,
-                message: "Some chats changed, but some \(targetDescription) or related chats were rejected before mutation."
+                message: "Removed \(count) open \(count == 1 ? "tab" : "tabs"). The archived chats changed, so they weren’t deleted."
             )
         }
         if let rejection = report.rejections.first {

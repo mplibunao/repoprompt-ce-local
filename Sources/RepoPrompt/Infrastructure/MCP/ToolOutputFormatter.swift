@@ -6813,6 +6813,14 @@ extension ToolOutputFormatter {
         if let deletedCount = object["deleted_count"]?.intValue {
             let skippedCount = object["skipped_count"]?.intValue ?? 0
             lines.append("- Deleted: **\(deletedCount)** sessions")
+            for entry in object["deleted_sessions"]?.arrayValue ?? [] {
+                guard let session = entry.objectValue,
+                      let sessionID = session["session_id"]?.stringValue,
+                      let message = session["message"]?.stringValue
+                else { continue }
+                let name = session["name"]?.stringValue ?? "Unnamed"
+                lines.append("  - \(name) · `\(sessionID)`: \(message.replacingOccurrences(of: "\n", with: "\n    "))")
+            }
             if skippedCount > 0 {
                 lines.append("- Skipped: **\(skippedCount)** sessions")
             }

@@ -262,6 +262,11 @@ extension AgentModeViewModel {
         }
     }
 
+    struct SidebarDeleteConfirmation: Identifiable {
+        let id = UUID()
+        let targets: SidebarBulkMutationTargets
+    }
+
     struct SidebarBulkMutationTargets: Equatable {
         let workspaceID: UUID
         let activeDeleteTabIDs: Set<UUID>
@@ -270,6 +275,7 @@ extension AgentModeViewModel {
         let pinTabIDs: Set<UUID>
         let unpinTabIDs: Set<UUID>
         var sessionIDs: [AgentSidebarSelectionIdentity: UUID?] = [:]
+        var confirmedCascade: PromptViewModel.AgentSessionCascadePlan?
 
         func presentationTargets(
             for action: AgentSidebarBulkActionKind
@@ -1001,6 +1007,11 @@ extension AgentModeViewModel {
         var parentSessionID: UUID?
         var composeTabIDs: Set<UUID> = []
         var stashedTabIDs: Set<UUID> = []
+        var hasConflictingBinding = false
+
+        var hasTab: Bool {
+            !composeTabIDs.isEmpty || !stashedTabIDs.isEmpty
+        }
     }
 
     struct AgentExecutionWorktreeSelection: Equatable, Identifiable {

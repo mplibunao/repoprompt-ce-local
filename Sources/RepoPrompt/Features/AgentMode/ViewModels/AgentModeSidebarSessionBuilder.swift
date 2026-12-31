@@ -88,18 +88,11 @@ struct AgentModeSidebarSessionBuilder {
         let explicitSessionIDByTabID = authoritativeSessionIDByTabID.filter { tabID, _ in
             rowTabIDs.contains(tabID)
         }
-        let explicitTabIDBySessionID = Dictionary(
-            explicitSessionIDByTabID.map { ($0.value, $0.key) },
-            uniquingKeysWith: { _, latest in latest }
-        )
-        let indexEntriesByTabID = Dictionary(grouping: sessionIndex.values, by: \.tabID)
-        let bestEntryByTabID = sidebarEntryMap(
+        let bestEntryByTabID = Self.sidebarEntryMap(
             for: rowTabs,
             tabNameByID: tabNameByID,
             explicitSessionIDByTabID: explicitSessionIDByTabID,
-            explicitTabIDBySessionID: explicitTabIDBySessionID,
-            indexEntriesBySessionID: sessionIndex,
-            indexEntriesByTabID: indexEntriesByTabID
+            indexEntriesBySessionID: sessionIndex
         )
         let resolvedSessionIDByTabID = Dictionary(
             uniqueKeysWithValues: rowTabs.compactMap { tab in
@@ -178,14 +171,17 @@ struct AgentModeSidebarSessionBuilder {
         return sessionBackedTabs.allSatisfy { sidebarRestoreFrozenOrderByTabID[$0.id] != nil }
     }
 
-    private func sidebarEntryMap(
+    static func sidebarEntryMap(
         for tabs: [ComposeTabState],
         tabNameByID: [UUID: String],
         explicitSessionIDByTabID: [UUID: UUID],
-        explicitTabIDBySessionID: [UUID: UUID],
-        indexEntriesBySessionID: [UUID: AgentSessionIndexEntry],
-        indexEntriesByTabID: [UUID: [AgentSessionIndexEntry]]
+        indexEntriesBySessionID: [UUID: AgentSessionIndexEntry]
     ) -> [UUID: AgentSessionIndexEntry] {
+        let explicitTabIDBySessionID = Dictionary(
+            explicitSessionIDByTabID.map { ($0.value, $0.key) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let indexEntriesByTabID = Dictionary(grouping: indexEntriesBySessionID.values, by: \.tabID)
         var entryByTabID: [UUID: AgentSessionIndexEntry] = [:]
         for tab in tabs where entryByTabID[tab.id] == nil {
             if let explicitSessionID = explicitSessionIDByTabID[tab.id],
