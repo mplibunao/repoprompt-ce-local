@@ -664,7 +664,7 @@
             "type" : "array"
           },
           "op" : {
-            "description" : "Operation (default: 'snapshot')",
+            "description" : "Operation (default: 'snapshot'). In the app, export waits only for selection updates already submitted. Wait for `read_file` or `file_search` to reply, then export on the same connection without rebinding. For file contents, use a `copy_preset` that includes files.",
             "enum" : [
               "snapshot",
               "export",
@@ -709,7 +709,7 @@
             "type" : "string"
           },
           "op" : {
-            "description" : "Operation (default: 'get')",
+            "description" : "Operation (default: 'get'). In the app, export waits only for selection updates already submitted. Wait for `read_file` or `file_search` to reply, then export on the same connection without rebinding. For file contents, use a `copy_preset` that includes files.",
             "enum" : [
               "get",
               "set",

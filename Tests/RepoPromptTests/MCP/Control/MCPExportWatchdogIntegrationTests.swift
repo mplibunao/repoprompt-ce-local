@@ -3716,6 +3716,99 @@ import XCTest
             }
         }
 
+        /// A read's selection update passes through the domain queue before it reaches the app's queue. While it waits in the
+        /// first, the app doesn't know of it, so an export has to wait for the domain queue to include the file.
+        func testExportsIncludeAReadWhoseSelectionIsWaitingToReachTheAppQueue() async throws {
+            for tool in [MCPWindowToolName.prompt, MCPWindowToolName.workspaceContext] {
+                try await withLeasedFixture { fixture, endpoint in
+                    let context = fixture.contextA
+                    let server = context.window.mcpServer
+                    let manager = context.window.workspaceManager
+                    let runtime = AppDomainRuntimeComposition.shared.runtime
+                    let queue = runtime.readSideEffectCoordinator
+                    let exportURL = context.rootURL.appendingPathComponent("export-with-a-pending-read.md")
+                    let gate = MCPExecutionIgnoringCancellationGate()
+                    var replied: [String] = []
+
+                    try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint)
+                    let registration = try await runtime.routingCoordinator
+                        .currentRegistration(connectionID: endpoint.connectionID)
+                    let handle = try await runtime.routingCoordinator.resolveReadContext(connection: registration)
+                    XCTAssertEqual(handle.context.workspaceID, context.workspaceID, tool)
+                    XCTAssertEqual(handle.context.contextID, context.tabID, tool)
+
+                    // Returns once the queue's waiters wait for `expected`, or as soon as a call replies, because then it
+                    // didn't wait.
+                    @MainActor
+                    func waitTargets(reaching expected: [UInt64]) async -> [UInt64] {
+                        var targets: [UInt64] = []
+                        _ = await Self.waitUntil {
+                            targets = await queue.debugTerminalWaitTargets(handle: handle, effectClass: .selection)
+                            return targets == expected || !replied.isEmpty
+                        }
+                        return targets
+                    }
+
+                    // Until the gate opens nothing here throws, so a failed check still opens it and both calls end.
+                    let blocker = try await queue.submit(
+                        handle: handle, effectClass: .selection, operationID: UUID(), fingerprint: "blocker"
+                    ) { await gate.enterAndWait() }
+                    let blockerIsRunning = await Self.waitUntil { await gate.enteredCount() == 1 }
+                    XCTAssertTrue(blockerIsRunning, tool)
+
+                    let read = Task { @MainActor in
+                        defer { replied.append(MCPWindowToolName.readFile) }
+                        return try await endpoint.callTool(
+                            name: MCPWindowToolName.readFile, arguments: ["path": context.fileURL.path], timeoutSeconds: 30
+                        )
+                    }
+                    let targetsOfTheRead = await waitTargets(reaching: [blocker.revision])
+                    XCTAssertEqual(targetsOfTheRead, [blocker.revision], tool)
+                    let revisionOfTheRead = blocker.revision + 1
+                    let submittedByTheRead = try? await queue.highWaterRevision(for: handle, effectClass: .selection)
+                    XCTAssertEqual(submittedByTheRead, revisionOfTheRead, tool)
+
+                    let export = Task { @MainActor in
+                        defer { replied.append(tool) }
+                        return try await endpoint.callTool(
+                            name: tool,
+                            arguments: [
+                                "op": "export",
+                                "path": exportURL.path,
+                                "copy_preset": "plan",
+                                "operation_id": "export-with-a-pending-read-\(UUID().uuidString)",
+                                "_rawJSON": true
+                            ],
+                            timeoutSeconds: 30
+                        )
+                    }
+                    let targetsWithTheExport = await waitTargets(reaching: [blocker.revision, revisionOfTheRead])
+                    XCTAssertEqual(targetsWithTheExport, [blocker.revision, revisionOfTheRead], tool)
+                    let submittedInTotal = try? await queue.highWaterRevision(for: handle, effectClass: .selection)
+                    XCTAssertEqual(submittedInTotal, revisionOfTheRead, tool)
+                    XCTAssertEqual(server.readFileAutoSelectionDiagnosticsSnapshot().canonicalLaneCount, 0, tool)
+                    XCTAssertEqual(manager.composeTab(with: context.tabID)?.selection.selectedPaths, [], tool)
+                    XCTAssertFalse(FileManager.default.fileExists(atPath: exportURL.path), tool)
+                    XCTAssertEqual(replied, [], tool)
+
+                    await gate.release()
+                    let readResult = await read.result
+                    let exportResult = await export.result
+                    try await queue.wait(handle: handle, receipt: blocker)
+
+                    let readText = try Self.toolResultText(readResult.get())
+                    XCTAssertTrue(readText.contains(context.sentinel), "\(tool): \(readText)")
+                    let exported = try exportResult.get()
+                    XCTAssertFalse(exported.rawJSON.contains("\"isError\":true"), "\(tool): \(exported.rawJSON)")
+                    XCTAssertEqual(
+                        manager.composeTab(with: context.tabID)?.selection.selectedPaths, [context.fileURL.path], tool
+                    )
+                    let exportedContent = try String(contentsOf: exportURL, encoding: .utf8)
+                    XCTAssertTrue(exportedContent.contains(context.sentinel), "\(tool): \(exportedContent)")
+                }
+            }
+        }
+
         func testPromptExportPhaseAndDeliveryTracesShareCanonicalIdentity() async throws {
             #if DEBUG
                 try await MCPSharedServerTestLease.shared.withLease { lease in
