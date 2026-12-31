@@ -7,7 +7,7 @@ An MCP client or a CLI user got a wrong answer about its own call in three place
 | Item | Outcome | Agent session | Commits |
 | --- | --- | --- | --- |
 | 1. Tell a client with an outdated binding to bind the same tab again (#741) | done | pair · Orchestrate 1/3: say when a client must bind again; engineer · Refactor: #741 bind again | `fix(mcp): ask a client to bind its tab again after a workspace switch` |
-| 2. Read a headless operation as the app does (#730) | pending | | |
+| 2. Read a headless operation as the app does (#730) | done | pair · Orchestrate 2/3: read a headless operation as the app does; engineer · Refactor: #730 headless operations | `fix(headless): read a tool's operation as the app does` |
 | 3. Refuse the chat flags that `oracle_send` doesn't take (#621) | pending | | |
 
 ## 1. Tell a client with an outdated binding to bind the same tab again (#741)
@@ -29,3 +29,18 @@ A client binds its connection to a tab with `bind_context`, and the app stores t
 - Known and left: five tests in `BindContextFileAuthorityTests` set up a connection with the same lines. One helper would change four older tests that this item doesn't touch.
 - Evidence: 524 tests in 21 suites ran without a failure, among them all 44 in `BindContextFileAuthorityTests`. `testAnOutdatedBindingAsksForANewBind` ran five more times and passed. Format and lint are clean.
 - Evidence: 14 parts of the change were switched off one at a time, and the four new tests ran for each. With 12 of them off, a test failed for that part's own reason. With the whole rule off, the client got the old texts again. The other two parts are the ones named above.
+
+## 2. Read a headless operation as the app does (#730)
+
+`repoprompt-mcp --backend headless` serves the tools without the app. There, a tool's operation (its `op` or `action` argument) had to be written exactly in lowercase, while the app ignores letter case.
+
+- Decision: one step, `MCPDomainStandaloneToolInstaller.operationArguments`, reads the operation before the permission check, the long-running wrapper and the handler, so all three get the same word. The handlers keep their exact comparison. Source: approved plan.
+- Decision: a missing operation follows the app's code for each tool, not the issue's list. The issue says that the app requires one for `agent_manage`, but the app lists the sessions. Source: approved plan, confirmed with the go for the build.
+- Decision: six tools that answered a call without an operation now refuse it, as the app does and as their definitions say: `app_settings`, `bind_context`, `manage_workspaces`, `manage_worktree`, `oracle_utils` and `history`. Source: approved plan.
+- Decision: a handler gets the word that the client sent. The labels that the tool catalog gives to diagnostics, such as `move` for `rename`, never reach one. Source: approved plan.
+- Decision: headless refuses what it can't do: every `oracle_utils` operation except `models`, and a `git` diff with `artifacts=true` or `scope=selected`. Source: the issue and the approved plan.
+- Decision: `git` checks the operation before it looks for repositories. So in a folder without a repository, `git blame` without a path is now refused too. Before, it returned an empty list. Source: approved plan. The effect on `blame` was found while building.
+- Known and left: the handlers keep their own defaults for a missing operation, such as `list_agents` in `agent_manage`. No installed call reaches them. One reviewer wanted them gone. Source: approved plan.
+- Evidence: 20 tests in `DirectHeadlessCompositionTests` and 104 in `RepoPromptDomainRuntimeTests` ran without a failure. Eight parts of the change were switched off one at a time, and each made a test fail for its own reason. Format and lint are clean, and `repoprompt-mcp` and `RepoPrompt` build.
+- Evidence: the servers of `main` and of this item got the same calls over stdio. On `main`, `GeT` and `DiFf` were unknown operations, and `oracle_utils` with `sessions` returned the models. The new server answered them as the app does, and `manage_selection` with `SeT`, `GeT` and `ClEaR` stored, returned and removed a path.
+- Evidence: no test shows the order of the step. The two reviewers traced one tool from its installed binding to its handler, and every reader on the way gets the word that the step returns.

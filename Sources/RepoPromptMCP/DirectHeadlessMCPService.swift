@@ -563,12 +563,17 @@ actor DirectHeadlessMCPService {
         toolName: String,
         arguments: [String: Value]
     ) throws -> [String: Value] {
-        let supportedOperations: Set<String>
         switch toolName {
-        case "agent_run":
-            supportedOperations = ["start", "poll", "wait", "cancel"]
-        case "agent_explore":
-            supportedOperations = ["start", "poll", "wait", "cancel"]
+        case MCPWindowToolName.agentRun, MCPWindowToolName.agentExplore:
+            let arguments = try MCPDomainStandaloneToolInstaller.operationArguments(
+                toolName: toolName, arguments: arguments
+            )
+            guard let operation = arguments["op"]?.stringValue,
+                  ["start", "poll", "wait", "cancel"].contains(operation)
+            else {
+                throw MCPError.invalidParams("\(toolName) requires a supported string op")
+            }
+            return arguments
         case MCPWindowToolName.applyEdits:
             // Unwrapped once and here, so that the permission check and the tool read the same arguments.
             return MCPToolArgsNormalizer.normalize(
@@ -577,11 +582,5 @@ actor DirectHeadlessMCPService {
         default:
             return arguments
         }
-        guard let operation = arguments["op"]?.stringValue,
-              supportedOperations.contains(operation)
-        else {
-            throw MCPError.invalidParams("\(toolName) requires a supported string op")
-        }
-        return arguments
     }
 }

@@ -52,6 +52,203 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         _ = await runtime.shutdown()
     }
 
+    /// Installs every headless tool, as the server does.
+    private func installTools(
+        runtime: MCPDomainRuntime, scopeID: DomainStandaloneScopeID,
+        context: DirectHeadlessDomainContext, settingsStore: DomainDirectSettingsStore
+    ) async throws -> (global: DirectHeadlessGlobalBackend, installation: MCPDomainStandaloneToolInstallation) {
+        let global = DirectHeadlessGlobalBackend(
+            runtime: runtime,
+            scopeID: scopeID,
+            context: context,
+            settingsStore: settingsStore
+        )
+        let providers = DirectHeadlessProviderCoordinator(
+            runtime: runtime,
+            context: context,
+            settingsStore: settingsStore,
+            environment: [:]
+        )
+        let installation = try await MCPDomainStandaloneToolInstaller.install(
+            runtime: runtime,
+            scopeID: scopeID,
+            backends: MCPDomainStandaloneCapabilityBackends(
+                global: global,
+                workspace: DirectHeadlessWorkspaceBackend(context: context),
+                filesystem: DirectHeadlessFilesystemBackend(context: context),
+                conversation: DirectHeadlessConversationBackend(coordinator: providers),
+                versionControl: DirectHeadlessVersionControlBackend(runtime: runtime, context: context),
+                agent: DirectHeadlessAgentBackend(coordinator: providers),
+                history: DirectHeadlessHistoryBackend(runtime: runtime)
+            )
+        )
+        return (global, installation)
+    }
+
+    /// A verified client that may change only what `granted` names, such as `manage_selection.set`.
+    private func client(
+        of runtime: MCPDomainRuntime, connectionID: UUID, generation: UInt64, granted: Set<String>
+    ) -> DomainToolInvocationSecurityContext {
+        DomainToolInvocationSecurityContext(
+            principal: DomainClientPrincipal(
+                principalID: UUID(), stableKey: "client:test", displayName: "test client", kind: .runScoped,
+                assurance: .verifiedProcess, processID: 42, runID: UUID(), provider: "test",
+                verifiedIdentityFingerprint: "client:test"
+            ),
+            connectionID: connectionID, connectionGeneration: generation, invocationID: UUID(),
+            runtimeID: runtime.identity.runtimeID, runtimeGeneration: runtime.identity.lifecycleGeneration,
+            authorizedCanonicalRoots: [], hasAuthoritativeRoutingContext: true,
+            ephemeralGrantedToolNames: [], ephemeralGrantedOperations: granted
+        )
+    }
+
+    /// Gives `body` a function that calls an installed tool. The client is bound to a workspace whose only folder
+    /// isn't a Git repository.
+    private func withInstalledTools(
+        granted: Set<String> = [],
+        _ body: (_ folder: URL, _ call: (String, [String: Value]) async throws -> Value) async throws -> Void
+    ) async throws {
+        try await withHeadlessRuntime { runtime, scopeID, context, settingsStore in
+            let (global, installation) = try await installTools(
+                runtime: runtime, scopeID: scopeID, context: context, settingsStore: settingsStore
+            )
+            let folder = runtime.configuration.temporaryDirectory.appendingPathComponent("Folder", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let workspace: [String: Value] = [
+                "action": "create", "name": "Test", "folder_path": .string(folder.path), "switch_to_created": true
+            ]
+            _ = try await global.manageWorkspaceLifecycle(DomainPhysicalToolRequest(
+                argumentsJSON: JSONEncoder().encode(workspace), securityContext: nil
+            ))
+            let connection = try await runtime.standaloneScopeCoordinator.snapshot(scopeID: scopeID).registration
+            try await body(folder.standardizedFileURL.resolvingSymlinksInPath()) { tool, arguments in
+                let resolution = await runtime.toolRegistry.resolve(
+                    toolName: tool,
+                    scope: MCPGlobalToolName.orderedToolNames.contains(tool) ? .application : .standalone(id: scopeID)
+                )
+                let binding = try XCTUnwrap(resolution, tool).binding
+                let caller = client(
+                    of: runtime, connectionID: connection.connectionID, generation: connection.generation, granted: granted
+                )
+                return try await MCPDomainInvocationSecurityContext.$current.withValue(caller) {
+                    try await binding(arguments)
+                }
+            }
+            await MCPDomainStandaloneToolInstaller.uninstall(installation, runtime: runtime)
+        }
+    }
+
+    /// Calls the installed tools and checks that each reply or error contains its `text`.
+    private func checkInstalledCalls(
+        replies: [(tool: String, arguments: [String: Value], text: String)],
+        refusals: [(tool: String, arguments: [String: Value], text: String)]
+    ) async throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        try await withInstalledTools { _, call in
+            for (tool, arguments, text) in replies {
+                do {
+                    let reply = try await String(decoding: encoder.encode(call(tool, arguments)), as: UTF8.self)
+                    XCTAssertTrue(reply.contains(text), "\(tool) \(arguments) replied: \(reply)")
+                } catch {
+                    XCTFail("\(tool) \(arguments) was refused: \(error.localizedDescription)")
+                }
+            }
+            for (tool, arguments, text) in refusals {
+                do {
+                    let reply = try await call(tool, arguments)
+                    XCTFail("\(tool) \(arguments) wasn't refused: \(reply)")
+                } catch {
+                    let message = error.localizedDescription
+                    XCTAssertTrue(message.contains(text), "\(tool) \(arguments) was refused with: \(message)")
+                }
+            }
+        }
+    }
+
+    /// A selection takes effect although the client writes the operation in mixed case, and the path keeps its case.
+    func testHeadlessSelectsAPathWhateverTheCaseOfTheOperation() async throws {
+        try await withInstalledTools(granted: ["manage_selection.set"]) { folder, call in
+            let path = Value.string(folder.appendingPathComponent("MixedCase.swift").path)
+            _ = try await call("manage_selection", ["op": "SeT", "paths": [path]])
+            let reply = try await call("manage_selection", ["op": "GeT"])
+            XCTAssertEqual(reply.objectValue?["selection"], [path])
+        }
+    }
+
+    /// The app ignores the case of an operation except for `history`, and runs a default or refuses the call if it is
+    /// missing.
+    func testHeadlessToolsReadTheOperationAsTheAppDoes() async throws {
+        try await checkInstalledCalls(replies: [
+            ("bind_context", ["op": " StAtUs "], #""binding":{"#),
+            ("oracle_utils", ["op": "Models"], #""op":"models""#),
+            ("git", [:], #""op":"status""#),
+            ("agent_manage", [:], #""sessions":[]"#),
+            ("manage_selection", [:], #""operation":"get""#),
+            ("prompt", [:], #"{"prompt":""}"#),
+            ("workspace_context", [:], #""selection":[]"#)
+        ], refusals: [
+            ("history", ["op": "List_Sessions"], "Use list_sessions, search, time, or get_session"),
+            ("agent_run", [:], "session_id must be a UUID"),
+            ("app_settings", [:], "app_settings requires a string 'op'"),
+            ("bind_context", [:], "bind_context requires a string 'op'"),
+            ("manage_workspaces", [:], "manage_workspaces requires a string 'action'"),
+            ("manage_worktree", [:], "manage_worktree requires a string 'op'"),
+            ("oracle_utils", [:], "oracle_utils requires a string 'op'"),
+            ("history", ["op": .null], "history requires a string 'op'"),
+            ("file_actions", [:], "file_actions requires a string 'action'"),
+            ("agent_explore", [:], "agent_explore requires a string 'op'")
+        ])
+    }
+
+    /// Without a Git repository, headless still refuses what it can't do, and accepts a plain diff.
+    func testHeadlessRefusesWhatItCannotDo() async throws {
+        let onlyInTheApp = "artifacts=true or scope=selected is unavailable with --backend headless"
+        try await checkInstalledCalls(replies: [
+            ("git", ["op": "diff", "artifacts": false, "scope": "all"], #"{"op":"diff","repositories":[]}"#)
+        ], refusals: [
+            ("oracle_utils", ["op": "sessions"], "oracle_utils op 'sessions' is unavailable with --backend headless"),
+            ("oracle_utils", ["op": "bogus"], "oracle_utils op 'bogus' is unavailable with --backend headless"),
+            ("git", ["op": "bogus"], "unknown git op: bogus"),
+            ("git", ["op": "DiFf", "artifacts": true], onlyInTheApp),
+            ("git", ["op": "diff", "scope": " Selected "], onlyInTheApp)
+        ])
+    }
+
+    /// A handler gets the word that the client sent, in the tool's spelling, and never what the diagnostics make of it,
+    /// such as `move` for `rename`. The other arguments stay as they are.
+    func testHeadlessChangesOnlyTheSpellingOfTheOperation() throws {
+        let calls: [(tool: String, key: String, sent: String, read: String)] = [
+            ("file_actions", "action", "Rename", "rename"),
+            ("agent_manage", "op", " Handoff ", "handoff"),
+            ("app_settings", "op", "Bogus", "bogus"),
+            ("manage_selection", "op", " Add ", " add "),
+            ("prompt", "op", " SET ", "set")
+        ]
+        for (tool, key, sent, read) in calls {
+            let arguments = try MCPDomainStandaloneToolInstaller.operationArguments(
+                toolName: tool, arguments: [key: .string(sent), "text": " Keep Me "]
+            )
+            XCTAssertEqual(arguments, [key: .string(read), "text": " Keep Me "], tool)
+        }
+    }
+
+    /// The server checks the operation of the agent tools itself, before it calls the installed tool.
+    func testHeadlessChecksAgentOperationsBeforeDispatch() throws {
+        XCTAssertEqual(try DirectHeadlessMCPService.validatedCallArguments(toolName: "agent_run", arguments: [:]), ["op": "wait"])
+        for tool in ["agent_run", "agent_explore"] {
+            let arguments = try DirectHeadlessMCPService.validatedCallArguments(
+                toolName: tool, arguments: ["op": " Start ", "message": " Keep Me "]
+            )
+            XCTAssertEqual(arguments, ["op": "start", "message": " Keep Me "], tool)
+            XCTAssertThrowsError(try DirectHeadlessMCPService.validatedCallArguments(
+                toolName: tool, arguments: ["op": "Steer"]
+            )) { error in
+                XCTAssertTrue(error.localizedDescription.contains("\(tool) requires a supported string op"), "\(error)")
+            }
+        }
+    }
+
     func testHeadlessRejectsAdditionalOraclesBeforeCheckingProviderInputs() async throws {
         try await withHeadlessRuntime { runtime, _, context, store in
             let backend = DirectHeadlessConversationBackend(coordinator: DirectHeadlessProviderCoordinator(
@@ -118,17 +315,7 @@ final class DirectHeadlessCompositionTests: XCTestCase {
                 arguments: ["args": .object(["path": .string("New.swift"), "rewrite": .string("text")])]
             )
             for (granted, isRefused) in [("apply_edits.replace", true), ("apply_edits.rewrite", false)] {
-                let caller = DomainToolInvocationSecurityContext(
-                    principal: DomainClientPrincipal(
-                        principalID: UUID(), stableKey: "client:test", displayName: "test client", kind: .runScoped,
-                        assurance: .verifiedProcess, processID: 42, runID: UUID(), provider: "test",
-                        verifiedIdentityFingerprint: "client:test"
-                    ),
-                    connectionID: UUID(), connectionGeneration: 1, invocationID: UUID(),
-                    runtimeID: runtime.identity.runtimeID, runtimeGeneration: runtime.identity.lifecycleGeneration,
-                    authorizedCanonicalRoots: [], hasAuthoritativeRoutingContext: true,
-                    ephemeralGrantedToolNames: [], ephemeralGrantedOperations: [granted]
-                )
+                let caller = client(of: runtime, connectionID: UUID(), generation: 1, granted: [granted])
                 do {
                     _ = try await MCPDomainInvocationSecurityContext.$current.withValue(caller) { try await applyEdits(arguments) }
                     XCTFail("The fixture has no workspace for the edit")
@@ -149,30 +336,8 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         runtime: MCPDomainRuntime, scopeID: DomainStandaloneScopeID,
         context: DirectHeadlessDomainContext, settingsStore: DomainDirectSettingsStore
     ) async throws {
-        let global = DirectHeadlessGlobalBackend(
-            runtime: runtime,
-            scopeID: scopeID,
-            context: context,
-            settingsStore: settingsStore
-        )
-        let providers = DirectHeadlessProviderCoordinator(
-            runtime: runtime,
-            context: context,
-            settingsStore: settingsStore,
-            environment: [:]
-        )
-        let installation = try await MCPDomainStandaloneToolInstaller.install(
-            runtime: runtime,
-            scopeID: scopeID,
-            backends: MCPDomainStandaloneCapabilityBackends(
-                global: global,
-                workspace: DirectHeadlessWorkspaceBackend(context: context),
-                filesystem: DirectHeadlessFilesystemBackend(context: context),
-                conversation: DirectHeadlessConversationBackend(coordinator: providers),
-                versionControl: DirectHeadlessVersionControlBackend(runtime: runtime, context: context),
-                agent: DirectHeadlessAgentBackend(coordinator: providers),
-                history: DirectHeadlessHistoryBackend(runtime: runtime)
-            )
+        let (global, installation) = try await installTools(
+            runtime: runtime, scopeID: scopeID, context: context, settingsStore: settingsStore
         )
         let resolution = await runtime.toolRegistry.resolve(
             toolName: MCPGlobalToolName.bindContext,
