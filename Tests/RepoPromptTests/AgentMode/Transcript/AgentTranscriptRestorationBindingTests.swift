@@ -846,18 +846,13 @@
                         XCTAssertEqual(listed(), ["First", "Second", "Unrelated"], "List both chats of the tab (file names it: \(fileNamesTab))")
                         XCTAssertEqual(listed("First"), ["First"], "Find a chat by its own name (file names the tab: \(fileNamesTab))")
 
-                        let workspace = try XCTUnwrap(second.workspaceManager.activeWorkspace)
-                        let clear = try XCTUnwrap(model.clearArchiveConfirmation(for: model.sidebarListProjection(
-                            workspaceID: workspace.id, composeTabs: workspace.composeTabs, stashedTabs: workspace.stashedTabs,
-                            currentTabID: workspace.activeComposeTabID, sidebarSnapshot: model.ui.sessionSidebar.snapshot,
-                            archivedSessionsExpanded: true, showComposeTabsWithoutAgentSessions: true
-                        )))
-                        XCTAssertEqual(clear.targets.archivedDeleteTargets.count, 3)
-                        await model.performSidebarBulkAction(
-                            .delete, origin: .command, commandProgressPlacement: .archivedHeader, targets: clear.targets, promptManager: second.promptManager
-                        )
+                        try await clearArchive(in: second)
                         XCTAssertEqual(savedFiles(), ["First", "Second", "Unrelated"], "Clear must keep both chats")
-                        XCTAssertTrue(model.ui.sessionSidebar.selectionState.notice?.message.contains("one at a time") == true)
+                        XCTAssertEqual(
+                            model.ui.sessionSidebar.selectionState.notice?.message,
+                            "“First” and “Second” share a tab, so they can’t be deleted together. Delete them one at a time.",
+                            "Name both chats"
+                        )
 
                         let report = await second.promptManager.deleteComposeAndStashedTabs(
                             composeTabIDs: [], archivedTargets: [.init(stashedTabID: stashes[1].id, tabID: shared)]
@@ -865,6 +860,38 @@
                         XCTAssertTrue(report.rejections.isEmpty && report.cleanupIssues.isEmpty, "\(report)")
                         XCTAssertEqual(listed(), ["First", "Unrelated"], "The other chat must stay listed (file names the tab: \(fileNamesTab))")
                         XCTAssertEqual(savedFiles(), ["First", "Unrelated"])
+                    }
+                }
+            }
+        }
+
+        func testClearDeletesAListedChatWhoseTabAlsoHasAChatWithoutARow() async throws {
+            for fileIsGone in [false, true] {
+                try await withSavedTabFixture(linksTab: false) { fixture in
+                    let manager = fixture.window.workspaceManager
+                    let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                    let shared = UUID()
+                    let row = AgentChatItem(id: UUID(), timestamp: Date(), kind: .user, text: "Listed")
+                    let listed = AgentSession(workspaceID: fixture.workspace.id, composeTabID: shared, name: "Listed").withItems([row])
+                    let other = AgentSession(workspaceID: fixture.workspace.id, composeTabID: shared, name: "Other").withItems(fileIsGone ? [row] : [])
+                    let listedFile = try await AgentSessionDataService.shared.saveAgentSession(listed, for: fixture.workspace)
+                    let otherFile = try await AgentSessionDataService.shared.saveAgentSession(other, for: fixture.workspace)
+                    if fileIsGone {
+                        try FileManager.default.removeItem(at: otherFile)
+                    }
+                    let stashes = [listed, other].map { StashedTab(tab: ComposeTabState(id: shared, name: $0.name, activeAgentSessionID: $0.id)) }
+                    manager.workspaces[index].stashedTabs = stashes
+
+                    try await withWindowAfterIndexRebuild(fixture) { second in
+                        let model = second.agentModeViewModel
+                        XCTAssertEqual(model.filteredArchivedSessionTabs(stashes, searchText: nil).map(\.tab.name), ["Listed"])
+
+                        try await clearArchive(in: second)
+
+                        XCTAssertFalse(FileManager.default.fileExists(atPath: listedFile.path), "Clear must delete the listed chat (other file gone \(fileIsGone))")
+                        XCTAssertNil(model.ui.sessionSidebar.selectionState.notice)
+                        XCTAssertEqual(second.workspaceManager.activeWorkspace?.stashedTabs.map(\.id), [stashes[1].id], "Leave the tab without a row alone")
+                        XCTAssertEqual(FileManager.default.fileExists(atPath: otherFile.path), !fileIsGone, "Keep the empty chat's file")
                     }
                 }
             }
@@ -4491,6 +4518,19 @@
                 await second.agentModeViewModel.test_waitForSessionListCacheRefresh()
                 try await body(second)
             }
+        }
+
+        private func clearArchive(in window: WindowState) async throws {
+            let model = window.agentModeViewModel
+            let workspace = try XCTUnwrap(window.workspaceManager.activeWorkspace)
+            let clear = try XCTUnwrap(model.clearArchiveConfirmation(for: model.sidebarListProjection(
+                workspaceID: workspace.id, composeTabs: workspace.composeTabs, stashedTabs: workspace.stashedTabs,
+                currentTabID: workspace.activeComposeTabID, sidebarSnapshot: model.ui.sessionSidebar.snapshot,
+                archivedSessionsExpanded: true, showComposeTabsWithoutAgentSessions: true
+            )))
+            await model.performSidebarBulkAction(
+                .delete, origin: .command, commandProgressPlacement: .archivedHeader, targets: clear.targets, promptManager: window.promptManager
+            )
         }
 
         private struct HeldActivation {

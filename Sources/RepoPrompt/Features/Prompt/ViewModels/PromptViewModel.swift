@@ -4143,8 +4143,13 @@ class PromptViewModel: ObservableObject {
         let targets = archivedRoots.union(plan.archivedTargets)
         let archivedIDs = Set(targets.map(\.tabID))
         let byTab = Dictionary(grouping: plan.archivedChats, by: { $0.key.tabID })
-        guard !byTab.values.contains(where: { Set($0.map(\.value.id)).count > 1 }) else {
-            return rejection(.mutationContextChanged, message: "Two archived chats share a tab. Delete them one at a time.")
+        if let sharing = byTab.values.first(where: { Set($0.map(\.value.id)).count > 1 }) {
+            let stashIDs = Set(sharing.map(\.key.stashedTabID))
+            let names = manager.workspaces[index].stashedTabs.filter { stashIDs.contains($0.id) }.map { "“\($0.tab.name)”" }
+            return rejection(
+                .mutationContextChanged,
+                message: "\(names.joined(separator: " and ")) share a tab, so they can’t be deleted together. Delete them one at a time."
+            )
         }
 
         func archiveIsCurrent() -> Bool {

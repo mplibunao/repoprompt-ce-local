@@ -663,10 +663,11 @@ extension AgentModeViewModel {
 
         var ids = projection.archivedSessionIDByStashedTabID
         // A search can hide one of two archived chats that share a tab ID. With both among the targets, Clear refuses them.
+        // An empty chat or one whose file is gone has no row to delete. Clear leaves its archived tab alone.
         let listed = Set(tabs.map(\.id))
         let listedTabIDs = Set(tabs.map(\.tab.id))
         for stash in workspaceManager?.activeWorkspace?.stashedTabs ?? [] where listedTabIDs.contains(stash.tab.id) && !listed.contains(stash.id) {
-            guard let id = archivedSessionID(for: stash.tab) else { continue }
+            guard shouldShowArchivedSession(for: stash), let id = archivedSessionID(for: stash.tab) else { continue }
             tabs.append(stash)
             ids[stash.id] = id
         }
