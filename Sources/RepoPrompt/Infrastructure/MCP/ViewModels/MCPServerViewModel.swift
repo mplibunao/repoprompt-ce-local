@@ -5904,9 +5904,10 @@ final class MCPServerViewModel: ObservableObject {
                       for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: key.tabID)
                   )?.selection
             else { break }
+            let base = authoritativeLookupContext.selectionForMergingCheckoutPaths(initialSelection)
             var selection = await readFileAutoSelectionCandidate(
                 batch: batch,
-                base: initialSelection,
+                base: base,
                 lookupRootScope: lookupRootScope
             )
             if !MCPReadFileAutoSelectionCoordinator.authoritativeSelection(
@@ -5914,10 +5915,13 @@ final class MCPServerViewModel: ObservableObject {
                 isPreservedBy: authoritativeLookupContext.logicalizeSelection(selection),
                 automaticCodemapDisposition: batch.automaticCodemapDisposition
             ) {
+                let selectedFiles = authoritativeLookupContext.physicalizeSelection(initialSelection)
                 guard let batchIdentity,
-                      batchIdentity.isCovered(
-                          by: authoritativeLookupContext.physicalizeSelection(initialSelection)
-                      )
+                      batchIdentity.isCovered(by: selectedFiles),
+                      // Writing the saved selection again must not make an entry select another file.
+                      authoritativeLookupContext.physicalizeSelection(
+                          authoritativeLookupContext.logicalizeSelection(initialSelection)
+                      ) == selectedFiles
                 else { continue }
                 selection = initialSelection
             }

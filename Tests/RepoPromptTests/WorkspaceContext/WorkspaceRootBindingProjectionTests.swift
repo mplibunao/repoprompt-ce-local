@@ -52,6 +52,38 @@ final class WorkspaceRootBindingProjectionTests: XCTestCase {
         XCTAssertNil(projection.projectedLogicalDisplayPath(forPhysicalPath: "/repo/project/Sources/App.swift"))
     }
 
+    /// `/repo/w` and `/repo/w/deeper` lie inside their own checkout, and the checkout of `/repo/other` lies below both.
+    /// Each input loses at most the prefix of a folder that is bound to the deepest checkout containing it.
+    /// `/repo/other` lies inside a checkout that isn't its own, so its absolute paths count as paths of that checkout.
+    func testNestedInputUsesOnlyClientsOfTheDeepestCheckout() {
+        let boundRoots = [
+            ("/repo/w/deeper", "/repo"), ("/repo/w", "/repo"), ("/repo/other", "/repo/w/inner")
+        ].enumerated().map { index, paths in
+            let logicalRoot = WorkspaceRootRef(id: UUID(), name: "Logical\(index)", fullPath: paths.0)
+            let physicalRoot = WorkspaceRootRef(id: UUID(), name: "Physical\(index)", fullPath: paths.1)
+            return WorkspaceRootBindingProjection.BoundRoot(
+                logicalRoot: logicalRoot,
+                physicalRoot: physicalRoot,
+                binding: Self.binding(logicalRoot: logicalRoot, physicalRoot: physicalRoot, worktreeID: "wt-\(index)")
+            )
+        }
+        let projection = WorkspaceRootBindingProjection(sessionID: UUID(), boundRoots: boundRoots)
+
+        for (input, expected) in [
+            ("/repo/File.swift", "/repo/File.swift"),
+            ("/repo/w/File.swift", "/repo/File.swift"),
+            ("/repo/w/w/File.swift", "/repo/w/File.swift"),
+            ("/repo/w", "/repo"),
+            ("/repo/wider/F.swift", "/repo/wider/F.swift"),
+            ("/repo/w/inner/F.swift", "/repo/w/inner/F.swift"),
+            ("/repo/other/F.swift", "/repo/other/F.swift")
+        ] {
+            XCTAssertEqual(projection.translateInputPath(input), expected, input)
+        }
+        let savedPath = projection.logicalDisplayPath(forPhysicalPath: "/repo/deeper/F.swift", display: .full)
+        XCTAssertEqual(projection.translateInputPath(savedPath), "/repo/deeper/F.swift", savedPath)
+    }
+
     func testProjectedLogicalPathComponentsMapsPhysicalRootItself() throws {
         let logicalRoot = WorkspaceRootRef(id: UUID(), name: "Project", fullPath: "/repo/project")
         let physicalRoot = WorkspaceRootRef(id: UUID(), name: "Project", fullPath: "/tmp/worktrees/project-agent")
@@ -457,6 +489,8 @@ final class WorkspaceRootBindingProjectionTests: XCTestCase {
             projection.physicalizeSelection(mixedAliasSelection).slices["/tmp/worktrees/project-agent/Sources/Sliced.swift"],
             [LineRange(start: 1, end: 25)]
         )
+        // No folder lies inside its own checkout here, so each file keeps the path that it was saved under.
+        XCTAssertEqual(projection.selectionForMergingCheckoutPaths(mixedAliasSelection), mixedAliasSelection)
     }
 
     func testResolverRebuildsCachedProjectionWhenVisibleRootSetChanges() async throws {

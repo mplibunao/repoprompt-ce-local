@@ -1862,13 +1862,6 @@ extension MCPServerViewModel {
         }
     }
 
-    static func logicalizeSelectionForPersistence(
-        _ selection: StoredSelection,
-        lookupContext: WorkspaceLookupContext
-    ) -> StoredSelection {
-        lookupContext.logicalizeSelection(selection)
-    }
-
     @MainActor
     @discardableResult
     static func persistMCPSelectionThroughCoordinator(
@@ -1952,7 +1945,7 @@ extension MCPServerViewModel {
     private func persistenceSafeTabContext(_ context: TabContextSnapshot, operationLookup: WorkspaceLookupContext?) async -> TabContextSnapshot {
         guard let operationLookup else { return await persistenceSafeTabContext(context, operationLookup: lookupContext(for: context)) }
         var persisted = context
-        persisted.selection = Self.logicalizeSelectionForPersistence(context.selection, lookupContext: operationLookup)
+        persisted.selection = operationLookup.logicalizeSelection(context.selection)
         return persisted
     }
 
@@ -2039,7 +2032,7 @@ extension MCPServerViewModel {
         // The file tree can't show a worktree's files, so its pending changes must not replace the selection of such a tab.
         _ = selectionCoordinator.selectionSnapshot(for: identity, flushPendingUIIfActive: mirrorsToUI)
         await selectionCoordinator.transformSelection(for: identity, source: .mcpTabContext, mirrorToUIIfActive: mirrorsToUI) {
-            let latest = lookupContext.logicalizeSelection($0)
+            let latest = lookupContext.logicalizeSavedSelection($0)
             guard !added.allSatisfy(latest.selectedPaths.contains) else { return latest }
             return mutatePreResolvedFullFilePaths(base: latest, absolutePaths: added, mode: .add)
         }
@@ -2137,7 +2130,7 @@ extension MCPServerViewModel {
         else { return nil }
 
         let logicalSelection = lookupContext.logicalizeSelection(selection)
-        let logicalExpectedBaseSelection = lookupContext.logicalizeSelection(expectedBaseSelection)
+        let logicalExpectedBaseSelection = lookupContext.logicalizeSavedSelection(expectedBaseSelection)
         let expectedBaseForPreservation = StoredSelection(
             selectedPaths: StoredSelectionPathNormalization.standardizedPaths(logicalExpectedBaseSelection.selectedPaths),
             manualCodemapPaths: StoredSelectionPathNormalization.standardizedPaths(
@@ -4019,20 +4012,14 @@ extension MCPServerViewModel {
 
         let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: context.tabID)
         let lookupContext = await lookupContext(for: context)
-        let contextSelection = sourceSelection ?? Self.logicalizeSelectionForPersistence(
-            context.selection,
-            lookupContext: lookupContext
-        )
+        let contextSelection = sourceSelection ?? lookupContext.logicalizeSavedSelection(context.selection)
         var mergeResult: WorkspaceGitDiffArtifactSelectionMergeResult?
         guard let transaction = await selectionCoordinator.transformSelection(
             for: identity,
             source: .mcpTabContext,
             mirrorToUIIfActive: context.worktreeBindings.isEmpty,
             { latestSelection in
-                let latestSelection = Self.logicalizeSelectionForPersistence(
-                    latestSelection,
-                    lookupContext: lookupContext
-                )
+                let latestSelection = lookupContext.logicalizeSavedSelection(latestSelection)
                 let commitBase = selectionForPrimaryGitArtifactCommit(
                     latestSelection: latestSelection,
                     contextSelection: contextSelection

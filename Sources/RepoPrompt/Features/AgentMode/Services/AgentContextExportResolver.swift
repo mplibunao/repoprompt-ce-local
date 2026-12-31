@@ -1098,14 +1098,16 @@ enum AgentContextExportResolver {
         try checkCancellation()
 
         let selectedPaths = source.selection.selectedPaths
-        for path in selectedPaths {
+        let physicalSelection = lookupContext.physicalizeSelection(source.selection)
+        // A converted path can also be the saved path of another file, so the ranges are keyed by converted paths too.
+        let physicalSlices = physicalSelection.slices.filter { !$0.value.isEmpty }
+        for (path, translatedPath) in zip(selectedPaths, physicalSelection.selectedPaths) {
             try checkCancellation()
-            let translatedPath = lookupContext.translateInputPath(path)
             var requiresStoreFallback = false
             guard let row = metadataOnlyRow(
                 originalPath: path,
                 translatedPath: translatedPath,
-                lineRanges: sliceRanges(forOriginalPath: path, translatedPath: translatedPath, selection: source.selection),
+                lineRanges: physicalSlices[translatedPath],
                 projection: projection,
                 filePathDisplay: filePathDisplay,
                 missingPaths: &missingPaths,
@@ -1673,25 +1675,6 @@ enum AgentContextExportResolver {
         guard projection.boundRoot(containingPhysicalAbsolutePath: physicalPath) != nil else { return true }
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: physicalPath, isDirectory: &isDirectory) && isDirectory.boolValue
-    }
-
-    private static func sliceRanges(
-        forOriginalPath originalPath: String,
-        translatedPath: String,
-        selection: StoredSelection
-    ) -> [LineRange]? {
-        let candidateKeys = [
-            originalPath,
-            normalizedSelectionKey(originalPath),
-            translatedPath,
-            normalizedSelectionKey(translatedPath)
-        ]
-        for key in candidateKeys {
-            if let ranges = selection.slices[key], !ranges.isEmpty {
-                return ranges
-            }
-        }
-        return nil
     }
 
     private static func stableUUID(namespace: String, rawValue: String) -> UUID {
