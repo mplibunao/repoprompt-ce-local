@@ -145,14 +145,10 @@ final class MCPApplyEditsToolProvider: MCPAppToolProviding {
                 metadata,
                 MCPWindowToolName.applyEdits
             )
-            if let failure = MCPMutationRetryableFailure.unresolvedRouteFailure(
-                for: resolvedContext.snapshot
-            ) {
-                return Self.retryableFailureSummary(request: request, failure: failure, operationID: operationID)
-            }
             if let failure = await MCPMutationRetryableFailure.mutationScopeFailure(
                 for: lookupContext,
                 routedSnapshot: resolvedContext.snapshot,
+                workspaceManager: dependencies.context.workspaceManager,
                 store: dependencies.context.promptVM.workspaceFileContextStore
             ) {
                 return Self.retryableFailureSummary(request: request, failure: failure, operationID: operationID)

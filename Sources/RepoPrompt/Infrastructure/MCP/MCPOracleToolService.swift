@@ -569,17 +569,19 @@ struct MCPOracleToolService {
     }
 
     private func oraclePackagingLookupContext(for context: TabContextSnapshot) async throws -> WorkspaceLookupContext {
-        if let authority = context.frozenFileToolAuthority {
-            try await requireTargetWindow().mcpServer.validateStoredFileToolAuthority(authority, for: context)
-            return authority.lookupContext
-        }
-        do {
-            return try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
-                source: context.fileToolLookupSource,
-                store: promptVM.workspaceFileContextStore
-            )
-        } catch {
-            throw MCPError.invalidParams(error.localizedDescription)
+        try await MCPServerViewModel.withCurrentBinding(of: context, workspaceManager: oracleVM.workspaceManager) {
+            if let authority = context.frozenFileToolAuthority {
+                try await requireTargetWindow().mcpServer.validateStoredFileToolAuthority(authority, for: context)
+                return authority.lookupContext
+            }
+            do {
+                return try await AgentWorkspaceLookupContextResolver.requiredLookupContext(
+                    source: context.fileToolLookupSource,
+                    store: promptVM.workspaceFileContextStore
+                )
+            } catch {
+                throw MCPError.invalidParams(error.localizedDescription)
+            }
         }
     }
 

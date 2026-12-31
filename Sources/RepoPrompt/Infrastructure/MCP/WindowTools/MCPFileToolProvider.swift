@@ -111,11 +111,6 @@ final class MCPFileToolProvider: MCPAppToolProviding {
     ) throws -> Value {
         let message = failure.localizedDescription
         let retryAfter = failure.retryAfterMilliseconds
-        let unavailableWorktree: MCPUnavailableWorktreeDiagnostic? = if case let .unavailableWorktree(diagnostic) = failure {
-            diagnostic
-        } else {
-            nil
-        }
         switch toolName {
         case MCPWindowToolName.search:
             return try Value(ToolResultDTOs.SearchResultDTO(
@@ -127,11 +122,11 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 perFileCounts: [],
                 pathMatchLines: [],
                 contentMatchGroups: [],
-                errorMessage: unavailableWorktree?.summary ?? message,
+                errorMessage: failure.refusal?.summary ?? message,
                 errorCode: failure.errorCode,
                 retryable: failure.retryable,
                 retryAfterMilliseconds: retryAfter,
-                suggestion: unavailableWorktree?.recovery
+                suggestion: failure.refusal?.recovery
                     ?? "Retry after workspace restoration settles or bind the intended context again."
             ))
         case MCPWindowToolName.readFile:
@@ -149,11 +144,16 @@ final class MCPFileToolProvider: MCPAppToolProviding {
                 retryAfterMilliseconds: retryAfter
             ))
         case MCPWindowToolName.getFileTree:
+            let note = if case .unavailableWorktree = failure {
+                "Bound worktree folder unavailable"
+            } else {
+                "Workspace authority unavailable"
+            }
             return try Value(ToolResultDTOs.FileTreeDTO(
                 rootsCount: 0,
                 usesLegend: false,
                 tree: message,
-                note: unavailableWorktree == nil ? "Workspace authority unavailable" : "Bound worktree folder unavailable",
+                note: note,
                 wasTruncated: false,
                 errorMessage: message,
                 errorCode: failure.errorCode,

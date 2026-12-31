@@ -3288,7 +3288,7 @@ extension ToolOutputFormatter {
             return "requested root is unavailable"
         }
         guard let first = issues.first else { return "code structure is unavailable" }
-        return codeStructureIsWorktreeRefusal(issues)
+        return codeStructureIsFinalRefusal(issues)
             ? first.message.trimmingCharacters(in: .whitespacesAndNewlines)
             : codeStructureSentenceFragment(first.message)
     }
@@ -3305,13 +3305,13 @@ extension ToolOutputFormatter {
         if issues.contains(where: { $0.code == "git_root_unavailable" }) {
             return "Resolve the reported root issue, then retry."
         }
-        return codeStructureIsWorktreeRefusal(issues) ? nil : "Resolve the reported issue, then retry."
+        return codeStructureIsFinalRefusal(issues) ? nil : "Resolve the reported issue, then retry."
     }
 
-    /// A missing-worktree refusal is the only non-retryable `workspace_authority` failure. Its message is
-    /// the whole reply: it keeps its final period and gets no generic retry line, which would contradict
-    /// a message saying retrying won't help. Every other unavailable reply keeps the generic text.
-    private static func codeStructureIsWorktreeRefusal(
+    /// A non-retryable `workspace_authority` failure is final, and its message says what to do instead. That
+    /// message is the whole reply: it keeps its final period and gets no generic retry line, which would
+    /// contradict it. Every other unavailable reply keeps the generic text.
+    private static func codeStructureIsFinalRefusal(
         _ issues: [ToolResultDTOs.CodeStructureReplyDTO.IssueDTO]
     ) -> Bool {
         !issues.isEmpty && issues.allSatisfy { $0.phase == "workspace_authority" && !$0.retryable }

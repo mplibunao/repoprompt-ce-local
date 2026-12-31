@@ -1085,6 +1085,263 @@ import XCTest
             XCTAssertEqual(selection(in: fixture)?.selectedPaths, [])
         }
 
+        /// After a client's window switches workspaces, each call is refused with the bind that renews the client's
+        /// file access. That holds for a tab with an Agent session, which a switch unloads, and for a binding made
+        /// by `select_tab`, which stores no file access.
+        @MainActor
+        func testAnOutdatedBindingAsksForANewBind() async throws {
+            let rows: [(hasSession: Bool, storesAccess: Bool, afterReturn: AnswerAfterReturn)] = [
+                // The switch replaced the ticket that the binding stored.
+                (false, true, .refused),
+                // Without a stored ticket, the binding is current again.
+                (false, false, .works(retries: 0)),
+                // Refused, unless the session's unload dropped the stored access. Then it's like the next row.
+                (true, true, .refusedOrWorks),
+                // The read that loads the session changes what the binding reads through, and can ask for a retry.
+                (true, false, .works(retries: 1))
+            ]
+            for row in rows {
+                try await assertAnOutdatedBindingAsksForANewBind(
+                    hasSession: row.hasSession, storesAccess: row.storesAccess, afterReturn: row.afterReturn
+                )
+            }
+        }
+
+        @MainActor
+        private func assertAnOutdatedBindingAsksForANewBind(
+            hasSession: Bool, storesAccess: Bool, afterReturn: AnswerAfterReturn
+        ) async throws {
+            let binding = "session: \(hasSession), stored access: \(storesAccess)"
+            let root = try makeTemporaryRoot()
+            let otherRoot = try makeTemporaryRoot()
+            let file = root.appendingPathComponent("Shared.txt")
+            let otherFile = otherRoot.appendingPathComponent("Shared.txt")
+            let content = "text of the bound workspace"
+            let otherContent = "text of the other workspace"
+            try content.write(to: file, atomically: true, encoding: .utf8)
+            try otherContent.write(to: otherFile, atomically: true, encoding: .utf8)
+
+            let tab = ComposeTabState(
+                name: "Bound", activeAgentSessionID: hasSession ? UUID() : nil,
+                selection: StoredSelection(selectedPaths: [file.path])
+            )
+            let shownTab = ComposeTabState(name: "Shown")
+            let otherTab = ComposeTabState(name: "Other", selection: StoredSelection(selectedPaths: [otherFile.path]))
+            let fixture = try await makeFixture(
+                workspace: WorkspaceModel(
+                    name: "Bound", repoPaths: [root.path], composeTabs: [tab, shownTab],
+                    activeComposeTabID: hasSession ? shownTab.id : tab.id
+                ),
+                contextID: tab.id
+            )
+            let session = installWorktreeBindingHydration(on: fixture.window.mcpServer)
+            let manager = fixture.window.workspaceManager
+            let other = WorkspaceModel(
+                name: "Other", repoPaths: [otherRoot.path], composeTabs: [otherTab], activeComposeTabID: otherTab.id
+            )
+            manager.workspaces.append(other)
+            let previousWindows = WindowStatesManager.shared.allWindows
+            WindowStatesManager.shared.allWindows = [fixture.window]
+            addTeardownBlock { @MainActor in
+                WindowStatesManager.shared.allWindows = previousWindows
+            }
+            try await AppGlobalMCPServiceComposition.shared.ensureRegistered()
+            let toolsEnabled = await fixture.window.mcpServer.setWindowToolsEnabled(true)
+            XCTAssertTrue(toolsEnabled)
+            addTeardownBlock { @MainActor in
+                _ = await fixture.window.mcpServer.setWindowToolsEnabled(false)
+            }
+            let connection = try await makeProductionMCPConnection()
+            // The permission check lets only a verified client edit files.
+            let network = ServerNetworkManager.shared
+            await network.debugSetDomainPeerIdentityForTesting(
+                connectionID: connection.connectionID,
+                identity: .verified(processID: Int(getpid()), fingerprint: "test:verified:outdated-binding")
+            )
+            addTeardownBlock {
+                await network.debugSetDomainPeerIdentityForTesting(connectionID: connection.connectionID, identity: nil)
+                await connection.cleanup()
+            }
+
+            func show(_ workspaceID: UUID) async throws {
+                let workspace = try XCTUnwrap(manager.workspaces.first { $0.id == workspaceID })
+                let result = await manager.switchWorkspace(to: workspace, saveState: false, reason: "outdated-binding-test")
+                XCTAssertTrue(result.didSwitch, result.message ?? "")
+                session.value = .unhydrated
+            }
+            let calls: [(tool: String, arguments: [String: Value])] = [
+                (MCPWindowToolName.readFile, ["path": .string("Shared.txt")]),
+                (MCPWindowToolName.manageSelection, [
+                    "op": .string("get"), "view": .string("files"), "path_display": .string("full")
+                ]),
+                (MCPWindowToolName.applyEdits, [
+                    "path": .string("Shared.txt"), "search": .string("text"), "replace": .string("edited")
+                ]),
+                (MCPWindowToolName.fileActions, [
+                    "action": .string("create"), "path": .string("Created.txt"), "content": .string("created")
+                ])
+            ]
+            // The reply's text and its top-level fields.
+            func send(_ call: (tool: String, arguments: [String: Value])) async throws -> (text: String, fields: [String: Any]) {
+                let arguments = call.arguments.merging(["_rawJSON": .bool(true)]) { $1 }
+                let text = try await toolText(connection.client.callTool(name: call.tool, arguments: arguments))
+                let fields = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+                return try (text, XCTUnwrap(fields, "\(call.tool): \(text)"))
+            }
+            func assertEveryCallAsksForANewBind(_ shown: String) async throws {
+                for call in calls {
+                    let (text, fields) = try await send(call)
+                    let label = "\(call.tool), \(binding), \(shown) shown: \(text)"
+                    let guidance = fields.values.compactMap { $0 as? String }.joined(separator: "\n")
+                    XCTAssertTrue(guidance.contains(bindCall(for: tab.id)), label)
+                    XCTAssertFalse(guidance.contains("worktree"), label)
+                    XCTAssertFalse(text.contains(otherContent) || text.contains(otherRoot.lastPathComponent), label)
+                    // `manage_selection` throws its refusal, which carries no code.
+                    guard call.tool != MCPWindowToolName.manageSelection else { continue }
+                    XCTAssertEqual(fields["error_code"] as? String, "workspace_binding_outdated", label)
+                    XCTAssertEqual(fields["retryable"] as? Bool, false, label)
+                }
+                XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), content, "\(binding), \(shown)")
+                XCTAssertEqual(
+                    try FileManager.default.contentsOfDirectory(atPath: root.path), ["Shared.txt"], "\(binding), \(shown)"
+                )
+            }
+            func readSharedFile(retries: Int) async throws -> ToolResultDTOs.ReadFileReply {
+                var read = try await readFile("Shared.txt", over: connection)
+                XCTAssertFalse(read.content.contains(otherContent), binding)
+                for _ in 0 ..< retries where read.retryable == true {
+                    read = try await readFile("Shared.txt", over: connection)
+                    XCTAssertFalse(read.content.contains(otherContent), binding)
+                }
+                return read
+            }
+            func assertTheOtherWorkspaceIsUntouched() throws {
+                XCTAssertEqual(try String(contentsOf: otherFile, encoding: .utf8), otherContent, binding)
+                XCTAssertEqual(
+                    try FileManager.default.contentsOfDirectory(atPath: otherRoot.path), ["Shared.txt"], binding
+                )
+            }
+
+            if storesAccess {
+                let bound = try await bindContext(tab.id, over: connection)
+                XCTAssertEqual(bound.changed, true, bound.error ?? binding)
+            } else {
+                let selected = try await connection.client.callTool(name: "manage_workspaces", arguments: [
+                    "action": .string("select_tab"), "tab": .string(tab.id.uuidString)
+                ])
+                XCTAssertNotEqual(selected.isError, true, toolText(selected))
+            }
+            try await show(other.id)
+            try await assertEveryCallAsksForANewBind("other workspace")
+            try assertTheOtherWorkspaceIsUntouched()
+            try await show(fixture.workspace.id)
+            switch afterReturn {
+            case .refused:
+                try await assertEveryCallAsksForANewBind("bound workspace")
+            case let .works(retries):
+                let read = try await readSharedFile(retries: retries)
+                XCTAssertTrue(read.content.contains(content), "\(binding): \(read.errorMessage ?? read.content)")
+            case .refusedOrWorks:
+                let read = try await readSharedFile(retries: 1)
+                if let errorCode = read.errorCode {
+                    XCTAssertEqual(errorCode, "workspace_binding_outdated", "\(binding): \(read.errorMessage ?? "")")
+                    XCTAssertEqual(read.content, "", binding)
+                } else {
+                    XCTAssertTrue(read.content.contains(content), "\(binding): \(read.content)")
+                }
+            }
+
+            let rebound = try await bindContext(tab.id, over: connection)
+            XCTAssertNil(rebound.errorCode, rebound.error ?? binding)
+            XCTAssertEqual(rebound.changed, false, binding)
+            XCTAssertEqual(selection(in: fixture)?.selectedPaths, [file.path], binding)
+            let read = try await readFile("Shared.txt", over: connection)
+            XCTAssertTrue(read.content.contains(content), "\(binding): \(read.errorMessage ?? read.content)")
+            for call in calls {
+                let (text, fields) = try await send(call)
+                XCTAssertNil(fields["error"], "\(call.tool), \(binding): \(text)")
+                if call.tool == MCPWindowToolName.manageSelection {
+                    XCTAssertTrue(text.contains(root.lastPathComponent), "\(binding): \(text)")
+                }
+            }
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "edited of the bound workspace", binding)
+            XCTAssertEqual(
+                try String(contentsOf: root.appendingPathComponent("Created.txt"), encoding: .utf8), "created", binding
+            )
+            try assertTheOtherWorkspaceIsUntouched()
+        }
+
+        /// A window can switch workspaces while a call waits for its tab's Agent session to load. The client then
+        /// has to bind the tab again, whether the call's lookup fails because of the switch or not. An entry point
+        /// that throws gives that refusal, and one that answers with a lookup gives a closed one.
+        @MainActor
+        func testASwitchWhileASessionLoadsAsksForANewBind() async throws {
+            func switchingWhileTheSessionLoads() async throws -> (fixture: Fixture, other: WorkspaceModel) {
+                let (fixture, other) = try await makeBoundFixtureWithOtherWorkspace(activeAgentSessionID: UUID())
+                let manager = fixture.window.workspaceManager
+                installWorktreeBindingHydration(on: fixture.window.mcpServer) {
+                    _ = await manager.switchWorkspace(to: other, saveState: false, reason: "outdated-binding-test")
+                }
+                return (fixture, other)
+            }
+
+            for readsFiles in [true, false] {
+                let (fixture, other) = try await switchingWhileTheSessionLoads()
+                await assertRefused(as: .bindingOutdated(contextID: fixture.contextID), {
+                    if readsFiles {
+                        _ = try await fixture.window.mcpServer.requiredFileToolLookupContext(from: self.metadata(for: fixture))
+                    } else {
+                        try await self.call(MCPWindowToolName.manageSelection, ["op": .string("get")], in: fixture)
+                    }
+                }, file: #filePath, line: #line)
+                XCTAssertEqual(fixture.window.workspaceManager.activeWorkspaceID, other.id)
+            }
+            for reader in [StoredCheckoutReader.oracle, .selectionReply] {
+                let (fixture, other) = try await switchingWhileTheSessionLoads()
+                let read = try await worktrees(
+                    readBy: reader, in: fixture, refusedAs: .bindingOutdated(contextID: fixture.contextID)
+                )
+                XCTAssertNil(read, "\(reader)")
+                XCTAssertEqual(fixture.window.workspaceManager.activeWorkspaceID, other.id, "\(reader)")
+            }
+        }
+
+        /// A window that returns to the tab's workspace names it as active before it unloads the other workspace's
+        /// roots. A call in between is refused, also when the return was cancelled.
+        @MainActor
+        func testACallBeforeTheOtherRootsAreUnloadedAsksForANewBind() async throws {
+            for isCancelled in [false, true] {
+                let (fixture, other) = try await makeBoundFixtureWithOtherWorkspace()
+                let manager = fixture.window.workspaceManager
+                let store = fixture.window.promptManager.workspaceFileContextStore
+                let left = await manager.switchWorkspace(to: other, saveState: false, reason: "outdated-binding-test")
+                XCTAssertTrue(left.didSwitch, left.message ?? "")
+                let otherRoots = await store.rootRefs(scope: .visibleWorkspace)
+                var calls = 0
+                manager.setWorkspaceSwitchReadinessDidInvalidateHandlerForTesting {
+                    // A cancelled return goes on to the system workspace.
+                    guard manager.activeWorkspaceID == fixture.workspace.id else { return }
+                    calls += 1
+                    if isCancelled {
+                        await manager.cancelCurrentWorkspaceSwitchAndReturnToSystem()
+                    }
+                    let roots = await store.rootRefs(scope: .visibleWorkspace)
+                    XCTAssertEqual(roots, otherRoots)
+                    await self.assertRefused(as: .bindingOutdated(contextID: fixture.contextID), {
+                        try await self.call(MCPWindowToolName.manageSelection, ["op": .string("get")], in: fixture)
+                    }, file: #filePath, line: #line)
+                }
+                addTeardownBlock { @MainActor in
+                    manager.setWorkspaceSwitchReadinessDidInvalidateHandlerForTesting(nil)
+                }
+
+                let bound = try XCTUnwrap(manager.workspaces.first { $0.id == fixture.workspace.id })
+                let returned = await manager.switchWorkspace(to: bound, saveState: false, reason: "outdated-binding-test")
+                XCTAssertEqual(returned.didSwitch, !isCancelled, returned.message ?? "")
+                XCTAssertEqual(calls, 1)
+            }
+        }
+
         /// A worktree scope saved with its tab restores in a new window, so reads through the tab
         /// come from the worktree with no projection left from before the save. A saved scope that
         /// doesn't decode keeps that tab and its siblings, and the tab's reads are refused rather
@@ -1439,12 +1696,53 @@ import XCTest
             XCTAssertEqual(reply.files, [])
         }
 
-        private func failureValue(tool: String, args: [String: Value]) throws -> Value {
+        /// A client can't get past an outdated binding by repeating a read. Each read reply gives the bind that helps
+        /// and doesn't advise a retry.
+        func testReadRepliesForAnOutdatedBindingAreFinal() throws {
+            let contextID = UUID()
+            let failure = MCPServerViewModel.FileToolAuthorityFailure.bindingOutdated(contextID: contextID)
+            func reply<Reply: Decodable>(_ tool: String, as type: Reply.Type) throws -> Reply {
+                try XCTUnwrap(failureValue(tool: tool, args: [:], failure: failure).decode(type), tool)
+            }
+            let read = try reply(MCPWindowToolName.readFile, as: ToolResultDTOs.ReadFileReply.self)
+            let search = try reply(MCPWindowToolName.search, as: ToolResultDTOs.SearchResultDTO.self)
+            let tree = try reply(MCPWindowToolName.getFileTree, as: ToolResultDTOs.FileTreeDTO.self)
+            let structure = try reply(MCPWindowToolName.getCodeStructure, as: ToolResultDTOs.CodeStructureReplyDTO.self)
+
+            // The code-structure text drops its retry line only when the issue itself isn't retryable.
+            let issue = try XCTUnwrap(structure.issues.first)
+            let replies: [(tool: String, code: String?, retryable: Bool?, delay: Int?, guidance: String?)] = [
+                ("read_file", read.errorCode, read.retryable, read.retryAfterMilliseconds, read.errorMessage),
+                ("file_search", search.errorCode, search.retryable, search.retryAfterMilliseconds, search.suggestion),
+                ("get_file_tree", tree.errorCode, tree.retryable, tree.retryAfterMilliseconds, tree.tree),
+                ("get_code_structure", issue.code, issue.retryable, issue.retryAfterMilliseconds, issue.message)
+            ]
+            for reply in replies {
+                XCTAssertEqual(reply.code, "workspace_binding_outdated", reply.tool)
+                XCTAssertEqual(reply.retryable, false, reply.tool)
+                XCTAssertNil(reply.delay, reply.tool)
+                XCTAssertEqual(reply.guidance?.contains(bindCall(for: contextID)), true, reply.tool)
+            }
+            XCTAssertEqual(structure.retry?.retryable, false)
+            // The other note would blame a worktree that the tab may not have.
+            XCTAssertEqual(tree.note, "Workspace authority unavailable")
+        }
+
+        private func failureValue(
+            tool: String,
+            args: [String: Value],
+            failure: MCPServerViewModel.FileToolAuthorityFailure = .timedOut
+        ) throws -> Value {
             try MCPFileToolProvider.authorityFailureValue(
                 toolName: tool,
                 args: args,
-                failure: .timedOut
+                failure: failure
             )
+        }
+
+        /// The `bind_context` arguments that a refusal quotes for `contextID`.
+        private func bindCall(for contextID: UUID) -> String {
+            #"{"op":"bind","context_id":"\#(contextID.uuidString)"}"#
         }
 
         /// Binds a connection to a background tab whose Agent session reads through `bindings`. The active
@@ -1529,9 +1827,14 @@ import XCTest
         }
 
         /// The worktrees `reader` uses over the fixture's connection. Empty means the main checkout, and nil
-        /// that the call was refused.
+        /// that the call was refused. A refused Oracle send throws `refusal`, and the other readers answer a refusal
+        /// with a closed lookup.
         @MainActor
-        private func worktrees(readBy reader: StoredCheckoutReader, in fixture: Fixture) async throws -> [String]? {
+        private func worktrees(
+            readBy reader: StoredCheckoutReader,
+            in fixture: Fixture,
+            refusedAs refusal: MCPServerViewModel.FileToolAuthorityFailure = .superseded
+        ) async throws -> [String]? {
             let server = fixture.window.mcpServer
             var lookup: WorkspaceLookupContext?
             switch reader {
@@ -1550,8 +1853,11 @@ import XCTest
                         ])
                     }
                 } catch {
-                    XCTAssertEqual(error as? MCPServerViewModel.FileToolAuthorityFailure, .superseded, "\(error)")
+                    XCTAssertEqual(error as? MCPServerViewModel.FileToolAuthorityFailure, refusal, "\(error)")
+                    return nil
                 }
+                let sent = try XCTUnwrap(lookup, "The Oracle send had no lookup")
+                XCTAssertNotEqual(sent, AgentWorkspaceLookupContextResolver.failClosedLookupContext)
             case .selectionReply:
                 let context = try server.resolveTabContextSnapshot(from: metadata(for: fixture), toolName: "selection")
                 lookup = await server.lookupContext(for: context.snapshot)
@@ -1626,17 +1932,19 @@ import XCTest
 
         /// Reports the tab's agent-session worktree binding as unhydrated until the resolver runs,
         /// and runs `duringHydration` inside that await, the window in which a route can be replaced.
+        /// Setting the returned state to unhydrated unloads the session again.
         @MainActor
+        @discardableResult
         private func installWorktreeBindingHydration(
             on server: MCPServerViewModel,
-            duringHydration: @escaping @MainActor () -> Void = {}
-        ) {
+            duringHydration: @escaping @MainActor () async -> Void = {}
+        ) -> WorktreeBindingStateBox {
             let state = WorktreeBindingStateBox()
             let previousProvider = server.agentWorktreeBindingStateProvider
             let previousResolver = server.agentWorktreeBindingStateResolver
             server.agentWorktreeBindingStateProvider = { _, _ in state.value }
             server.agentWorktreeBindingStateResolver = { _, _ in
-                duringHydration()
+                await duringHydration()
                 state.value = .hydrated([])
                 return state.value
             }
@@ -1644,6 +1952,7 @@ import XCTest
                 server.agentWorktreeBindingStateProvider = previousProvider
                 server.agentWorktreeBindingStateResolver = previousResolver
             }
+            return state
         }
 
         @MainActor
@@ -1725,6 +2034,22 @@ import XCTest
                 ),
                 contextID: contextID
             )
+        }
+
+        /// A connection bound to its tab without stored file access, and a second workspace that its window can show.
+        @MainActor
+        private func makeBoundFixtureWithOtherWorkspace(
+            activeAgentSessionID: UUID? = nil
+        ) async throws -> (fixture: Fixture, other: WorkspaceModel) {
+            let fixture = try await makeFixture(
+                rootPaths: [makeTemporaryRoot().path], activeAgentSessionID: activeAgentSessionID
+            )
+            let other = try WorkspaceModel(
+                name: "Other", repoPaths: [makeTemporaryRoot().path], composeTabs: [ComposeTabState(name: "Other")]
+            )
+            fixture.window.workspaceManager.workspaces.append(other)
+            try bind(fixture.contextID, in: fixture)
+            return (fixture, other)
         }
 
         /// Opens `workspace` in a new window, which has its own store and no projections.
@@ -1888,6 +2213,11 @@ import XCTest
 
     private enum StoredCheckoutReader: CaseIterable {
         case oracle, selectionReply, selectionTool
+    }
+
+    /// What a read over the binding gets once its window shows the bound workspace again.
+    private enum AnswerAfterReturn {
+        case refused, works(retries: Int), refusedOrWorks
     }
 
     private enum AffinityFailure: Error {
