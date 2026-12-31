@@ -265,10 +265,7 @@ import XCTest
             _ = await stopped.shutdown()
 
             let runtime = try await startDomainRuntime(on: storage)
-            let windowStates = try beginLaunchRestore()
-            let window = await makeDomainRuntimeWindow(on: runtime)
-            windowStates.finishRestoreSessionLoadForTesting(entries: [entry(for: workspace)])
-            try await waitUntil("the restore to return") { !window.isWorkspaceRestoreInFlight }
+            let window = try await restoreWindowAtLaunch(workspace, on: runtime)
 
             XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
             XCTAssertEqual(window.promptManager.promptText, "first journal", "the editor")
@@ -898,6 +895,15 @@ import XCTest
 
         // MARK: - Runtime fixture
 
+        /// Returns the window once its restore has returned.
+        private func restoreWindowAtLaunch(_ workspace: WorkspaceModel, on runtime: MCPDomainRuntime) async throws -> WindowState {
+            let windowStates = try beginLaunchRestore()
+            let window = await makeDomainRuntimeWindow(on: runtime)
+            windowStates.finishRestoreSessionLoadForTesting(entries: [entry(for: workspace)])
+            try await waitUntil("the restore to return") { !window.isWorkspaceRestoreInFlight }
+            return window
+        }
+
         private func openWorkspaceWithSelectedLine(restoring: Bool) async throws -> (WindowState, WorkspaceModel, URL) {
             let root = try makeTestDirectory()
             let path = root.appendingPathComponent("1.txt").path
@@ -915,15 +921,13 @@ import XCTest
                 fileURL = try await createSavedWorkspace(workspace, in: runtime, storage: storage)
                 _ = await runtime.shutdown()
                 let restarted = try await startDomainRuntime(on: storage)
-                let windowStates = try beginLaunchRestore()
-                window = await makeDomainRuntimeWindow(on: restarted)
-                windowStates.finishRestoreSessionLoadForTesting(entries: [entry(for: workspace)])
-                try await waitUntil("the restore to return") { !window.isWorkspaceRestoreInFlight }
+                window = try await restoreWindowAtLaunch(workspace, on: restarted)
             } else {
                 window = await makeDomainRuntimeWindow(on: runtime)
                 fileURL = try await createSavedWorkspace(workspace, in: runtime, storage: storage)
                 try await switchWindow(window, to: workspace.id)
             }
+            // If a reload after the switch comes back, it has to finish before the assertions.
             await window.workspaceFilesViewModel.waitForPendingPresentationTasks()
             XCTAssertEqual(window.workspaceManager.activeWorkspaceID, workspace.id)
             return (window, workspace, fileURL)

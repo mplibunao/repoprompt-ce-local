@@ -75,11 +75,11 @@ import XCTest
             }
         }
 
-        /// An agent's selection reaches both windows, but not the lines that are saved for the tab. After an edit, the app
-        /// saves the lines of the edited file again, and both windows hear about it.
+        /// An agent's selection reaches both windows, but not the lines that are saved for the tab, so those are older.
+        /// After an edit, the app saves the older lines of the edited file again, and both windows hear about it.
         func testAnEditOfOneFileKeepsTheSelectedLinesOfAnotherInBothWindows() async throws {
             let stage = try await makeStage()
-            let (paths, folder) = (Array(stage.files.prefix(2)), stage.tabs[0].expandedFolders[0])
+            let paths = Array(stage.files.prefix(2))
             let identity = WorkspaceSelectionIdentity(workspaceID: stage.workspaceID, tabID: stage.tabs[0].id)
             let scope = PartitionScope(workspaceID: identity.workspaceID, tabID: identity.tabID)
             let line = [LineRange(start: 1, end: 1)]
@@ -87,21 +87,25 @@ import XCTest
             // The app follows lines through an edit only if it has the old text and saved the lines with that text's date.
             // Nothing in the app loads the text here today, so the test does.
             let edited = try XCTUnwrap(files.selectedFiles.first)
+            let (folder, relativePath) = (edited.standardizedRootFolderPath, edited.standardizedRelativePath)
             _ = await edited.latestContent
             try await SelectionSliceCoordinator().applyPartitionUpdates(
                 forRootPath: folder,
                 scope: scope,
-                updates: ["1.txt": .init(ranges: line, fileModificationTime: edited.modificationDate.timeIntervalSince1970)],
+                updates: [relativePath: .init(
+                    ranges: [LineRange(start: 2, end: 2)],
+                    fileModificationTime: edited.modificationDate.timeIntervalSince1970
+                )],
                 mode: .setPaths
             )
             let selection = StoredSelection(selectedPaths: paths, slices: [paths[0]: line, paths[1]: line])
             _ = await stage.first.selectionCoordinator.persistSelection(selection, for: identity, source: .mcpTabContext)
 
             let roots = await store.roots()
-            let root = try XCTUnwrap(roots.first { $0.fullPath == folder })
-            _ = try await store.editFile(rootID: root.id, relativePath: "1.txt", newContent: "first\nsecond\nthird\nfourth\n")
+            let root = try XCTUnwrap(roots.first { $0.standardizedFullPath == folder })
+            _ = try await store.editFile(rootID: root.id, relativePath: relativePath, newContent: "first\nsecond\nthird\nfourth\n")
             try await waitUntil("the saved lines to follow the edit") {
-                await files._testLoadSlicesForScope(rootPath: folder, scope: scope, relativePath: "1.txt")?.anchors != nil
+                await files._testLoadSlicesForScope(rootPath: folder, scope: scope, relativePath: relativePath)?.anchors != nil
             }
             _ = await files.waitForPendingSliceRebasesAndCaptureFence(affectingCandidatePaths: [paths[0]])
             for (name, window) in [("second", stage.second), ("first", stage.first)] {

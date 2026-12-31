@@ -1432,6 +1432,7 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     /// The tab already owns the selected lines when the workspace announces the switch.
     /// A click during the switch may even have brought another tab to the front.
+    /// Without a workspace, the file view drops its tab and selected lines.
     @MainActor
     func setCurrentWorkspaceID(_ id: UUID?) {
         currentWorkspaceID = id
@@ -12777,7 +12778,6 @@ extension WorkspaceFilesViewModel {
                   registrationGeneration: expectedRegistrationGeneration
               )
         else { return }
-        let activeScope = try? currentPartitionScope()
 
         let readStartedMS = ProcessInfo.processInfo.systemUptime * 1000
         let loadedSnapshot = await stableSliceRebaseSnapshot(
@@ -12864,7 +12864,6 @@ extension WorkspaceFilesViewModel {
             fullPath: fullPath,
             rootKey: rootKey,
             relativePath: relKey,
-            activeScope: activeScope,
             partitionCommits: partitionCommits,
             sourceSnapshot: sourceSnapshot,
             loadedSnapshot: loadedSnapshot,
@@ -12958,7 +12957,6 @@ extension WorkspaceFilesViewModel {
         fullPath: String,
         rootKey: String,
         relativePath: String,
-        activeScope: PartitionScope?,
         partitionCommits: [SlicePartitionRebaseCommit],
         sourceSnapshot: SliceRebaseSourceSnapshot?,
         loadedSnapshot: SliceRebaseSourceSnapshot,
@@ -12983,7 +12981,6 @@ extension WorkspaceFilesViewModel {
                 fullPath: fullPath,
                 rootKey: rootKey,
                 relativePath: relativePath,
-                activeScope: activeScope,
                 partitionCommits: partitionCommits,
                 sourceSnapshot: sourceSnapshot,
                 loadedSnapshot: loadedSnapshot,
@@ -13003,13 +13000,12 @@ extension WorkspaceFilesViewModel {
         fullPath: String,
         rootKey: String,
         relativePath: String,
-        activeScope: PartitionScope?,
         partitionCommits: [SlicePartitionRebaseCommit],
         sourceSnapshot: SliceRebaseSourceSnapshot?,
         loadedSnapshot: SliceRebaseSourceSnapshot,
         encounteredStalePartition: Bool
     ) async {
-        var activeScopeChanged = false
+        var fileViewRangesChanged = false
         var persistenceSucceeded = true
 
         for commit in partitionCommits {
@@ -13053,10 +13049,10 @@ extension WorkspaceFilesViewModel {
                 #endif
                 // The saved lines can be older than the file view's, because an agent's selection isn't saved there.
                 // So only this file changes, and only if its lines were the same in both.
-                if let activeScope, commit.scope == activeScope,
+                if commit.scope == (try? currentPartitionScope()),
                    currentSlicesByRoot[rootKey]?[relativePath]?.ranges == commit.expectedStoredSlices.ranges
                 {
-                    activeScopeChanged = true
+                    fileViewRangesChanged = true
                     currentSlicesByRoot[rootKey]?[relativePath] = post[relativePath]
                 }
             } catch {
@@ -13068,7 +13064,7 @@ extension WorkspaceFilesViewModel {
             }
         }
 
-        if activeScopeChanged {
+        if fileViewRangesChanged {
             requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
         }
 
@@ -13171,13 +13167,11 @@ extension WorkspaceFilesViewModel {
         partitionStoreSaveCancellable = NotificationCenter.default
             .publisher(for: PartitionStore.didSaveNotification)
             .sink { [weak self] note in
-                guard let self else { return }
-                Task { @MainActor in
+                guard let workspaceID = note.userInfo?[PartitionStore.notifWorkspaceIDKey] as? UUID else { return }
+                Task { @MainActor [weak self] in
                     // Workspace must match
-                    guard let wsAny = note.userInfo?[PartitionStore.notifWorkspaceIDKey],
-                          let ws = wsAny as? UUID,
-                          ws == self.currentWorkspaceID else { return }
-                    self.partitionSliceSaveRevision &+= 1
+                    guard let self, workspaceID == currentWorkspaceID else { return }
+                    partitionSliceSaveRevision &+= 1
                 }
             }
     }
