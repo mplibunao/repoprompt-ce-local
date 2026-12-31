@@ -725,6 +725,24 @@ import XCTest
                         store: context.window.workspaceFileContextStore
                     )
                     XCTAssertEqual(admission.implicitRepositories, [repositories.b], row.label)
+
+                    // A selector such as `@main` is relative to the frozen checkout, and to no other one if that is gone.
+                    XCTAssertEqual(try admission.frozenDefaultRepository(), repositories.b, row.label)
+                    let withoutCheckout = try await MCPContextBuilderGitReviewPolicy().admit(
+                        resolution: resolution,
+                        hasExplicitSelector: true,
+                        requestsArtifactPublication: false,
+                        operation: .status,
+                        allRepositories: [repositories.a],
+                        store: context.window.workspaceFileContextStore
+                    )
+                    XCTAssertThrowsError(try withoutCheckout.frozenDefaultRepository(), row.label) { error in
+                        XCTAssertEqual(
+                            error.localizedDescription,
+                            "A frozen Context Builder Git checkout identity changed. Name a repository with repo_key, or with a "
+                                + "root's name in repo_root, and omit artifacts."
+                        )
+                    }
                 }
             }
         }

@@ -1040,6 +1040,276 @@ import XCTest
             }
         }
 
+        /// Without a repository, `git` and `manage_worktree` use the calling tab's only worktree, or else the workspace's
+        /// first root, which loads last here. A named root is its own checkout, also inside the root that has the worktree.
+        func testGitToolsWithoutARepositoryUseTheTabsWorktreeOrTheFirstRoot() async throws {
+            for owner in MissingWorktreeOwner.allCases {
+                try await withWorktreeTab(ownedBy: owner, addingRoots: { git, project in
+                    let roots = try Self.siblingRepositories(git)
+                    let nested = project.appendingPathComponent("Nested")
+                    try git.runGit(["worktree", "add", "-b", "nested", nested.path], at: roots[0])
+                    return roots + [nested]
+                }) { fixture, tab, call in
+                    let context = fixture.contextA
+                    let agents = context.window.agentModeViewModel
+                    let target = try await addSession(in: context).sessionID
+                    @MainActor
+                    func create(_ branch: String, _ more: [String: Any] = [:]) async throws -> String {
+                        try await call(MCPWindowToolName.manageWorktree, more.merging([
+                            "op": "create", "branch": branch, "allow_external_path": true,
+                            "path": fixture.rootURL.appendingPathComponent(branch).path
+                        ]) { $1 })
+                    }
+
+                    for (repoRoot, expected) in [
+                        (nil, "linked"), ("@main", "main"), ("alpha", "alpha-main"), ("alpha@main", "alpha-main"),
+                        (tab.addedRoots[2].path, "nested")
+                    ] {
+                        let branch = try await branch(repoRoot.map { ["repo_root": $0] } ?? [:], call)
+                        XCTAssertEqual(branch, expected, "\(owner), \(repoRoot ?? "nothing named")")
+                    }
+                    let list = try await call(MCPWindowToolName.manageWorktree, ["op": "list"])
+                    XCTAssertEqual(worktreeReply(list)?.repository?.repositoryID, tab.binding.repositoryID, "\(owner): \(list)")
+                    let created = try await create("from-worktree", ["bind": true, "session_id": target.uuidString])
+                    XCTAssertEqual(worktreeReply(created)?.repository?.repositoryID, tab.binding.repositoryID, "\(owner): \(created)")
+                    let bindings = agents.worktreeBindings(forAgentSessionID: target)
+                    XCTAssertEqual(bindings.map(\.logicalRootPath), [tab.binding.logicalRootPath], "\(owner): \(created)")
+
+                    guard owner == .agentSession else { return }
+                    _ = try await call(MCPWindowToolName.manageWorktree, [
+                        "op": "unbind", "all": true, "session_id": tab.sessionID.uuidString
+                    ])
+                    let alpha = tab.addedRoots[0]
+                    for repository in [[:], ["repo_root": "@current"]] {
+                        let branch = try await branch(repository, call)
+                        XCTAssertEqual(branch, "alpha-main", "\(repository)")
+                    }
+                    let firstRootsList = try await call(MCPWindowToolName.manageWorktree, ["op": "list"])
+                    XCTAssertEqual(worktreeReply(firstRootsList)?.repository?.rootPath, alpha.path, firstRootsList)
+                    let createdInFirstRoot = try await create("from-first-root")
+                    let worktrees = try tab.git.runGit(["worktree", "list"], at: alpha)
+                    XCTAssertTrue(worktrees.contains("[from-first-root]"), createdInFirstRoot)
+                }
+            }
+        }
+
+        /// From a tab with two worktrees, a call that depends on a default is refused before it changes anything. A call
+        /// that names a repository or a worktree works, also for a root that has the name of a worktree's folder.
+        func testATabWithSeveralWorktreesHasNoDefaultRepository() async throws {
+            try await withWorktreeTab(ownedBy: .agentSession, addingRoots: { git, _ in
+                try Self.siblingRepositories(git) + [git.makeRepository(named: "other/alpha-linked", files: ["o.txt": "o"])]
+            }) { fixture, tab, call in
+                let context = fixture.contextA
+                let agents = context.window.agentModeViewModel
+                let alpha = tab.addedRoots[0]
+                let setup = try await call(MCPWindowToolName.manageWorktree, [
+                    "op": "bind", "session_id": tab.sessionID.uuidString, "repo_root": "alpha", "worktree": "@branch:alpha-linked"
+                ])
+                let bound = agents.worktreeBindings(forAgentSessionID: tab.sessionID)
+                XCTAssertEqual(bound.map(\.logicalRootPath), [tab.binding.logicalRootPath, alpha.path], setup)
+                let keys = bound.map { GitRepoDescriptor(rootURL: URL(fileURLWithPath: $0.worktreeRootPath)).repoKey }
+                let targetID = try await addSession(in: context).sessionID
+                let target: [String: Any] = ["session_id": targetID.uuidString]
+
+                let worktrees = try [alpha, context.rootURL].map { try tab.git.runGit(["worktree", "list"], at: $0) }
+                let path = fixture.rootURL.appendingPathComponent("refused").path
+                let refusal = "This tab has worktrees for 2 workspace roots, so it has no default repository: alpha (repo_key "
+                    + "\(keys[1])), \(context.rootURL.lastPathComponent) (repo_key \(keys[0])). Pass repo_root with a root's name, "
+                    + "pass repo_key, or name a worktree with @id:<worktree_id> or @branch:<branch>. @main, @current, and @wt need "
+                    + "a default repository."
+                let replies = try await [
+                    call(MCPWindowToolName.git, ["op": "status"]),
+                    call(MCPWindowToolName.git, ["op": "status", "repo_root": "@main"]),
+                    call(MCPWindowToolName.manageWorktree, ["op": "list"]),
+                    call(MCPWindowToolName.manageWorktree, ["op": "create", "path": path, "allow_external_path": true]),
+                    call(MCPWindowToolName.manageWorktree, target.merging(["op": "bind", "worktree": "@main"]) { $1 }),
+                    call(MCPWindowToolName.manageWorktree, ["op": "unbind"])
+                ]
+                for reply in replies {
+                    XCTAssertTrue(reply.contains(refusal), reply)
+                    XCTAssertFalse(reply.contains(fixture.rootURL.path), reply)
+                }
+                XCTAssertEqual(try [alpha, context.rootURL].map { try tab.git.runGit(["worktree", "list"], at: $0) }, worktrees)
+                XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: tab.sessionID), bound)
+                XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: targetID), [])
+
+                for (repository, expected) in [
+                    (["repo_key": keys[1]], "alpha-linked"), (["repo_root": "beta"], "beta-main"), (["repo_root": "alpha-linked"], "main"),
+                    (["repo_root": "@id:\(tab.replacementID)"], "replacement")
+                ] {
+                    let branch = try await branch(repository, call)
+                    XCTAssertEqual(branch, expected, "\(repository)")
+                }
+                let bind = try await call(
+                    MCPWindowToolName.manageWorktree, target.merging(["op": "bind", "worktree_id": tab.replacementID]) { $1 }
+                )
+                let bindings = agents.worktreeBindings(forAgentSessionID: targetID)
+                XCTAssertEqual(bindings.map(\.logicalRootPath), [tab.binding.logicalRootPath], bind)
+                let unbind = try await call(
+                    MCPWindowToolName.manageWorktree, target.merging(["op": "unbind", "worktree_id": tab.replacementID]) { $1 }
+                )
+                XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: targetID), [], unbind)
+            }
+        }
+
+        /// A worktree that is named without a repository is bound under the root of its own repository, and never under
+        /// the root of another one that the call names. The folder of the calling tab's worktree names the root that it
+        /// replaces, also with another root inside that folder.
+        func testBindUsesTheRootOfTheWorktreesOwnRepository() async throws {
+            try await withWorktreeTab(ownedBy: .agentSession, addingRoots: { git, _ in
+                try Self.siblingRepositories(git) + [git.sandbox.appendingPathComponent("linked/Sources")]
+            }) { fixture, tab, call in
+                let context = fixture.contextA
+                let agents = context.window.agentModeViewModel
+                for specifier in ["", "@main"] {
+                    let byFolder = try await call(MCPWindowToolName.manageWorktree, [
+                        "op": "bind", "session_id": addSession(in: context).sessionID.uuidString, "worktree_id": tab.replacementID,
+                        "repo_root": tab.binding.worktreeRootPath + specifier
+                    ])
+                    XCTAssertEqual(worktreeReply(byFolder)?.binding?.logicalRootPath, context.rootURL.path, byFolder)
+                }
+                _ = try await call(MCPWindowToolName.manageWorktree, [
+                    "op": "unbind", "all": true, "session_id": tab.sessionID.uuidString
+                ])
+                let (alpha, beta) = (tab.addedRoots[0], tab.addedRoots[1])
+                let betasWorktrees = try await VCSService.shared.listGitWorktrees(at: beta)
+                let worktree = try XCTUnwrap(betasWorktrees.first { $0.branch == "beta-linked" })
+                let target = try await addSession(in: context).sessionID
+                let bind: [String: Any] = ["op": "bind", "session_id": target.uuidString, "worktree_id": worktree.worktreeID]
+
+                for repository in [["repo_root": "alpha"], ["repo_key": GitRepoDescriptor(rootURL: alpha).repoKey]] {
+                    let reply = try await call(MCPWindowToolName.manageWorktree, bind.merging(repository) { $1 })
+                    XCTAssertTrue(reply.contains(
+                        "Worktree 'beta-linked' belongs to another repository than the one that repo_root or repo_key names. "
+                            + "Nothing was changed. Name a worktree of that repository, or leave out repo_root and repo_key."
+                    ), "\(repository): \(reply)")
+                    XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: target), [], "\(repository)")
+                }
+                let reply = try await call(MCPWindowToolName.manageWorktree, bind)
+                let bindings = agents.worktreeBindings(forAgentSessionID: target)
+                XCTAssertEqual(bindings.map(\.logicalRootPath), [beta.path], reply)
+                XCTAssertEqual(bindings.map(\.worktreeID), [worktree.worktreeID], reply)
+
+                // Another repository has taken the folder where Git still expects the worktree.
+                try FileManager.default.removeItem(atPath: worktree.path)
+                let unrelated = try tab.git.makeRepository(named: "beta-linked", files: ["u.txt": "u"])
+                XCTAssertEqual(unrelated.path, worktree.path)
+                let stale = try await call(MCPWindowToolName.manageWorktree, [
+                    "op": "create", "repo_root": "beta@main:beta-linked", "branch": "stale",
+                    "path": fixture.rootURL.appendingPathComponent("stale").path, "allow_external_path": true
+                ])
+                XCTAssertTrue(stale.contains("Resolved repository is not attached to a visible workspace root."), stale)
+                XCTAssertEqual(try tab.git.runGit(["branch", "--list", "stale"], at: unrelated), "")
+            }
+        }
+
+        /// One repository is loaded as two checkouts, and the other one as a folder and its subfolder. A change that is
+        /// recorded under a root needs `repo_root` then, and `show` doesn't.
+        func testARepositoryUnderSeveralRootsNeedsTheNameOfTheRoot() async throws {
+            try await withWorktreeTab(ownedBy: .agentSession, addingRoots: { git, project in
+                let alpha = try Self.siblingRepositories(git)[0]
+                try git.runGit(["worktree", "add", "-b", "alpha-other", git.sandbox.appendingPathComponent("alpha-other").path], at: alpha)
+                return [git.sandbox.appendingPathComponent("alpha-linked"), alpha, project.appendingPathComponent("Sources")]
+            }) { fixture, tab, call in
+                let context = fixture.contextA
+                let agents = context.window.agentModeViewModel
+                let (linked, alpha, subfolder) = (tab.addedRoots[0], tab.addedRoots[1], tab.addedRoots[2])
+                let alphasWorktrees = try await VCSService.shared.listGitWorktrees(at: alpha)
+                let worktreeID = try XCTUnwrap(alphasWorktrees.first { $0.branch == "alpha-other" }).worktreeID
+                let mainCheckoutID = try XCTUnwrap(alphasWorktrees.first(where: \.isMain)).worktreeID
+                let target = try await addSession(in: context).sessionID
+                let bind: [String: Any] = ["op": "bind", "session_id": target.uuidString, "worktree_id": worktreeID]
+                let key = GitRepoDescriptor(rootURL: alpha).repoKey
+                let path = fixture.rootURL.appendingPathComponent("refused").path
+
+                @MainActor
+                func assertRefused(_ roots: String, _ arguments: [String: Any]) async throws {
+                    let reply = try await call(MCPWindowToolName.manageWorktree, arguments)
+                    XCTAssertTrue(reply.contains(
+                        "This repository is loaded under 2 workspace roots: \(roots). "
+                            + "Pass repo_root with the name or path of the root to use."
+                    ), "\(arguments): \(reply)")
+                    XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: target), [], "\(arguments)")
+                }
+                try await assertRefused("alpha-linked, alpha", bind)
+                try await assertRefused("alpha, alpha-linked", bind.merging(["repo_key": key]) { $1 })
+                try await assertRefused("alpha-linked, alpha", bind.merging(["op": "unbind"]) { $1 })
+                try await assertRefused("alpha-linked, alpha", ["op": "show", "worktree_id": worktreeID, "persist_visuals": true])
+                try await assertRefused("alpha, alpha-linked", [
+                    "op": "create", "bind": true, "session_id": target.uuidString, "repo_key": key,
+                    "path": path, "allow_external_path": true
+                ])
+                XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+                try await assertRefused("Sources, context-a", bind.merging(["worktree_id": tab.replacementID]) { $1 })
+
+                let show = try await call(MCPWindowToolName.manageWorktree, ["op": "show", "worktree_id": worktreeID])
+                XCTAssertEqual(worktreeReply(show)?.worktree?.branch, "alpha-other", show)
+                let showSecondCheckout = try await call(MCPWindowToolName.manageWorktree, ["op": "show", "worktree_id": mainCheckoutID])
+                XCTAssertEqual(worktreeReply(showSecondCheckout)?.repository?.rootPath, alpha.path, showSecondCheckout)
+                let create = try await call(MCPWindowToolName.manageWorktree, [
+                    "op": "create", "repo_key": key, "branch": "unbound", "path": path, "allow_external_path": true
+                ])
+                XCTAssertEqual(worktreeReply(create)?.createdWorktree?.branch, "unbound", create)
+                let notLoaded = try XCTUnwrap(alphasWorktrees.first { $0.branch == "alpha-other" }).path
+                for (repoRoot, expected) in [("alpha", alpha), (notLoaded + "@main", alpha), (linked.path, linked)] {
+                    let reply = try await call(MCPWindowToolName.manageWorktree, bind.merging(["repo_root": repoRoot]) { $1 })
+                    XCTAssertEqual(worktreeReply(reply)?.binding?.logicalRootPath, expected.path, "\(repoRoot): \(reply)")
+                }
+
+                // The key alone is enough to unbind only while one of the roots has a binding, whichever that is.
+                let unbind: [String: Any] = ["op": "unbind", "session_id": target.uuidString]
+                let ambiguous = try await call(MCPWindowToolName.manageWorktree, unbind.merging(["repo_key": key]) { $1 })
+                XCTAssertTrue(ambiguous.contains("This repository is loaded under 2 workspace roots"), ambiguous)
+                XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: target).count, 2)
+                _ = try await call(MCPWindowToolName.manageWorktree, unbind.merging(["repo_root": "alpha"]) { $1 })
+                let byKey = try await call(MCPWindowToolName.manageWorktree, unbind.merging(["repo_key": key]) { $1 })
+                XCTAssertEqual(worktreeReply(byKey)?.binding?.logicalRootPath, linked.path, byKey)
+
+                // Without the worktree, the project and its subfolder are the same checkout. A path can be inside both.
+                for sessionID in [tab.sessionID, target] {
+                    _ = try await call(MCPWindowToolName.manageWorktree, ["op": "unbind", "all": true, "session_id": sessionID.uuidString])
+                }
+                let project = context.rootURL
+                let bindReplacement = bind.merging(["worktree_id": tab.replacementID]) { $1 }
+                try await assertRefused("Sources, context-a", bindReplacement.merging([
+                    "repo_root": subfolder.appendingPathComponent("Inner").path
+                ]) { $1 })
+                for repoRoot in [project.lastPathComponent, project.appendingPathComponent("Docs").path] {
+                    let reply = try await call(MCPWindowToolName.manageWorktree, bindReplacement.merging(["repo_root": repoRoot]) { $1 })
+                    XCTAssertEqual(worktreeReply(reply)?.binding?.logicalRootPath, project.path, "\(repoRoot): \(reply)")
+                }
+
+                // Both roots read the same worktree now, and it still stands for two roots.
+                _ = try await call(MCPWindowToolName.manageWorktree, ["op": "unbind", "all": true, "session_id": target.uuidString])
+                for repoRoot in ["context-a", "Sources"] {
+                    _ = try await call(MCPWindowToolName.manageWorktree, bindReplacement.merging([
+                        "session_id": tab.sessionID.uuidString, "repo_root": repoRoot
+                    ]) { $1 })
+                }
+                XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: tab.sessionID).map(\.worktreeID), [tab.replacementID, tab.replacementID])
+                try await assertRefused("Sources, context-a", bind.merging(["worktree_id": tab.binding.worktreeID]) { $1 })
+            }
+        }
+
+        /// Repositories `alpha` and `beta`, on `alpha-main` and `beta-main`, each with a worktree on `<name>-linked`.
+        private static func siblingRepositories(_ git: ReviewGitRepositoryFixture) throws -> [URL] {
+            try ["alpha", "beta"].map { name in
+                let root = try git.makeRepository(named: name, files: ["\(name).txt": name])
+                try git.runGit(["branch", "-m", "\(name)-main"], at: root)
+                try git.runGit(["worktree", "add", "-b", "\(name)-linked", git.sandbox.appendingPathComponent("\(name)-linked").path], at: root)
+                return root
+            }
+        }
+
+        /// The branch that `git` `status` reports for `repository`, or the text of its refusal.
+        private func branch(
+            _ repository: [String: Any], _ call: @MainActor (String, [String: Any]) async throws -> String
+        ) async throws -> String? {
+            let text = try await call(MCPWindowToolName.git, repository.merging(["op": "status"]) { $1 })
+            guard let reply = try? JSONDecoder().decode(ToolResultDTOs.GitToolReplyDTO.self, from: Data(text.utf8)) else { return text }
+            return reply.status?.branch
+        }
+
         /// The reply of a successful `manage_worktree` call, or nil for an error's text.
         private func worktreeReply(_ text: String) -> ToolResultDTOs.ManageWorktreeReplyDTO? {
             try? JSONDecoder().decode(ToolResultDTOs.ManageWorktreeReplyDTO.self, from: Data(text.utf8))
@@ -1055,12 +1325,16 @@ import XCTest
             let binding: AgentSessionWorktreeBinding
             let sessionID: UUID
             let replacementID: String
+            let git: ReviewGitRepositoryFixture
+            let addedRoots: [URL]
         }
 
         /// Runs `body` with a front tab that reads a linked worktree, through its Agent session or as the tab's own.
-        /// `call` sends a tool call that names only the window.
+        /// `call` sends a tool call that names only the window. The workspace lists the added roots before its project
+        /// and loads them after it, the last one first.
         private func withWorktreeTab(
             ownedBy owner: MissingWorktreeOwner,
+            addingRoots makeRoots: (_ git: ReviewGitRepositoryFixture, _ project: URL) throws -> [URL] = { _, _ in [] },
             _ body: @MainActor (
                 _ fixture: PersistentMCPTestFixture,
                 _ tab: WorktreeTab,
@@ -1079,9 +1353,24 @@ import XCTest
                     await fixture.cleanup()
                 }
                 do {
+                    let git = try ReviewGitRepositoryFixture(name: "linked-worktrees", parentDirectory: fixture.rootURL)
+                    try git.initializeRepository(at: context.rootURL)
+                    try git.runGit(["add", "-A"], at: context.rootURL)
+                    try git.commit("Initial commit", at: context.rootURL)
+                    for branch in ["linked", "replacement"] {
+                        try git.runGit(["worktree", "add", "-b", branch, git.sandbox.appendingPathComponent(branch).path], at: context.rootURL)
+                    }
+                    let addedRoots = try makeRoots(git, context.rootURL)
+                    for root in addedRoots.reversed() {
+                        _ = try await WorkspaceRootLoadTestSupport.loadRootMatchingCurrentFileSystemSettings(in: window, path: root.path)
+                    }
+                    let index = try XCTUnwrap(window.workspaceManager.workspaces.firstIndex { $0.id == context.workspaceID })
+                    window.workspaceManager.workspaces[index].repoPaths = (addedRoots + [context.rootURL]).map(\.path)
                     try await fixture.registerDomainWorkspace(context)
                     window.agentModeViewModel.setAgentModeActive(true)
                     try await MCPWindowTestSupport.activateWorkspace(context, reason: "WindowRoutedFileToolIntegrationTests")
+                    let loadedRoots = await window.workspaceFileContextStore.rootRefs(scope: .visibleWorkspace)
+                    XCTAssertEqual(loadedRoots.map(\.fullPath), ([context.rootURL] + addedRoots.reversed()).map(\.path))
                     let toolsEnabled = await window.mcpServer.setWindowToolsEnabled(true)
                     XCTAssertTrue(toolsEnabled)
                     try await MCPWindowTestSupport.waitForAgentStartReadiness(of: window, workspaceID: context.workspaceID)
@@ -1090,13 +1379,6 @@ import XCTest
                         connectionID: endpoint.connectionID,
                         identity: .verified(processID: Int(getpid()), fingerprint: "test:verified:worktree")
                     )
-                    let git = try ReviewGitRepositoryFixture(name: "linked-worktrees", parentDirectory: fixture.rootURL)
-                    try git.initializeRepository(at: context.rootURL)
-                    try git.runGit(["add", "-A"], at: context.rootURL)
-                    try git.commit("Initial commit", at: context.rootURL)
-                    for branch in ["linked", "replacement"] {
-                        try git.runGit(["worktree", "add", "-b", branch, git.sandbox.appendingPathComponent(branch).path], at: context.rootURL)
-                    }
                     let worktrees = try await VCSService.shared.listGitWorktrees(at: context.rootURL)
                     let replacement = try XCTUnwrap(worktrees.first { $0.branch == "replacement" })
 
@@ -1110,7 +1392,8 @@ import XCTest
                     case .tab: try await addSession(in: context).sessionID
                     }
                     let setup = try await call(MCPWindowToolName.manageWorktree, [
-                        "op": "bind", "session_id": sessionID.uuidString, "worktree": "@branch:linked", "label": "Linked checkout"
+                        "op": "bind", "session_id": sessionID.uuidString, "worktree": "@branch:linked", "label": "Linked checkout",
+                        "repo_root": context.rootURL.lastPathComponent
                     ])
                     let binding = try XCTUnwrap(
                         window.agentModeViewModel.worktreeBindings(forAgentSessionID: sessionID).first, setup
@@ -1123,7 +1406,10 @@ import XCTest
                     }
                     try await body(
                         fixture,
-                        WorktreeTab(binding: binding, sessionID: sessionID, replacementID: replacement.worktreeID),
+                        WorktreeTab(
+                            binding: binding, sessionID: sessionID, replacementID: replacement.worktreeID,
+                            git: git, addedRoots: addedRoots
+                        ),
                         call
                     )
                     await cleanup()

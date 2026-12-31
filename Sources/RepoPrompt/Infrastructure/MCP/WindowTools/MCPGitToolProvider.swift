@@ -8,10 +8,7 @@ import RepoPromptDomainRuntime
 private final class MCPGitRequestContext {
     typealias WorktreeDTO = ToolResultDTOs.GitToolReplyDTO.WorktreeDTO
 
-    let rootRefs: [WorkspaceRootRef]
-
     private let vcsService: VCSService
-    private var discoveredRepos: [GitRepoDescriptor]?
     private var backendsByPath: [String: any VCSBackend] = [:]
     private var resolvedBranchPaths: Set<String> = []
     private var branchesByPath: [String: String] = [:]
@@ -22,29 +19,8 @@ private final class MCPGitRequestContext {
     private var resolvedMainBranchPaths: Set<String> = []
     private var mainBranchesByPath: [String: String] = [:]
 
-    init(rootRefs: [WorkspaceRootRef], vcsService: VCSService) {
-        self.rootRefs = rootRefs
+    init(vcsService: VCSService) {
         self.vcsService = vcsService
-    }
-
-    func allRepos() async -> [GitRepoDescriptor] {
-        if let discoveredRepos {
-            return discoveredRepos
-        }
-
-        var seenRoots = Set<String>()
-        var seenRepos = Set<String>()
-        var repos: [GitRepoDescriptor] = []
-        for root in rootRefs {
-            let standardized = root.standardizedFullPath
-            let rootKey = standardized.lowercased()
-            guard seenRoots.insert(rootKey).inserted, let resolved = await vcsService.resolveRepo(from: URL(fileURLWithPath: standardized)) else { continue }
-            let repo = GitRepoDescriptor(rootURL: resolved.rootURL)
-            guard seenRepos.insert(repo.rootPath.lowercased()).inserted else { continue }
-            repos.append(repo)
-        }
-        discoveredRepos = repos
-        return repos
     }
 
     func backend(for repoURL: URL) async -> any VCSBackend {
@@ -496,8 +472,8 @@ final class MCPGitToolProvider {
         let store = GitDiffSnapshotStore()
         let vcsService = VCSService.shared
 
-        // Generic callers keep the first-root default. A Context Builder discovery run whose exact
-        // tab snapshot carries a frozen review target uses that target instead.
+        // A call that names no repository uses the one of `WorkspaceDefaultGitRepositoryElection`. A Context Builder
+        // discovery run whose exact tab snapshot carries a frozen review target uses that target instead.
         let metadata: MCPServerViewModel.RequestMetadata = if let appContext {
             appContext.metadata
         } else {
@@ -513,7 +489,8 @@ final class MCPGitToolProvider {
             nil
         }
         let artifactTabID = artifactTab?.tabID
-        // Only for the refusal below. Looked up again because the tab can change after `executeDomainRead` tried.
+        // Gives the refusal below its reason, and `discovery` the workspace whose order of roots decides the default.
+        // Looked up again because the tab can change after `executeDomainRead` tried.
         let route = artifactTab ?? (try? dependencies.context.resolveTabContextSnapshot(metadata, MCPWindowToolName.git).snapshot)
         let scopeRaw = args["scope"]?.stringValue ?? "all"
         let hasExplicitPathspecs = !(args["path"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
@@ -536,13 +513,17 @@ final class MCPGitToolProvider {
             await dependencies.selection.resolveFileToolLookupContext(metadata)
         }
         try await dependencies.selection.requireRepositoryScope(lookupContext, route)
-        let visibleRoots = await dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope)
-        let requestContext = MCPGitRequestContext(rootRefs: visibleRoots, vcsService: vcsService)
-        let allRepos = await requestContext.allRepos()
+        let resolver = GitRepoTargetResolver()
+        let discovery = await MCPRepositoryDiscovery(
+            declaredRepoPaths: MCPRepositoryDiscovery.declaredRepoPaths(for: route, in: workspaceManager),
+            lookupContext: lookupContext,
+            loadedRoots: dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope),
+            bindingResolver: MCPWorktreeBindingResolver(vcsService: vcsService, gitTargetResolver: resolver)
+        )
+        let requestContext = MCPGitRequestContext(vcsService: vcsService)
+        let allRepos = discovery.allRepos
         let explicitTokens = parseExplicitRepoRoots(from: args).map { tokens in
-            tokens.map { token in
-                token.hasPrefix("@") ? token : lookupContext.translateInputPath(token)
-            }
+            tokens.map { discovery.repoRootToken($0).token }
         }
         let explicitRepoKey = args["repo_key"]?.stringValue?
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -575,26 +556,24 @@ final class MCPGitToolProvider {
         if let implicitRepositories = contextBuilderAdmission.implicitRepositories {
             repos = implicitRepositories
         } else if let repoKey = explicitRepoKey, !repoKey.isEmpty {
-            guard let match = allRepos.first(where: { $0.repoKey == repoKey }) else {
-                let available = allRepos.map(\.repoKey).joined(separator: ", ")
-                throw MCPError.invalidParams("repo_key not found: \(repoKey). Available: \(available)")
-            }
-            repos = [match]
+            repos = try [discovery.repository(forKey: repoKey)]
         } else {
-            guard let ambientDefaultRepo = allRepos.first else {
-                throw MCPError.invalidParams("No VCS repository found in loaded roots.")
-            }
-            let defaultRepo = contextBuilderAdmission.preferredDefaultRepository ?? ambientDefaultRepo
-            let resolver = GitRepoTargetResolver()
             do {
-                repos = try await resolver.resolveRepoRoots(
-                    explicitRootTokens: explicitTokens,
-                    allRepos: allRepos,
-                    visibleRoots: visibleRoots,
-                    defaultRepo: defaultRepo
-                )
+                repos = try await WorkspaceDefaultGitRepositoryElection.resolve { defaultRepo in
+                    try await resolver.resolveRepoRoots(
+                        explicitRootTokens: explicitTokens,
+                        allRepos: allRepos,
+                        visibleRoots: discovery.lookupRoots,
+                        defaultRepo: defaultRepo
+                    )
+                } orWithDefault: {
+                    try contextBuilderAdmission.frozenDefaultRepository()
+                        ?? WorkspaceDefaultGitRepositoryElection.elect(in: discovery).repo
+                }
             } catch let error as GitRepoTargetResolverError {
                 throw MCPError.invalidParams(error.message)
+            } catch let error as MCPContextBuilderGitReviewPolicyError {
+                throw MCPError.invalidParams(error.localizedDescription)
             }
         }
 

@@ -78,7 +78,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             inputSchema: .object(
                 properties: [
                     "op": .string(description: "Operation", enum: ["list", "show", "create", "bind", "select", "unbind", "preview", "apply", "status", "continue", "abort"]),
-                    "repo_root": .string(description: "Optional loaded root path/name or repo/worktree specifier. Defaults to the first loaded Git repo."),
+                    "repo_root": .string(description: MCPDefaultRepositoryDescriptions.manageWorktreeRepoRoot),
                     "repo_key": .string(description: "Optional repository key alternative to repo_root."),
                     "worktree": .string(description: "Worktree selector: @current, @main, @branch:<name>, branch/name/path, or @id:<worktree_id>."),
                     "worktree_id": .string(description: "Durable worktree ID alternative to worktree. Mutually exclusive with worktree."),
@@ -151,7 +151,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     private func executeList(args: [String: Value]) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
-        let context = try await resolveRepositoryContext(args: args)
+        let context = try await requireRepository(args: args, discovery: captureDiscovery())
         let allWorktrees = try await vcsService.listGitWorktrees(at: context.repo.rootURL)
         // Stale (git-prunable) worktrees have a gitdir pointing to a non-existent location and are
         // not usable checkouts. Exclude them so a model never discovers/selects one; binding to a
@@ -163,8 +163,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         let persistVisuals = parseBool(args["persist_visuals"]) ?? false
         if persistVisuals {
             if !worktrees.isEmpty {
-                let logicalRoot = try await logicalRoot(for: context)
-                try await admitLogicalMutationRoots([logicalRoot.standardizedFullPath])
+                try await admitLogicalMutationRoots([context.logicalRoot(requiringUnique: false).standardizedFullPath])
             }
             try await MCPDomainMutationCommitContext.willCommit()
         }
@@ -191,17 +190,9 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     private func executeShow(args: [String: Value]) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
-        let context = try await resolveRepositoryContext(args: args)
-        let worktree = try await resolveWorktree(
-            args: args,
-            repo: context.repo,
-            allRepos: context.allRepos,
-            visibleRoots: context.visibleRoots,
-            requireExplicit: false
-        )
+        let (worktree, context) = try await resolveWorktree(args: args, requireExplicit: false)
         if parseBool(args["persist_visuals"]) == true {
-            let logicalRoot = try await logicalRoot(for: worktree, context: context)
-            try await admitLogicalMutationRoots([logicalRoot.standardizedFullPath])
+            try await admitLogicalMutationRoots([context.logicalRoot().standardizedFullPath])
             try await MCPDomainMutationCommitContext.willCommit()
         }
         let dto = try await worktreeDTO(
@@ -219,7 +210,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     private func executeCreate(args: [String: Value]) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
-        let context = try await resolveRepositoryContext(args: args)
+        let discovery = try await captureDiscovery()
+        let context = try await requireRepository(args: args, discovery: discovery)
         let bindAfterCreate = parseBool(args["bind"]) ?? false
         let bindingRequest = bindAfterCreate ? try await resolveBindingRequest(args: args) : nil
         let sessionID = bindingRequest?.sessionID
@@ -245,9 +237,9 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             )
         )
 
-        let logicalRoot = try await logicalRoot(for: context)
+        let logicalRoot = try context.logicalRoot(requiringUnique: bindAfterCreate)
         let logicalRootPath = logicalRoot.standardizedFullPath
-        var mutationRootMappings = await context.lookupContext.domainMutationPhysicalRootMappings(
+        var mutationRootMappings = await discovery.lookupContext.domainMutationPhysicalRootMappings(
             store: dependencies.context.promptVM.workspaceFileContextStore
         )
         mutationRootMappings.append(
@@ -298,7 +290,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
                 let bindingResult = try await applyBinding(
                     sessionID: sessionID,
                     worktree: created,
-                    context: context,
+                    logicalRoot: logicalRoot,
                     visualIdentity: identity,
                     args: args,
                     source: "manage_worktree.create",
@@ -329,28 +321,24 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     }
 
     private func executeBind(op: Operation, args: [String: Value]) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO {
-        let context = try await resolveRepositoryContext(args: args)
-        let worktree = try await resolveWorktree(
-            args: args,
-            repo: context.repo,
-            allRepos: context.allRepos,
-            visibleRoots: context.visibleRoots,
-            requireExplicit: true
-        )
+        let (worktree, context) = try await resolveWorktree(args: args, requireExplicit: true)
+        guard GitRepositoryLayoutResolver.belongsToSameRepository(worktree, asCheckoutAt: context.repo.rootURL) else {
+            let name = MCPCreateTabWorktreeError.displayed(fallbackLabel(for: worktree) ?? worktree.worktreeID)
+            throw MCPError.invalidParams(
+                "Worktree '\(name)' belongs to another repository than the one that repo_root or repo_key names. "
+                    + "Nothing was changed. Name a worktree of that repository, or leave out repo_root and repo_key."
+            )
+        }
         let bindingRequest = try await resolveBindingRequest(args: args)
         let sessionID = bindingRequest.sessionID
         try validateLiveSession(sessionID, in: dependencies.execution.requireTargetWindow())
-        let repositoryRoot = try await logicalRoot(for: context)
-        let worktreeRoot = try await logicalRoot(for: worktree, context: context)
+        let logicalRoot = try context.logicalRoot()
         let identityBeforeCommit = try mergedVisualIdentity(for: worktree, args: args)
-        try await admitLogicalMutationRoots([
-            repositoryRoot.standardizedFullPath,
-            worktreeRoot.standardizedFullPath
-        ])
+        try await admitLogicalMutationRoots([logicalRoot.standardizedFullPath])
         let bindingResult = try await applyBinding(
             sessionID: sessionID,
             worktree: worktree,
-            context: context,
+            logicalRoot: logicalRoot,
             visualIdentity: identityBeforeCommit,
             args: args,
             source: op == .select ? "manage_worktree.select" : "manage_worktree.bind",
@@ -387,25 +375,19 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
             removed = existing
             authorizationRoots = existing.map(\.logicalRootPath)
         } else if hasWorktreeSelector(args) {
-            let context = try await resolveRepositoryContext(args: args)
-            let worktree = try await resolveWorktree(
-                args: args,
-                repo: context.repo,
-                allRepos: context.allRepos,
-                visibleRoots: context.visibleRoots,
-                requireExplicit: true
-            )
+            let (worktree, context) = try await resolveWorktree(args: args, requireExplicit: true)
             removed = existing.filter { $0.worktreeID == worktree.worktreeID }
             remaining = existing.filter { $0.worktreeID != worktree.worktreeID }
-            let logicalRoot = try await logicalRoot(for: context)
-            authorizationRoots = removed.isEmpty ? [logicalRoot.standardizedFullPath] : removed.map(\.logicalRootPath)
+            authorizationRoots = try removed.isEmpty
+                ? [context.logicalRoot().standardizedFullPath] : removed.map(\.logicalRootPath)
         } else {
-            let context = try await resolveRepositoryContext(args: args)
-            let logicalRoot = try await logicalRoot(for: context)
-            let normalized = standardizedPath(logicalRoot.standardizedFullPath)
-            removed = existing.filter { standardizedPath($0.logicalRootPath) == normalized }
-            remaining = existing.filter { standardizedPath($0.logicalRootPath) != normalized }
-            authorizationRoots = removed.isEmpty ? [logicalRoot.standardizedFullPath] : removed.map(\.logicalRootPath)
+            let context = try await requireRepository(args: args, discovery: captureDiscovery())
+            let rootPaths = Set(context.logicalRoots.map { standardizedPath($0.standardizedFullPath) })
+            removed = existing.filter { rootPaths.contains(standardizedPath($0.logicalRootPath)) }
+            remaining = existing.filter { !rootPaths.contains(standardizedPath($0.logicalRootPath)) }
+            // Several roots are refused, unless only one of them has a binding.
+            authorizationRoots = try removed.count == 1
+                ? removed.map(\.logicalRootPath) : [context.logicalRoot().standardizedFullPath]
         }
 
         if !authorizationRoots.isEmpty {
@@ -440,7 +422,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     private func applyBinding(
         sessionID: UUID,
         worktree: GitWorktreeDescriptor,
-        context: RepositoryContext,
+        logicalRoot: WorkspaceRootRef,
         visualIdentity: WorktreeVisualIdentity,
         args: [String: Value],
         source: String,
@@ -448,7 +430,6 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
     ) async throws -> (binding: ToolResultDTOs.ManageWorktreeReplyDTO.BindingDTO, previous: ToolResultDTOs.ManageWorktreeReplyDTO.BindingDTO?) {
         let targetWindow = try dependencies.execution.requireTargetWindow()
         let agentModeVM = targetWindow.agentModeViewModel
-        let logicalRoot = try await logicalRoot(for: context)
         let existing = agentModeVM.worktreeBindings(forAgentSessionID: sessionID)
         let normalizedRoot = standardizedPath(logicalRoot.standardizedFullPath)
         let previous = existing.first { standardizedPath($0.logicalRootPath) == normalizedRoot }
@@ -573,16 +554,8 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
 
     // MARK: - Repository and worktree resolution
 
-    private struct RepositoryContext {
-        let repo: GitRepoDescriptor
-        let allRepos: [GitRepoDescriptor]
-        let visibleRoots: [WorkspaceRootRef]
-        let lookupContext: WorkspaceLookupContext
-        let explicitLogicalRoot: WorkspaceRootRef?
-    }
-
-    private func resolveRepositoryContext(args: [String: Value]) async throws -> RepositoryContext {
-        guard dependencies.context.workspaceManager?.activeWorkspace != nil else {
+    private func captureDiscovery() async throws -> MCPRepositoryDiscovery {
+        guard let workspaceManager = dependencies.context.workspaceManager, workspaceManager.activeWorkspace != nil else {
             throw MCPError.invalidParams("No active workspace in this window. Load a workspace before using manage_worktree.")
         }
 
@@ -595,137 +568,77 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         }
         let lookupContext = await dependencies.selection.resolveFileToolLookupContext(metadata)
         try await dependencies.selection.requireRepositoryScope(lookupContext, route)
-        let visibleRoots = await dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope)
-        let allRepos = try await discoverAllGitRepos(rootScope: lookupContext.rootScope)
-        let defaultRepo = try await resolveDefaultGitRepo(rootScope: lookupContext.rootScope)
-        let repo: GitRepoDescriptor
-        var explicitLogicalRoot: WorkspaceRootRef?
-
-        if let repoKey = trimmedString(args["repo_key"]) {
-            guard let match = allRepos.first(where: { $0.repoKey == repoKey }) else {
-                throw MCPError.invalidParams("repo_key not found: \(repoKey). Available: \(allRepos.map(\.repoKey).joined(separator: ", "))")
-            }
-            repo = match
-        } else if let rawRepoRoot = trimmedString(args["repo_root"]) {
-            if !rawRepoRoot.hasPrefix("@") {
-                explicitLogicalRoot = explicitLogicalRootRef(for: rawRepoRoot, visibleRoots: visibleRoots, lookupContext: lookupContext)
-            }
-            let token = rawRepoRoot.hasPrefix("@") ? rawRepoRoot : lookupContext.translateInputPath(rawRepoRoot)
-            do {
-                repo = try await resolver.resolveRepoRootToken(
-                    token,
-                    allRepos: allRepos,
-                    visibleRoots: visibleRoots,
-                    defaultRepo: defaultRepo
-                )
-            } catch let error as GitRepoTargetResolverError {
-                throw MCPError.invalidParams(error.message)
-            }
-        } else {
-            repo = defaultRepo
-        }
-
-        return RepositoryContext(repo: repo, allRepos: allRepos, visibleRoots: visibleRoots, lookupContext: lookupContext, explicitLogicalRoot: explicitLogicalRoot)
+        return await MCPRepositoryDiscovery(
+            declaredRepoPaths: MCPRepositoryDiscovery.declaredRepoPaths(for: route, in: workspaceManager),
+            lookupContext: lookupContext,
+            loadedRoots: dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: lookupContext.rootScope),
+            bindingResolver: MCPWorktreeBindingResolver(vcsService: vcsService, gitTargetResolver: resolver)
+        )
     }
 
-    private func resolveWorktree(
-        args: [String: Value],
-        repo: GitRepoDescriptor,
-        allRepos: [GitRepoDescriptor],
-        visibleRoots: [WorkspaceRootRef],
-        requireExplicit: Bool
-    ) async throws -> GitWorktreeDescriptor {
-        let selector = worktreeSelector(from: args)
-        if requireExplicit, selector == nil {
-            throw MCPError.invalidParams("worktree or worktree_id is required for this operation.")
+    /// The repository that `repo_key` or `repo_root` names, or nil without either.
+    private func explicitRepository(args: [String: Value], discovery: MCPRepositoryDiscovery) async throws -> MCPRepositoryDiscovery.RepositoryContext? {
+        if let repoKey = trimmedString(args["repo_key"]) {
+            let match = try discovery.repository(forKey: repoKey)
+            return .init(repo: match, logicalRoots: discovery.logicalRoots(inRepositoryOf: match))
         }
+        guard let rawRepoRoot = trimmedString(args["repo_root"]) else { return nil }
+        let named = discovery.repoRootToken(rawRepoRoot)
         do {
-            return try await resolver.resolveWorktree(
-                selector: selector,
-                repo: repo,
-                allRepos: allRepos,
-                authorizedRoots: visibleRoots
-            )
+            let (repo, roots) = try await WorkspaceDefaultGitRepositoryElection.resolve { elected in
+                let repo = try await resolver.resolveRepoRootToken(
+                    named.token, allRepos: discovery.allRepos, visibleRoots: discovery.lookupRoots, defaultRepo: elected?.repo
+                )
+                return (repo, elected?.logicalRoots ?? named.roots)
+            } orWithDefault: {
+                try WorkspaceDefaultGitRepositoryElection.elect(in: discovery)
+            }
+            // A tree specifier can select another checkout than the root's. A stale one leads into another repository.
+            let kept = roots.filter(discovery.logicalRoots(inRepositoryOf: repo).contains)
+            return .init(repo: repo, logicalRoots: kept.isEmpty ? discovery.logicalRoots(of: repo) : kept)
         } catch let error as GitRepoTargetResolverError {
             throw MCPError.invalidParams(error.message)
         }
     }
 
-    private func discoverAllGitRepos(rootScope: WorkspaceLookupRootScope) async throws -> [GitRepoDescriptor] {
-        let visibleRoots = await dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: rootScope)
-        var repos: [GitRepoDescriptor] = []
-        var seen = Set<String>()
-        for root in visibleRoots {
-            if let resolved = await vcsService.resolveRepo(from: URL(fileURLWithPath: root.standardizedFullPath)) {
-                let descriptor = GitRepoDescriptor(rootURL: resolved.rootURL)
-                let key = descriptor.rootPath.lowercased()
-                if seen.insert(key).inserted {
-                    repos.append(descriptor)
-                }
+    /// The repository that the call names, or else the default one.
+    private func requireRepository(args: [String: Value], discovery: MCPRepositoryDiscovery) async throws -> MCPRepositoryDiscovery.RepositoryContext {
+        try await explicitRepository(args: args, discovery: discovery) ?? WorkspaceDefaultGitRepositoryElection.elect(in: discovery)
+    }
+
+    /// The worktree that the call names, and the repository that the call names. Without a named repository, a worktree
+    /// named by ID, branch, name, or path uses its own, and any other selector uses the default one.
+    private func resolveWorktree(
+        args: [String: Value],
+        requireExplicit: Bool
+    ) async throws -> (worktree: GitWorktreeDescriptor, context: MCPRepositoryDiscovery.RepositoryContext) {
+        let discovery = try await captureDiscovery()
+        let explicit = try await explicitRepository(args: args, discovery: discovery)
+        let selector = worktreeSelector(from: args)
+        if requireExplicit, selector == nil {
+            throw MCPError.invalidParams("worktree or worktree_id is required for this operation.")
+        }
+        func resolve(in repo: GitRepoDescriptor?) async throws -> GitWorktreeDescriptor {
+            try await resolver.resolveWorktree(
+                selector: selector,
+                repo: repo,
+                allRepos: discovery.allRepos,
+                authorizedRoots: discovery.lookupRoots
+            )
+        }
+        do {
+            if let explicit {
+                return try await (resolve(in: explicit.repo), explicit)
             }
-        }
-        return repos
-    }
-
-    private func resolveDefaultGitRepo(rootScope: WorkspaceLookupRootScope) async throws -> GitRepoDescriptor {
-        let visibleRoots = await dependencies.context.promptVM.workspaceFileContextStore.rootRefs(scope: rootScope)
-        for root in visibleRoots {
-            if let resolved = await vcsService.resolveRepo(from: URL(fileURLWithPath: root.standardizedFullPath)) {
-                return GitRepoDescriptor(rootURL: resolved.rootURL)
+            return try await WorkspaceDefaultGitRepositoryElection.resolve { elected in
+                let worktree = try await resolve(in: elected?.repo)
+                return (worktree, elected ?? discovery.context(for: worktree))
+            } orWithDefault: {
+                try WorkspaceDefaultGitRepositoryElection.elect(in: discovery)
             }
+        } catch let error as GitRepoTargetResolverError {
+            throw MCPError.invalidParams(error.message)
         }
-        throw MCPError.invalidParams("No Git repository found in loaded roots.")
-    }
-
-    /// The workspace root that `repo_root` names by name or path. The folder of the calling tab's worktree names the
-    /// root that the worktree replaces.
-    private func explicitLogicalRootRef(
-        for rawRepoRoot: String,
-        visibleRoots: [WorkspaceRootRef],
-        lookupContext: WorkspaceLookupContext
-    ) -> WorkspaceRootRef? {
-        let lowered = rawRepoRoot.lowercased()
-        let requested = standardizedPath(rawRepoRoot)
-        let logicalRoots = lookupContext.bindingProjection?.visibleLogicalRootRefs ?? visibleRoots
-        if let root = logicalRoots.first(where: { $0.name.lowercased() == lowered || standardizedPath($0.fullPath) == requested }) {
-            return root
-        }
-        let translated = standardizedPath(lookupContext.translateInputPath(rawRepoRoot))
-        return visibleRoots.first { standardizedPath($0.fullPath) == translated }.map(lookupContext.logicalRoot(forLookupRoot:))
-    }
-
-    private func logicalRoot(for context: RepositoryContext) async throws -> WorkspaceRootRef {
-        if let explicitLogicalRoot = context.explicitLogicalRoot {
-            return explicitLogicalRoot
-        }
-        return try await logicalRoot(for: context.repo, context: context)
-    }
-
-    private func logicalRoot(
-        for worktree: GitWorktreeDescriptor,
-        context: RepositoryContext
-    ) async throws -> WorkspaceRootRef {
-        if let repo = context.allRepos.first(where: { $0.repoKey == worktree.repository.repoKey }) {
-            return try await logicalRoot(for: repo, context: context)
-        }
-        return try await logicalRoot(for: context)
-    }
-
-    private func logicalRoot(
-        for repo: GitRepoDescriptor,
-        context: RepositoryContext
-    ) async throws -> WorkspaceRootRef {
-        for root in context.visibleRoots {
-            if let resolved = await vcsService.resolveRepo(from: URL(fileURLWithPath: root.standardizedFullPath)),
-               GitRepoRootAuthorization.canonicalPath(resolved.rootURL.path) == GitRepoRootAuthorization.canonicalPath(repo.rootPath)
-            {
-                return context.lookupContext.logicalRoot(forLookupRoot: root)
-            }
-        }
-        if let exact = context.visibleRoots.first(where: { standardizedPath($0.standardizedFullPath) == standardizedPath(repo.rootPath) }) {
-            return context.lookupContext.logicalRoot(forLookupRoot: exact)
-        }
-        throw MCPError.invalidParams("Resolved repository is not attached to a visible workspace root.")
     }
 
     private func admitLogicalMutationRoots(_ rawRoots: [String]) async throws {

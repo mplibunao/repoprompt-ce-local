@@ -24,32 +24,48 @@ struct GitRepoTargetResolver {
         self.dependencies = dependencies
     }
 
+    /// Thrown for a request that is relative to a default repository when the caller gave none: nothing named,
+    /// `@main`, `@main:<branch>`, `@current`, or `@wt`. The caller chooses a default and asks again. It never
+    /// reaches the agent. Selectors that name a repository or a worktree need no default.
+    struct DefaultRepositoryRequired: Error {}
+
+    /// Without a default, a relative token fails only after the other tokens, so an invalid one is reported first.
     func resolveRepoRoots(
         explicitRootTokens: [String]?,
         allRepos: [GitRepoDescriptor],
         visibleRoots: [WorkspaceRootRef],
-        defaultRepo: GitRepoDescriptor
+        defaultRepo: GitRepoDescriptor?
     ) async throws -> [GitRepoDescriptor] {
         guard let tokens = explicitRootTokens, !tokens.isEmpty else {
-            return [defaultRepo]
+            return try [requireDefault(defaultRepo)]
         }
 
         var repos: [GitRepoDescriptor] = []
         var seenKeys = Set<String>()
+        var needsDefault = false
 
         for token in tokens {
-            let repo = try await resolveRepoRootToken(
-                token,
-                allRepos: allRepos,
-                visibleRoots: visibleRoots,
-                defaultRepo: defaultRepo
-            )
+            let repo: GitRepoDescriptor
+            do {
+                repo = try await resolveRepoRootToken(
+                    token,
+                    allRepos: allRepos,
+                    visibleRoots: visibleRoots,
+                    defaultRepo: defaultRepo
+                )
+            } catch is DefaultRepositoryRequired {
+                needsDefault = true
+                continue
+            }
             let key = repo.rootPath.lowercased()
             if seenKeys.insert(key).inserted {
                 repos.append(repo)
             }
         }
 
+        if needsDefault {
+            throw DefaultRepositoryRequired()
+        }
         guard !repos.isEmpty else {
             throw GitRepoTargetResolverError.invalidParams("No git repository found for specified roots.")
         }
@@ -61,10 +77,13 @@ struct GitRepoTargetResolver {
         _ token: String,
         allRepos: [GitRepoDescriptor],
         visibleRoots: [WorkspaceRootRef],
-        defaultRepo: GitRepoDescriptor
+        defaultRepo: GitRepoDescriptor?
     ) async throws -> GitRepoDescriptor {
         let (baseToken, specifier) = Self.parseRepoTreeSpecifier(token)
         let trimmed = baseToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return try await applyTreeSpecifier(specifier, to: nil, allRepos: allRepos, defaultRepo: defaultRepo)
+        }
         let baseRepo = try await resolveBaseRepo(
             trimmed,
             allRepos: allRepos,
@@ -74,13 +93,7 @@ struct GitRepoTargetResolver {
         )
 
         if let baseRepo {
-            return try await applyTreeSpecifier(
-                specifier,
-                to: baseRepo,
-                allRepos: allRepos,
-                defaultRepo: defaultRepo,
-                hasExplicitBase: !trimmed.isEmpty
-            )
+            return try await applyTreeSpecifier(specifier, to: baseRepo, allRepos: allRepos, defaultRepo: defaultRepo)
         }
 
         guard specifier == nil else {
@@ -99,9 +112,10 @@ struct GitRepoTargetResolver {
         throw GitRepoTargetResolverError.invalidParams("No repo found matching '\(trimmed)'. Available root names: \(availableNames)")
     }
 
+    /// `repo` is the repository that the selector is relative to. Without one, only selectors that name a worktree resolve.
     func resolveWorktree(
         selector rawSelector: String?,
-        repo: GitRepoDescriptor,
+        repo: GitRepoDescriptor?,
         allRepos: [GitRepoDescriptor],
         authorizedRoots: [WorkspaceRootRef]? = nil
     ) async throws -> GitWorktreeDescriptor {
@@ -122,9 +136,15 @@ struct GitRepoTargetResolver {
             let mainRepositoryIsLoaded = worktree.repository.mainWorktreeRoot.map {
                 GitRepoRootAuthorization.isPathWithinAuthorizedRoots($0, roots: rootPaths)
             } ?? false
-            let loadedRepositoryWorktrees = await mainRepositoryIsLoaded
-                ? []
-                : (try? dependencies.listWorktrees(repo)) ?? []
+            var loadedRepositoryWorktrees: [GitWorktreeDescriptor] = []
+            if !mainRepositoryIsLoaded {
+                let advertisingRepo = repo ?? allRepos.first {
+                    GitRepositoryLayoutResolver.belongsToSameRepository(worktree, asCheckoutAt: $0.rootURL)
+                }
+                if let advertisingRepo {
+                    loadedRepositoryWorktrees = await (try? dependencies.listWorktrees(advertisingRepo)) ?? []
+                }
+            }
             let matchingLinkedRepositoryIsLoaded = loadedRepositoryWorktrees.contains { candidate in
                 GitRepoRootAuthorization.isPathWithinAuthorizedRoots(candidate.path, roots: rootPaths)
                     && candidate.repository.repositoryID == worktree.repository.repositoryID
@@ -158,21 +178,23 @@ struct GitRepoTargetResolver {
 
     private func resolveWorktreeDescriptor(
         selector rawSelector: String?,
-        repo: GitRepoDescriptor,
+        repo baseRepo: GitRepoDescriptor?,
         allRepos: [GitRepoDescriptor]
     ) async throws -> GitWorktreeDescriptor {
         let selector = rawSelector?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "@current"
         let (_, specifier) = Self.parseRepoTreeSpecifier(selector)
-        let candidateRepos = candidateRepos(allRepos: allRepos, defaultRepo: repo)
+        let candidateRepos = candidateRepos(allRepos: allRepos, defaultRepo: baseRepo)
 
         switch specifier {
-        case .current:
+        case .current, .worktree(branch: nil):
+            let repo = try requireDefault(baseRepo)
             let worktrees = try await worktreesForRepository(containing: repo, candidateRepos: candidateRepos)
             if let current = worktrees.first(where: { samePath($0.path, repo.rootPath) }) {
                 return current
             }
             throw GitRepoTargetResolverError.invalidParams("No current worktree found for repo: \(repo.rootPath)")
         case let .main(branch):
+            let repo = try requireDefault(baseRepo)
             if let branch, !branch.isEmpty {
                 if let worktree = try await resolveWorktreeSelector(branch, in: [repo], selectorKind: .branch) {
                     return worktree
@@ -194,15 +216,8 @@ struct GitRepoTargetResolver {
                 return worktree
             }
             throw GitRepoTargetResolverError.invalidParams("No worktree found for branch '\(branch)'.")
-        case let .worktree(branch):
-            if let branch, !branch.isEmpty {
-                throw GitRepoTargetResolverError.invalidParams("worktree selector '@wt:\(branch)' is not supported. Use '@branch:\(branch)' to target a worktree by branch or omit the branch.")
-            }
-            let worktrees = try await worktreesForRepository(containing: repo, candidateRepos: candidateRepos)
-            if let current = worktrees.first(where: { samePath($0.path, repo.rootPath) }) {
-                return current
-            }
-            throw GitRepoTargetResolverError.invalidParams("No current worktree found for repo: \(repo.rootPath)")
+        case let .worktree(branch?):
+            throw GitRepoTargetResolverError.invalidParams("worktree selector '@wt:\(branch)' is not supported. Use '@branch:\(branch)' to target a worktree by branch or omit the branch.")
         case nil:
             if let worktree = try await resolveWorktreeSelector(selector, in: candidateRepos, selectorKind: .branchNameOrPath) {
                 return worktree
@@ -217,13 +232,9 @@ struct GitRepoTargetResolver {
         _ trimmed: String,
         allRepos: [GitRepoDescriptor],
         visibleRoots: [WorkspaceRootRef],
-        defaultRepo: GitRepoDescriptor,
+        defaultRepo: GitRepoDescriptor?,
         allowBareWorktreeSelector: Bool
     ) async throws -> GitRepoDescriptor? {
-        if trimmed.isEmpty {
-            return defaultRepo
-        }
-
         let looksLikePath = trimmed.contains("/") || trimmed.hasPrefix("~") || trimmed.hasPrefix(".")
 
         if looksLikePath {
@@ -310,6 +321,11 @@ struct GitRepoTargetResolver {
         )
     }
 
+    /// The part of a `repo_root` token before its tree specifier: `repo` in `repo@main`.
+    static func repositoryPrefix(of token: String) -> String {
+        parseRepoTreeSpecifier(token).base
+    }
+
     private enum RepoTreeSpecifier: Equatable {
         case worktree(branch: String?)
         case main(branch: String?)
@@ -347,23 +363,20 @@ struct GitRepoTargetResolver {
         }
     }
 
+    /// `baseRepo` is the repository that the token names before its specifier.
     private func applyTreeSpecifier(
         _ specifier: RepoTreeSpecifier?,
-        to repo: GitRepoDescriptor,
+        to baseRepo: GitRepoDescriptor?,
         allRepos: [GitRepoDescriptor],
-        defaultRepo: GitRepoDescriptor,
-        hasExplicitBase: Bool
+        defaultRepo: GitRepoDescriptor?
     ) async throws -> GitRepoDescriptor {
-        guard let specifier else {
-            return repo
-        }
         switch specifier {
-        case let .worktree(branch):
-            if let branch, !branch.isEmpty {
-                throw GitRepoTargetResolverError.invalidParams("repo_root selector '@wt:\(branch)' is not supported. Use '@main:\(branch)' to target a worktree by branch or omit the branch.")
-            }
-            return repo
+        case nil, .current, .worktree(branch: nil):
+            return try requireDefault(baseRepo ?? defaultRepo)
+        case let .worktree(branch?):
+            throw GitRepoTargetResolverError.invalidParams("repo_root selector '@wt:\(branch)' is not supported. Use '@main:\(branch)' to target a worktree by branch or omit the branch.")
         case let .main(branch):
+            let repo = try requireDefault(baseRepo ?? defaultRepo)
             if let branch, !branch.isEmpty {
                 if let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repo.rootURL),
                    let root = resolveWorktreeRoot(forBranch: branch, layout: layout)
@@ -391,16 +404,14 @@ struct GitRepoTargetResolver {
                 return GitRepoDescriptor(rootURL: URL(fileURLWithPath: main.path))
             }
             return repo
-        case .current:
-            return repo
         case let .id(id):
-            let candidates = hasExplicitBase ? [repo] : candidateRepos(allRepos: allRepos, defaultRepo: defaultRepo)
+            let candidates = baseRepo.map { [$0] } ?? candidateRepos(allRepos: allRepos, defaultRepo: defaultRepo)
             if let worktree = try await resolveWorktreeSelector(id, in: candidates, selectorKind: .id) {
                 return GitRepoDescriptor(rootURL: URL(fileURLWithPath: worktree.path))
             }
             throw GitRepoTargetResolverError.invalidParams("No worktree found for id '\(id)'.")
         case let .branch(branch):
-            let candidates = hasExplicitBase ? [repo] : candidateRepos(allRepos: allRepos, defaultRepo: defaultRepo)
+            let candidates = baseRepo.map { [$0] } ?? candidateRepos(allRepos: allRepos, defaultRepo: defaultRepo)
             if let worktree = try await resolveWorktreeSelector(branch, in: candidates, selectorKind: .branch) {
                 return GitRepoDescriptor(rootURL: URL(fileURLWithPath: worktree.path))
             }
@@ -482,8 +493,13 @@ struct GitRepoTargetResolver {
         return result
     }
 
-    private func candidateRepos(allRepos: [GitRepoDescriptor], defaultRepo: GitRepoDescriptor) -> [GitRepoDescriptor] {
-        uniqueRepos([defaultRepo] + allRepos)
+    private func candidateRepos(allRepos: [GitRepoDescriptor], defaultRepo: GitRepoDescriptor?) -> [GitRepoDescriptor] {
+        uniqueRepos((defaultRepo.map { [$0] } ?? []) + allRepos)
+    }
+
+    private func requireDefault(_ repo: GitRepoDescriptor?) throws -> GitRepoDescriptor {
+        guard let repo else { throw DefaultRepositoryRequired() }
+        return repo
     }
 
     private func uniqueRepos(_ repos: [GitRepoDescriptor]) -> [GitRepoDescriptor] {

@@ -1157,8 +1157,8 @@ package enum MCPDomainCanonicalToolDefinitions {
         if definition.name == MCPWindowToolName.contextBuilder {
             return describeContextBuilderRouting(definition)
         }
-        if definition.name == MCPWindowToolName.git {
-            return describeGitFrozenTargetDefault(definition)
+        if [MCPWindowToolName.git, MCPWindowToolName.manageWorktree].contains(definition.name) {
+            return describeDefaultRepository(definition)
         }
         if definition.name == MCPWindowToolName.oracleUtils,
            case var .object(schema) = definition.inputSchema,
@@ -1337,30 +1337,31 @@ package enum MCPDomainCanonicalToolDefinitions {
         )
     }
 
-    /// The base `git` text says only nested Agent Mode runs use a frozen review target. Every
-    /// Context Builder discovery run started through MCP freezes one, so the default lines name those.
-    private static func describeGitFrozenTargetDefault(
+    /// The base texts of `git` and `manage_worktree` say that the first loaded root is the default. The `repo_root`
+    /// property states the default, so the line about it in the description of `git` goes away.
+    private static func describeDefaultRepository(
         _ definition: MCPDomainToolDefinition
     ) -> MCPDomainToolDefinition {
-        let agentOnlyRuns = "nested Agent Context Builder runs"
-        let discoveryRuns = "Context Builder discovery runs started through MCP"
-        var schema = definition.inputSchema
-        if case var .object(schemaObject) = schema,
-           case var .object(properties)? = schemaObject["properties"],
-           case var .object(repoRoot)? = properties["repo_root"],
-           case let .string(repoRootDescription)? = repoRoot["description"]
-        {
-            repoRoot["description"] = .string(
-                repoRootDescription.replacingOccurrences(of: agentOnlyRuns, with: discoveryRuns)
-            )
-            properties["repo_root"] = .object(repoRoot)
-            schemaObject["properties"] = .object(properties)
-            schema = .object(schemaObject)
+        guard case var .object(schema) = definition.inputSchema,
+              case var .object(properties)? = schema["properties"],
+              case var .object(repoRoot)? = properties["repo_root"]
+        else {
+            return definition
         }
+        repoRoot["description"] = .string(
+            definition.name == MCPWindowToolName.git
+                ? MCPDefaultRepositoryDescriptions.gitRepoRoot
+                : MCPDefaultRepositoryDescriptions.manageWorktreeRepoRoot
+        )
+        properties["repo_root"] = .object(repoRoot)
+        schema["properties"] = .object(properties)
         return MCPDomainToolDefinition(
             name: definition.name,
-            description: definition.description.replacingOccurrences(of: agentOnlyRuns, with: discoveryRuns),
-            inputSchema: schema,
+            description: definition.description
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .filter { !$0.hasPrefix("- Generic calls default to the first loaded root") }
+                .joined(separator: "\n"),
+            inputSchema: .object(schema),
             annotations: definition.annotations,
             isEnabledByDefault: definition.isEnabledByDefault
         )
@@ -1516,6 +1517,14 @@ package enum MCPOracleSendPropertyDescriptions {
     package static let exportResponse = "When true, export the response to a file and return `oracle_export_path` plus `oracle_export_instruction`. Include `oracle_export_path` inside the `message` you send on your next delegation call; the specific delegation tool is named by your system prompt."
         + " Omit this to let the app export an oversized reply from several Oracles automatically. False prevents export."
     package static let roster = "For `models.additional_oracle_models`, pass up to four model IDs in order. An empty list clears the roster. Other keys take a boolean, number, string or null."
+}
+
+/// The `repo_root` texts of `git` and `manage_worktree`, which say what a call without a repository uses.
+/// The app's registration of `manage_worktree` publishes the same text.
+package enum MCPDefaultRepositoryDescriptions {
+    package static let gitRepoRoot = "Repository root path inside a loaded root, or loaded root name. Default: the calling tab's worktree, or else the workspace's first root. A tab with several worktrees has no default. Context Builder discovery runs started through MCP use the frozen selected repository target."
+        + " Supports @wt, @main, or @main:<branch> to target a worktree by branch (local branch name)."
+    package static let manageWorktreeRepoRoot = "Optional loaded root path/name or repo/worktree specifier. Default: the repository of a worktree named by ID, branch, name, or path; else the calling tab's worktree; else the workspace's first root. A tab with several worktrees has no default."
 }
 
 /// Single source for the `set_status` description that the canonical definition and the

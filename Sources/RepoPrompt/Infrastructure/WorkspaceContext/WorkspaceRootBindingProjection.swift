@@ -817,16 +817,23 @@ struct WorkspaceLookupContext: Equatable {
     ) async -> [DomainMutationPhysicalRootMapping] {
         await store.rootRefs(scope: rootScope).map { root in
             DomainMutationPhysicalRootMapping(
-                canonicalRoot: logicalRoot(forLookupRoot: root).standardizedFullPath,
+                canonicalRoot: logicalRoots(forLookupRoot: root)[0].standardizedFullPath,
                 physicalRoot: root.standardizedFullPath
             )
         }
     }
 
-    /// The workspace root that `root` of this lookup stands for. A bound worktree's folder stands for the root that it replaces.
-    func logicalRoot(forLookupRoot root: WorkspaceRootRef) -> WorkspaceRootRef {
-        bindingProjection?.boundRootsForMetadata.first {
+    /// The workspace roots that `root` of this lookup stands for, at least one. A bound worktree's folder stands for the
+    /// roots that it replaces.
+    func logicalRoots(forLookupRoot root: WorkspaceRootRef) -> [WorkspaceRootRef] {
+        let boundRoots = bindingProjection?.boundRootsForMetadata.filter {
             $0.physicalRoot.standardizedFullPath == root.standardizedFullPath
-        }?.logicalRoot ?? root
+        } ?? []
+        return boundRoots.isEmpty ? [root] : boundRoots.map(\.logicalRoot)
+    }
+
+    /// The worktree that replaces the workspace root `logicalRoot`, if any.
+    func worktree(for logicalRoot: WorkspaceRootRef) -> WorkspaceRootBindingProjection.BoundRoot? {
+        bindingProjection?.replacementsByLogicalRootPath[logicalRoot.standardizedFullPath]
     }
 }

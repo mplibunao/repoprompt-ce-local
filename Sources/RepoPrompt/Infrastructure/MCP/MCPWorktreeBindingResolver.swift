@@ -231,7 +231,7 @@ extension MCPWorktreeBindingResolver {
         return !Self.samePath(selectedLayout.commonDir.path, repoLayout.commonDir.path)
     }
 
-    private static func samePath(_ lhs: String, _ rhs: String) -> Bool {
+    static func samePath(_ lhs: String, _ rhs: String) -> Bool {
         GitRepoRootAuthorization.canonicalPath(lhs) == GitRepoRootAuthorization.canonicalPath(rhs)
     }
 
@@ -373,7 +373,7 @@ enum MCPCreateTabWorktreeError {
         )
     }
 
-    private static func displayed(_ label: String) -> String {
+    static func displayed(_ label: String) -> String {
         MCPUnavailableWorktreeDiagnostic.displayValue(label) ?? ""
     }
 }
