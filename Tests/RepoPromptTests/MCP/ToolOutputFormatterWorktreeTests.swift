@@ -782,6 +782,27 @@ final class ToolOutputFormatterWorktreeTests: XCTestCase {
         )
     }
 
+    func testCleanupReplyShowsTheMessageOfADeletedSession() throws {
+        let value: Value = .object([
+            "deleted_count": .int(2),
+            "deleted_sessions": .array([
+                .object(["session_id": .string("id-1"), "name": .string("Renamed"), "message": .string("The tab stays open.\nA copy stays.")]),
+                .object(["session_id": .string("id-2"), "name": .string("Plain")])
+            ])
+        ])
+
+        let text = try Self.onlyText(ToolOutputFormatter.formatAgentManage(args: ["op": .string("cleanup_sessions")], value: value))
+
+        XCTAssertTrue(
+            text.hasSuffix("""
+            - Deleted: **2** sessions
+              - Renamed · `id-1`: The tab stays open.
+                A copy stays.
+            """),
+            "List only the session with a message: \(text)"
+        )
+    }
+
     func testHistoryFormatterShowsFilesTouchedTruncation() throws {
         struct HistorySession: Encodable {
             let session_id = "s1"
