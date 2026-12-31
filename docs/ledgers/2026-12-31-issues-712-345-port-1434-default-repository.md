@@ -7,7 +7,7 @@ When a `git` or `manage_worktree` call doesn't name a repository, it should use 
 | Item | Outcome | Agent session | Commits |
 | --- | --- | --- | --- |
 | 1. Name the missing worktree (#712) | done | engineer · Orchestrate 1/3: name the missing worktree (#712) | `fix(mcp): name the missing worktree in git and manage_worktree` |
-| 2. Bind and unbind from a tab with a worktree (#345) | pending | | |
+| 2. Bind and unbind from a tab with a worktree (#345) | done | pair · Orchestrate 2/3: bind and unbind from a worktree tab (#345) | `fix(mcp): bind and unbind worktrees from a tab that reads one` |
 | 3. Choose the declared default repository, or refuse (the port) | pending | | |
 
 The plan was approved on build 89. Build 90 changed three things in it:
@@ -30,3 +30,19 @@ Build 91 landed during the run, and the stack moved onto it without a conflict. 
 - Evidence: the review ended without a finding to fix in the sources. A folder that is deleted right after a good lookup still gives the old error once, and the next call names its worktree. In the same way, one call can still ask for a retry if the window switches workspaces during the refusal itself. The next call asks for the new bind.
 - Not done: a helper that finds the calling tab for both tools. `git` also needs the tab for artifacts, so the two places differ, and the helper would save about three lines. Source: refactor review.
 - Evidence: the refactor loop took two rounds. The first led to the throwing check and to the separate artifact tab in `git`. The second left two comments to correct.
+
+## 2. Bind and unbind from a tab with a worktree (#345)
+
+- Decision: `bind` and `unbind` compare `repo_root` with each workspace root's own name and path first. Only then do they translate it and look among the folders of the calling tab. The approved plan compared translated paths of all roots, as upstream does. A path in the worktree could then match an unbound root that lies inside a bound one, and `unbind` could remove the wrong binding. Source: review finding.
+- Decision: `WorkspaceLookupContext.logicalRoot(forLookupRoot:)` maps a worktree's folder back to the root that it replaces. `domainMutationPhysicalRootMappings` had the same rule inline and now uses it. Source: orchestrated agent's judgment.
+- Decision: `transitionWorktreeBindings` runs `willCommit` after it has prepared the new roots and checked that nothing changed, and checks again afterwards, because `willCommit` can suspend. Source: approved plan.
+- Decision: `bind` computes the label and color first and saves them last, and a refused change leaves the saved ones alone. The save merges them with the saved values again. Saving the first merge would undo a color that another call saved meanwhile. When two calls overlap, the binding can show the older color. Source: approved plan. The second merge is the agent's judgment, and the reviewers disagreed on it.
+- Decision: `unbind` refuses if the session's bindings changed since it read them. Without this check, which the approved plan doesn't have, it could undo a branch switch or another `bind`. It's part of this item because the check before the commit point starts too late to see such a change. Source: review finding.
+- Decision: the first version saved the label and color with a second function of the settings store. `bind` now uses `ensureWorktreeVisualIdentity` again, like `main`, so the store has one way to save them. Source: refactor review.
+- Evidence: 450 tests passed in 14 suites on build 91, and the new tests passed in five more runs. Eight runs each removed another part of the fix, such as the mapping of the roots, the later commit point, the order of saving or one of the checks. The test for that part failed each time. In a ninth run with six of these parts removed, `bind` said that the change may have been applied, and the label of the refused call was saved.
+- Evidence: a temporary test showed `create` with `bind=true` from both kinds of worktree tab. It binds under the workspace's root, and with a running agent it still creates the worktree and reports the failed binding as a warning.
+- Size: 131 added source lines, against about 75 in the approved plan. The check in `unbind` and the split of the store's merge from its save account for most of the difference.
+- Not done: passing `MCPDomainMutationCommitContext.willCommit` itself instead of a closure that calls it. The hosted runner uses an older compiler, and the conversion couldn't be tried with it. Source: refactor review.
+- Not done, and the same before this run: `bind` without `label` replaces a saved label with the worktree's name.
+- Evidence: the refactor loop took two rounds. The second left optional cleanups that weren't done: one helper to read the four label and color arguments in both functions, and sorting the bound roots once instead of once per root. Neither makes the fix clearer.
+- Note: `main` already refused an invalid `color` before the commit point. That case of the refusal test guards the behavior and doesn't show the fix.

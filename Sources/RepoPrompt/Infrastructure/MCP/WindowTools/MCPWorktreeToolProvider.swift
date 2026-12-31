@@ -287,11 +287,7 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         try await MCPDomainMutationCommitContext.willCommit()
         let createResult = try await vcsService.createGitWorktreeWithResult(request: plan.createRequest, at: context.repo.rootURL)
         let created = createResult.descriptor
-        let identity = try persistOrResolveVisualIdentity(
-            for: created,
-            args: args,
-            persist: true
-        )
+        let identity = try saveVisualIdentity(for: created, args: args)
         let createdDTO = try await worktreeDTO(created, visualIdentity: identity, includeStatus: parseBool(args["include_status"]) ?? false)
 
         var bindingDTO: ToolResultDTOs.ManageWorktreeReplyDTO.BindingDTO?
@@ -346,22 +342,25 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         try validateLiveSession(sessionID, in: dependencies.execution.requireTargetWindow())
         let repositoryRoot = try await logicalRoot(for: context)
         let worktreeRoot = try await logicalRoot(for: worktree, context: context)
+        let identityBeforeCommit = try mergedVisualIdentity(for: worktree, args: args)
         try await admitLogicalMutationRoots([
             repositoryRoot.standardizedFullPath,
             worktreeRoot.standardizedFullPath
         ])
-        try await MCPDomainMutationCommitContext.willCommit()
-        let identity = try persistOrResolveVisualIdentity(for: worktree, args: args, persist: true)
         let bindingResult = try await applyBinding(
             sessionID: sessionID,
             worktree: worktree,
             context: context,
-            visualIdentity: identity,
+            visualIdentity: identityBeforeCommit,
             args: args,
             source: op == .select ? "manage_worktree.select" : "manage_worktree.bind",
             invocation: bindingRequest.invocation
         )
-        let dto = try await worktreeDTO(worktree, visualIdentity: identity, includeStatus: parseBool(args["include_status"]) ?? false)
+        // Only a session that already had this binding reaches this call before the commit point.
+        try await MCPDomainMutationCommitContext.willCommit()
+        // Saved last, so that a refused binding leaves the saved label and color alone.
+        let identityAfterCommit = try saveVisualIdentity(for: worktree, args: args)
+        let dto = try await worktreeDTO(worktree, visualIdentity: identityAfterCommit, includeStatus: parseBool(args["include_status"]) ?? false)
         return ToolResultDTOs.ManageWorktreeReplyDTO(
             op: op.rawValue,
             repository: repositoryDTO(from: worktree.repository, fallback: context.repo),
@@ -412,13 +411,19 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         if !authorizationRoots.isEmpty {
             try await admitLogicalMutationRoots(authorizationRoots)
         }
-        try await MCPDomainMutationCommitContext.willCommit()
-        if !removed.isEmpty {
+        if removed.isEmpty {
+            try await MCPDomainMutationCommitContext.willCommit()
+        } else {
+            // The calls since `existing` was read can suspend. `remaining` would undo a change made meanwhile.
+            guard agentModeVM.worktreeBindings(forAgentSessionID: sessionID) == existing else {
+                throw MCPError.invalidParams("The session's worktrees changed during the call, and nothing was unbound. Retry the call.")
+            }
             _ = try await agentModeVM.transitionWorktreeBindings(
                 remaining,
                 forSessionID: sessionID,
                 intent: .externalManagement,
-                invocation: bindingRequest.invocation
+                invocation: bindingRequest.invocation,
+                willCommit: { try await MCPDomainMutationCommitContext.willCommit() }
             )
         }
 
@@ -474,12 +479,12 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
         var desiredBindings = existing.filter { standardizedPath($0.logicalRootPath) != normalizedRoot }
         desiredBindings.append(binding)
-        try await MCPDomainMutationCommitContext.willCommit()
         _ = try await agentModeVM.transitionWorktreeBindings(
             desiredBindings,
             forSessionID: sessionID,
             intent: .externalManagement,
-            invocation: invocation
+            invocation: invocation,
+            willCommit: { try await MCPDomainMutationCommitContext.willCommit() }
         )
         let previousDTO = previous.flatMap { $0.worktreeID == binding.worktreeID ? nil : bindingDTO($0) }
         return (bindingDTO(binding), previousDTO)
@@ -672,26 +677,28 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         throw MCPError.invalidParams("No Git repository found in loaded roots.")
     }
 
+    /// The workspace root that `repo_root` names by name or path. The folder of the calling tab's worktree names the
+    /// root that the worktree replaces.
     private func explicitLogicalRootRef(
         for rawRepoRoot: String,
         visibleRoots: [WorkspaceRootRef],
         lookupContext: WorkspaceLookupContext
     ) -> WorkspaceRootRef? {
-        let translated = lookupContext.translateInputPath(rawRepoRoot)
-        let canonicalTranslated = standardizedPath(translated)
         let lowered = rawRepoRoot.lowercased()
-        return visibleRoots.first { root in
-            root.name.lowercased() == lowered
-                || standardizedPath(root.standardizedFullPath) == canonicalTranslated
-                || standardizedPath(root.fullPath) == canonicalTranslated
+        let requested = standardizedPath(rawRepoRoot)
+        let logicalRoots = lookupContext.bindingProjection?.visibleLogicalRootRefs ?? visibleRoots
+        if let root = logicalRoots.first(where: { $0.name.lowercased() == lowered || standardizedPath($0.fullPath) == requested }) {
+            return root
         }
+        let translated = standardizedPath(lookupContext.translateInputPath(rawRepoRoot))
+        return visibleRoots.first { standardizedPath($0.fullPath) == translated }.map(lookupContext.logicalRoot(forLookupRoot:))
     }
 
     private func logicalRoot(for context: RepositoryContext) async throws -> WorkspaceRootRef {
         if let explicitLogicalRoot = context.explicitLogicalRoot {
             return explicitLogicalRoot
         }
-        return try await logicalRoot(for: context.repo, visibleRoots: context.visibleRoots)
+        return try await logicalRoot(for: context.repo, context: context)
     }
 
     private func logicalRoot(
@@ -699,24 +706,24 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         context: RepositoryContext
     ) async throws -> WorkspaceRootRef {
         if let repo = context.allRepos.first(where: { $0.repoKey == worktree.repository.repoKey }) {
-            return try await logicalRoot(for: repo, visibleRoots: context.visibleRoots)
+            return try await logicalRoot(for: repo, context: context)
         }
         return try await logicalRoot(for: context)
     }
 
     private func logicalRoot(
         for repo: GitRepoDescriptor,
-        visibleRoots: [WorkspaceRootRef]
+        context: RepositoryContext
     ) async throws -> WorkspaceRootRef {
-        for root in visibleRoots {
+        for root in context.visibleRoots {
             if let resolved = await vcsService.resolveRepo(from: URL(fileURLWithPath: root.standardizedFullPath)),
                GitRepoRootAuthorization.canonicalPath(resolved.rootURL.path) == GitRepoRootAuthorization.canonicalPath(repo.rootPath)
             {
-                return root
+                return context.lookupContext.logicalRoot(forLookupRoot: root)
             }
         }
-        if let exact = visibleRoots.first(where: { standardizedPath($0.standardizedFullPath) == standardizedPath(repo.rootPath) }) {
-            return exact
+        if let exact = context.visibleRoots.first(where: { standardizedPath($0.standardizedFullPath) == standardizedPath(repo.rootPath) }) {
+            return context.lookupContext.logicalRoot(forLookupRoot: exact)
         }
         throw MCPError.invalidParams("Resolved repository is not attached to a visible workspace root.")
     }
@@ -764,7 +771,15 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         includeStatus: Bool,
         persistVisuals: Bool
     ) async throws -> ToolResultDTOs.ManageWorktreeReplyDTO.WorktreeDTO {
-        let visual = try persistOrResolveVisualIdentity(for: worktree, args: [:], persist: persistVisuals)
+        let visual = if persistVisuals {
+            try saveVisualIdentity(for: worktree, args: [:])
+        } else {
+            GlobalSettingsStore.shared.resolvedWorktreeVisualIdentity(
+                repositoryID: worktree.repository.repositoryID,
+                worktreeID: worktree.worktreeID,
+                fallbackLabel: fallbackLabel(for: worktree)
+            )
+        }
         return try await worktreeDTO(worktree, visualIdentity: visual, includeStatus: includeStatus)
     }
 
@@ -804,36 +819,41 @@ final class MCPWorktreeToolProvider: MCPAppToolProviding {
         )
     }
 
-    private func persistOrResolveVisualIdentity(
+    private func saveVisualIdentity(
         for worktree: GitWorktreeDescriptor,
-        args: [String: Value],
-        persist: Bool
+        args: [String: Value]
     ) throws -> WorktreeVisualIdentity {
-        let label = trimmedString(args["label"]) ?? fallbackLabel(for: worktree)
-        let color = trimmedString(args["color"])
-        let iconName = trimmedString(args["icon_name"])
-        let markerStyle = try parseMarkerStyle(args["marker_style"])
-        if persist {
-            do {
-                return try GlobalSettingsStore.shared.ensureWorktreeVisualIdentity(
-                    repositoryID: worktree.repository.repositoryID,
-                    worktreeID: worktree.worktreeID,
-                    label: label,
-                    colorHex: color,
-                    iconName: iconName,
-                    markerStyle: markerStyle
-                )
-            } catch let error as GlobalSettingsStore.WorktreeVisualIdentityError {
-                throw MCPError.invalidParams("Invalid worktree visual identity: \(error)")
-            }
+        do {
+            return try GlobalSettingsStore.shared.ensureWorktreeVisualIdentity(
+                repositoryID: worktree.repository.repositoryID,
+                worktreeID: worktree.worktreeID,
+                label: trimmedString(args["label"]) ?? fallbackLabel(for: worktree),
+                colorHex: trimmedString(args["color"]),
+                iconName: trimmedString(args["icon_name"]),
+                markerStyle: parseMarkerStyle(args["marker_style"])
+            )
+        } catch let error as GlobalSettingsStore.WorktreeVisualIdentityError {
+            throw MCPError.invalidParams("Invalid worktree visual identity: \(error)")
         }
-        return GlobalSettingsStore.shared.resolvedWorktreeVisualIdentity(
-            repositoryID: worktree.repository.repositoryID,
-            worktreeID: worktree.worktreeID,
-            fallbackLabel: label,
-            fallbackIconName: iconName,
-            fallbackMarkerStyle: markerStyle
-        )
+    }
+
+    /// The identity that `saveVisualIdentity` would save. Refuses invalid values and saves nothing.
+    private func mergedVisualIdentity(
+        for worktree: GitWorktreeDescriptor,
+        args: [String: Value]
+    ) throws -> WorktreeVisualIdentity {
+        do {
+            return try GlobalSettingsStore.shared.mergedWorktreeVisualIdentity(
+                repositoryID: worktree.repository.repositoryID,
+                worktreeID: worktree.worktreeID,
+                label: trimmedString(args["label"]) ?? fallbackLabel(for: worktree),
+                colorHex: trimmedString(args["color"]),
+                iconName: trimmedString(args["icon_name"]),
+                markerStyle: parseMarkerStyle(args["marker_style"])
+            )
+        } catch let error as GlobalSettingsStore.WorktreeVisualIdentityError {
+            throw MCPError.invalidParams("Invalid worktree visual identity: \(error)")
+        }
     }
 
     private func visualDTO(_ identity: WorktreeVisualIdentity) -> ToolResultDTOs.ManageWorktreeReplyDTO.VisualIdentityDTO {

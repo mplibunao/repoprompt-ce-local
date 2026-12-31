@@ -927,6 +927,128 @@ import XCTest
             }
         }
 
+        /// From a tab that reads a worktree, `bind` records the workspace's root and never the worktree's folder, and
+        /// `unbind` finds that binding again.
+        func testBindAndUnbindFromAWorktreeTabUseTheWorkspacesRoot() async throws {
+            for owner in MissingWorktreeOwner.allCases {
+                try await withWorktreeTab(ownedBy: owner) { fixture, tab, call in
+                    let context = fixture.contextA
+                    let agents = context.window.agentModeViewModel
+                    let target = try await addSession(in: context).sessionID
+                    let repositories: [[String: Any]] = [
+                        [:], ["repo_root": context.rootURL.lastPathComponent], ["repo_root": context.rootURL.path],
+                        ["repo_root": tab.binding.worktreeRootPath]
+                    ]
+                    for repository in repositories {
+                        let selection = repository.merging(["session_id": target.uuidString]) { $1 }
+                        let bind = try await call(MCPWindowToolName.manageWorktree, selection.merging([
+                            "op": "bind", "worktree_id": tab.replacementID
+                        ]) { $1 })
+                        XCTAssertEqual(worktreeReply(bind)?.binding?.worktreeID, tab.replacementID, "\(owner), \(repository): \(bind)")
+                        let bindings = agents.worktreeBindings(forAgentSessionID: target)
+                        XCTAssertEqual(bindings.map(\.worktreeID), [tab.replacementID], "\(owner), \(repository)")
+                        XCTAssertEqual(bindings.map(\.logicalRootPath), [tab.binding.logicalRootPath], "\(owner), \(repository)")
+
+                        let unbind = try await call(MCPWindowToolName.manageWorktree, selection.merging(["op": "unbind"]) { $1 })
+                        XCTAssertEqual(worktreeReply(unbind)?.binding?.worktreeID, tab.replacementID, "\(owner), \(repository): \(unbind)")
+                        XCTAssertEqual(agents.worktreeBindings(forAgentSessionID: target), [], "\(owner), \(repository)")
+                    }
+                }
+            }
+        }
+
+        /// A refused change of a session's worktree says why, and not that it may have been applied. The session's
+        /// bindings and the worktree's saved label and color stay as they were.
+        func testARefusedWorktreeChangeSaysWhyAndChangesNothing() async throws {
+            try await withWorktreeTab(ownedBy: .agentSession) { fixture, tab, call in
+                let context = fixture.contextA
+                let agents = context.window.agentModeViewModel
+                let target = try await addSession(in: context)
+                let session = try XCTUnwrap(agents.sessions[target.tabID])
+                let selection: [String: Any] = ["session_id": target.sessionID.uuidString, "repo_root": context.rootURL.path]
+                let setup = try await call(MCPWindowToolName.manageWorktree, selection.merging([
+                    "op": "bind", "worktree_id": tab.replacementID
+                ]) { $1 })
+                let bound = session.worktreeBindings
+                XCTAssertEqual(bound.map(\.worktreeID), [tab.replacementID], setup)
+                let saved = try XCTUnwrap(savedIdentity(of: tab.binding))
+                let unloadedRoot = fixture.rootURL.appendingPathComponent("unloaded").path
+                let unloaded = AgentSessionWorktreeBinding(
+                    id: "unloaded", repositoryID: "unloaded", repoKey: "unloaded", logicalRootPath: unloadedRoot,
+                    worktreeID: "unloaded", worktreeRootPath: unloadedRoot, source: "test"
+                )
+
+                let bind: [String: Any] = [
+                    "op": "bind", "worktree_id": tab.binding.worktreeID, "label": "Refused", "color": "#445566"
+                ]
+                let refusals: [(state: String, change: [String: Any], reason: String, arrange: @MainActor () -> Void)] = [
+                    ("running agent", bind, "Stop the active Agent run", { session.runState = .running }),
+                    ("running agent, unbind", ["op": "unbind"], "Stop the active Agent run", { session.runState = .running }),
+                    ("another change", bind, "The thread changed while", { session.worktreeBindingTransitionInProgress = true }),
+                    ("run that starts meanwhile", bind, "The thread changed while", {
+                        agents.test_beforeWorktreeBindingCommit = { session.runState = .running }
+                    }),
+                    ("root that isn't loaded", bind, "worktree projection is unavailable", {
+                        session.worktreeBindings = bound + [unloaded]
+                    }),
+                    ("invalid color", bind.merging(["color": "red"]) { $1 }, "color must be a valid #RRGGBB value", {})
+                ]
+                for refusal in refusals {
+                    refusal.arrange()
+                    let bindings = session.worktreeBindings
+                    let reply = try await call(MCPWindowToolName.manageWorktree, selection.merging(refusal.change) { $1 })
+                    XCTAssertTrue(reply.contains(refusal.reason), "\(refusal.state): \(reply)")
+                    XCTAssertEqual(session.worktreeBindings, bindings, refusal.state)
+                    XCTAssertEqual(savedIdentity(of: tab.binding), saved, refusal.state)
+
+                    agents.test_beforeWorktreeBindingCommit = nil
+                    session.runState = .idle
+                    session.worktreeBindingTransitionInProgress = false
+                    session.worktreeBindings = bound
+                }
+
+                // Each lookup of the calling tab's worktrees finds the session's worktree on another branch.
+                let server = context.window.mcpServer
+                let provider = try XCTUnwrap(server.agentWorktreeBindingStateProvider)
+                defer { server.agentWorktreeBindingStateProvider = provider }
+                server.agentWorktreeBindingStateProvider = { sessionID, tabID in
+                    session.worktreeBindings = session.worktreeBindings.map { $0.updatingCheckout(branch: UUID().uuidString, head: nil) }
+                    return provider(sessionID, tabID)
+                }
+                let reply = try await call(MCPWindowToolName.manageWorktree, selection.merging(["op": "unbind"]) { $1 })
+                XCTAssertTrue(reply.contains("worktrees changed during the call"), reply)
+                XCTAssertEqual(session.worktreeBindings.map(\.worktreeID), [tab.replacementID])
+            }
+        }
+
+        /// `bind` with a new label and color stores them in the session's binding and as the worktree's saved ones.
+        func testBindReplacesTheSavedLabelAndColorOfAWorktree() async throws {
+            try await withWorktreeTab(ownedBy: .agentSession) { fixture, tab, call in
+                let agents = fixture.contextA.window.agentModeViewModel
+                XCTAssertEqual(savedIdentity(of: tab.binding)?.label, "Linked checkout")
+                let session: [String: Any] = ["session_id": tab.sessionID.uuidString]
+                _ = try await call(MCPWindowToolName.manageWorktree, session.merging(["op": "unbind", "all": true]) { $1 })
+                let bind = try await call(MCPWindowToolName.manageWorktree, session.merging([
+                    "op": "bind", "worktree_id": tab.binding.worktreeID, "label": "Renamed", "color": "#445566"
+                ]) { $1 })
+                let shown = worktreeReply(bind)?.worktree?.visual
+                XCTAssertEqual([shown?.label, shown?.colorHex], ["Renamed", "#445566"], bind)
+                let binding = try XCTUnwrap(agents.worktreeBindings(forAgentSessionID: tab.sessionID).first)
+                XCTAssertEqual([binding.visualLabel, binding.visualColorHex], ["Renamed", "#445566"])
+                let saved = savedIdentity(of: binding)
+                XCTAssertEqual([saved?.label, saved?.colorHex], ["Renamed", "#445566"])
+            }
+        }
+
+        /// The reply of a successful `manage_worktree` call, or nil for an error's text.
+        private func worktreeReply(_ text: String) -> ToolResultDTOs.ManageWorktreeReplyDTO? {
+            try? JSONDecoder().decode(ToolResultDTOs.ManageWorktreeReplyDTO.self, from: Data(text.utf8))
+        }
+
+        private func savedIdentity(of binding: AgentSessionWorktreeBinding) -> WorktreeVisualIdentity? {
+            GlobalSettingsStore.shared.worktreeVisualIdentity(repositoryID: binding.repositoryID, worktreeID: binding.worktreeID)
+        }
+
         /// The worktree that the front tab of `withWorktreeTab` reads, the session that has it bound, and another
         /// worktree of the same repository.
         private struct WorktreeTab {

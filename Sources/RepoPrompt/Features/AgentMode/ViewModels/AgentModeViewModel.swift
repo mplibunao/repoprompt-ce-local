@@ -8880,6 +8880,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    /// `willCommit` runs before the session changes, when the new roots are prepared and nothing has changed meanwhile.
     @discardableResult
     func transitionWorktreeBindings(
         _ desiredBindings: [AgentSessionWorktreeBinding],
@@ -8887,7 +8888,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         intent: WorktreeBindingTransitionIntent,
         invocation: WorktreeBindingMutationInvocationIdentity? = nil,
         startupContext: WorktreeStartupContext? = nil,
-        initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint] = [:]
+        initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint] = [:],
+        willCommit: @MainActor () async throws -> Void = {}
     ) async throws -> [AgentSessionWorktreeBinding] {
         guard let session = try authoritativeLiveSession(for: sessionID) else {
             throw MCPError.invalidParams("The requested agent session is not currently available.")
@@ -8957,8 +8959,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #if DEBUG
             await test_beforeWorktreeBindingCommit?()
         #endif
-        var ownershipCommitted = preparation == nil
-        do {
+        func requireNothingChanged() throws {
             guard sessions[session.tabID] === session,
                   session.activeAgentSessionID == sessionID,
                   session.worktreeBindings == previousBindings,
@@ -8971,6 +8972,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             {
                 throw ExecutionLocationTransitionError.stale
             }
+        }
+        var ownershipCommitted = preparation == nil
+        do {
+            try requireNothingChanged()
+            try await willCommit()
+            // `willCommit` can suspend, and a branch switch can change the session's bindings meanwhile.
+            try requireNothingChanged()
 
             if previousDestination != nextDestination {
                 if changedDuringActiveRun {
