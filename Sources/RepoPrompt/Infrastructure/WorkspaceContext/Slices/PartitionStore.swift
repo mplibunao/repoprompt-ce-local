@@ -35,7 +35,7 @@ public struct PartitionScope: Sendable, Equatable {
 }
 
 actor PartitionStore {
-    /// Posted **after** a successful save so other windows/tabs reload in-memory slices.
+    /// Posted after a successful save to tell other windows that the saved ranges changed.
     static let didSaveNotification = Notification.Name("RepoPrompt.PartitionStoreDidSave")
     static let notifRootPathKey = "rootPath"
     static let notifWorkspaceIDKey = "workspaceID"
@@ -214,7 +214,7 @@ actor PartitionStore {
 
         // The atomic replacement is the commit point. Once it succeeds, always publish
         // the matching notification even if the caller is cancelled concurrently.
-        // Inform other windows/tabs within the process to reload slices for this scope.
+        // Notify other windows that the saved ranges changed for this scope.
         postSaveNotification(rootPath: rootPath, scope: scope)
     }
 

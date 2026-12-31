@@ -75,6 +75,48 @@ import XCTest
             }
         }
 
+        /// An agent's selection reaches both windows, but not the lines that are saved for the tab, so those are older.
+        /// After an edit, the app saves the older lines of the edited file again, and both windows hear about it.
+        func testAnEditOfOneFileKeepsTheSelectedLinesOfAnotherInBothWindows() async throws {
+            let stage = try await makeStage()
+            let paths = Array(stage.files.prefix(2))
+            let identity = WorkspaceSelectionIdentity(workspaceID: stage.workspaceID, tabID: stage.tabs[0].id)
+            let scope = PartitionScope(workspaceID: identity.workspaceID, tabID: identity.tabID)
+            let line = [LineRange(start: 1, end: 1)]
+            let (files, store) = (stage.first.workspaceFilesViewModel, stage.first.workspaceFileContextStore)
+            // The app follows lines through an edit only if it has the old text and saved the lines with that text's date.
+            // Nothing in the app loads the text here today, so the test does.
+            let edited = try XCTUnwrap(files.selectedFiles.first)
+            let (folder, relativePath) = (edited.standardizedRootFolderPath, edited.standardizedRelativePath)
+            _ = await edited.latestContent
+            try await SelectionSliceCoordinator().applyPartitionUpdates(
+                forRootPath: folder,
+                scope: scope,
+                updates: [relativePath: .init(
+                    ranges: [LineRange(start: 2, end: 2)],
+                    fileModificationTime: edited.modificationDate.timeIntervalSince1970
+                )],
+                mode: .setPaths
+            )
+            let selection = StoredSelection(selectedPaths: paths, slices: [paths[0]: line, paths[1]: line])
+            _ = await stage.first.selectionCoordinator.persistSelection(selection, for: identity, source: .mcpTabContext)
+
+            let roots = await store.roots()
+            let root = try XCTUnwrap(roots.first { $0.standardizedFullPath == folder })
+            _ = try await store.editFile(rootID: root.id, relativePath: relativePath, newContent: "first\nsecond\nthird\nfourth\n")
+            try await waitUntil("the saved lines to follow the edit") {
+                await files._testLoadSlicesForScope(rootPath: folder, scope: scope, relativePath: relativePath)?.anchors != nil
+            }
+            _ = await files.waitForPendingSliceRebasesAndCaptureFence(affectingCandidatePaths: [paths[0]])
+            for (name, window) in [("second", stage.second), ("first", stage.first)] {
+                try await typeAndSave(in: window, tab: stage.tabs[0], of: stage)
+                XCTAssertEqual(window.workspaceFilesViewModel.snapshotSelection().slices, selection.slices, "the file view of the \(name) window")
+                XCTAssertEqual(stage.storedTab(stage.tabs[0], in: window)?.selection.slices, selection.slices, "the tab in the \(name) window")
+            }
+            let saved = try savedWorkspace(at: stage.fileURL).composeTabs.first { $0.id == identity.tabID }
+            XCTAssertEqual(saved?.selection.slices, selection.slices, "the workspace file")
+        }
+
         func testTypingAndSelectingLoadsNothingAgainInTheSameWindow() async throws {
             let stage = try await makeStage()
             let manager = stage.first.workspaceManager
@@ -134,8 +176,7 @@ import XCTest
         }
 
         /// During a workspace switch, the file view is empty until the folders are shown. A click must not store that.
-        /// Once they are, the user can change the files of the tab in front while the rest of the switch still runs. The
-        /// end of the switch clears the file view's tab, which must not leave a click without its files.
+        /// Once they are, the user can change the files of the tab in front or click a tab whose files load after the switch.
         func testClickingATabWhileItsWorkspaceOpensOrClosesKeepsBothTabs() async throws {
             enum Moment {
                 case closing, beforeTheFolders, afterTheFolders, afterTheFoldersAndBack, asTheSwitchEnds
@@ -153,11 +194,14 @@ import XCTest
                 let front = moment == .afterTheFoldersAndBack ? 0 : 1
                 var expected = stage.tabs.map(\.selection.selectedPaths)
                 var click: Task<Void, Never>?
-                var isTabCleared = false
                 let clickTabTwo = { @MainActor in click = Task { await prompts.switchComposeTab(stage.tabs[1].id) } }
                 let folderHold = WindowRestoreHold()
+                let clickHold = WindowRestoreHold()
                 defer {
-                    Task { await folderHold.open() }
+                    Task {
+                        await folderHold.open()
+                        await clickHold.open()
+                    }
                     manager.setWorkspaceSwitchPhaseDidChangeHandlerForTesting(nil)
                     manager.setComposeTabFastStateDidApplyHandlerForTesting(nil)
                     manager.setWorkspaceFoldersDidShowHandlerForTesting(nil)
@@ -197,14 +241,17 @@ import XCTest
                     }
                 case .asTheSwitchEnds:
                     manager.setWorkspaceFoldersDidShowHandlerForTesting {
-                        if click == nil, manager.activeWorkspaceID == stage.workspaceID {
-                            clickTabTwo()
+                        guard click == nil, manager.activeWorkspaceID == stage.workspaceID else { return }
+                        clickTabTwo()
+                        let held = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {
+                            await clickHold.workspaceID == stage.workspaceID
                         }
+                        XCTAssertTrue(held, "tab Two came to the front before the switch ended")
                     }
-                    // The file view shows tab Two next, but its files are only loaded after this.
+                    // Let the workspace switch finish between showing tab Two and loading its files.
                     manager.setComposeTabFastStateDidApplyHandlerForTesting { tabID in
-                        guard tabID == stage.tabs[1].id, !isTabCleared else { return }
-                        isTabCleared = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) { fileView.currentTabID == nil }
+                        guard tabID == stage.tabs[1].id else { return }
+                        await clickHold.enterAndWait(workspaceID: stage.workspaceID)
                     }
                 }
                 await startupTestAwaitBounded("closing didn't finish: \(label)", seconds: 30) {
@@ -213,12 +260,12 @@ import XCTest
                 await startupTestAwaitBounded("opening didn't finish: \(label)", seconds: 30) {
                     try? await self.switchWindow(stage.first, to: stage.workspaceID)
                 }
+                await clickHold.open()
                 await store.setRootLoadWillStartHandler(nil)
                 let didHold = await folderHold.workspaceID != nil
                 XCTAssertEqual(didHold, moment == .beforeTheFolders, "the folders waited for the click: \(label)")
                 let started = try XCTUnwrap(click, label)
                 await startupTestAwaitBounded("the click didn't finish: \(label)", seconds: 30) { await started.value }
-                XCTAssertEqual(isTabCleared, moment == .asTheSwitchEnds, "the click waited for the end of the switch: \(label)")
 
                 XCTAssertEqual(prompts.activeComposeTabID, stage.tabs[front].id, label)
                 let isShown = await MCPWindowTestSupport.waitUntil(timeout: .seconds(5)) {

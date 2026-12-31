@@ -1399,21 +1399,11 @@ class WorkspaceFilesViewModel: ObservableObject {
 
     func setWorkspaceManager(_ manager: WorkspaceManagerViewModel) {
         workspaceManager = manager
-        currentWorkspaceID = manager.activeWorkspaceID
+        setCurrentWorkspaceID(manager.activeWorkspaceID)
         manager.addWorkspaceDidSwitchListener(label: "fileManager") { [weak self] workspace in
             MainActor.assumeIsolated {
-                self?.launchPresentationTask { [weak self] in
-                    await self?.handleWorkspaceSwitch(to: workspace)
-                }
+                self?.setCurrentWorkspaceID(workspace?.id)
             }
-        }
-        if let activeWorkspace = manager.activeWorkspace {
-            launchPresentationTask { [weak self] in
-                await self?.handleWorkspaceSwitch(to: activeWorkspace)
-            }
-        } else {
-            currentSlicesByRoot.removeAll()
-            requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
         }
     }
 
@@ -1428,7 +1418,7 @@ class WorkspaceFilesViewModel: ObservableObject {
         pendingPresentationTasks[taskID] = task
     }
 
-    /// Waits for concrete workspace-switch and stored-selection presentation tasks that were
+    /// Waits for stored-selection presentation tasks that were
     /// synchronously registered before this barrier, including work they register in turn.
     /// Callers must not invoke this from inside a tracked presentation task.
     func waitForPendingPresentationTasks() async {
@@ -1440,66 +1430,17 @@ class WorkspaceFilesViewModel: ObservableObject {
         }
     }
 
-    /// Explicitly set the current workspace ID (used during workspace restoration to ensure timing)
+    /// The tab already owns the selected lines when the workspace announces the switch.
+    /// A click during the switch may even have brought another tab to the front.
+    /// Without a workspace, the file view drops its tab and selected lines.
     @MainActor
     func setCurrentWorkspaceID(_ id: UUID?) {
         currentWorkspaceID = id
-    }
+        guard id == nil else { return }
 
-    @MainActor
-    private func handleWorkspaceSwitch(to workspace: WorkspaceModel?) async {
-        #if DEBUG
-            let switchSlicesStartMS = WorkspaceRestorePerfLog.timestampMSIfEnabled()
-        #endif
-        currentWorkspaceID = workspace?.id
         currentTabID = nil
-        guard let workspaceID = workspace?.id else {
-            currentSlicesByRoot.removeAll()
-            requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-            #if DEBUG
-                WorkspaceRestorePerfLog.event(
-                    "workspaceFiles.workspaceSwitchSlices.clear",
-                    fields: [
-                        "duration": switchSlicesStartMS.map { WorkspaceRestorePerfLog.formatElapsedMS(since: $0) } ?? "notMeasured"
-                    ]
-                )
-            #endif
-            return
-        }
-
-        #if DEBUG
-            WorkspaceRestorePerfLog.event(
-                "workspaceFiles.workspaceSwitchSlices.begin",
-                fields: [
-                    "workspaceID": WorkspaceRestorePerfLog.shortID(workspaceID),
-                    "rootCount": "\(rootFolders.count)"
-                ]
-            )
-        #endif
-        var refreshed: [String: [String: PartitionStore.StoredSlices]] = [:]
-        for root in rootFolders {
-            let rootPath = root.standardizedFullPath
-            let data = await selectionSliceCoordinator.loadSlices(
-                forRootPath: rootPath,
-                scope: PartitionScope(workspaceID: workspaceID)
-            )
-            if !data.isEmpty {
-                refreshed[rootPath] = data
-            }
-        }
-        currentSlicesByRoot = refreshed
+        currentSlicesByRoot.removeAll()
         requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-        #if DEBUG
-            WorkspaceRestorePerfLog.event(
-                "workspaceFiles.workspaceSwitchSlices.end",
-                fields: [
-                    "workspaceID": WorkspaceRestorePerfLog.shortID(workspaceID),
-                    "rootCount": "\(rootFolders.count)",
-                    "rootsWithSlices": "\(refreshed.count)",
-                    "duration": switchSlicesStartMS.map { WorkspaceRestorePerfLog.formatElapsedMS(since: $0) } ?? "notMeasured"
-                ]
-            )
-        #endif
     }
 
     @MainActor
@@ -8883,21 +8824,6 @@ class WorkspaceFilesViewModel: ObservableObject {
     }
 
     @MainActor
-    private func refreshSlicesFromDisk(forRootURL rootURL: URL) async {
-        guard let scope = try? currentPartitionScope() else { return }
-        let rootPath = StandardizedPath.absolute(rootURL.path)
-        let data = await selectionSliceCoordinator.loadSlices(forRootPath: rootPath, scope: scope)
-        if data.isEmpty {
-            if currentSlicesByRoot.removeValue(forKey: rootPath) != nil {
-                requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-            }
-            return
-        }
-        currentSlicesByRoot[rootPath] = data
-        requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
-    }
-
-    @MainActor
     private func migrateSlicesForRename(rootPath: String, from oldRelativePath: String, to newRelativePath: String) async {
         guard let scope = try? currentPartitionScope() else { return }
 
@@ -12852,7 +12778,6 @@ extension WorkspaceFilesViewModel {
                   registrationGeneration: expectedRegistrationGeneration
               )
         else { return }
-        let activeScope = try? currentPartitionScope()
 
         let readStartedMS = ProcessInfo.processInfo.systemUptime * 1000
         let loadedSnapshot = await stableSliceRebaseSnapshot(
@@ -12939,7 +12864,6 @@ extension WorkspaceFilesViewModel {
             fullPath: fullPath,
             rootKey: rootKey,
             relativePath: relKey,
-            activeScope: activeScope,
             partitionCommits: partitionCommits,
             sourceSnapshot: sourceSnapshot,
             loadedSnapshot: loadedSnapshot,
@@ -13033,7 +12957,6 @@ extension WorkspaceFilesViewModel {
         fullPath: String,
         rootKey: String,
         relativePath: String,
-        activeScope: PartitionScope?,
         partitionCommits: [SlicePartitionRebaseCommit],
         sourceSnapshot: SliceRebaseSourceSnapshot?,
         loadedSnapshot: SliceRebaseSourceSnapshot,
@@ -13058,7 +12981,6 @@ extension WorkspaceFilesViewModel {
                 fullPath: fullPath,
                 rootKey: rootKey,
                 relativePath: relativePath,
-                activeScope: activeScope,
                 partitionCommits: partitionCommits,
                 sourceSnapshot: sourceSnapshot,
                 loadedSnapshot: loadedSnapshot,
@@ -13078,13 +13000,12 @@ extension WorkspaceFilesViewModel {
         fullPath: String,
         rootKey: String,
         relativePath: String,
-        activeScope: PartitionScope?,
         partitionCommits: [SlicePartitionRebaseCommit],
         sourceSnapshot: SliceRebaseSourceSnapshot?,
         loadedSnapshot: SliceRebaseSourceSnapshot,
         encounteredStalePartition: Bool
     ) async {
-        var activeScopeChanged = false
+        var fileViewRangesChanged = false
         var persistenceSucceeded = true
 
         for commit in partitionCommits {
@@ -13126,13 +13047,13 @@ extension WorkspaceFilesViewModel {
                 #if DEBUG
                     MCPApplyEditsRebaseProbeRecorder.recordPartitionWrite(fullPath: fullPath)
                 #endif
-                if let activeScope, commit.scope == activeScope {
-                    activeScopeChanged = true
-                    if post.isEmpty {
-                        currentSlicesByRoot.removeValue(forKey: rootKey)
-                    } else {
-                        currentSlicesByRoot[rootKey] = post
-                    }
+                // The saved lines can be older than the file view's, because an agent's selection isn't saved there.
+                // So only this file changes, and only if its lines were the same in both.
+                if commit.scope == (try? currentPartitionScope()),
+                   currentSlicesByRoot[rootKey]?[relativePath]?.ranges == commit.expectedStoredSlices.ranges
+                {
+                    fileViewRangesChanged = true
+                    currentSlicesByRoot[rootKey]?[relativePath] = post[relativePath]
                 }
             } catch {
                 persistenceSucceeded = false
@@ -13143,7 +13064,7 @@ extension WorkspaceFilesViewModel {
             }
         }
 
-        if activeScopeChanged {
+        if fileViewRangesChanged {
             requestSelectionSliceSnapshotRebuild(reason: "selection.slicesSnapshot")
         }
 
@@ -13241,38 +13162,16 @@ extension WorkspaceFilesViewModel {
         showEmptyFolders = settings.showEmptyFolders
     }
 
+    /// Another window's change to the selected lines arrives with the tab. The saved lines can be older.
     private func subscribeToPartitionStoreSaves() {
         partitionStoreSaveCancellable = NotificationCenter.default
             .publisher(for: PartitionStore.didSaveNotification)
             .sink { [weak self] note in
-                guard let self else { return }
-                Task { @MainActor in
+                guard let workspaceID = note.userInfo?[PartitionStore.notifWorkspaceIDKey] as? UUID else { return }
+                Task { @MainActor [weak self] in
                     // Workspace must match
-                    guard let wsAny = note.userInfo?[PartitionStore.notifWorkspaceIDKey],
-                          let ws = wsAny as? UUID,
-                          ws == self.currentWorkspaceID else { return }
-                    self.partitionSliceSaveRevision &+= 1
-
-                    // Ignore our own writes to avoid redundant reload churn in this VM.
-                    if let sourceAny = note.userInfo?[PartitionStore.notifSourceIDKey],
-                       let sourceID = sourceAny as? UUID,
-                       sourceID == self.selectionSliceCoordinator.notificationSourceID
-                    {
-                        return
-                    }
-
-                    guard let rootAny = note.userInfo?[PartitionStore.notifRootPathKey],
-                          let nsRoot = rootAny as? String else { return }
-                    let stdRoot = (nsRoot as NSString).standardizingPath
-                    // Only refresh if this root folder is actually loaded in this window
-                    guard self.isRootFolderLoaded(stdRoot) else { return }
-
-                    // Tab must match (nil == nil is fine)
-                    let tabAny = note.userInfo?[PartitionStore.notifTabIDKey]
-                    let eventTab = tabAny as? UUID
-                    guard eventTab == self.currentTabID else { return }
-
-                    await self.refreshSlicesFromDisk(forRootURL: URL(fileURLWithPath: stdRoot))
+                    guard let self, workspaceID == currentWorkspaceID else { return }
+                    partitionSliceSaveRevision &+= 1
                 }
             }
     }
