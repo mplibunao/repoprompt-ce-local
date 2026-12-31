@@ -424,6 +424,9 @@ class OracleViewModel: ObservableObject {
     /// An ephemeral dictionary to remember typed drafts across tab changes / onDisappear
     private var ephemeralDrafts: [UUID: String] = [:]
 
+    /// For each tab, the last run that was told about an earlier Oracle chat.
+    private var runsToldOfAnEarlierChat: [UUID: UUID] = [:]
+
     /// Add a flag to signal focusing the input field
     @Published var focusInputField: Bool = false
 
@@ -2896,6 +2899,34 @@ class OracleViewModel: ObservableObject {
         return FileManager.default.fileExists(atPath: url.path)
     }
 
+    /// The ID of the latest Oracle chat that an earlier run of the caller's agent session has in this tab, once per run. Only
+    /// chats in this window's list count. For a group, it's the first chat, because a follow-up there goes to all of them.
+    func earlierOracleChatID(
+        tabID: UUID, workspaceID: UUID?, agentModeSessionID: UUID?, agentModeRunID: UUID?, runIsCurrent: @MainActor () -> Bool
+    ) -> String? {
+        guard let workspaceID, let agentModeSessionID, let agentModeRunID, runIsCurrent(),
+              runsToldOfAnEarlierChat[tabID] != agentModeRunID else { return nil }
+        func canContinue(_ chat: ChatSession) -> Bool {
+            // The guard above has checked that the run is the session's current one.
+            chat.workspaceID == workspaceID && Self.sessionBelongsToResolvedTab(chat, tabID: tabID)
+                && Self.sessionMatchesOracleOwnerForExplicitContinuation(
+                    chat, agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: true
+                )
+                && chat.hasMessages && !isSessionStreaming(chat.id) && oracleChatStillExists(chat)
+        }
+        let earlier = sessions.sorted { $0.savedAt > $1.savedAt }.first { chat in
+            // A fork has no run until the agent continues it.
+            guard let run = chat.agentModeRunID, run != agentModeRunID, canContinue(chat) else { return false }
+            guard let group = chat.oracleGroup else { return true }
+            return !Self.runningOracleGroupIDs.contains(group.groupID) && group.members.allSatisfy { member in
+                sessions.contains { $0.id == member.chatID && $0.sharesOracleGroup(with: chat) && canContinue($0) }
+            }
+        }
+        guard let earlier else { return nil }
+        runsToldOfAnEarlierChat[tabID] = agentModeRunID
+        return (earlier.oracleGroup?.members.first?.chatID ?? earlier.id).uuidString
+    }
+
     @MainActor
     func refreshOracleChat(_ chat: ChatSession) {
         if let index = sessions.firstIndex(where: { $0.id == chat.id }) {
@@ -4128,6 +4159,7 @@ class OracleViewModel: ObservableObject {
         }
         for tabID in tabIDs {
             ephemeralDrafts.removeValue(forKey: tabID)
+            runsToldOfAnEarlierChat[tabID] = nil
         }
     }
 

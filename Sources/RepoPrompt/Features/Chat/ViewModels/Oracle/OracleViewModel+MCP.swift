@@ -1328,6 +1328,8 @@ extension OracleViewModel {
             )
             guard !MCPToolCallStop.isRequested else { throw CancellationError() }
         }
+        // A lane's question never counts as starting a chat. Its group's reply gives the hint once, for all of its lanes.
+        let startsChat = lane == nil && chatIdIn == nil && !newChat && liveMessageCount(for: chatID) == 0
         pinSession(chatID)
         defer { unpinSession(chatID) }
 
@@ -1417,10 +1419,14 @@ extension OracleViewModel {
         guard case let .object(dict) = replyObj.toMCPValue() else {
             throw ChatToolError.internalError("failed to encode reply")
         }
-        return oracleReply(dict, tabID: tabID, tabContext: tabContext)
+        return oracleReply(dict, tabID: tabID, tabContext: tabContext, startsChat: startsChat)
     }
 
-    func oracleReply(_ fields: [String: Value], tabID: UUID?, tabContext: OracleSendTabContext?) -> [String: Value] {
+    /// `startsChat` says that the question started a chat although the caller hadn't asked for a new one. A reply that then names
+    /// an earlier chat uses up the run's only hint, so call this once for each reply.
+    func oracleReply(
+        _ fields: [String: Value], tabID: UUID?, tabContext: OracleSendTabContext?, startsChat: Bool
+    ) -> [String: Value] {
         var dict = fields
         if let tabID {
             dict["context_id"] = .string(tabID.uuidString)
@@ -1430,6 +1436,15 @@ extension OracleViewModel {
         }
         if let agentModeRunID = tabContext?.agentModeRunID {
             dict["agent_run_id"] = .string(agentModeRunID.uuidString)
+        }
+        if startsChat, let tabContext, tabContext.origin == .askOracle, let earlier = earlierOracleChatID(
+            tabID: tabContext.tabID, workspaceID: tabContext.workspaceID ?? workspaceManager.activeWorkspaceID,
+            agentModeSessionID: tabContext.agentModeSessionID, agentModeRunID: tabContext.agentModeRunID,
+            runIsCurrent: tabContext.runIsCurrent
+        ) {
+            dict["follow_up_hint"] = .string(
+                "This run started a new Oracle chat, which doesn't include your earlier conversation. You can continue your previous Oracle chat in this tab by setting `chat_id` to `\(earlier)`."
+            )
         }
         return dict
     }
@@ -1573,7 +1588,13 @@ extension OracleViewModel {
                 agentModeSessionID: agentModeSessionID,
                 agentModeRunID: agentModeRunID
             ) else {
-                throw ChatToolError.invalidParams("No chats found in the current tab")
+                let earlier = earlierOracleChatID(
+                    tabID: tabID, workspaceID: workspaceManager.activeWorkspaceID,
+                    agentModeSessionID: agentModeSessionID, agentModeRunID: agentModeRunID, runIsCurrent: runIsCurrent
+                )
+                throw ChatToolError.invalidParams(earlier.map {
+                    "This run has no Oracle chat yet, and you can read or continue your previous Oracle chat in this tab by setting `chat_id` to `\($0)`."
+                } ?? "No chats found in the current tab")
             }
             guard let loaded = try await loadedOracleChat(preferredSession) else {
                 throw Self.oracleChatNotLoaded(preferredSession.shortID)
