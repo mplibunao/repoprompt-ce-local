@@ -143,7 +143,7 @@ enum AgentExternalMCPRunStarter {
         // The start owns the pending-start flag through configuration and binding until its
         // dispatch submits, however long that takes.
         let pendingStartOwner = UUID()
-        try await agentModeVM.mcpActivateControlContext(
+        let control = try await agentModeVM.mcpActivateControlContext(
             forTabID: target.tabID,
             sessionID: sessionID,
             originatingConnectionID: metadata.connectionID,
@@ -155,7 +155,7 @@ enum AgentExternalMCPRunStarter {
             agentModeVM.mcpReleasePendingStartOwnership(tabID: target.tabID, owner: pendingStartOwner)
         }
 
-        // All failures after activation must clean up MCP control context and session store.
+        // A failed start releases the control and the session store, unless later work uses them.
         do {
             if let oracleReviewSource {
                 try agentModeVM.mcpStageAgentRunOracleReviewSource(
@@ -217,6 +217,14 @@ enum AgentExternalMCPRunStarter {
             #endif
             return StartOutcome(snapshot: snapshot, delivery: delivery)
         } catch {
+            if let session = agentModeVM.mcpControlledSession(sessionID: sessionID),
+               agentModeVM.mcpKeepsControl(
+                   of: session, afterFailedStartOf: pendingStartOwner, activationID: control.activationID
+               )
+            {
+                agentModeVM.mcpAcceptSessionTarget(target)
+                throw error
+            }
             await agentModeVM.mcpDeactivateControlContext(
                 sessionID: sessionID,
                 cleanupSessionStore: true

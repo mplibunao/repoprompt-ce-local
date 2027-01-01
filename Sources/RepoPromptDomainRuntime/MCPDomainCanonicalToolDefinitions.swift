@@ -1105,6 +1105,9 @@ package enum MCPDomainCanonicalToolDefinitions {
                 description: definition.description.replacingOccurrences(
                     of: oldWaitDescription,
                     with: currentWaitDescription
+                ).replacingOccurrences(
+                    of: "- `cancel`: Stop an active agent run. Only valid when the run is `running` or `waiting_for_input`. Requires `session_id`.",
+                    with: "- `cancel`: Stop the session's active run. In the app, this also stops a message or `/compact` that still waits to begin, even while the status shows an earlier result. Requires `session_id`."
                 ),
                 inputSchema: definition.inputSchema,
                 annotations: definition.annotations,

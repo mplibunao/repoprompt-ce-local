@@ -1,4 +1,5 @@
 import Foundation
+import MCP
 @testable import RepoPromptApp
 import XCTest
 
@@ -1256,6 +1257,53 @@ import XCTest
         }
         try await startupTestEventually(file: file, line: line) { observed().count >= expected.count }
         XCTAssertEqual(observed(), expected, label, file: file, line: line)
+    }
+
+    /// One `agent_run` call in a task of its own, so a test can go on while the call waits.
+    @MainActor
+    final class StartupTestAgentRunCall {
+        private var reply: [String: Value]?
+        private var error: Error?
+        private(set) var finished = false
+
+        init(
+            _ op: String,
+            sessionID: UUID,
+            message: String? = nil,
+            through service: AgentRunMCPToolService
+        ) {
+            var args: [String: Value] = ["op": .string(op), "session_id": .string(sessionID.uuidString)]
+            args["message"] = message.map(Value.string)
+            Task { @MainActor [args] in
+                do {
+                    self.reply = try await service.execute(args: args).objectValue
+                } catch {
+                    self.error = error
+                }
+                self.finished = true
+            }
+        }
+
+        /// The reply. Fails the test and returns nil if the call was refused or doesn't return.
+        func value(file: StaticString = #filePath, line: UInt = #line) async -> [String: Value]? {
+            guard await startupTestWaitBounded(until: { self.finished }) else {
+                XCTFail("The call didn't return", file: file, line: line)
+                return nil
+            }
+            if let error {
+                XCTFail("The call was refused: \(error)", file: file, line: line)
+            }
+            return reply
+        }
+
+        /// The text of the refusal. Fails the test and returns an empty text if there was none.
+        func refusal(file: StaticString = #filePath, line: UInt = #line) async -> String {
+            guard await startupTestWaitBounded(until: { self.finished }), let error else {
+                XCTFail("The call wasn't refused: \(String(describing: reply))", file: file, line: line)
+                return ""
+            }
+            return String(describing: error)
+        }
     }
 
     /// Holds every caller of `wait()` until `release()`; later callers pass straight through.

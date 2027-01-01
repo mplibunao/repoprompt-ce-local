@@ -344,6 +344,170 @@ final class AgentRunMCPToolServiceSteerResumeTests: XCTestCase {
         await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
     }
 
+    /// An agent cancels its message to a saved chat while the chat is still being put under its control. Nothing is sent
+    /// and the chat is released again. Control that another start took meanwhile stays, with that start's pending flag.
+    func testSteerCancelledWhileItTakesControlOfASavedChatSendsNothing() async throws {
+        for isReplaced in [false, true] {
+            let window = try await makeWindow()
+            let viewModel = window.agentModeViewModel
+            let sessionID = UUID()
+            let session = try await makeWorkspaceOwnedSession(in: window, sessionID: sessionID)
+            session.runState = .completed
+            let activation = StartupTestHeldGate()
+            defer { activation.release() }
+            viewModel.test_afterMCPControlActivation = { [weak viewModel] _ in
+                viewModel?.test_afterMCPControlActivation = nil
+                await activation.wait()
+            }
+            var sent: [String] = []
+            var service = makeService(window: window)
+            service.testDispatchSteerInstruction = { _, text, _, _ in
+                sent.append(text)
+                return .startedRun
+            }
+            let steer = StartupTestAgentRunCall("steer", sessionID: sessionID, message: "cancelled", through: service)
+            try await queuedStartEventually { activation.isWaiting }
+
+            let reply = await StartupTestAgentRunCall("cancel", sessionID: sessionID, through: service).value()
+            XCTAssertEqual(reply?["status_text"]?.stringValue, AgentRunMCPToolService.cancelWithdrewStart)
+            XCTAssertFalse(session.mcpFollowUpRunPending)
+            let nextOwner = UUID()
+            var replacement: AgentModeViewModel.AgentMCPControlContext?
+            if isReplaced {
+                replacement = try await viewModel.mcpActivateControlContext(
+                    forTabID: session.tabID, sessionID: sessionID, originatingConnectionID: nil,
+                    startPending: true, pendingStartOwner: nextOwner
+                )
+            }
+            activation.release()
+
+            let refusal = await steer.refusal()
+            XCTAssertTrue(refusal.contains(AgentModeViewModel.mcpWithdrawnStartMessage), refusal)
+            XCTAssertEqual(sent, [], "replaced: \(isReplaced)")
+            XCTAssertEqual(session.mcpControlContext?.activationID, replacement?.activationID)
+            let isRegistered = await AgentRunSessionStore.hasActiveRegistration(sessionID: sessionID)
+            XCTAssertEqual(isRegistered, isReplaced)
+            XCTAssertEqual(session.mcpPendingStartOwner, isReplaced ? nextOwner : nil)
+            XCTAssertEqual(session.mcpFollowUpRunPending, isReplaced)
+
+            session.mcpFollowUpRunPending = false
+            _ = await StartupTestAgentRunCall("steer", sessionID: sessionID, message: "later", through: service).value()
+            XCTAssertEqual(sent, ["later"], "replaced: \(isReplaced)")
+            await viewModel.mcpDeactivateControlContext(sessionID: sessionID, cleanupSessionStore: true)
+        }
+    }
+
+    /// A follow-up to an idle chat that an agent cancels before it is sent doesn't reach Codex. Another start that took over
+    /// the pending flag since keeps it, and otherwise the chat takes the next message.
+    func testCancelledFollowUpToAnIdleChatDoesNotReachCodex() async throws {
+        for hasAnotherStart in [false, true] {
+            let window = try await makeWindow()
+            let fixture = try makeQueuedStartFixture()
+            let session = fixture.session
+            let gate = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(gate)
+            var service = makeQueuedStartSteerService(window: window, fixture: fixture)
+            startupTestInstallRestoredState(
+                on: session,
+                items: [.user("task", sequenceIndex: 0), .assistant("done", sequenceIndex: 1)],
+                persistedRunState: .completed
+            )
+            try await fixture.activateMCPControl(startPending: false)
+            service.testBeforeSteerDispatch = { await gate.wait() }
+            let steer = StartupTestAgentRunCall("steer", sessionID: fixture.sessionID, message: "cancelled", through: service)
+            try await queuedStartEventually { gate.isWaiting }
+
+            let label = "another start: \(hasAnotherStart)"
+            let reply = await StartupTestAgentRunCall("cancel", sessionID: fixture.sessionID, through: service).value()
+            XCTAssertEqual(reply?["status_text"]?.stringValue, AgentRunMCPToolService.cancelWithdrewStart, label)
+            XCTAssertNil(reply?["assistant_text"], label)
+            XCTAssertNotEqual(reply?["status"]?.stringValue, "failed", label)
+            XCTAssertFalse(session.mcpFollowUpRunPending, label)
+            let nextOwner = UUID()
+            if hasAnotherStart {
+                fixture.viewModel.mcpBeginOwnedPendingStart(sessionID: fixture.sessionID, owner: nextOwner)
+            }
+            gate.release()
+
+            let refusal = await steer.refusal()
+            XCTAssertTrue(refusal.contains(AgentModeViewModel.mcpWithdrawnStartMessage), "\(label): \(refusal)")
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, [], label)
+            XCTAssertFalse(session.hasPendingStartup, label)
+            XCTAssertEqual(session.mcpPendingStartOwner, hasAnotherStart ? nextOwner : nil, label)
+            XCTAssertEqual(session.mcpFollowUpRunPending, hasAnotherStart, label)
+            if !hasAnotherStart {
+                service.testBeforeSteerDispatch = nil
+                _ = await StartupTestAgentRunCall(
+                    "steer", sessionID: fixture.sessionID, message: "later", through: service
+                ).value()
+                try await queuedStartEventually { fixture.controller.startUserTurnTexts == ["later"] }
+            }
+        }
+    }
+
+    /// The first message of a start that an agent cancels while the start still sets up its chat doesn't reach Codex. A run
+    /// that another message began and finished in that chat meanwhile keeps its result.
+    func testCancelledFirstMessageOfAStartDoesNotReachCodex() async throws {
+        for hasAnotherRun in [false, true] {
+            let window = try await makeWindow()
+            let fixture = try makeQueuedStartFixture()
+            let session = fixture.session
+            let viewModel = fixture.viewModel
+            let gate = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(gate)
+            let service = makeQueuedStartSteerService(window: window, fixture: fixture)
+            session.testInstallPersistentSessionBinding(sessionID: fixture.sessionID)
+            let start = Task { @MainActor () -> String in
+                do {
+                    _ = try await AgentExternalMCPRunStarter.startApplyingRequestBindingPolicy(
+                        target: .init(tabID: fixture.tabID, sessionID: fixture.sessionID, origin: .existingTab),
+                        message: "cancelled",
+                        metadata: .init(connectionID: nil, clientName: nil, windowID: nil),
+                        bindCurrentRequestToTab: { _, _ in await gate.wait() },
+                        agentModeVM: viewModel,
+                        agentRaw: nil,
+                        modelRaw: nil,
+                        reasoningEffortRaw: nil
+                    )
+                    return ""
+                } catch {
+                    return String(describing: error)
+                }
+            }
+            fixture.cleanup.join(start)
+            try await queuedStartEventually { gate.isWaiting }
+
+            let label = "another run: \(hasAnotherRun)"
+            let reply = await StartupTestAgentRunCall("cancel", sessionID: fixture.sessionID, through: service).value()
+            XCTAssertEqual(reply?["status_text"]?.stringValue, AgentRunMCPToolService.cancelWithdrewStart, label)
+            XCTAssertNil(reply?["assistant_text"], label)
+            XCTAssertNotEqual(reply?["status"]?.stringValue, "failed", label)
+            XCTAssertFalse(session.mcpFollowUpRunPending, label)
+            if hasAnotherRun {
+                _ = await StartupTestAgentRunCall(
+                    "steer", sessionID: fixture.sessionID, message: "later", through: service
+                ).value()
+                try await queuedStartEventually { fixture.controller.startUserTurnTexts == ["later"] }
+                try await queuedStartEventually { !session.hasPendingStartup }
+                try await fixture.completeActiveTurn(turnID: "later-turn")
+                try await fixture.awaitCompletedTurn()
+            }
+            gate.release()
+            try await startupTestJoin(start)
+
+            let refusal = await start.value
+            XCTAssertTrue(refusal.contains(AgentModeViewModel.mcpWithdrawnStartMessage), "\(label): \(refusal)")
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, hasAnotherRun ? ["later"] : [], label)
+            if hasAnotherRun {
+                let seen = await StartupTestAgentRunCall("poll", sessionID: fixture.sessionID, through: service).value()
+                XCTAssertEqual(seen?["status"]?.stringValue, "completed")
+            }
+            XCTAssertFalse(session.hasPendingStartup, label)
+            XCTAssertNil(session.mcpPendingStartOwner, label)
+            XCTAssertFalse(session.mcpFollowUpRunPending, label)
+        }
+    }
+
     func testSteerUnknownSessionIDStillFailsWithoutCreatingRegistration() async throws {
         let window = try await makeWindow()
 
