@@ -208,6 +208,7 @@ extension AgentModeViewModel {
         let workspaceID: UUID?
         let rowContentRevision: Int
         let tabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
+        let includedTabIDsWithoutAgentSessions: Set<UUID>
     }
 
     struct SidebarListProjectionCacheKey: Equatable {
@@ -217,7 +218,9 @@ extension AgentModeViewModel {
         let composeTabMetadataSignatures: [AgentSessionSidebarTabMetadataSignature]
         let stashedTabSignatures: [AgentSessionSidebarStashedTabSignature]
         let archivedSessionsExpanded: Bool
-        let showComposeTabsWithoutAgentSessions: Bool
+        let includedTabIDsWithoutAgentSessions: Set<UUID>
+        /// A collapsed parent's chip counts a hidden child's unseen failure.
+        let unseenTabActivityFailureTabIDs: Set<UUID>
     }
 
     struct SidebarListProjection {

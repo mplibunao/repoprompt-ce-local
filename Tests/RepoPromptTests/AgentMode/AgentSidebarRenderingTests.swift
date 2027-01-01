@@ -1206,7 +1206,261 @@
             XCTAssertEqual(afterHeaderFlipView.inFlightPressTabID, tab1)
         }
 
+        /// A tab without an agent session is listed while Context Builder works in it and while its failure is unseen,
+        /// for both values of "Show chats created by MCP tools". With the setting off it then leaves the list, unless it
+        /// is the open tab, which stays until another tab is opened. The shortcuts follow the same rows.
+        func testATabWithoutAnAgentSessionIsListedWhileItWorksOrHasAnUnseenFailure() async throws {
+            let settingKey = SettingKeys.agentModeShowComposeTabsWithoutAgentSessions
+            let previousSetting = UserDefaults.standard.object(forKey: settingKey)
+            defer { UserDefaults.standard.set(previousSetting, forKey: settingKey) }
+            var order: [UUID] = []
+            var models: [UUID: AgentSidebarRowModel] = [:]
+            var rows: [UUID: AgentSessionRow] = [:]
+            AgentSidebarRowRenderProbe.onActiveRows = { order = $0.map(\.id) }
+            AgentSidebarRowRenderProbe.onActiveRowBody = { model, row in
+                models[model.tabID] = model
+                rows[model.tabID] = row
+            }
+
+            for showsAll in [false, true] {
+                let label = "with the setting \(showsAll ? "on" : "off")"
+                UserDefaults.standard.set(showsAll, forKey: settingKey)
+                let fixture = Fixture(chatCount: 1)
+                let tab = ComposeTabState(name: "MCP chat")
+                fixture.workspace.composeTabs.append(tab)
+                fixture.publishTabs()
+                let key = WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: tab.id)
+                let store = fixture.manager.tabActivity
+                order = []
+                models.removeAll()
+                rows.removeAll()
+                let host = fixture.host()
+                try await waitUntil(in: host, label: "the chat renders \(label)") {
+                    order.contains(fixture.workspace.composeTabs[0].id)
+                }
+                XCTAssertEqual(order.contains(tab.id), showsAll, label)
+                func shortcutOrder(openTabID: UUID?) -> [UUID] {
+                    fixture.viewModel.sessionSidebarOrderedTabIDs(for: fixture.workspace.composeTabs, currentTabID: openTabID)
+                }
+                XCTAssertEqual(shortcutOrder(openTabID: tab.id).contains(tab.id), showsAll, "Open, but nothing has worked in it \(label)")
+
+                store.setBuilder(
+                    .init(claimID: UUID(), startedAt: Date(), answerStartedAt: nil, canStop: true),
+                    workspaceID: key.workspaceID,
+                    tabID: key.tabID
+                )
+                try await waitUntil(in: host, label: "the run shows \(label)") {
+                    order.contains(tab.id) && models[tab.id]?.activitySignal != nil && models[tab.id]?.runState == .running
+                }
+                XCTAssertEqual(
+                    shortcutOrder(openTabID: fixture.workspace.activeComposeTabID), order, "The shortcuts follow other rows \(label)"
+                )
+
+                fixture.manager.recordTabActivityFailure(.builder, in: key, id: UUID(), message: "Failed", chatID: nil)
+                store.setBuilder(nil, workspaceID: nil, tabID: key.tabID)
+                try await waitUntil(in: host, label: "the failure shows \(label)") {
+                    models[tab.id]?.attentionRunState == .failed && models[tab.id]?.activitySignal == nil
+                }
+                // The agent's next run calls this. It must leave Context Builder's failure alone.
+                fixture.viewModel.acknowledgeSidebarRunAttention(tabID: tab.id)
+                XCTAssertEqual(store.tabsWithUnseenFailure(in: key.workspaceID), [tab.id], label)
+
+                try XCTUnwrap(rows[tab.id]?.onDismissAttention, label)()
+                try await waitUntil(in: host, label: "the dismissed row \(showsAll ? "stays" : "leaves") \(label)") {
+                    order.contains(tab.id) == showsAll && (!showsAll || models[tab.id]?.attentionRunState == nil)
+                }
+
+                fixture.manager.recordTabActivityFailure(.builder, in: key, id: UUID(), message: "Failed again", chatID: nil)
+                try await waitUntil(in: host, label: "the second failure shows \(label)") {
+                    order.contains(tab.id) && models[tab.id]?.attentionRunState == .failed
+                }
+                fixture.workspace.activeComposeTabID = tab.id
+                fixture.publishTabs()
+                fixture.viewModel.markTabActivityFailuresSeen(tabID: tab.id)
+                try await waitUntil(in: host, label: "the failed tab's row stays once it is open \(label)") {
+                    order.contains(tab.id) && models[tab.id]?.isActive == true && models[tab.id]?.attentionRunState == nil
+                }
+                XCTAssertEqual(shortcutOrder(openTabID: tab.id), order, "The shortcuts lose the open tab \(label)")
+
+                store.setBuilder(
+                    .init(claimID: UUID(), startedAt: Date(), answerStartedAt: nil, canStop: true),
+                    workspaceID: key.workspaceID,
+                    tabID: key.tabID
+                )
+                try await waitUntil(in: host, label: "the open tab's run shows \(label)") {
+                    models[tab.id]?.activitySignal != nil
+                }
+                store.setBuilder(nil, workspaceID: nil, tabID: key.tabID)
+                try await waitUntil(in: host, label: "the open tab's row stays after its run \(label)") {
+                    order.contains(tab.id) && models[tab.id]?.activitySignal == nil
+                }
+
+                fixture.workspace.activeComposeTabID = fixture.workspace.composeTabs[0].id
+                fixture.publishTabs()
+                try await waitUntil(in: host, label: "the row \(showsAll ? "stays" : "leaves") once another tab is open \(label)") {
+                    order.contains(tab.id) == showsAll && models[fixture.workspace.composeTabs[0].id]?.isActive == true
+                }
+            }
+        }
+
+        /// The list redraws when only the tab activity changes, and a collapsed parent's chip counts a hidden child's
+        /// unseen failure.
+        func testAStoreChangeAloneRedrawsTheListAndACollapsedParentCountsItsChildsFailure() async throws {
+            let fixture = Fixture(chatCount: 2)
+            let parent = fixture.workspace.composeTabs[0]
+            let child = fixture.workspace.composeTabs[1]
+            let parentSessionID = try XCTUnwrap(parent.activeAgentSessionID)
+            let childSessionID = try XCTUnwrap(child.activeAgentSessionID)
+            let now = Date()
+            fixture.installIndex([
+                parentSessionID: indexedChat(parentSessionID, tabID: parent.id, at: now),
+                childSessionID: indexedChat(childSessionID, tabID: child.id, at: now.addingTimeInterval(-10), parent: parentSessionID)
+            ])
+            fixture.viewModel.setSidebarThreadCollapsed(true, for: AgentSidebarThreadKey.key(sessionID: parentSessionID, tabID: parent.id))
+            fixture.publishTabs()
+            var models: [UUID: AgentSidebarRowModel] = [:]
+            AgentSidebarRowRenderProbe.onActiveRowBody = { model, _ in models[model.tabID] = model }
+            let host = fixture.host()
+            try await waitUntil(in: host, label: "the parent renders collapsed over its child") {
+                models[parent.id]?.isThreadCollapsed == true && models[parent.id]?.hiddenThreadDescendantCount == 1
+            }
+            XCTAssertEqual(models[parent.id]?.hiddenThreadDescendantAttentionCount, 0)
+
+            fixture.manager.recordTabActivityFailure(
+                .builder,
+                in: WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: child.id),
+                id: UUID(),
+                message: "Failed",
+                chatID: nil
+            )
+            try await waitUntil(in: host, label: "the parent's chip counts the child's failure") {
+                models[parent.id]?.hiddenThreadDescendantAttentionCount == 1
+            }
+
+            // The list redraws itself once after it appears, which can show the failure above without the store's help.
+            // That has happened by this point, so only the store can show the next change.
+            fixture.viewModel.markTabActivityFailuresSeen(tabID: child.id)
+            try await waitUntil(in: host, label: "the parent's chip drops the seen failure") {
+                models[parent.id]?.hiddenThreadDescendantAttentionCount == 0
+            }
+        }
+
+        /// VoiceOver hears a row's title and, once, its state, and the disclosure button keeps its own label. A label on
+        /// the whole row replaces all of them with the title.
+        func testVoiceOverReadsARowsStateOnceBesideItsTitle() async throws {
+            // SwiftUI builds the accessibility tree only for an assistive client, which announces itself this way.
+            let assistiveClient = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+            let before = NSApp.accessibilityAttributeValue(assistiveClient) as? Bool ?? false
+            NSApp.accessibilitySetValue(true, forAttribute: assistiveClient)
+            defer { NSApp.accessibilitySetValue(before, forAttribute: assistiveClient) }
+
+            let since = Date().addingTimeInterval(-250)
+            let title = "Chat: Not selected"
+            let cases: [(name: String, row: AgentSessionRow, spoken: [String])] = [
+                ("quiet", voicedRow(), [title]),
+                ("agent running", voicedRow(.running), ["Running", title]),
+                ("Context Builder", voicedRow(.running, signal: .builder(since: since)), [title, "Context Builder, 4 minutes"]),
+                ("Oracle", voicedRow(.running, signal: .oracle(since: since)), [title, "Oracle, 4 minutes"]),
+                (
+                    "Oracle beside a disclosure button",
+                    voicedRow(.running, signal: .oracle(since: since), hasChildren: true),
+                    ["Collapse sub-agent chats", title, "Oracle, 4 minutes"]
+                ),
+                (
+                    "Context Builder while a command's progress replaces its mark",
+                    voicedRow(.running, signal: .builder(since: since), progress: .delete),
+                    ["Context Builder", title, AgentSidebarBulkActionKind.delete.rowProgressAccessibilityLabel]
+                ),
+                ("unseen failure", voicedRow(attention: .failed), ["Failed in background — select or dismiss to clear", title])
+            ]
+            for (name, row, spoken) in cases {
+                let host = hosted(row)
+                var elements: [VoicedElement] = []
+                try await waitUntil(in: host, label: "the \(name) row is spoken") {
+                    elements = voicedElements(in: host)
+                    return elements.map(\.text) == spoken
+                }
+                XCTAssertEqual(elements.map(\.text), spoken, name)
+                XCTAssertEqual(elements.filter { $0.actions == ["Select chat"] }.map(\.text), [title], name)
+            }
+
+            let switcherRows: [(AgentNavigationHUDItem, String)] = [
+                (switcherItem(.running, signal: .builder(since: since)), "Chat, Running, Context Builder, 4 minutes, workspace Work"),
+                (switcherItem(.idle, attention: .failed), "Chat, Failed, workspace Work")
+            ]
+            for (item, spoken) in switcherRows {
+                let host = hosted(AgentNavigationHUDRow(
+                    item: item, isSelected: false, fontPreset: .normal, now: Date(), shortcutNumber: nil,
+                    showsSubagentRollup: false, onHover: {}, action: {}
+                ))
+                var elements: [VoicedElement] = []
+                try await waitUntil(in: host, label: "the switcher's row is spoken") {
+                    elements = voicedElements(in: host)
+                    return !elements.isEmpty
+                }
+                XCTAssertEqual(elements.count, 1)
+                XCTAssertEqual(elements.first?.text.hasPrefix(spoken), true, elements.first?.text ?? "nothing")
+            }
+        }
+
         // MARK: - Fixture & helpers
+
+        private struct VoicedElement {
+            let text: String
+            let actions: [String]
+        }
+
+        private func hosted(_ view: some View) -> NSView {
+            let host = NSHostingView(rootView: view.frame(width: 400, height: 60))
+            host.frame = NSRect(x: 0, y: 0, width: 400, height: 60)
+            let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = host
+            addTeardownBlock { @MainActor in window.close() }
+            return host
+        }
+
+        /// SwiftUI's elements answer the accessibility getters without conforming to `NSAccessibilityProtocol`.
+        private func voicedElements(in element: NSObject) -> [VoicedElement] {
+            func read(_ getter: String) -> Any? {
+                let selector = Selector((getter))
+                return element.responds(to: selector) ? element.perform(selector)?.takeUnretainedValue() : nil
+            }
+            let text = ["accessibilityLabel", "accessibilityValue"].compactMap { read($0) as? String }.filter { !$0.isEmpty }
+            let actions = (read("accessibilityCustomActions") as? [NSAccessibilityCustomAction] ?? []).map(\.name)
+            let children = (read("accessibilityChildren") as? [NSObject] ?? []).flatMap { voicedElements(in: $0) }
+            return (text.isEmpty ? [] : [VoicedElement(text: text.joined(separator: ": "), actions: actions)]) + children
+        }
+
+        private func voicedRow(
+            _ runState: AgentSessionRunState = .idle,
+            attention: AgentSessionRunState? = nil,
+            signal: TabActivity.Signal? = nil,
+            hasChildren: Bool = false,
+            progress: AgentSidebarBulkActionKind? = nil
+        ) -> AgentSessionRow {
+            AgentSessionRow(
+                title: "Chat", isActive: false, isPinned: false, isMCPControlled: false, runState: runState,
+                attentionRunState: attention, activitySignal: signal, threadDepth: 0, hasThreadChildren: hasChildren,
+                onToggleThreadCollapse: hasChildren ? {} : nil, commandProgressKind: progress,
+                onSelectionGesture: { _ in .ignored }, onSelect: {}, onTogglePin: {}, onDelete: {}, onRename: { _ in },
+                sessionIDCopyAction: AgentSidebarSessionIDCopyAction(sessionID: nil, clipboardWriter: { _ in })
+            )
+        }
+
+        private func switcherItem(
+            _ runState: AgentSessionRunState,
+            attention: AgentSessionRunState? = nil,
+            signal: TabActivity.Signal? = nil
+        ) -> AgentNavigationHUDItem {
+            AgentNavigationHUDItem(
+                windowID: 1, workspaceID: UUID(), tabID: UUID(), sessionID: nil, title: "Chat", workspaceTitle: "Work",
+                windowTitle: "Work", parentSessionID: nil, depth: 0, subagentCount: 0, subagentAttentionCount: 0,
+                isActiveTab: false, runState: runState, attentionState: attention, activitySignal: signal,
+                attentionMarkedAt: nil, activityDate: Date(), worktree: nil, worktreeLabel: nil, mergeAttention: nil,
+                mergeLabel: nil, isMCPControlled: false, isArchived: false, searchFields: .empty
+            )
+        }
 
         @MainActor
         private final class Fixture {
@@ -1299,6 +1553,7 @@
                     rootView: HostedSidebarListParent(
                         agentModeVM: viewModel,
                         sidebarUI: viewModel.ui.sessionSidebar,
+                        tabActivity: manager.tabActivity,
                         promptManager: prompt,
                         initialDay: initialDay,
                         parentTracker: parentTracker
@@ -1453,6 +1708,7 @@
     private struct HostedSidebarListParent: View {
         let agentModeVM: AgentModeViewModel
         let sidebarUI: AgentSessionSidebarUIStore
+        let tabActivity: TabActivityStore
         @ObservedObject var promptManager: PromptViewModel
         let initialDay: Date
         let parentTracker: ParentUpdateTracker?
@@ -1461,6 +1717,7 @@
             AgentModeSessionsListView(
                 agentModeVM: agentModeVM,
                 sidebarUI: sidebarUI,
+                tabActivity: tabActivity,
                 promptManager: promptManager,
                 currentTabID: promptManager.activeComposeTabID,
                 activeWorkspaceID: agentModeVM.workspaceManager?.activeWorkspaceID,

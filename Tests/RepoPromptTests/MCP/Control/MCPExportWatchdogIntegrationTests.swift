@@ -617,6 +617,37 @@ import XCTest
             }
         }
 
+        /// An empty selection ends a plan call with a reply instead of an error. The tab still shows it as Context
+        /// Builder's unseen failure once the call is over.
+        func testAnEmptySelectionIsTheTabsUnseenContextBuilderFailure() async throws {
+            let provider = ContextBuilderRoutedReplyProvider(reply: "empty-selection-discovery")
+            try await withLeasedFixture(contextBuilderProviderFactory: { _, _, _, _ in provider }) { fixture, endpoint in
+                let context = fixture.contextA
+                let tabID = UUID()
+                try Self.appendBackgroundTab(tabID, to: context)
+                try await Self.prepareProtectedExportFixture(fixture, endpoint: endpoint, bindTab: false)
+                try await Self.bindTab(tabID, endpoint: endpoint, context: context)
+                context.window.apiSettingsViewModel.isOpenAIKeyValid = true
+                let settings = GlobalSettingsStore.shared
+                var profile = settings.effectiveAgentModelsProfile(workspaceID: context.workspaceID)
+                profile.planningModelRaw = AIModel.gpt5.rawValue
+                profile.additionalOracleModelRaws = []
+                settings.setWorkspaceAgentModelsProfile(workspaceID: context.workspaceID, profile: profile)
+                Self.prepareSyntheticContextBuilderRun(context, receipts: ContextBuilderCommitReceipts())
+
+                let response = try await Self.callContextBuilder(endpoint, instructions: "Plan the change.", responseType: "plan")
+
+                XCTAssertTrue(response.rawJSON.contains("context_builder_discovery_empty"), response.rawJSON)
+                let activity = context.window.workspaceManager.tabActivity.activity(
+                    for: WorkspaceSelectionIdentity(workspaceID: context.workspaceID, tabID: tabID)
+                )
+                let failure = try XCTUnwrap(activity?.builderFailure, "The empty selection isn't the tab's failure")
+                XCTAssertTrue(failure.message.contains("no files selected"), failure.message)
+                XCTAssertTrue(failure.isUnseen)
+                XCTAssertNil(activity?.builder, "The call's claim still shows")
+            }
+        }
+
         func testContextBuilderSeedsFromCurrentBackgroundPrompt() async throws {
             let staleSeed = "stale-seed-\(UUID().uuidString)"
             let currentSeed = "current-seed-\(UUID().uuidString)"

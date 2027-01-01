@@ -354,6 +354,9 @@ extension OracleViewModel {
             }
             return OracleGroupTurn(membership: membership, turnID: turnID, queryIDs: queries.ids, result: result)
         } catch {
+            if !(error is CancellationError) {
+                recordQuestionFailure(inChat: membership.members.first?.chatID, id: turnID, message: error.localizedDescription)
+            }
             releaseOracleGroup(membership)
             throw error
         }
@@ -453,6 +456,15 @@ extension OracleViewModel {
     ) async -> OracleGroupResult {
         defer { releaseOracleGroup(turn.membership) }
         var result = turn.result
+        // A single failed Oracle shows beside the others, so only a group without any answer has failed. A cancelled
+        // Oracle was stopped or lost its chat, so the group then ended by someone's choice.
+        if !result.oracleResults.contains(where: { $0.status == .completed || $0.status == .cancelled }) {
+            recordQuestionFailure(
+                inChat: turn.membership.members.first?.chatID,
+                id: turn.turnID,
+                message: result.primary.error?.message ?? "None of the Oracles answered."
+            )
+        }
         for lane in result.oracleResults {
             let id = turn.membership.members[lane.laneIndex].chatID
             guard let queryID = turn.queryIDs[id],

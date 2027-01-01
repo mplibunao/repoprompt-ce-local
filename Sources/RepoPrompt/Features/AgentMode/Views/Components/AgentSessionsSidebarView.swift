@@ -6,6 +6,8 @@ struct AgentModeSessionsSidebarView: View {
     let rootsStore: AgentWorkspaceRootsSidebarStore
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
+    /// Forwarded to the list, which observes it.
+    let tabActivity: TabActivityStore
     @ObservedObject var promptManager: PromptViewModel
     /// Plain `let` — this view only forwards the reference into the workspace
     /// roots section; it does not read any published state. Observing would
@@ -102,6 +104,7 @@ struct AgentModeSessionsSidebarView: View {
             AgentModeSessionsListView(
                 agentModeVM: agentModeVM,
                 sidebarUI: sidebarUI,
+                tabActivity: tabActivity,
                 promptManager: promptManager,
                 currentTabID: currentTabID,
                 activeWorkspaceID: agentModeVM.workspaceManager?.activeWorkspaceID
@@ -352,6 +355,8 @@ private struct BulkActionChip: View {
 struct AgentModeSessionsListView: View, Equatable {
     let agentModeVM: AgentModeViewModel
     @ObservedObject var sidebarUI: AgentSessionSidebarUIStore
+    /// Observed here because the list is redrawn only through its own observations.
+    @ObservedObject var tabActivity: TabActivityStore
     // Only changes to the workspace snapshot should redraw the list while someone types.
     let promptManager: PromptViewModel
     let currentTabID: UUID?
@@ -369,6 +374,7 @@ struct AgentModeSessionsListView: View, Equatable {
     init(
         agentModeVM: AgentModeViewModel,
         sidebarUI: AgentSessionSidebarUIStore,
+        tabActivity: TabActivityStore,
         promptManager: PromptViewModel,
         currentTabID: UUID?,
         activeWorkspaceID: UUID?,
@@ -377,6 +383,7 @@ struct AgentModeSessionsListView: View, Equatable {
         _sectionDay = State(initialValue: initialDay)
         self.agentModeVM = agentModeVM
         self.sidebarUI = sidebarUI
+        self.tabActivity = tabActivity
         self.promptManager = promptManager
         self.currentTabID = currentTabID
         self.activeWorkspaceID = activeWorkspaceID
@@ -386,6 +393,7 @@ struct AgentModeSessionsListView: View, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.agentModeVM === rhs.agentModeVM
             && lhs.sidebarUI === rhs.sidebarUI
+            && lhs.tabActivity === rhs.tabActivity
             && lhs.promptManager === rhs.promptManager
             && lhs.currentTabID == rhs.currentTabID
             && lhs.activeWorkspaceID == rhs.activeWorkspaceID
@@ -525,19 +533,19 @@ struct AgentModeSessionsListView: View, Equatable {
                     ) { item in
                         let session = item.session
                         let hasAgentSession = session.sessionID != nil
-                        let runState: AgentSessionRunState = hasAgentSession
-                            ? agentModeVM.runState(for: session.tabID)
-                            : .idle
-                        let attentionRunState: AgentSessionRunState? = hasAgentSession
-                            ? sidebarSnapshot.attentionRunStateByTabID[session.tabID]
-                            : nil
+                        let rowState = TabActivityRowState.combine(
+                            agentRunState: hasAgentSession ? agentModeVM.runState(for: session.tabID) : .idle,
+                            agentAttention: hasAgentSession ? sidebarSnapshot.attentionRunStateByTabID[session.tabID] : nil,
+                            activity: snapshot.workspaceID.flatMap {
+                                tabActivity.activity(for: WorkspaceSelectionIdentity(workspaceID: $0, tabID: session.tabID))
+                            }
+                        )
                         AgentSidebarActiveRow(
                             model: .active(
                                 session: session,
                                 workspaceID: snapshot.workspaceID,
                                 isActive: session.tabID == currentTabID,
-                                runState: runState,
-                                attentionRunState: attentionRunState,
+                                rowState: rowState,
                                 selectionState: selectionState
                             ),
                             actions: rowActions

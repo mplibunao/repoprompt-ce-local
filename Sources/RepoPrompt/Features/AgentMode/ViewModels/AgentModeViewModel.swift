@@ -4742,6 +4742,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         // programmatic switch, deep link), not just sidebar row selection.
         if let tabID {
             acknowledgeSidebarRunAttention(tabID: tabID)
+            markTabActivityFailuresSeen(tabID: tabID)
         }
 
         guard let tabID else {

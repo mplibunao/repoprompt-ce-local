@@ -14,6 +14,9 @@ struct AgentSessionRow: View {
     /// that survives re-renders until the session is selected/resumed or the
     /// user dismisses the badge explicitly.
     var attentionRunState: AgentSessionRunState?
+    /// Context Builder or an Oracle works in the tab. The row shows which, with the minutes, instead of the hover
+    /// actions.
+    var activitySignal: TabActivity.Signal?
     /// Bound-worktree visual identity for this session (Item 10). When non-nil,
     /// a small colored dot/ring is overlaid at the bottom-right of the status
     /// plate without shifting the title — see `worktreeMarker`.
@@ -142,6 +145,10 @@ struct AgentSessionRow: View {
         return base + " — " + suffix
     }
 
+    private var showsActivityMark: Bool {
+        activitySignal != nil && commandProgressKind == nil && !isHovered
+    }
+
     private var disclosureAccessibilityLabel: String {
         isThreadCollapsed ? "Expand sub-agent chats" : "Collapse sub-agent chats"
     }
@@ -246,11 +253,16 @@ struct AgentSessionRow: View {
                         .font(fontPreset.swiftUIFont(sizeAtNormal: 13, weight: isActive ? .semibold : .regular))
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        // The row isn't one accessibility element, so a label, value or action set on the whole row
+                        // would replace those of the plate, the mark and the buttons. The title stands for the row.
+                        .accessibilityValue(isSelected ? "Selected" : "Not selected")
+                        .accessibilityAction(named: Text(isSelected ? "Deselect chat" : "Select chat"), toggleSelection)
 
                     if isPinned {
                         Image(systemName: "pin.fill")
                             .font(.system(size: pinFontSize))
                             .foregroundStyle(.secondary)
+                            .accessibilityLabel("Pinned")
                     }
 
                     if let attention = worktreeMergeAttention {
@@ -265,9 +277,12 @@ struct AgentSessionRow: View {
 
             Spacer()
 
-            // Trailing command progress or hover actions.
+            // Trailing command progress, hover actions, or the work in the tab.
             if let commandProgressKind {
                 commandProgressIndicator(for: commandProgressKind)
+            } else if showsActivityMark, let activitySignal {
+                TabActivityMark(signal: activitySignal)
+                    .foregroundStyle(runningAccentColor)
             } else if isHovered {
                 if !showsSelectionPresentation, attentionRunState != nil, let onDismissAttention {
                     Button(action: onDismissAttention) {
@@ -290,6 +305,7 @@ struct AgentSessionRow: View {
                     .buttonStyle(.plain)
                     .onHover { isPinHovered = $0 }
                     .hoverTooltip(pinActionLabel)
+                    .accessibilityLabel(pinActionLabel)
 
                     Button(action: beginRename) {
                         Image(systemName: "pencil")
@@ -299,6 +315,7 @@ struct AgentSessionRow: View {
                     .buttonStyle(.plain)
                     .onHover { isRenameHovered = $0 }
                     .hoverTooltip(renameActionLabel)
+                    .accessibilityLabel(renameActionLabel)
 
                     if let onStash {
                         Button(action: onStash) {
@@ -309,6 +326,7 @@ struct AgentSessionRow: View {
                         .buttonStyle(.plain)
                         .onHover { isStashHovered = $0 }
                         .hoverTooltip(stashActionLabel)
+                        .accessibilityLabel(stashActionLabel)
                     }
 
                     Button(action: requestDeleteConfirmation) {
@@ -319,6 +337,7 @@ struct AgentSessionRow: View {
                     .buttonStyle(.plain)
                     .onHover { isDeleteHovered = $0 }
                     .hoverTooltip(deleteActionLabel)
+                    .accessibilityLabel(deleteActionLabel)
                 }
             }
             // Selected state is already signaled by the accent-tinted background +
@@ -392,9 +411,6 @@ struct AgentSessionRow: View {
             toggleSelection()
             return .handled
         }
-        .accessibilityLabel(title)
-        .accessibilityValue(isSelected ? "Selected" : "Not selected")
-        .accessibilityAction(named: Text(isSelected ? "Deselect chat" : "Select chat"), toggleSelection)
         .popover(isPresented: $showDeleteConfirmation, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 12) {
                 Text("Delete chat?")
@@ -558,6 +574,12 @@ struct AgentSessionRow: View {
             Circle()
                 .fill(plateFillColor)
                 .allowsHitTesting(false)
+                // The state is an element of its own, because the glyph can be the disclosure button, which needs
+                // its own label.
+                .accessibilityElement()
+                .accessibilityAddTraits(.isImage)
+                .accessibilityLabel(plateAccessibilityLabel)
+                .accessibilityHidden(plateAccessibilityLabel.isEmpty)
 
             // Louder halo for unseen waiting states — preserves the pre-
             // refactor "green halo ring" cue that tells the user a
@@ -573,6 +595,7 @@ struct AgentSessionRow: View {
             // remains visually centered while the ring conveys motion.
             if runState == .running {
                 AgentActivityWheel(tint: runningAccentColor)
+                    .accessibilityHidden(true)
             }
 
             // Foreground glyph — identity for normal states, attention
@@ -584,7 +607,6 @@ struct AgentSessionRow: View {
             worktreeMarker
         }
         .hoverTooltip(plateTooltip)
-        .accessibilityLabel(plateAccessibilityLabel)
     }
 
     /// Compact bound-worktree marker overlaid on the status plate's
@@ -682,12 +704,12 @@ struct AgentSessionRow: View {
             Image(systemName: "checkmark")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(Color.green)
-                .accessibilityLabel("Completed in background")
+                .accessibilityHidden(true)
         } else if isUnseenAttention, state == .failed {
             Image(systemName: "exclamationmark")
                 .font(.system(size: 10, weight: .bold))
                 .foregroundStyle(Color.red)
-                .accessibilityLabel("Failed in background")
+                .accessibilityHidden(true)
         } else if showsDisclosureChevron, let onToggleThreadCollapse {
             // Expandable thread identity glyph — tappable disclosure affordance.
             // Nested expandable rows reuse this status slot instead of drawing
@@ -714,7 +736,10 @@ struct AgentSessionRow: View {
             }
             .buttonStyle(.plain)
             .onHover { isDisclosureHovered = $0 }
-            .hoverTooltip(disclosureAccessibilityLabel)
+            // The chevron's tooltip is the row's only one, so it names the work in the tab too.
+            .hoverTooltip(activitySignal.map {
+                disclosureAccessibilityLabel + "\n" + RunMinutesText.description(of: $0, now: Date())
+            } ?? disclosureAccessibilityLabel)
             .accessibilityLabel(disclosureAccessibilityLabel)
         } else if threadDepth > 0 {
             // Leaf sub-agent identity glyph.
@@ -771,10 +796,22 @@ struct AgentSessionRow: View {
             return nil
         }
 
+        switch (stateTooltip, isMCPControlledRoot) {
+        case (let tip?, true):
+            return tip + " — MCP Controlled"
+        case (nil, true):
+            return "MCP Controlled"
+        case (let tip, false):
+            return tip
+        }
+    }
+
+    private var stateTooltip: String? {
         let state = effectiveStatusState
-        let stateTooltip: String? = switch state {
+        return switch state {
         case .running:
-            "Running"
+            // The row redraws when the hover begins, so the minutes are those at that moment.
+            activitySignal.map { RunMinutesText.description(of: $0, now: Date()) } ?? "Running"
         case .waitingForUser, .waitingForQuestion, .waitingForApproval:
             waitingTooltip(for: state, unseen: isUnseenAttention)
         case .completed:
@@ -788,25 +825,21 @@ struct AgentSessionRow: View {
         case .cancelled, .idle:
             nil
         }
-
-        switch (stateTooltip, isMCPControlledRoot) {
-        case (let tip?, true):
-            return tip + " — MCP Controlled"
-        case (nil, true):
-            return "MCP Controlled"
-        case (let tip, false):
-            return tip
-        }
     }
 
-    /// Accessibility companion to `plateTooltip`. Always returns a
-    /// non-empty label for MCP-controlled roots so VoiceOver still
-    /// announces the affordance after the rail was removed.
+    /// What the plate shows, for VoiceOver, and empty when it shows only the row's identity.
+    ///
+    /// The mark at the end of the row speaks the work in the tab, because it alone redraws when a minute passes. While
+    /// the hover actions or a command's progress take its place, the plate names the work, without the minutes.
     private var plateAccessibilityLabel: String {
-        if let tip = plateTooltip {
-            return tip
+        let state = if let activitySignal {
+            showsActivityMark ? nil : activitySignal.workName
+        } else {
+            stateTooltip
         }
-        return isMCPControlledRoot ? "MCP controlled" : ""
+        return [state, isMCPControlledRoot ? "MCP controlled" : nil, worktree?.accessibilityText]
+            .compactMap(\.self)
+            .joined(separator: ", ")
     }
 
     private func commandProgressIndicator(
@@ -832,6 +865,23 @@ struct AgentSessionRow: View {
             "Waiting for your input"
         }
         return unseen ? base + " — select or dismiss to clear" : base
+    }
+}
+
+/// The work in a tab, `sparkles` for Context Builder or `brain` for an Oracle, and its whole minutes. Rows and the
+/// switcher show it.
+struct TabActivityMark: View {
+    let signal: TabActivity.Signal
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: signal.symbolName)
+                .font(.system(size: 11, weight: .medium))
+                .accessibilityLabel(signal.workName)
+            RunMinutesText(since: signal.since)
+        }
+        .font(.system(size: 10, weight: .medium))
+        .accessibilityElement(children: .combine)
     }
 }
 

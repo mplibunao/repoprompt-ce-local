@@ -644,17 +644,35 @@ class OracleViewModel: ObservableObject {
         }
     }
 
+    /// Copies the answering questions to the window's tab activity. A question starts when its placeholder was added.
     @MainActor
     private func refreshActiveChatTabs() {
-        guard !streamingSessions.isEmpty else {
-            workspaceManager.setActiveChatTabs(Set<UUID>())
-            return
+        var questions: [WorkspaceSelectionIdentity: [UUID: Date]] = [:]
+        for session in sessions where streamingSessions.contains(session.id) {
+            guard let tabID = session.composeTabID,
+                  let workspaceID = session.workspaceID ?? workspaceManager.activeWorkspaceID,
+                  let queryID = runStateBySession[session.id]?.activeQueryId
+            else { continue }
+            let startedAt = messageStore[session.id]?.last { $0.id == queryID }?.timestamp ?? Date()
+            questions[WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID), default: [:]][queryID] = startedAt
         }
-        let tabs: Set<UUID> = Set(sessions.compactMap { session in
-            guard streamingSessions.contains(session.id) else { return nil }
-            return session.composeTabID
-        })
-        workspaceManager.setActiveChatTabs(tabs)
+        workspaceManager.tabActivity.setQuestions(questions)
+    }
+
+    /// Records a failed question in its chat's tab. A lane's failure is its group's to record.
+    @MainActor
+    func recordQuestionFailure(inChat chatID: UUID?, id: UUID, message: String) {
+        guard let chat = sessions.first(where: { $0.id == chatID }),
+              let tabID = chat.composeTabID,
+              let workspaceID = chat.workspaceID ?? workspaceManager.activeWorkspaceID
+        else { return }
+        workspaceManager.recordTabActivityFailure(
+            .oracle,
+            in: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID),
+            id: id,
+            message: message,
+            chatID: chat.shortID
+        )
     }
 
     @MainActor
@@ -3444,6 +3462,9 @@ class OracleViewModel: ObservableObject {
         let message = appendChatError("Error: \(error)", in: sessionID)
         clearMCPSessionUIState(for: sessionID)
         autosaveChatHistory(for: sessionID)
+        if !isOracleLane {
+            recordQuestionFailure(inChat: sessionID, id: message.id, message: error)
+        }
         await finalisationHub.fulfil(message.id, outcome: .failed(message: message.content))
         return message.id
     }
@@ -3546,6 +3567,9 @@ class OracleViewModel: ObservableObject {
                 let errorMessage = appendChatError("Error: \(rejection)", in: targetSessionID)
                 clearMCPSessionUIState(for: targetSessionID)
                 autosaveChatHistory(for: targetSessionID)
+                if !isOracleLane {
+                    recordQuestionFailure(inChat: targetSessionID, id: errorMessage.id, message: rejection)
+                }
                 // Chat display and the MCP reply each add their own "Error:" prefix.
                 await finalisationHub.fulfil(errorMessage.id, outcome: .failed(message: rejection))
                 return errorMessage.id
@@ -3901,9 +3925,29 @@ class OracleViewModel: ObservableObject {
         _ id: UUID,
         outcome: OracleMessageFinalizationOutcome
     ) async {
+        // Written before the first suspension, so the failure can't land on a question that starts meanwhile.
+        if !oracleLaneQueryIDs.contains(id), let message = Self.failureMessage(for: outcome) {
+            recordQuestionFailure(inChat: sessionIDByMessageId[id], id: id, message: message)
+        }
         oracleLaneQueryIDs.remove(id)
         completionPolicies.removeValue(forKey: id)
         await finalisationHub.fulfil(id, outcome: outcome)
+    }
+
+    /// `.streamEndedWithoutProviderCompletion` is how some providers end an answer, so it isn't a failure here.
+    private static func failureMessage(for outcome: OracleMessageFinalizationOutcome) -> String? {
+        switch outcome {
+        case let .failed(message):
+            message
+        case let .providerTerminatedIncomplete(reason):
+            OracleContextBuilderCompletionError.providerTerminatedIncomplete(reason: reason).localizedDescription
+        case .toolRequestOnly:
+            OracleContextBuilderCompletionError.toolRequestOnly.localizedDescription
+        case .interactiveWatchdog:
+            OracleContextBuilderCompletionError.interactiveWatchdogFinalization.localizedDescription
+        case .providerCompleted, .streamEndedWithoutProviderCompletion, .cancelled:
+            nil
+        }
     }
 
     private func clearTurnTracking(for queryID: UUID) {

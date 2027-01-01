@@ -12,6 +12,8 @@ struct AgentSidebarRowModel: Equatable {
     let isMCPControlled: Bool
     let runState: AgentSessionRunState
     let attentionRunState: AgentSessionRunState?
+    /// Only the start time, which doesn't change during a run, so a passing minute redraws only the minutes.
+    let activitySignal: TabActivity.Signal?
     let worktree: AgentWorktreeIndicator?
     let worktreeMergeAttention: AgentWorktreeMergeAttention?
     let threadDepth: Int
@@ -37,8 +39,7 @@ struct AgentSidebarRowModel: Equatable {
         session: AgentModeViewModel.SidebarSession,
         workspaceID: UUID?,
         isActive: Bool,
-        runState: AgentSessionRunState,
-        attentionRunState: AgentSessionRunState?,
+        rowState: TabActivityRowState,
         selectionState: AgentSidebarSelectionState
     ) -> Self {
         let identity = AgentSidebarSelectionIdentity.active(tabID: session.tabID)
@@ -51,8 +52,9 @@ struct AgentSidebarRowModel: Equatable {
             isActive: isActive,
             isPinned: session.isPinned,
             isMCPControlled: session.isMCPControlled,
-            runState: runState,
-            attentionRunState: attentionRunState,
+            runState: rowState.runState,
+            attentionRunState: rowState.attention,
+            activitySignal: rowState.signal,
             worktree: session.worktree,
             worktreeMergeAttention: session.worktreeMergeAttention,
             threadDepth: session.depth,
@@ -93,6 +95,7 @@ struct AgentSidebarRowModel: Equatable {
             isMCPControlled: false,
             runState: .idle,
             attentionRunState: nil,
+            activitySignal: nil,
             worktree: nil,
             worktreeMergeAttention: nil,
             threadDepth: 0,
@@ -308,6 +311,7 @@ struct AgentSidebarActiveRow: View, Equatable {
             isMCPControlled: model.isMCPControlled,
             runState: model.runState,
             attentionRunState: model.attentionRunState,
+            activitySignal: model.activitySignal,
             worktree: model.worktree,
             worktreeMergeAttention: model.worktreeMergeAttention,
             threadDepth: model.threadDepth,
@@ -330,9 +334,7 @@ struct AgentSidebarActiveRow: View, Equatable {
             onStash: model.canStash ? { actions.stash(model) } : nil,
             onDelete: { actions.deleteActive(model) },
             onRename: { newName in actions.rename(model, to: newName) },
-            onDismissAttention: model.sessionID != nil
-                ? { actions.dismissAttention(for: model) }
-                : nil,
+            onDismissAttention: { actions.dismissAttention(for: model) },
             sessionIDCopyAction: .systemClipboard(sessionID: model.sessionID) { actions.isCurrent(model) }
         )
         #if DEBUG
