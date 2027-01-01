@@ -208,6 +208,9 @@ enum WindowStateCompositionFactory {
         #endif
 
         // 14) Register workspace switch session providers
+        workspaceManager.switchConfirmedHandler = { [weak agentModeViewModel] in
+            agentModeViewModel?.withdrawFirstWorktreeSends()
+        }
         workspaceManager.registerSwitchSessionProvider(
             ChatWorkspaceSwitchSessionProvider(
                 workspaceManager: workspaceManager,

@@ -327,6 +327,8 @@ class WindowState: ObservableObject {
         let manager = windowStatesManager ?? WindowStatesManager.shared
         if !manager.isTerminating {
             manager.markWindowAsExplicitlyClosing(windowID: windowID)
+            // Before the close saves the workspace, so that the link to the message's chat is in it.
+            agentModeViewModel.withdrawFirstWorktreeSends()
         }
         closeCoordinator.beginClose()
         onFocusChanged = nil

@@ -104,13 +104,9 @@ final class AgentModeWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvi
         guard let agentModeViewModel else { return }
         for tabID in tabsWithWork {
             guard let session = agentModeViewModel.sessions[tabID] else { continue }
-            if session.isPreparingInitialWorktree, let attempt = session.activeComposerSubmitAttempt {
+            if session.isPreparingInitialWorktree, let claim = agentModeViewModel.activeComposerSubmitClaim(of: session) {
                 // The send checks its claim again when worktree creation finishes.
-                agentModeViewModel.releaseComposerSubmitClaim(.init(
-                    attempt: attempt,
-                    sourceSession: session,
-                    draftMutationGeneration: session.draftMutationGeneration
-                ))
+                agentModeViewModel.releaseComposerSubmitClaim(claim)
             } else if session.runState.isTerminalForCommit, !session.hasPendingStartup,
                       session.activeRunOwnership == nil, session.hasCodexSendInFlight
             {

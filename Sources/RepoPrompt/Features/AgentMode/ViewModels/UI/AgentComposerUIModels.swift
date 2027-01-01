@@ -8,6 +8,19 @@ enum AgentComposerDraftRestorationReducer {
         guard !existingIsEmpty else { return restoredText }
         return restoredText + "\n" + existingText
     }
+
+    /// Whether the draft still holds a text that was sent from it, ignoring whitespace around both: the two
+    /// are equal, or the draft starts or ends with the text and whitespace comes next to it. The draft can
+    /// have been continued or replaced since the send. A short text can also be part of an unrelated new
+    /// draft, so anything else counts as not held. The caller then puts the text back, and a second copy is
+    /// better than a lost message.
+    static func draft(_ rawDraft: String, stillHolds rawSentText: String) -> Bool {
+        let sentText = rawSentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = rawDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        return draft == sentText
+            || (draft.hasPrefix(sentText) && draft.dropFirst(sentText.count).first?.isWhitespace == true)
+            || (draft.hasSuffix(sentText) && draft.dropLast(sentText.count).last?.isWhitespace == true)
+    }
 }
 
 /// A message the composer shows for a moment, in the chat it is about, without changing the draft.

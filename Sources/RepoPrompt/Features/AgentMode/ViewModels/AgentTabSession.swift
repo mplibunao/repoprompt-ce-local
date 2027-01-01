@@ -115,6 +115,26 @@ final class AgentTabSession: ObservableObject {
         activeComposerSubmitAttempt != nil
     }
 
+    /// A first send from this tab, which has no chat, while the new chat's worktree is prepared.
+    struct FirstWorktreeSend {
+        let attemptID: UUID
+        let input: AgentModeViewModel.PendingUserTurnState
+        let workflowMutationGeneration: UInt64
+        /// The new chat, once it holds copies of `input`.
+        var destination: Destination?
+
+        struct Destination {
+            weak var session: AgentTabSession?
+            let binding: AgentPersistentSessionBindingIdentity?
+            let workflowMutationGeneration: UInt64
+        }
+    }
+
+    /// Set until the send ends or its input is returned to this tab. A send that finds it gone has nothing
+    /// left to clean up in the new chat. A send that lost its claim while this is still set couldn't return
+    /// its input, and cleans up as after any other refusal.
+    var firstWorktreeSend: FirstWorktreeSend?
+
     var isPreparingInitialWorktree: Bool = false
     var isChangingExecutionLocation: Bool = false
     var worktreeBindingTransitionInProgress: Bool = false

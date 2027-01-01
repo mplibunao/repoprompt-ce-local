@@ -1689,6 +1689,8 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     private var pendingSwitchConfirmationRequest: PendingSwitchConfirmationRequest?
+    /// Runs when the user approves a switch, before the switch goes on and ends the running work.
+    var switchConfirmedHandler: (() -> Void)?
     private let switchSessionRegistry = WorkspaceSwitchSessionRegistry()
     private let switchTimingPolicy: WorkspaceSwitchTimingPolicy
     #if DEBUG
@@ -4162,6 +4164,11 @@ class WorkspaceManagerViewModel: ObservableObject {
         else { return }
         pendingSwitchConfirmationRequest = nil
         pendingSwitchConfirmation = nil
+        if allow, ownsWorkspaceSwitchOperation(pending.operationID),
+           returnToSystemAfterSwitchCancellationOperationID != pending.operationID
+        {
+            switchConfirmedHandler?()
+        }
         pending.continuation.resume(returning: allow)
     }
 
