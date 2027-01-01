@@ -21,6 +21,40 @@ final class GitStatusActorWorktreeListingTests: XCTestCase {
         XCTAssertEqual(listings.values.count, 2)
     }
 
+    func testBranchStatusAndGitDirectoryFollowTheReplacementCheckout() async throws {
+        for keepsOldRecord in [true, false] {
+            let label = keepsOldRecord ? "old record kept" : "old record removed"
+            let fixture = try ReviewGitRepositoryFixture(name: "WorktreeListing")
+            let main = try fixture.makeRepository(named: "main", files: ["old.txt": "old"])
+            let checkout = try addWorktree("linked", at: "checkout", of: main, in: fixture)
+            let service = makeVCSService()
+            let oldBranch = try await service.getCurrentBranch(at: checkout)
+            XCTAssertEqual(oldBranch, "linked", label)
+            let oldLayout = await service.gitRepositoryLayout(forRepoRoot: checkout)
+            XCTAssertEqual(oldLayout?.commonDir.path, main.appendingPathComponent(".git").path, label)
+
+            if keepsOldRecord {
+                try FileManager.default.removeItem(at: checkout)
+            } else {
+                try fixture.runGit(["worktree", "remove", checkout.path], at: main)
+            }
+            _ = try fixture.makeRepository(named: "checkout", files: ["new.txt": "new"])
+            try fixture.runGit(["branch", "next"], at: checkout)
+            try fixture.write("changed", to: "new.txt", at: checkout)
+
+            let branch = try? await service.getCurrentBranch(at: checkout)
+            XCTAssertEqual(branch, "main", label)
+            let status = try? await service.getWorkingStatus(at: checkout)
+            XCTAssertEqual(status, VCSWorkingStatus(staged: [], modified: ["new.txt"], untracked: []), label)
+            let layout = await service.gitRepositoryLayout(forRepoRoot: checkout)
+            XCTAssertEqual(layout?.gitDir.path, checkout.appendingPathComponent(".git").path, label)
+
+            let result = try? await service.switchGitBranch(GitBranchSwitchRequest(branchName: "next"), at: checkout)
+            XCTAssertEqual(try fixture.runGit(["branch", "--show-current"], at: checkout), "next\n", label)
+            XCTAssertEqual(result?.newHead, try fixture.runGit(["rev-parse", "HEAD"], at: checkout).trimmingCharacters(in: .newlines), label)
+        }
+    }
+
     func testFoldersThatAreNoLongerCheckoutsAreSkippedAndRequestsForThemAreRefused() async throws {
         let fixture = try ReviewGitRepositoryFixture(name: "WorktreeListing")
         let main = try fixture.makeRepository(named: "main", files: ["a.txt": "a"])
@@ -47,6 +81,13 @@ final class GitStatusActorWorktreeListingTests: XCTestCase {
         let branches = await refreshedBranches(statusActor, folders)
         XCTAssertEqual(branches, [nil, "main", nil, nil, "linked", "other-branch"])
         XCTAssertEqual(Set(listings.values), [main.path, other.path, unregistered.path])
+
+        // The repository still has a record of this folder, so Git itself would accept the old Git directory.
+        try FileManager.default.createDirectory(at: deleted, withIntermediateDirectories: false)
+        let commandsBefore = commandFolders.values.count(where: { $0 == deleted.path })
+        let deletedStatus = try? await service.gitBackend().getWorkingStatus(at: deleted)
+        XCTAssertNil(deletedStatus)
+        XCTAssertEqual(commandFolders.values.count(where: { $0 == deleted.path }), commandsBefore)
 
         for folder in [removed, newSubfolder] {
             let refusesList = await isRefused { _ = try await service.listGitWorktrees(at: folder) }
@@ -124,12 +165,6 @@ final class GitStatusActorWorktreeListingTests: XCTestCase {
         let diff = await statusActor.generateDiff(rootPath: removed.path, inclusionMode: .all, selectedAbsolutePaths: [])
         XCTAssertEqual(diff?.contains("a.txt"), true)
 
-        // This marks the cached layouts as outdated.
-        let created = fixture.sandbox.appendingPathComponent("z-created")
-        _ = try await service.createGitWorktree(
-            request: GitWorktreeCreateRequest(path: created, branch: "created", allowExternalPath: true),
-            at: main
-        )
         try fixture.runGit(["worktree", "remove", "--force", removed.path], at: main)
         try FileManager.default.createDirectory(at: removed, withIntermediateDirectories: false)
         let commandsBefore = commandFolders.values.count(where: { $0 == removed.path })

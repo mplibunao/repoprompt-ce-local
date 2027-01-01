@@ -14832,23 +14832,11 @@ actor WorkspaceFileContextStore {
             codemapSessionsByRootEpoch[rootEpoch]?.setupDisposition,
            codemapUnavailableIsStable(reason)
         {
-            var shouldReturnStableUnavailable = true
-            if case .gitTerminal(.nonGit) = reason,
-               let cached = terminalNonGitCodemapCacheByEpoch[rootEpoch]
-            {
-                if cached.standardizedRootPath == authority.standardizedRootPath,
-                   codemapLocalGitClassificationProbe.validate(cached.proof) == .current
-                {
-                    shouldReturnStableUnavailable = true
-                } else {
-                    codemapCompletedEligibilityByRootEpoch.removeValue(forKey: rootEpoch)
-                    codemapSessionsByRootEpoch.removeValue(forKey: rootEpoch)
-                    shouldReturnStableUnavailable = false
-                }
-            }
-            if shouldReturnStableUnavailable {
+            guard codemapStoredNonGitAnswerNeedsRecheck(reason, authority: authority) else {
                 return .init(result: .unavailable(reason), ownership: .notAcquired)
             }
+            codemapCompletedEligibilityByRootEpoch.removeValue(forKey: rootEpoch)
+            codemapSessionsByRootEpoch.removeValue(forKey: rootEpoch)
         }
 
         if codemapSessionsByRootEpoch[rootEpoch] == nil {
@@ -17269,6 +17257,23 @@ actor WorkspaceFileContextStore {
              .runtimeFailure, .staleCurrentness, .cancelled:
             false
         }
+    }
+
+    /// Whether a stored non-Git answer has to be checked again before it is returned.
+    private func codemapStoredNonGitAnswerNeedsRecheck(
+        _ reason: WorkspaceCodemapArtifactDemandUnavailableReason,
+        authority: CodemapRootAuthority
+    ) -> Bool {
+        guard case .gitTerminal(.nonGit) = reason else { return false }
+        if let cached = terminalNonGitCodemapCacheByEpoch[authority.rootEpoch] {
+            return cached.standardizedRootPath != authority.standardizedRootPath
+                || codemapLocalGitClassificationProbe.validate(cached.proof) != .current
+        }
+        // Below another repository there is no proof to validate. The answer changes when the root gets a checkout.
+        return codemapSessionsByRootEpoch[authority.rootEpoch]?.engine == nil
+            && GitRepositoryLayoutResolver.resolve(
+                atWorkTreeRoot: URL(fileURLWithPath: authority.standardizedRootPath, isDirectory: true)
+            ) != nil
     }
 
     private func codemapPathIsFenced(

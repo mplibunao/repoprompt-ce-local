@@ -237,7 +237,7 @@ actor GitStatusActor {
                         let worktrees: [GitWorktreeDescriptor]?
                         if let exact = shared.first(where: { StandardizedPath.absolute($0.path) == checkoutPath }) {
                             worktrees = [exact]
-                            await vcsService.gitBackend().cacheLayout(ofCheckoutAt: resolved.rootURL)
+                            await vcsService.gitBackend().rememberCheckout(at: resolved.rootURL)
                         } else {
                             worktrees = try? await vcsService.listGitWorktrees(for: resolved)
                             // Only records of this repository are shared.

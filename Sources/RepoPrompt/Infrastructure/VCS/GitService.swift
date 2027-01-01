@@ -155,16 +155,50 @@ actor GitService {
         case exactWorktree(GitRepositoryLayout)
     }
 
-    // MARK: - Worktree Layout Cache
+    /// The checkout at a folder when a command was prepared. Without a layout the folder held none: Git looks in the
+    /// parent folders, and the folder must still hold none when the command starts. A command without an observation
+    /// follows no checkout, because it needs no repository or is bound to an exact one, so nothing is checked again.
+    /// `layout` was resolved at `folder`, so the repository key and the kind of checkout show every change.
+    private struct ObservedCheckout {
+        let folder: URL
+        let layout: GitRepositoryLayout?
+        /// Tells apart two repositories that have the same paths.
+        let repositoryKey: GitWorkspaceAuthorityRepositoryKey?
 
-    private struct CachedWorktreeLayout {
-        var layout: GitRepositoryLayout
+        static func observing(_ layout: GitRepositoryLayout?, at folder: URL) -> Self {
+            Self(
+                folder: folder,
+                layout: layout,
+                repositoryKey: layout.map(GitWorkspaceAuthorityRepositoryKey.init(layout:))
+            )
+        }
+
+        func requireUnchanged() throws {
+            let current = Self.observing(GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: folder), at: folder)
+            guard repositoryKey == current.repositoryKey, layout?.isWorktree == current.layout?.isWorktree else {
+                throw CheckoutChangedError(path: folder.path)
+            }
+        }
+    }
+
+    private struct CheckoutChangedError: LocalizedError {
+        let path: String
+        var errorDescription: String? {
+            "The Git checkout at \(path) changed before the command could start. Try again."
+        }
+    }
+
+    /// The checkout that every command of a branch switch must use.
+    @TaskLocal private static var branchSwitchCheckout: ObservedCheckout?
+
+    // MARK: - Known Checkouts
+
+    private struct KnownCheckout {
         var accessOrdinal: UInt64
         var retainCountsByGitDirectory: [String: Int]
-        var isInvalidated: Bool
 
-        var retainCount: Int {
-            retainCountsByGitDirectory.values.reduce(0, +)
+        var isRetained: Bool {
+            !retainCountsByGitDirectory.isEmpty
         }
     }
 
@@ -234,87 +268,66 @@ actor GitService {
 
         @TaskLocal private static var currentReceiptParentLookupTrace: ReceiptParentLookupTrace?
 
-        struct WorktreeLayoutCacheSnapshot: Equatable {
+        struct KnownCheckoutSnapshot: Equatable {
             let entryCount: Int
             let retainedPaths: Set<String>
-            let invalidatedPaths: Set<String>
             let paths: Set<String>
         }
     #endif
 
-    /// Cached Git repository layouts to avoid repeated filesystem checks.
-    /// Key: standardized repo root path
-    /// Value: resolved layout (only non-nil results are cached)
-    private var worktreeLayoutCache: [String: CachedWorktreeLayout] = [:]
-    private let worktreeLayoutCacheLimit: Int
-    private var worktreeLayoutCacheAccessOrdinal: UInt64 = 0
+    /// Folders where this service found a checkout, by standardized path. Once the checkout is gone, commands
+    /// there are refused and discovery finds no repository, because Git would go on with one in a parent folder.
+    /// The layout is read from disk for each command, because another checkout can take the path at any time.
+    private var knownCheckouts: [String: KnownCheckout] = [:]
+    private let knownCheckoutLimit: Int
+    private var knownCheckoutAccessOrdinal: UInt64 = 0
 
-    /// Get the repository layout for a given repo URL, using cache when available.
-    /// Only caches successful resolutions to prevent unbounded cache growth from
-    /// calls with non-repo paths.
+    /// The layout the folder has on disk now. Finding one also makes the folder known.
     private func getLayout(for repoURL: URL) -> GitRepositoryLayout? {
-        let key = repoURL.standardizedFileURL.path
-        let known = worktreeLayoutCache[key]
-
-        if var cached = known, !cached.isInvalidated {
-            worktreeLayoutCacheAccessOrdinal &+= 1
-            cached.accessOrdinal = worktreeLayoutCacheAccessOrdinal
-            worktreeLayoutCache[key] = cached
-            return cached.layout
-        }
-
-        let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repoURL)
-        // Only cache non-nil to avoid unbounded growth from failed lookups
-        if let layout {
-            cacheLayout(layout, forKey: key)
-        }
-        // An outdated entry is used until the disk has a new layout.
-        return layout ?? known?.layout
+        guard let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: repoURL) else { return nil }
+        registerKnownCheckout(at: repoURL, retaining: nil)
+        return layout
     }
 
-    private func cacheLayout(
-        _ layout: GitRepositoryLayout,
-        forKey key: String
-    ) {
-        worktreeLayoutCacheAccessOrdinal &+= 1
-        let existingRetains = worktreeLayoutCache[key]?.retainCountsByGitDirectory ?? [:]
-        worktreeLayoutCache[key] = CachedWorktreeLayout(
-            layout: layout,
-            accessOrdinal: worktreeLayoutCacheAccessOrdinal,
-            retainCountsByGitDirectory: existingRetains,
-            isInvalidated: false
+    /// Whether the folder lost the checkout it held. It is a plain folder then, even inside another repository.
+    /// A marker that can't be read doesn't count as gone, because callers keep the answer.
+    private func isRemovedCheckout(at folder: URL) -> Bool {
+        guard knownCheckouts[folder.standardizedFileURL.path] != nil else { return false }
+        var status = stat()
+        return lstat(folder.appendingPathComponent(".git").path, &status) != 0 && errno == ENOENT
+    }
+
+    private func registerKnownCheckout(at root: URL, retaining gitDirectory: URL?) {
+        let key = root.standardizedFileURL.path
+        var retains = knownCheckouts[key]?.retainCountsByGitDirectory ?? [:]
+        if let gitDirectory {
+            retains[gitDirectory.standardizedFileURL.path, default: 0] += 1
+        }
+        knownCheckoutAccessOrdinal &+= 1
+        knownCheckouts[key] = KnownCheckout(
+            accessOrdinal: knownCheckoutAccessOrdinal,
+            retainCountsByGitDirectory: retains
         )
-        evictWorktreeLayoutsIfNeeded()
+        evictKnownCheckoutsIfNeeded()
     }
 
-    private func evictWorktreeLayoutsIfNeeded() {
-        while worktreeLayoutCache.count > worktreeLayoutCacheLimit,
-              let candidate = worktreeLayoutCache
-                  .filter({ $0.value.retainCount == 0 })
+    private func evictKnownCheckoutsIfNeeded() {
+        while knownCheckouts.count > knownCheckoutLimit,
+              let candidate = knownCheckouts
+                  .filter({ !$0.value.isRetained })
                   .min(by: { $0.value.accessOrdinal < $1.value.accessOrdinal })
         {
-            worktreeLayoutCache.removeValue(forKey: candidate.key)
+            knownCheckouts.removeValue(forKey: candidate.key)
         }
     }
 
-    /// Reads the checkout's layout into the cache.
-    func cacheLayout(ofCheckoutAt root: URL) {
+    /// Makes the checkout known when another folder's listing already covered it, so no command ran there.
+    func rememberCheckout(at root: URL) {
         _ = getLayout(for: root)
     }
 
     func retainRepositoryLayout(_ layout: GitRepositoryLayout) {
-        let key = layout.workTreeRoot.standardizedFileURL.path
-        let gitDirectoryKey = layout.gitDir.standardizedFileURL.path
-        worktreeLayoutCacheAccessOrdinal &+= 1
-        var retains = worktreeLayoutCache[key]?.retainCountsByGitDirectory ?? [:]
-        retains[gitDirectoryKey, default: 0] += 1
-        worktreeLayoutCache[key] = CachedWorktreeLayout(
-            layout: layout,
-            accessOrdinal: worktreeLayoutCacheAccessOrdinal,
-            retainCountsByGitDirectory: retains,
-            isInvalidated: false
-        )
-        evictWorktreeLayoutsIfNeeded()
+        registerKnownCheckout(at: layout.workTreeRoot, retaining: layout.gitDir)
     }
 
     func releaseRepositoryLayout(
@@ -323,41 +336,31 @@ actor GitService {
     ) {
         let key = workTreeRoot.standardizedFileURL.path
         let gitDirectoryKey = expectedGitDirectory.standardizedFileURL.path
-        guard var cached = worktreeLayoutCache[key],
-              let existingCount = cached.retainCountsByGitDirectory[gitDirectoryKey],
+        guard var known = knownCheckouts[key],
+              let existingCount = known.retainCountsByGitDirectory[gitDirectoryKey],
               existingCount > 0
         else { return }
         if existingCount == 1 {
-            cached.retainCountsByGitDirectory.removeValue(forKey: gitDirectoryKey)
+            known.retainCountsByGitDirectory.removeValue(forKey: gitDirectoryKey)
         } else {
-            cached.retainCountsByGitDirectory[gitDirectoryKey] = existingCount - 1
+            known.retainCountsByGitDirectory[gitDirectoryKey] = existingCount - 1
         }
-        if cached.retainCount == 0 {
-            worktreeLayoutCache.removeValue(forKey: key)
+        if !known.isRetained {
+            knownCheckouts.removeValue(forKey: key)
         } else {
-            worktreeLayoutCache[key] = cached
+            knownCheckouts[key] = known
         }
-        evictWorktreeLayoutsIfNeeded()
-    }
-
-    /// Marks every cached layout as outdated, so its next use reads the disk again.
-    func invalidateLayoutCache() {
-        for key in Array(worktreeLayoutCache.keys) {
-            worktreeLayoutCache[key]?.isInvalidated = true
-        }
+        evictKnownCheckoutsIfNeeded()
     }
 
     #if DEBUG
-        func worktreeLayoutCacheSnapshotForTesting() -> WorktreeLayoutCacheSnapshot {
-            WorktreeLayoutCacheSnapshot(
-                entryCount: worktreeLayoutCache.count,
-                retainedPaths: Set(worktreeLayoutCache.compactMap { key, value in
-                    value.retainCount > 0 ? key : nil
+        func knownCheckoutSnapshotForTesting() -> KnownCheckoutSnapshot {
+            KnownCheckoutSnapshot(
+                entryCount: knownCheckouts.count,
+                retainedPaths: Set(knownCheckouts.compactMap { key, value in
+                    value.isRetained ? key : nil
                 }),
-                invalidatedPaths: Set(worktreeLayoutCache.compactMap { key, value in
-                    value.isInvalidated ? key : nil
-                }),
-                paths: Set(worktreeLayoutCache.keys)
+                paths: Set(knownCheckouts.keys)
             )
         }
     #endif
@@ -402,16 +405,16 @@ actor GitService {
         workspaceStateAuthority: GitWorkspaceStateAuthority = .shared,
         processTerminationGrace: Duration = GitService.gitProcessTerminationGrace,
         processSpawner: @escaping ProcessSpawner = GitService.defaultProcessSpawner,
-        worktreeLayoutCacheLimit: Int = 128,
+        knownCheckoutLimit: Int = 128,
         inheritedProcessEnvironment: [String: String] = ProcessInfo.processInfo.environment
     ) {
-        precondition(worktreeLayoutCacheLimit > 0)
+        precondition(knownCheckoutLimit > 0)
         self.gitExecutableURL = gitExecutableURL
         self.processAdmissionController = processAdmissionController
         self.workspaceStateAuthority = workspaceStateAuthority
         self.processTerminationGrace = processTerminationGrace
         self.processSpawner = processSpawner
-        self.worktreeLayoutCacheLimit = worktreeLayoutCacheLimit
+        self.knownCheckoutLimit = knownCheckoutLimit
         self.inheritedProcessEnvironment = inheritedProcessEnvironment
     }
 
@@ -607,6 +610,7 @@ actor GitService {
 
     /// Find the git repository root starting from the given path
     func findGitRoot(from path: URL) async throws -> URL? {
+        guard !isRemovedCheckout(at: path) else { return nil }
         let (stdout, _, exitCode) = try await runGit(
             ["rev-parse", "--show-toplevel"],
             at: path
@@ -636,6 +640,7 @@ actor GitService {
         if try await findGitRoot(from: path) != nil {
             return .worktree
         }
+        guard !isRemovedCheckout(at: path) else { return .nonGit }
         let (stdout, _, exitCode) = try await runGit(
             ["rev-parse", "--is-bare-repository"],
             at: path
@@ -958,7 +963,6 @@ actor GitService {
                         let benchmarkPostMutationStarted = benchmarkMutationFinished
                     #endif
 
-                    await invalidateLayoutCache()
                     let createdPath = mutationRequest.path.standardizedFileURL.path
                     let worktrees = try await listWorktrees(at: repoURL)
                     guard let created = worktrees.first(where: { $0.path == createdPath }) else {
@@ -3023,13 +3027,27 @@ actor GitService {
     }
 
     func switchGitBranch(_ request: GitBranchSwitchRequest, at repoURL: URL) async throws -> GitBranchSwitchResult {
-        let mutationKey = getLayout(for: repoURL)?.commonDir.standardizedFileURL.path
-            ?? repoURL.standardizedFileURL.path
-
-        return try await worktreeMutationCoordinator.withLock(key: mutationKey) { [weak self] in
-            guard let self else {
-                throw GitBranchSwitchError.unavailable("git service was released before branch switching")
+        let layout = try requireLayout(for: repoURL)
+        let repositoryKey = GitWorkspaceAuthorityRepositoryKey(layout: layout)
+        let checkout = ObservedCheckout(folder: repoURL, layout: layout, repositoryKey: repositoryKey)
+        return try await Self.$branchSwitchCheckout.withValue(checkout) {
+            try await worktreeMutationCoordinator.withLock(key: layout.commonDir.standardizedFileURL.path) { [weak self] in
+                guard let self else {
+                    throw GitBranchSwitchError.unavailable("git service was released before branch switching")
+                }
+                return try await performBranchSwitch(request, in: checkout, repositoryKey: repositoryKey)
             }
+        }
+    }
+
+    private func performBranchSwitch(
+        _ request: GitBranchSwitchRequest,
+        in checkout: ObservedCheckout,
+        repositoryKey: GitWorkspaceAuthorityRepositoryKey
+    ) async throws -> GitBranchSwitchResult {
+        let repoURL = checkout.folder
+        var didRunSwitch = false
+        do {
             try Self.validateLocalBranchName(request.branchName)
             try await requireLocalBranch(request.branchName, at: repoURL)
 
@@ -3042,6 +3060,7 @@ actor GitService {
                 actualHead: previousHead
             )
             if previousBranch == request.branchName {
+                try checkout.requireUnchanged()
                 return GitBranchSwitchResult(
                     rootPath: repoURL.standardizedFileURL.path,
                     repoRootPath: repoURL.standardizedFileURL.path,
@@ -3055,8 +3074,10 @@ actor GitService {
 
             try await requireBranchNotCheckedOutInAnotherWorktree(request.branchName, at: repoURL)
 
-            return try await withWorkspaceAuthorityMutation(at: repoURL, kind: .branchSwitch) {
+            try checkout.requireUnchanged()
+            return try await withWorkspaceAuthorityMutation(repositoryKey: repositoryKey, kind: .branchSwitch) {
                 let switchResult = try await self.runGit(["switch", "--no-guess", request.branchName], at: repoURL)
+                didRunSwitch = true
                 if switchResult.2 != 0 {
                     if Self.shouldFallbackFromGitSwitchError(switchResult.1) {
                         let checkoutResult = try await self.runGit(["checkout", request.branchName], at: repoURL)
@@ -3070,6 +3091,7 @@ actor GitService {
 
                 let newBranch = try await self.currentBranchOrNil(at: repoURL)
                 let newHead = try await self.getHeadSHA(at: repoURL)
+                try checkout.requireUnchanged()
                 guard newBranch == request.branchName else {
                     throw GitBranchSwitchError.gitRefused("Git reported success, but the checkout is now on \(newBranch ?? "detached HEAD") instead of \(request.branchName).")
                 }
@@ -3083,6 +3105,12 @@ actor GitService {
                     didSwitch: true
                 )
             }
+        } catch let error as CheckoutChangedError {
+            throw GitBranchSwitchError.unavailable(
+                didRunSwitch
+                    ? "The checkout at \(error.path) changed while RepoPrompt was switching branches, so its branch may have changed. Check which branch it is on now."
+                    : "The checkout at \(error.path) changed before RepoPrompt switched branches. Reload branches and try again."
+            )
         }
     }
 
@@ -3646,15 +3674,7 @@ actor GitService {
     /// object-store identity while `gitDir` owns this worktree's index.
     func resolveGitBlobRepository(containing workspaceRoot: URL) async throws -> GitRepositoryLayout? {
         guard let repositoryRoot = try await findGitRoot(from: workspaceRoot) else { return nil }
-        let standardizedRoot = repositoryRoot.standardizedFileURL
-        let key = standardizedRoot.path
-        let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: standardizedRoot)
-        if let layout {
-            cacheLayout(layout, forKey: key)
-        } else {
-            worktreeLayoutCache.removeValue(forKey: key)
-        }
-        return layout
+        return getLayout(for: repositoryRoot.standardizedFileURL)
     }
 
     // MARK: - Bounded Worktree Initialization Authority
@@ -4309,6 +4329,7 @@ actor GitService {
                 at: layout.workTreeRoot,
                 environment: environment,
                 stdin: nil,
+                observedCheckout: nil,
                 diagnosticRepositoryPath: layout.workTreeRoot.standardizedFileURL.path,
                 processQueueWaitMicroseconds: admissionLease.queueWaitMicroseconds,
                 stdoutByteLimit: 4096,
@@ -7023,8 +7044,22 @@ actor GitService {
         guard let layout = getLayout(for: repoURL) else {
             return try await operation()
         }
-        let token = await workspaceStateAuthority.beginMutation(
+        return try await withWorkspaceAuthorityMutation(
             repositoryKey: GitWorkspaceAuthorityRepositoryKey(layout: layout),
+            kind: kind,
+            correlationID: correlationID,
+            operation: operation
+        )
+    }
+
+    private func withWorkspaceAuthorityMutation<T>(
+        repositoryKey: GitWorkspaceAuthorityRepositoryKey,
+        kind: GitWorkspaceMutationKind,
+        correlationID: UUID? = nil,
+        operation: () async throws -> T
+    ) async throws -> T {
+        let token = await workspaceStateAuthority.beginMutation(
+            repositoryKey: repositoryKey,
             kind: kind,
             correlationID: correlationID
         )
@@ -7078,6 +7113,21 @@ actor GitService {
         )
     }
 
+    /// The checkout that a command in `repoURL` is prepared for. A known folder must still hold one.
+    private func observeCheckout(at repoURL: URL) throws -> ObservedCheckout {
+        let path = repoURL.standardizedFileURL.path
+        if let expected = Self.branchSwitchCheckout,
+           expected.folder.standardizedFileURL.path == path
+        {
+            try expected.requireUnchanged()
+            return expected
+        }
+        return try .observing(
+            knownCheckouts[path] == nil ? getLayout(for: repoURL) : requireLayout(for: repoURL),
+            at: repoURL
+        )
+    }
+
     private func runGitData(
         _ args: [String],
         at repoURL: URL,
@@ -7101,23 +7151,37 @@ actor GitService {
             environment["GIT_OPTIONAL_LOCKS"] = "0"
         }
 
+        let budgetURL = budgetRepoURL ?? repoURL
+        let repositoryKey: String
+        var observedCheckout: ObservedCheckout?
         switch repositoryBinding {
         case .inferred:
+            // Commands that don't need repo context (e.g., --no-index diffs) have no checkout to observe.
+            if requiresRepoContext {
+                observedCheckout = try observeCheckout(at: repoURL)
+            }
+            let budgetLayout = if let observedCheckout, budgetRepoURL == nil {
+                observedCheckout.layout
+            } else {
+                getLayout(for: budgetURL)
+            }
+            repositoryKey = (budgetLayout?.commonDir ?? budgetURL).standardizedFileURL.path
             // For gitfile worktrees, inject GIT_DIR and GIT_WORK_TREE to ensure
             // git commands operate in the correct context.
-            // Skip for commands that don't need repo context (e.g., --no-index diffs).
-            if requiresRepoContext, let layout = getLayout(for: repoURL), layout.isWorktree {
+            if let layout = observedCheckout?.layout, layout.isWorktree {
                 environment["GIT_DIR"] = layout.gitDir.path
                 environment["GIT_WORK_TREE"] = layout.workTreeRoot.path
             }
             environment.merge(env) { _, new in new }
         case let .exactObjectRead(layout):
+            repositoryKey = layout.commonDir.standardizedFileURL.path
             environment.merge(env) { _, new in new }
             environment = Self.capabilityBoundObjectReadEnvironment(
                 baseEnvironment: environment,
                 layout: layout
             )
         case let .exactWorktree(layout):
+            repositoryKey = layout.commonDir.standardizedFileURL.path
             environment.merge(env) { _, new in new }
             environment = Self.exactWorktreeEnvironment(
                 baseEnvironment: environment,
@@ -7125,16 +7189,6 @@ actor GitService {
             )
         }
 
-        let budgetURL = budgetRepoURL ?? repoURL
-        let repositoryKey = switch repositoryBinding {
-        case .inferred:
-            getLayout(for: budgetURL)?.commonDir.standardizedFileURL.path
-                ?? budgetURL.standardizedFileURL.path
-        case let .exactObjectRead(layout):
-            layout.commonDir.standardizedFileURL.path
-        case let .exactWorktree(layout):
-            layout.commonDir.standardizedFileURL.path
-        }
         let lease = try await processAdmissionController.acquire(
             repositoryKey: repositoryKey,
             priority: admissionPriority,
@@ -7147,6 +7201,7 @@ actor GitService {
                 at: repoURL,
                 environment: environment,
                 stdin: stdin,
+                observedCheckout: observedCheckout,
                 diagnosticRepositoryPath: budgetURL.standardizedFileURL.path,
                 processQueueWaitMicroseconds: lease.queueWaitMicroseconds,
                 stdoutByteLimit: stdoutByteLimit,
@@ -7616,6 +7671,7 @@ actor GitService {
         at repoURL: URL,
         environment: [String: String],
         stdin: Data?,
+        observedCheckout: ObservedCheckout?,
         diagnosticRepositoryPath: String,
         processQueueWaitMicroseconds: Int,
         stdoutByteLimit: Int?,
@@ -7695,6 +7751,8 @@ actor GitService {
                 do {
                     try lifecycleController.checkCancellationBeforeSpawn()
                     try physicalMutationGuard?.revalidate()
+                    // The checkout can change while the command waits for a process slot.
+                    try observedCheckout?.requireUnchanged()
                     let spawnInterval = GitProcessSpawnDiagnostics.beginSpawnInterval(
                         family: commandFamily,
                         priority: admissionPriority
@@ -7964,7 +8022,7 @@ actor GitService {
     private func resolveMainWorktreeRoot(
         for layout: GitRepositoryLayout,
         at repoURL: URL
-    ) async -> URL? {
+    ) async throws -> URL? {
         if let knownRoot = layout.knownMainWorktreeRoot {
             return knownRoot
         }
@@ -7974,14 +8032,17 @@ actor GitService {
             (["--git-dir", layout.commonDir.path, "config", "--worktree", "--path", "--get", "core.worktree"], layout.commonDir, false)
         ]
         for query in queries {
-            guard let result = try? await runGit(
-                query.arguments,
-                at: query.directory,
-                requiresRepoContext: query.requiresRepoContext
-            ), result.2 == 0
-            else {
+            let result: (String, String, Int32)
+            do {
+                result = try await runGit(
+                    query.arguments,
+                    at: query.directory,
+                    requiresRepoContext: query.requiresRepoContext
+                )
+            } catch where !(error is CheckoutChangedError) {
                 continue
             }
+            guard result.2 == 0 else { continue }
             let rawPath = result.0.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !rawPath.isEmpty else { continue }
 
@@ -8091,7 +8152,7 @@ actor GitService {
     ) async throws -> [GitWorktreeDescriptor] {
         let currentLayout = getLayout(for: currentRepoURL)
         let resolvedMainRoot: URL? = if let currentLayout {
-            await resolveMainWorktreeRoot(for: currentLayout, at: currentRepoURL)
+            try await resolveMainWorktreeRoot(for: currentLayout, at: currentRepoURL)
         } else {
             nil
         }
