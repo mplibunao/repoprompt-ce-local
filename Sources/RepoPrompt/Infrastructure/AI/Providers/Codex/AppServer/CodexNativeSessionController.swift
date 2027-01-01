@@ -127,6 +127,9 @@ protocol CodexSessionControlling: AnyObject {
     /// The Codex process whose descendants may own this controller's RepoPrompt MCP route, or nil
     /// when the controller cannot name one.
     func routingProcessID() async -> pid_t?
+    /// Whether the connection closed without a planned shutdown. A request can fail before the event
+    /// stream ends, and its error alone doesn't always tell the two apart.
+    var hasObservedUnexpectedTransportEnd: Bool { get }
     var events: AsyncStream<CodexNativeSessionController.Event> { get }
 
     func ensureEventsStreamReady()
@@ -206,6 +209,10 @@ extension CodexSessionControlling {
 
     func routingProcessID() async -> pid_t? {
         nil
+    }
+
+    var hasObservedUnexpectedTransportEnd: Bool {
+        false
     }
 
     func outstandingBlockingNativeToolCallNames() async -> [String] {
@@ -948,6 +955,10 @@ final class CodexNativeSessionController {
     private var isBindingSession = false
     private var bufferedInbound: [BufferedInbound] = []
     private let maxBufferedInbound = 128
+
+    var hasObservedUnexpectedTransportEnd: Bool {
+        withEventsStateLock { didHandleTransportEnd }
+    }
 
     var events: AsyncStream<Event> {
         eventsStream

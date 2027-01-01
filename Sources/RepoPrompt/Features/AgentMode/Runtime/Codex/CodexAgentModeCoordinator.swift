@@ -463,6 +463,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         var bufferedCompletion: BufferedCodexTurnCompletion?
     }
 
+    /// A caller's exclusive use of a tab's Codex controller until its start is published or fails.
+    private struct CodexStartupClaim {
+        let sessionID: ObjectIdentifier
+        let token: UUID
+        /// The open run that the startup prepares a connection for, or nil when the startup's caller ends the
+        /// run itself after a failure.
+        let joinedRun: AgentRunOwnership?
+        /// Ends a wait whose result only a run that is still open needs.
+        var leaveWait: (() -> Void)?
+    }
+
     private final class CodexControllerRetirementClaim {
         weak var controller: (any CodexSessionControlling)?
 
@@ -522,7 +533,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     private var codexControllerRetirementTaskByTabID: [UUID: (generation: UUID, task: Task<Void, Never>)] = [:]
     private var codexControllerRetirementClaims: [ObjectIdentifier: CodexControllerRetirementClaim] = [:]
     private var pendingCodexStartsByTabID: [UUID: PendingCodexStart] = [:]
-    private var codexStartupClaimsByTabID: [UUID: (sessionID: ObjectIdentifier, token: UUID)] = [:]
+    private var codexStartupClaimsByTabID: [UUID: CodexStartupClaim] = [:]
     /// By the controller that sent the request.
     private var codexUnansweredStarts: [ObjectIdentifier: CodexUnansweredStart] = [:]
     private var codexRecoveringTurnsByTabID: [UUID: CodexRecoveringTurn] = [:]
@@ -2745,8 +2756,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
     /// Runs a control-plane command. `compactionID` names the `/compact` the session accepted; the
     /// compaction begins only while that record is still pending for the same chat. Returns nil when the
-    /// result has no place in the chat any more: the compaction no longer belongs to it, or the chat left
-    /// Codex while the command ran.
+    /// result has no place in the chat any more: the compaction no longer belongs to it, the chat left
+    /// Codex while the command ran, or the run's own error already says that Codex's process ended.
     func executeNativeSlashCommand(
         _ command: NativeSlashCommand,
         argumentsText: String,
@@ -2889,7 +2900,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         session: AgentTabSession,
         selectedWorkflow: AgentWorkflowDefinition?,
         semanticRunState: AgentSessionRunState?
-    ) async -> NativeSlashCommandExecutionResult {
+    ) async -> NativeSlashCommandExecutionResult? {
         let effectiveRunState = semanticRunState ?? session.runState
         if let message = nativeSlashCommandAvailabilityMessage(
             .goal,
@@ -2902,11 +2913,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         if session.codexController == nil, hasKnownCodexThread(session) {
             session.codexNeedsReconnect = true
         }
+        let joinedRun = effectiveRunState.isActive ? session.activeRunOwnership : nil
         let readiness = await ensureCodexNativeSession(
             session: session,
             deferReconnectForCurrentActiveTurn: effectiveRunState.isActive,
-            semanticRunState: effectiveRunState
+            semanticRunState: effectiveRunState,
+            joinedRun: joinedRun
         )
+        if runWasEndedByCodexProcessExit(joinedRun, in: session) {
+            return nil
+        }
         defer {
             scheduleCodexIdleShutdownIfNeeded(
                 for: session,
@@ -4565,7 +4581,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
 
     /// Starts or resumes the thread on `controller`. A resume that failed because Codex cannot find
     /// its rollout retries as a fresh thread when the caller allows it and `canRetryWithoutResume`
-    /// still holds once the failure arrives; otherwise the resume's own error is thrown. An error of
+    /// holds for that failure once it arrives; otherwise the resume's own error is thrown. An error of
     /// that fresh attempt is thrown as `CodexFreshStartFallbackFailure`, except a cancellation.
     private func startCodexNativeSession(
         controller: any CodexSessionControlling,
@@ -4575,7 +4591,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         reasoningEffort: String?,
         serviceTier: String?,
         allowMissingRolloutFallback: Bool,
-        canRetryWithoutResume: () -> Bool
+        canRetryWithoutResume: (Error) -> Bool
     ) async throws -> CodexNativeSessionStartResult {
         do {
             let ref = try await controller.startOrResume(
@@ -4593,7 +4609,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         } catch {
             guard allowMissingRolloutFallback,
                   Self.shouldRetryCodexStartWithoutResume(existingRef: existingRef, error: error),
-                  canRetryWithoutResume()
+                  canRetryWithoutResume(error)
             else {
                 throw error
             }
@@ -5945,11 +5961,16 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         codexSignInRecoveriesByTabID.removeValue(forKey: tabID)?.task.cancel()
     }
 
-    /// Nil when the caller is cancelled. The work itself goes on.
+    /// Nil when the caller is cancelled, or when the run that the startup of `session` joined ends with
+    /// Codex's process. The work itself goes on.
     private func valueUnlessCancelled<Value: Sendable>(
+        duringStartupOf session: AgentTabSession? = nil,
         of work: @escaping @MainActor () async -> Value
     ) async -> Value? {
         let (results, continuation) = AsyncStream<Value>.makeStream()
+        if let session {
+            codexStartupClaimsByTabID[session.tabID]?.leaveWait = { continuation.finish() }
+        }
         Task {
             await continuation.yield(work())
             continuation.finish()
@@ -6611,6 +6632,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     /// the enclosing routing wait publishes it only once the run's MCP route is confirmed.
     /// `preserveExistingRunID` is for the watchdog, which reconnects a run that is still open. The start
     /// must then also resume the saved thread, and fails if Codex opens any other.
+    /// `joinedRun` is the open run that the caller only adds to. The caller leaves that run open after a
+    /// failure, so this ends it if Codex's process exits.
     @discardableResult
     func ensureCodexNativeSession(
         session: AgentTabSession,
@@ -6621,6 +6644,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         preserveExistingRunID: Bool = false,
         skipResumeWhenNoPriorCodexHistory: Bool = false,
         semanticRunState: AgentSessionRunState? = nil,
+        joinedRun: AgentRunOwnership? = nil,
         startupClaimToken: UUID? = nil
     ) async -> CodexNativeReadinessOutcome {
         let managedSessionFence = CodexManagedSessionFence.shared
@@ -6640,7 +6664,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             // A recursive call whose startup already released its claim has nothing left to start.
             guard startupClaimToken == nil else { return .superseded }
             claimToken = UUID()
-            codexStartupClaimsByTabID[session.tabID] = (sessionID, claimToken)
+            codexStartupClaimsByTabID[session.tabID] = .init(sessionID: sessionID, token: claimToken, joinedRun: joinedRun)
             ownsClaim = true
         }
         defer {
@@ -6672,7 +6696,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 if let runID = session.runID {
                     await ensureCodexToolTrackingForReadySessionIfNeeded(for: session, runID: runID)
                 }
-                return codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry)
+                #if DEBUG
+                    await testReadySessionToolTrackingGate?()
+                #endif
+                return await codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry, joinedRun: joinedRun)
             }
             if invalidateCodexControllerForReconnect(
                 session: session,
@@ -6688,6 +6715,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     preserveExistingRunID: preserveExistingRunID,
                     skipResumeWhenNoPriorCodexHistory: false,
                     semanticRunState: semanticRunState,
+                    joinedRun: joinedRun,
                     startupClaimToken: claimToken
                 )
             }
@@ -6940,26 +6968,18 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     }
 
                     // Each chat has its own Codex process, so the turn ended with it, and the next
-                    // message resumes the thread in a new one. While a caller holds the startup claim,
-                    // it uses the controller: a send reports the failure, and otherwise the watchdog
-                    // ends the run.
-                    guard !hasCodexStartupClaim(for: session),
-                          invalidateCodexControllerForReconnect(
-                              session: session,
-                              expectedController: controller,
-                              source: "unexpected-stream-end",
-                              cancelEventTask: false,
-                              preserveRunID: true
-                          )
-                    else { return }
-                    await finalizeCodexRun(
+                    // message resumes the thread in a new one. A startup that joined no run holds the
+                    // claim for a caller that ends the run itself.
+                    if let claim = codexStartupClaimsByTabID[session.tabID], claim.sessionID == ObjectIdentifier(session),
+                       claim.joinedRun != ownership
+                    {
+                        return
+                    }
+                    await endRunOfExitedCodexProcess(
                         session,
-                        turnStatus: .failed,
-                        reason: "unexpected-stream-end",
-                        errorMessage: Self.codexProcessEndedMessage,
-                        failureReason: .processCrash,
-                        deleteDeferredFilesWhenFailureHasNoInFlight: true,
-                        expectedOwnership: ownership
+                        ownership: ownership,
+                        controller: controller,
+                        cancelEventTask: false
                     )
                 }
             }
@@ -6998,6 +7018,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 preserveExistingRunID: preserveExistingRunID,
                 skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
                 semanticRunState: semanticRunState,
+                joinedRun: joinedRun,
                 startupClaimToken: claimToken
             )
         }
@@ -7032,6 +7053,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
 
             await lease.providerInitializationStarted(provider: AgentProviderKind.codexExec.rawValue)
+            // The wait for the lease can outlast the process, and nothing may start another one for a run that
+            // has ended.
+            guard !runWasEndedByCodexProcessExit(joinedRun, in: session) else {
+                await lease.failAndRelease()
+                return .superseded
+            }
             session.codexNativeStartupDisposition = nil
             // Only a start whose routing wait runs is staged. An inactive caller awaits no routing and
             // publishes its start as it always has. Without the caller's run ID, recovery takes a
@@ -7045,6 +7072,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 preserveExistingRunID: preserveExistingRunID,
                 skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory,
                 semanticRunState: effectiveRunState,
+                joinedRun: joinedRun,
                 startupClaimToken: claimToken
             )
 
@@ -7207,7 +7235,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 )
                 await lease.releaseWithoutRoutingWait()
             }
-            return codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry)
+            return await codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry, joinedRun: joinedRun)
         }
         guard requiresTransportStart else {
             let readyController = session.codexController
@@ -7239,7 +7267,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             else {
                 return .superseded
             }
-            return codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry)
+            return await codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry, joinedRun: joinedRun)
         }
 
         let preferenceGenerationAtStart = session.codexToolPreferencesGeneration
@@ -7254,7 +7282,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             skipResumeWhenNoPriorCodexHistory: skipResumeWhenNoPriorCodexHistory
         )
         guard let startController = session.codexController else {
-            return codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry)
+            return await codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry, joinedRun: joinedRun)
         }
         let startControllerGeneration = session.codexControllerGeneration
         // The controller whose start produced the error the catch below reports.
@@ -7327,7 +7355,28 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 )
                 await ensureCodexToolTrackingForReadySessionIfNeeded(for: session, runID: runID)
             }
-            return codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry)
+            return await codexReadinessOutcomeAfterStartup(session: session, runAttemptID: runAttemptIDAtEntry, joinedRun: joinedRun)
+        }
+        // The failure handling tells a failed fresh attempt from a failed resume by the error's type, so
+        // every error leaves here as it was thrown.
+        func startCandidate(
+            _ controller: any CodexSessionControlling,
+            generation: UUID
+        ) async throws -> CodexNativeReadinessOutcome {
+            let result = try await startCodexNativeSession(
+                controller: controller,
+                existingRef: existingRef,
+                baseInstructions: basePrompt,
+                model: selection.model,
+                reasoningEffort: selection.reasoningEffort,
+                serviceTier: selection.serviceTier,
+                allowMissingRolloutFallback: allowMissingRolloutFallback,
+                canRetryWithoutResume: { error in
+                    startIsCurrent(on: controller, generation: generation)
+                        && (joinedRun == nil || !Self.startShowsCodexProcessExit(on: controller, error: error))
+                }
+            )
+            return await completeStart(result, on: controller, generation: generation)
         }
         // A start's failure belongs to the controller and attempt it began under. Once either was
         // replaced while the start was suspended, the failure is obsolete: it reports superseded
@@ -7378,19 +7427,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             }
         }
         do {
-            let startResult = try await startCodexNativeSession(
-                controller: startController,
-                existingRef: existingRef,
-                baseInstructions: basePrompt,
-                model: selection.model,
-                reasoningEffort: selection.reasoningEffort,
-                serviceTier: selection.serviceTier,
-                allowMissingRolloutFallback: allowMissingRolloutFallback,
-                canRetryWithoutResume: { startIsCurrent(on: startController, generation: startControllerGeneration) }
-            )
-            return await completeStart(startResult, on: startController, generation: startControllerGeneration)
+            return try await startCandidate(startController, generation: startControllerGeneration)
         } catch {
             guard failedCandidateIsCurrent() else { return .superseded }
+            if let ended = await endJoinedRunIfCodexProcessExited(joinedRun, in: session, on: startController, startError: error) {
+                return ended
+            }
             // What Codex or the controller reported last. It decides whether the controller is
             // retired and whether the start timed out.
             var controllerError: Error = error
@@ -7405,7 +7447,7 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 // The refresh can take minutes. A stopped run leaves it early and releases the startup claim,
                 // so the next message isn't turned away. A cancelled start whose run goes on needs the result.
                 let refreshing = Task { [authRecovery] in await authRecovery.refreshManagedAccount() }
-                var refresh = await valueUnlessCancelled { await refreshing.value }
+                var refresh = await valueUnlessCancelled(duringStartupOf: session) { await refreshing.value }
                 if refresh == nil, failedCandidateIsCurrent() {
                     refresh = await refreshing.value
                 }
@@ -7436,24 +7478,17 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     }
                     failedCandidateController = recoveredController
                     failedCandidateControllerGeneration = session.codexControllerGeneration
-                    let recoveredControllerGeneration = failedCandidateControllerGeneration
                     do {
-                        let recoveredStartResult = try await startCodexNativeSession(
-                            controller: recoveredController,
-                            existingRef: existingRef,
-                            baseInstructions: basePrompt,
-                            model: selection.model,
-                            reasoningEffort: selection.reasoningEffort,
-                            serviceTier: selection.serviceTier,
-                            allowMissingRolloutFallback: allowMissingRolloutFallback,
-                            canRetryWithoutResume: { startIsCurrent(on: recoveredController, generation: recoveredControllerGeneration) }
-                        )
-                        return await completeStart(
-                            recoveredStartResult,
-                            on: recoveredController,
-                            generation: recoveredControllerGeneration
-                        )
+                        return try await startCandidate(recoveredController, generation: failedCandidateControllerGeneration)
                     } catch {
+                        if let ended = await endJoinedRunIfCodexProcessExited(
+                            joinedRun,
+                            in: session,
+                            on: recoveredController,
+                            startError: error
+                        ) {
+                            return ended
+                        }
                         controllerError = error
                     }
                 }
@@ -7502,13 +7537,103 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         failureReason: .agentError
     )
 
+    /// The exit has already ended the run that the startup joined.
+    private static let processExitedStartupFailure = CodexStartupFailure(
+        phase: .nativeStart,
+        message: codexProcessEndedMessage,
+        failureReason: .processCrash,
+        isSettled: true
+    )
+
+    /// Whether a start shows that Codex's process ended. The other transport errors don't by
+    /// themselves: they also follow a planned shutdown, and a process that never ran. A start without
+    /// an error has only its closed connection to show it.
+    private static func startShowsCodexProcessExit(on controller: any CodexSessionControlling, error: Error?) -> Bool {
+        if let error {
+            let cause = (error as? CodexFreshStartFallbackFailure)?.underlyingError ?? error
+            if case CodexAppServerClient.ClientError.processExited = cause {
+                return true
+            }
+        }
+        return controller.hasObservedUnexpectedTransportEnd
+    }
+
+    /// Whether `run` has ended because Codex's process exited, which its error already reports.
+    private func runWasEndedByCodexProcessExit(_ run: AgentRunOwnership?, in session: AgentTabSession) -> Bool {
+        guard let run, let revision = session.lastTerminalCommitRevision else { return false }
+        return revision.ownership == run && revision.failureReason == .processCrash
+    }
+
+    /// Ends the run whose Codex process exited, with one error. The event stream and a failed request
+    /// can both report the exit, in either order. The first retires the controller, and the second finds
+    /// it gone and gets false.
+    @discardableResult
+    private func endRunOfExitedCodexProcess(
+        _ session: AgentTabSession,
+        ownership: AgentRunOwnership,
+        controller: any CodexSessionControlling,
+        cancelEventTask: Bool = true
+    ) async -> Bool {
+        guard session.activeRunOwnership == ownership,
+              let installed = session.codexController,
+              Self.sameCodexControllerInstance(installed, controller)
+        else { return false }
+        // The error would count as the reply to an unsent message above it, so those go back first. Retiring
+        // the controller then returns the queue, which is older and belongs above them in the message box.
+        let gate = session.codexDispatchSerialGate
+        let stoppedTicket = gate.stopWaitingSubmissions(excluding: session.unresolvedStartupTicket, reason: .processExited)
+        let runID = session.runID
+        invalidateCodexControllerForReconnect(
+            session: session,
+            expectedController: controller,
+            source: "unexpected-stream-end",
+            cancelEventTask: cancelEventTask,
+            preserveRunID: true
+        )
+        await finalizeCodexRun(
+            session,
+            turnStatus: .failed,
+            reason: "unexpected-stream-end",
+            errorMessage: Self.codexProcessEndedMessage,
+            failureReason: .processCrash,
+            deleteDeferredFilesWhenFailureHasNoInFlight: true,
+            expectedOwnership: ownership
+        )
+        if let stoppedTicket {
+            gate.reportStoppedSteers(after: stoppedTicket)
+        }
+        // A startup that goes on waiting for a sign-in, or for this process to route, would hold its claim
+        // and turn the next message away.
+        codexStartupClaimsByTabID[session.tabID]?.leaveWait?()
+        if let runID {
+            await MCPRoutingWaiter.notifyFailed(runID: runID)
+        }
+        return true
+    }
+
+    /// An exited process can have written anything last, so a joined run ends before its start's error
+    /// is read as a missing thread or an expired sign-in.
+    private func endJoinedRunIfCodexProcessExited(
+        _ joinedRun: AgentRunOwnership?,
+        in session: AgentTabSession,
+        on controller: any CodexSessionControlling,
+        startError: Error?
+    ) async -> CodexNativeReadinessOutcome? {
+        guard let joinedRun, Self.startShowsCodexProcessExit(on: controller, error: startError),
+              await endRunOfExitedCodexProcess(session, ownership: joinedRun, controller: controller)
+        else { return nil }
+        return .failed(Self.processExitedStartupFailure)
+    }
+
     /// The outcome for a startup path that finished without an error. A usable controller must
     /// report an active thread; one that does not is a thread-identity failure rather than a
-    /// silent return the send path would later misreport.
+    /// silent return the send path would later misreport. A connection that has closed still has its
+    /// thread, and the event reader can be a moment behind, so a joined run ends here.
     private func codexReadinessOutcomeAfterStartup(
         session: AgentTabSession,
-        runAttemptID: UUID?
-    ) -> CodexNativeReadinessOutcome {
+        runAttemptID: UUID?,
+        joinedRun: AgentRunOwnership?
+    ) async -> CodexNativeReadinessOutcome {
         // Startup suspends, and the run it began under can end and a successor take the session;
         // the controller installed now belongs to whichever attempt is current.
         guard session.activeRunAttemptID == runAttemptID else { return .superseded }
@@ -7518,6 +7643,9 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                 message: "Codex startup failed: no native session controller was available after startup.",
                 failureReason: .agentError
             ))
+        }
+        if let ended = await endJoinedRunIfCodexProcessExited(joinedRun, in: session, on: controller, startError: nil) {
+            return ended
         }
         guard controller.hasActiveThread else {
             return .failed(CodexStartupFailure(
@@ -7783,7 +7911,8 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
             session: session,
             policyAlreadyInstalled: policyAlreadyInstalled,
             deferReconnectForCurrentActiveTurn: wasRunAlreadyActive,
-            skipResumeWhenNoPriorCodexHistory: !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend
+            skipResumeWhenNoPriorCodexHistory: !wasRunAlreadyActive && !hadResumeEligibleCodexHistoryBeforeSend,
+            joinedRun: wasRunAlreadyActive ? ownershipAtSendEntry : nil
         )
         if Task.isCancelled || {
             if case .cancelled = readiness {

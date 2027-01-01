@@ -620,6 +620,23 @@ import XCTest
         }
     }
 
+    /// Written out instead of read from the app, so that a changed wording fails the tests.
+    let startupTestProcessEndedMessage =
+        "Codex's process ended before it finished. The conversation is kept. Send a message to continue."
+
+    /// What a request gets when Codex's process exits, with the last text that the process wrote.
+    func startupTestProcessExit(lastOutput: String) -> CodexAppServerClient.ClientError {
+        .processExited(.init(
+            executablePath: "/usr/local/bin/codex",
+            launchDirectory: "/tmp",
+            pid: 4242,
+            status: .exited(code: 1),
+            stderrTail: Data(lastOutput.utf8),
+            stderrWasTruncated: false,
+            stderrWasSettled: true
+        ))
+    }
+
     /// Gives `session` prior Codex history whose saved thread needs a reconnect, as a restored or
     /// previously used session has; `nil` identifiers model a saved thread missing them.
     @MainActor
@@ -1431,17 +1448,28 @@ import XCTest
             continuation: AsyncStream<CodexNativeSessionController.Event>.Continuation
         )?
         private var lostTransport = false
+        var hasObservedUnexpectedTransportEnd: Bool {
+            lostTransport
+        }
+
+        /// Every objective that reached the controller. Setting one always fails.
+        private(set) var goalObjectives: [String] = []
 
         /// Does what the real controller does when its process exits: reports the closed transport,
-        /// ends `liveEvents`, and refuses every later start.
-        func loseTransport() {
+        /// ends `liveEvents`, and refuses every later start. Without `endsEvents`, whoever reads the events
+        /// hasn't noticed yet.
+        func loseTransport(endsEvents: Bool = true) {
             lostTransport = true
+            guard endsEvents else { return }
             liveEvents?.continuation.yield(.error("Codex transport closed unexpectedly."))
             liveEvents?.continuation.finish()
         }
 
+        private(set) var hasListener = false
+
         var events: AsyncStream<CodexNativeSessionController.Event> {
-            liveEvents?.stream ?? AsyncStream { _ in }
+            hasListener = true
+            return liveEvents?.stream ?? AsyncStream { _ in }
         }
 
         func ensureEventsStreamReady() {}
@@ -1651,7 +1679,8 @@ import XCTest
             nil
         }
 
-        func setThreadGoalObjective(_: String) async throws -> CodexNativeSessionController.ThreadGoal {
+        func setThreadGoalObjective(_ objective: String) async throws -> CodexNativeSessionController.ThreadGoal {
+            goalObjectives.append(objective)
             throw CancellationError()
         }
 

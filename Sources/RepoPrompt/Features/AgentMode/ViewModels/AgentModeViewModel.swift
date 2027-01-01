@@ -6582,7 +6582,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// the run keeps its owner and result, and cancellation or supersession adds nothing.
     private func reconnectActiveCodexSession(_ session: TabSession) async {
         let ownership = session.activeRunOwnership
-        let outcome = await codexCoordinator.ensureCodexNativeSession(session: session)
+        let outcome = await codexCoordinator.ensureCodexNativeSession(session: session, joinedRun: ownership)
         guard let failure = outcome.failure,
               !failure.isSettled,
               sessions[session.tabID] === session,
@@ -18593,7 +18593,22 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 }
                 return true
             }
-            gate.onStop(dispatchTicket) { returnUnsentMessage(after: .cancelled) }
+            func takeBack(_ reason: TabSession.CodexDispatchSerialGate.StopReason) {
+                switch reason {
+                case .userStop:
+                    returnUnsentMessage(after: .cancelled)
+                case .processExited where origin.isMCPDispatch:
+                    // The run's error comes next, and would count as the reply to a message that is still there.
+                    if delivery.state == .unsent, delivery.matches(session) {
+                        withdrawUnsentCodexRequests([userItem.id], from: session)
+                    }
+                    returnUnsentMessage(after: .failed(message: "Codex's process ended before this message was sent."))
+                case .processExited:
+                    // The run's error says what happened, so the message box shows no notice.
+                    returnUnsentMessage(after: .failed(message: ""))
+                }
+            }
+            gate.onStop(dispatchTicket, takeBack)
             if startupTicket != nil {
                 // A stop cancels the start, and the send then returns its message.
                 _ = gate.claimSubmission(dispatchTicket)
@@ -18631,7 +18646,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 let originalAttempt = session.activeRunAttemptID
                 if gateTurnGranted, dispatchStartupTicket == nil {
                     // A message that joins a run has no startup ticket for a stop to cancel.
-                    gate.onStop(dispatchTicket, whilePreparing: true) { returnUnsentMessage(after: .cancelled) }
+                    gate.onStop(dispatchTicket, whilePreparing: true, takeBack)
                 }
                 if !origin.isMCPDispatch, dispatchStartupTicket?.isUnresolved == true {
                     dispatchStartupTicket?.returnMessageOfFailedStart = { returnUnsentMessage(after: .failed(message: $0)) }

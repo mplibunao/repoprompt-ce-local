@@ -469,7 +469,7 @@ final class AgentChatTitlebarSafetyTests: XCTestCase {
             session.selectedAgent = .codexExec
             XCTAssertNotNil(session.installStartupTicketIfAbsent())
             var hadRouting: [Bool] = []
-            session.codexDispatchSerialGate.onStop(session.codexDispatchSerialGate.issueTicket()) {
+            session.codexDispatchSerialGate.onStop(session.codexDispatchSerialGate.issueTicket()) { _ in
                 hadRouting.append(window.mcpServer.tabContextByConnectionID[connectionID] != nil)
             }
 

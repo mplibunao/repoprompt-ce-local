@@ -7,7 +7,7 @@ An agent that waits for a message Codex never answered gets that message's own r
 | Item | Outcome | Agent session | Commits |
 | --- | --- | --- | --- |
 | 1. The watchdog decides an unanswered start (#737) | done | pair · Orchestrate 1/2: #737 unanswered start belongs to its watchdog | `fix(codex): give a message that Codex never answers its own result` |
-| 2. A process exit during preparation ends the run (#697) | pending | | |
+| 2. A process exit during preparation ends the run (#697) | done | pair · Orchestrate 2/2: #697 process exit during preparation ends the run | `fix(codex): end a run whose process exits while the chat prepares a command` |
 
 ## The base of the plan
 
@@ -37,3 +37,24 @@ An agent that waits for a message Codex never answered gets that message's own r
 - The deferrals about runs and sends are faults that `main` already had. None has an issue yet.
 - Not covered by a test: a start that someone cancels while its run goes on, and the recheck after the turn is installed.
 - Not checked yet: the debug app, with the stand-in that leaves one message unanswered.
+
+## 2. A process exit during preparation ends the run (#697)
+
+- Decision: whichever notices the exit first ends the run: the event reader, the request that fails, or the check before a connection counts as ready. All three use one function, and it retires the connection, so the second finds nothing to do. Source: approved plan.
+- Decision: a startup records the open run that it prepares a connection for. Only such a run ends here. An initial start, a sign-in, a compaction and the watchdog still report their own failures. Source: approved plan.
+- Decision: an exit counts only if Codex's client names it or the controller recorded an unplanned end of its connection. "Process not running" also follows a planned shutdown, so that error alone leaves the run open. Source: approved plan.
+- Decision: messages that were never sent go back to the message box before the run's error is added, because the error would count as the reply to a message above it. An agent's own follow-up stays out of the message box: the agent gets an error that says it wasn't sent, and the chat keeps a copy. Source: approved plan.
+- Decision: the message being prepared goes back too when the runner has already taken over its stop handler. After Stop the send returns that message itself, but after an exit it would have stayed in the chat. Source: a failed test of this item.
+- Decision: the exit also ends a wait for a sign-in refresh and for the run's MCP route, so the startup gives up its claim and the next message isn't turned away. Source: review finding.
+- Decision: a `/goal` command whose run ended this way doesn't add a second error. Source: approved plan.
+- Evidence: 242 tests in seven suites, 0 failures (`AgentChatTitlebarSafetyTests` 19, `AgentRunStartupSnapshotTests` 87, `AgentRunStartupTicketTests` 43, `CodexBoundedThreadSnapshotTests` 17, `CodexMCPRoutingReadinessTests` 38, `CodexStartupSettlementTests` 15, `CodexThreadBindingReadinessTests` 23), run after the refactor. Lint and the product build pass.
+- Evidence: without this change the four tests of the fix fail: the run goes on without its process, unsent messages stay in the chat, the agent that sent a follow-up gets no answer, and `/goal` adds a second error. The two controls pass: a reconnect error that isn't an exit leaves the run open, and an initial start reports its own failure.
+- Evidence: each of 21 protections was switched off on its own, and each one failed the test that covers it. After the refactor the nine at the moved code failed again.
+- Decision: the refactor pass gave the two starts of a connection one function and the exit check one method, and gave the two questions about an exit names that differ. It left `completeStart` a function of its own, because merging it would make one function of about 70 lines. Source: refactor review.
+- Decision: an automated follow-up is withdrawn before the run's error, and again after it, where the second time does nothing. After Stop the later one is the only one, so both stay. Source: orchestrator judgment, the two refactor reviewers disagreed.
+- Deferral: two reviewers checked the change twice. One approved it with optional notes. The other still asked for a check of the connection before a routed start is published and after a sign-in refresh. Each case needs a process that exits just before that step, while the event reader hasn't noticed it yet. At the routed start the run still ends, but it can show the routing error instead. After the refresh the run goes on with a new connection, as it does after any refresh. Source: orchestrator judgment.
+- Deferral: a message sent in the instant between the crash result and the end of the old startup's cleanup is turned away. Sending it again works.
+- Deferral: a request that fails with "process not running" or a write error before the controller has recorded the end leaves the run open, as before.
+- Deferral: if Codex reports a failed turn just before its process exits, the run ends with that turn's error, and a `/goal` being prepared adds its own. `main` does the same.
+- Every exit in the tests is synthetic. They don't show how long a run takes to fail after a real process ends.
+- Not checked yet: the debug app, with a Codex process that is ended while the chat prepares a follow-up, a goal and a reopened chat.

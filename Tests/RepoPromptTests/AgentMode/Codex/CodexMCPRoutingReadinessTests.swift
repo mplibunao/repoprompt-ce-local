@@ -1761,6 +1761,265 @@ import XCTest
             }
         }
 
+        /// Codex's process can exit while the chat still prepares a follow-up, or while a new connection for it
+        /// starts. The run fails at once, whether the event stream or the request reports the exit first. What
+        /// was typed goes back once, in order and above newer typing, and the next message resumes the thread.
+        func testProcessExitDuringFollowUpPreparationReturnsTheDraft() async throws {
+            enum FirstSign: CaseIterable {
+                case streamEndBeforeTheConnectionIsUsed
+                case streamEndOfANewConnection
+                case failedRequestOfANewConnection
+            }
+            for firstSign in FirstSign.allCases {
+                let label = "\(firstSign)"
+                let requestFailsFirst = firstSign == .failedRequestOfANewConnection
+                let controllers = StartupTestCodexControllerRecorder()
+                try await withRoutingFixture(routesOnPolicyInstall: true, controllers: controllers) { fixture in
+                    let session = fixture.session
+                    let registration = try await fixture.activateMCPControl(startPending: false)
+                    fixture.controller.liveEvents = AsyncStream.makeStream()
+                    let first = try fixture.submit("first")
+                    try await startupTestJoin(first.task)
+                    let owner = try XCTUnwrap(session.activeRunOwnership, label)
+                    let startHold: StartupTestHeldGate
+                    if firstSign == .streamEndBeforeTheConnectionIsUsed {
+                        startHold = StartupTestHeldGate()
+                        fixture.cleanup.heldGates.append(startHold)
+                        fixture.viewModel.test_beforeStartMessageAugmentation = { [startHold] _ in await startHold.wait() }
+                    } else {
+                        startHold = fixture.holdNextConnection(
+                            failingWith: requestFailsFirst ? startupTestProcessExit(lastOutput: "") : nil
+                        )
+                    }
+                    // Only the chat on screen shows why a message came back.
+                    fixture.viewModel.test_setCurrentTabIDOverride(fixture.tabID)
+                    let texts = ["second", "third"]
+                    let images = texts.map { AgentImageAttachment(source: .url("https://example.invalid/\($0).png")) }
+                    for (text, image) in zip(texts, images) {
+                        session.pendingImageAttachments = [image]
+                        XCTAssertEqual(fixture.viewModel.submitUserTurn(text: text, tabID: fixture.tabID), .submitted, label)
+                    }
+                    try await startupTestEventually { startHold.isWaiting }
+                    fixture.viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                    let exited = try XCTUnwrap(controllers.controllers.last, label)
+
+                    if requestFailsFirst {
+                        startHold.release()
+                    } else {
+                        exited.loseTransport()
+                    }
+                    try await fixture.expectProcessExitResult(of: owner, registration: registration, label: label)
+                    XCTAssertEqual(startHold.isWaiting, !requestFailsFirst, "\(label): the run waited for the request")
+                    let revision = session.lastTerminalCommitRevision
+
+                    // The second sign of the same exit.
+                    if requestFailsFirst {
+                        exited.loseTransport()
+                    } else {
+                        startHold.release()
+                    }
+                    try await startupTestEventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+                    XCTAssertEqual(session.lastTerminalCommitRevision, revision, label)
+                    XCTAssertEqual(fixture.errorTexts, [startupTestProcessEndedMessage], label)
+                    XCTAssertEqual(session.draftText, "second\nthird\ntyped since", label)
+                    XCTAssertEqual(fixture.viewModel.draftRestorationEvent?.message, "", "\(label): a second notice")
+                    XCTAssertEqual(session.pendingImageAttachments, images, label)
+                    XCTAssertEqual(session.items.filter { $0.kind == .user }.map(\.text), ["first"], label)
+                    XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["first"], label)
+
+                    controllers.configure = { _ in }
+                    fixture.viewModel.test_beforeStartMessageAugmentation = nil
+                    let next = try fixture.submit("after the exit")
+                    try await startupTestJoin(next.task)
+                    XCTAssertEqual(controllers.controllers.flatMap(\.startUserTurnTexts), ["first", "after the exit"], label)
+                    XCTAssertFalse(controllers.controllers.last === exited, label)
+                    XCTAssertEqual(
+                        controllers.controllers.last?.startOrResumeTargets.map { $0?.conversationID },
+                        ["startup-ticket-test"],
+                        label
+                    )
+                    XCTAssertEqual(fixture.publishedStates, [.failed], label)
+                }
+            }
+        }
+
+        /// An agent's follow-up stays out of the message box. The agent learns that it wasn't sent, and the chat
+        /// keeps a copy above the run's error.
+        func testProcessExitDuringAnAutomatedFollowUpTellsItsSender() async throws {
+            let controllers = StartupTestCodexControllerRecorder()
+            try await withRoutingFixture(routesOnPolicyInstall: true, controllers: controllers) { fixture in
+                let session = fixture.session
+                try await fixture.activateMCPControl(startPending: false)
+                let first = try fixture.submit("first")
+                try await startupTestJoin(first.task)
+                let startHold = fixture.holdNextConnection()
+                session.codexSteerAckTracker.test_setTerminalStateTimeoutSeconds(30)
+                let steer = Task { @MainActor [viewModel = fixture.viewModel, sessionID = fixture.sessionID] in
+                    do {
+                        _ = try await viewModel.mcpDispatchInstruction(
+                            sessionID: sessionID,
+                            text: "automated",
+                            allowStartingRun: false
+                        )
+                        return "sent"
+                    } catch {
+                        return "\(error)"
+                    }
+                }
+                fixture.cleanup.join(steer)
+                try await startupTestEventually { startHold.isWaiting }
+
+                controllers.controllers.last?.loseTransport()
+                try await startupTestJoin(steer)
+                let answer = await steer.value
+                XCTAssertTrue(answer.contains("Codex's process ended before this message was sent."), answer)
+                startHold.release()
+                try await startupTestEventually { !session.codexDispatchSerialGate.hasOutstandingTicket }
+                XCTAssertEqual(session.draftText, "")
+                XCTAssertEqual(
+                    session.items.filter { $0.kind == .user || $0.kind == .error }.map(\.text),
+                    ["first", "This message wasn't sent:\nautomated", startupTestProcessEndedMessage]
+                )
+                XCTAssertEqual(controllers.controllers.map(\.startUserTurnTexts), [["first"], []])
+            }
+        }
+
+        /// Opening a running chat from a link can reconnect it. If Codex's process exits before the new
+        /// connection is published, the run fails at once and keeps its thread, whatever the process wrote last
+        /// and whatever the reconnect still waits for. The next message isn't turned away.
+        func testProcessExitDuringJoinedRoutingCannotPublishTheReplacement() async throws {
+            enum Exit: CaseIterable {
+                case whileWaitingForTheLease
+                case duringTheResume
+                /// The closed connection refuses the resume before the event stream reports its end.
+                case beforeTheResume
+                case duringASignInRefresh
+                case duringTheResumeAfterASignInRefresh
+                case duringTheFreshStartAfterAMissingThread
+                case whileWaitingForTheRoute
+            }
+            let misleadingExit = startupTestProcessExit(
+                lastOutput: "failed to load rollout: no such file or directory; external auth is active"
+            )
+            for exit in Exit.allCases {
+                let label = "\(exit)"
+                // What the requests get in order, and how many each connection receives.
+                let (requestErrors, expectedStarts): ([Error], [Int]) = switch exit {
+                case .whileWaitingForTheLease: ([], [0])
+                case .whileWaitingForTheRoute: ([], [1])
+                case .duringTheResume: ([misleadingExit], [1])
+                case .beforeTheResume: ([CodexSessionControllerError.invalidLifecycleState("terminated")], [1])
+                case .duringASignInRefresh: ([signInRefusal], [1])
+                case .duringTheResumeAfterASignInRefresh: ([signInRefusal, misleadingExit], [1, 1])
+                case .duringTheFreshStartAfterAMissingThread: (
+                        [CodexAppServerClient.ClientError.requestFailed(.init(
+                            method: "thread/resume", code: -32600, message: "no rollout found for thread id \(savedThreadID)", data: nil
+                        )), misleadingExit],
+                        [2]
+                    )
+                }
+                let controllers = StartupTestCodexControllerRecorder()
+                let refreshHold = exit == .duringASignInRefresh ? StartupTestHeldGate() : nil
+                let authRecovery = CountingAuthRecovery(gate: refreshHold)
+                try await withRoutingFixture(
+                    routesOnPolicyInstall: false,
+                    routingTimeoutMs: 60000,
+                    controllers: controllers,
+                    authRecovery: authRecovery
+                ) { fixture in
+                    fixture.cleanup.heldGates += [refreshHold].compactMap(\.self)
+                    let (owner, registration) = try await startRunOnSavedThread(fixture)
+                    var startErrors = requestErrors
+                    controllers.configure = { controller in
+                        controller.liveEvents = AsyncStream.makeStream()
+                        controller.startupHook = { [weak controller] _ in
+                            guard !startErrors.isEmpty else { return }
+                            if exit == .beforeTheResume {
+                                controller?.loseTransport()
+                            }
+                            throw startErrors.removeFirst()
+                        }
+                    }
+                    let otherStart = UUID()
+                    if exit == .whileWaitingForTheLease {
+                        let isFree = await HeadlessAgentConnectionGate.acquire(otherStart)
+                        XCTAssertTrue(isFree, label)
+                        fixture.cleanup.releases.append {
+                            Task { await HeadlessAgentConnectionGate.completeConnection(otherStart) }
+                        }
+                    }
+                    let reopening = reopenRunningChat(fixture)
+                    try await startupTestEventually { controllers.controllers.count > 1 && controllers.controllers[1].hasListener }
+                    switch exit {
+                    case .whileWaitingForTheLease:
+                        controllers.controllers.last?.loseTransport()
+                    case .whileWaitingForTheRoute:
+                        try await startupTestEventually { fixture.policies.runIDs.count > 1 }
+                        _ = try await awaitRoutingWait(fixture, runID: fixture.policies.runIDs.last)
+                        controllers.controllers.last?.loseTransport()
+                    case .duringASignInRefresh:
+                        try await startupTestEventually { refreshHold?.isWaiting == true }
+                        controllers.controllers.last?.loseTransport()
+                    default:
+                        break
+                    }
+                    try await fixture.expectProcessExitResult(of: owner, registration: registration, label: label)
+                    let revision = fixture.session.lastTerminalCommitRevision
+                    if exit == .whileWaitingForTheLease {
+                        await HeadlessAgentConnectionGate.completeConnection(otherStart)
+                    }
+                    try await startupTestJoin(reopening)
+                    controllers.controllers.last?.loseTransport()
+                    XCTAssertEqual(controllers.controllers.dropFirst().map(\.startOrResumeCount), expectedStarts, label)
+                    XCTAssertEqual(
+                        authRecovery.refreshCount,
+                        exit == .duringASignInRefresh || exit == .duringTheResumeAfterASignInRefresh ? 1 : 0,
+                        label
+                    )
+                    await assertSavedThreadKept(fixture, label)
+                    let policyCount = fixture.policies.runIDs.count
+                    try await assertNoBootstrapStateRemains(for: XCTUnwrap(fixture.policies.runIDs.last, label))
+
+                    controllers.configure = { _ in }
+                    let next = try fixture.submit("after the exit")
+                    try await startupTestEventually { fixture.policies.runIDs.count > policyCount }
+                    try await MCPRoutingWaiter.notifyRouted(
+                        runID: awaitRoutingWait(fixture, runID: fixture.policies.runIDs.last)
+                    )
+                    try await startupTestJoin(next.task)
+                    XCTAssertEqual(controllers.controllers.last?.startUserTurnTexts, ["after the exit"], label)
+                    XCTAssertEqual(
+                        controllers.controllers.last?.startOrResumeTargets.map { $0?.conversationID },
+                        [savedThreadID],
+                        label
+                    )
+                    XCTAssertEqual(fixture.session.lastTerminalCommitRevision, nil, label)
+                    XCTAssertEqual(revision.map { [$0] }, fixture.publications.revisions, label)
+                    XCTAssertEqual(fixture.errorTexts, [startupTestProcessEndedMessage], label)
+                }
+            }
+        }
+
+        /// A reconnect can fail although no process exited, for example because none could start. The chat shows
+        /// that error, and the run stays open.
+        func testJoinedReconnectFailureWithoutAnExitLeavesTheRunOpen() async throws {
+            let controllers = StartupTestCodexControllerRecorder()
+            try await withRoutingFixture(
+                routesOnPolicyInstall: false,
+                routingTimeoutMs: 60000,
+                controllers: controllers
+            ) { fixture in
+                let (owner, _) = try await startRunOnSavedThread(fixture)
+                controllers.configure = { $0.startupError = CodexAppServerClient.ClientError.processNotRunning }
+                try await startupTestJoin(reopenRunningChat(fixture))
+                let error = CodexAppServerClient.ClientError.processNotRunning.localizedDescription
+                XCTAssertEqual(fixture.errorTexts, ["Codex native resume failed: \(error)"])
+                XCTAssertEqual(fixture.session.runState, .running)
+                XCTAssertEqual(fixture.session.activeRunOwnership, owner)
+                XCTAssertEqual(fixture.publishedStates, [])
+            }
+        }
+
         // MARK: - Harness
 
         /// Records the run of every connection policy the lease installs, so cleanup revokes only
@@ -1866,6 +2125,43 @@ import XCTest
                     await handle(.turnStarted(turnID: reportedTurnID), from: controller)
                 }
                 return (ticket, hold)
+            }
+
+            /// Makes the run's next command prepare a new connection. Its start waits for the returned gate and
+            /// then fails with `error`, if there is one.
+            func holdNextConnection(failingWith error: Error? = nil) -> StartupTestHeldGate {
+                let hold = StartupTestHeldGate()
+                cleanup.heldGates.append(hold)
+                recorder?.configure = { controller in
+                    controller.liveEvents = AsyncStream.makeStream()
+                    controller.startupHook = { _ in await hold.wait() }
+                    controller.startupError = error
+                }
+                session.codexControllerFeatureState = nil
+                return hold
+            }
+
+            /// Waits until the run of `owner` ended, and expects the one result of an exited process, which the
+            /// agent that waits for the run also reads.
+            func expectProcessExitResult(
+                of owner: AgentRunOwnership,
+                registration: AgentRunSessionStore.Registration,
+                label: String,
+                file: StaticString = #filePath,
+                line: UInt = #line
+            ) async throws {
+                let ended = await startupTestWaitBounded { [session] in
+                    !session.runState.isActive && !session.terminalCommitInProgress
+                }
+                XCTAssertTrue(ended, "\(label): the run went on without its process", file: file, line: line)
+                let revision = session.lastTerminalCommitRevision
+                XCTAssertEqual(revision?.ownership, owner, label, file: file, line: line)
+                XCTAssertEqual(revision?.failureReason, .processCrash, label, file: file, line: line)
+                XCTAssertEqual(publishedStates, [.failed], label, file: file, line: line)
+                XCTAssertEqual(errorTexts, [startupTestProcessEndedMessage], label, file: file, line: line)
+                let stored = await AgentRunSessionStore.snapshot(for: registration)
+                XCTAssertEqual(stored?.status, .failed, label, file: file, line: line)
+                XCTAssertEqual(stored?.failureReason, .processCrash, label, file: file, line: line)
             }
 
             /// Stops the run of an unanswered message while `boundary` holds up the reconnect, and expects the
@@ -2134,6 +2430,29 @@ import XCTest
                 let runID = try await awaitRoutingWait(fixture)
                 try await body(fixture, controllers, start, runID)
             }
+        }
+
+        /// Starts a run that another agent waits for, on the thread that `assertSavedThreadKept` expects.
+        private func startRunOnSavedThread(
+            _ fixture: RoutingFixture
+        ) async throws -> (AgentRunOwnership, AgentRunSessionStore.Registration) {
+            installSavedThread(on: fixture.session)
+            fixture.controller.scriptedStarts = [.succeed(threadID: savedThreadID, rolloutPath: savedRolloutPath)]
+            let registration = try await fixture.activateMCPControl(startPending: false)
+            let first = try fixture.submit("first")
+            try await MCPRoutingWaiter.notifyRouted(runID: awaitRoutingWait(fixture))
+            try await startupTestJoin(first.task)
+            return try (XCTUnwrap(fixture.session.activeRunOwnership), registration)
+        }
+
+        /// Opens a chat whose run has to reconnect, as a link to the chat does.
+        private func reopenRunningChat(_ fixture: RoutingFixture) -> Task<Void, Never> {
+            fixture.session.codexNeedsReconnect = true
+            let reopening = Task { [viewModel = fixture.viewModel, tabID = fixture.tabID] in
+                _ = await viewModel.ensureSessionReady(tabID: tabID, reconnectActiveProviders: true)
+            }
+            fixture.cleanup.join(reopening)
+            return reopening
         }
 
         /// Waits until the start's routing wait is suspended on its routing waiter and returns the
