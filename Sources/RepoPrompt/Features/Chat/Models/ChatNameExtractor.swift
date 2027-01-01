@@ -4,6 +4,7 @@ import Foundation
 enum ChatNameExtractor {
     /// Removes the first `<chatName=...>` snippet from the content if it contains a non-empty name.
     /// Returns the extracted name if found, otherwise nil and leaves content unchanged.
+    /// When only white space stands before the snippet, the text then starts at its first line, with that line's indent.
     static func extractAndRemove(from content: inout String) -> String? {
         let pattern = #"<chatName\s*=\s*(?:"([^"]+)"|([^>"\s]+))\s*(?:/?)>"#
         guard
@@ -26,7 +27,11 @@ enum ChatNameExtractor {
             return nil
         }
 
+        let opensContent = content[..<snippetRange.lowerBound].allSatisfy(\.isWhitespace)
         content.removeSubrange(snippetRange)
+        if opensContent, let lastLineBreak = content.prefix(while: \.isWhitespace).lastIndex(where: \.isNewline) {
+            content.removeSubrange(...lastLineBreak)
+        }
         return name
     }
 }

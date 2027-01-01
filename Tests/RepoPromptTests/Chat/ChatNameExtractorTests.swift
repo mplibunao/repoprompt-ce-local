@@ -4,7 +4,8 @@ import XCTest
 final class ChatNameExtractorTests: XCTestCase {
     func testExtractAndRemoveScenarios() {
         let scenarios: [(name: String, input: String, expectedName: String?, expectedContent: String)] = [
-            ("quoted self-closing marker", "<chatName=\"Implementation Plan\"/>\nBody", "Implementation Plan", "\nBody"),
+            ("quoted self-closing marker", "<chatName=\"Implementation Plan\"/>\nBody", "Implementation Plan", "Body"),
+            ("leading marker before an indented line", "\n<chatName=\"Plan\"/>\n \n    code\n\nBody", "Plan", "    code\n\nBody"),
             ("unquoted non-self-closing marker", "Intro\n<chatName=Plan>\nBody", "Plan", "Intro\n\nBody"),
             ("valid marker embedded in surrounding text", "Before <chatName = \"Review Notes\" /> after", "Review Notes", "Before  after"),
             ("absent marker", "Intro\nNo chat name here.\nBody", nil, "Intro\nNo chat name here.\nBody"),
