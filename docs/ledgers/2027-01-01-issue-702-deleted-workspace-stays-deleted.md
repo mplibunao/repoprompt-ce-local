@@ -8,6 +8,7 @@ A window that still showed a workspace after another client had deleted it creat
 |------|---------|---------------|---------|
 | 1. Keep a deleted workspace out of the catalog and its edits in the window | done | pair · Orchestrate 1/2: 702 deleted workspace stays deleted | `fix(workspaces): keep a workspace deleted when a window still shows it` |
 | 2. Keep Save & Exit in a deleted workspace | done | engineer · Orchestrate 702 follow-up: Save & Exit in a deleted workspace | `fix(workspaces): keep Save & Exit in a deleted workspace` |
+| 3. Stack the branch on #716 | done | pair · Orchestrate 1/2: 702 deleted workspace stays deleted | the two commits above, rebased, and `fix(workspaces): notice a deletion that another save overtook` |
 
 ## 1. Keep a deleted workspace out of the catalog and its edits in the window
 
@@ -15,7 +16,7 @@ A base is the saved document this window's edits started from. The catalog is th
 
 - Decision: the branch starts at build 91 (`e0868117b`) instead of the plan's build 90. In `WorkspaceManagerViewModel.swift` the code that takes in the catalog moved four lines down and the save code one line down, with unchanged behavior. Source: the request.
 - Decision: a save without a base creates a workspace only when it is the first `.createWorkspace` write of an ID in `workspaceIDsBeingCreated`. Checking the set alone isn't enough, because the set keeps an ID until the index is written, and an ordinary save could run in that time. Source: approved plan.
-- Decision: the window records a deletion in `workspaceIDsDeletedElsewhere` when a newer catalog lacks the workspace's revisions. An older catalog, or a document that can't be decoded, isn't a deletion. Source: approved plan.
+- Decision: the window records a deletion in `workspaceIDsDeletedElsewhere` when a newer catalog lacks the workspace's revisions. Item 3 extends this to a catalog of the same revision. An older catalog, or a document that can't be decoded, isn't a deletion. Source: approved plan.
 - Decision: when a manual save fails without a base and nothing shows a deletion, the alert says that the workspace couldn't be saved and advises copying the edits. Saving again wouldn't help there. Source: approved plan.
 - Known limit: if both attempts to create a workspace fail, a later save no longer creates it. This includes the Default workspace, which then has no saved version until the next launch. Source: approved plan.
 - Known limit: when an older catalog drops the base of an existing workspace, saves fail until the next catalog brings it back. The old code sent a create instead. Source: approved plan.
@@ -41,11 +42,11 @@ A base is the saved document this window's edits started from. The catalog is th
 
 - Decision: **Save & Exit Workspace** in a deleted workspace shows the same alert as the other saves, and the window stays. Item 1 caused this loss: before it, the save created the workspace again and so kept the edits. Source: the request.
 - Decision: `saveAndExitToFallback()` checks for the deletion before the switch begins. So nobody is asked to stop running agent sessions for an exit that then doesn't happen. Source: orchestrator judgment.
-- Decision: the global shortcut had its own copy of the command and would have kept the loss. It now calls `saveAndExitToFallback()` like the menus. Its save before that call stays, because it also captures the window's state when nothing counts as unsaved. Source: orchestrator judgment.
+- Decision: the global shortcut had its own copy of the command and would have kept the loss. It now calls `saveAndExitToFallback()` like the menus. Its save before that call stays, because it also captures the window's state when nothing counts as unsaved. The refusal also covers **Exit Workspace** in the workspace picker and the exit button in the sidebar, because they call the same function. Source: orchestrator judgment.
 - Evidence: `testSavingAfterDeletionKeepsPinnedEditsInTheWindowOnly` now also tries Save & Exit, without an edit and with text that is still being typed. It passes with this change. With the new check switched off in the same build, it has 11 failures, and the first is that the window left.
 - Evidence: a throwaway test showed that Save & Exit in a normal workspace still saves the edit and leaves, by the menu's way and by the shortcut's.
 - Evidence: the 18 suites of item 1 and four more that switch workspaces, 598 tests without a failure, with lint and the app build.
-- Evidence: on the base the branch has now (`bac1fc876`), the same 22 suites run 610 tests without a failure, with lint and the app build, because that base brings 12 more tests. The switch runs fail as before: 11 failures without the new check, and 12 in the deletion test and 5 in the failed creation test with the old create.
+- Evidence: on `bac1fc876`, the base before item 3, the same 22 suites run 610 tests without a failure, with lint and the app build, because that base brings 12 more tests. The switch runs fail as before: 11 failures without the new check, and 12 in the deletion test and 5 in the failed creation test with the old create.
 - Known limit: two other ways of leaving a deleted workspace lose its text without an alert. Before item 1 both kept it, because the next save created the workspace again. Measured with a throwaway test:
 
   | Way out | Right after | After the next change in the workspace list |
@@ -60,3 +61,34 @@ A base is the saved document this window's edits started from. The catalog is th
 - Known limit: a deletion that the window hears of only while Save & Exit is already leaving still loses the text silently. Preventing that needs a check in the code that all switches share. Source: a review finding.
 - Deferred: cleanups that don't change behavior. `saveAndExitToFallback()` could return the text that the alert shows instead of building it again, and the test could count the alerts of each step instead of a running total. Source: a review finding.
 - Not proven here: that the keyboard shortcut and the menus show the alert on screen.
+
+## 3. Stack the branch on #716
+
+#716 shows a banner while the runtime can't trust a workspace's file or the workspace list, advises copying in the alerts, and asks before a close or a quit loses edits. Both changes touch the alert texts and the code that takes in the catalog.
+
+- Decision: the branch is stacked on #716. A deleted workspace gets this change's alert and its refusal of **Save & Exit**. A read-only workspace gets #716's banner, advice and questions. Source: the request.
+- Decision: a damaged workspace list makes every workspace read-only, also a deleted one. The alert still says that it was deleted, because a repaired list doesn't bring it back. Source: orchestrator judgment.
+- Decision: a read-only workspace without a base keeps #716's reason, and its advice names switching, closing and quitting, because none of these stops for edits without a base. Source: orchestrator judgment, and a review finding for quitting.
+- Decision: #716's banner also appears for a deleted workspace while the list is read-only. It says that new text won't be saved, which is true there, and its code is unchanged. Source: orchestrator judgment.
+- Decision: a catalog of the same revision as the base now also shows a deletion, if the workspace's revisions are gone. Another save can move the base to the deletion's revision before the window hears of it. The window then didn't know of the deletion, and **Save & Exit** left and lost the text. Source: a review finding.
+- Known limit: a catalog published just before a creation finishes can have the new revision without the new workspace. The window then takes the workspace for deleted until it takes in the next catalog. The review found no way in the app that keeps this mark longer, so there is no extra guard. Source: orchestrator judgment, and the review.
+- Known limit: #716's question before a close or a quit doesn't cover a deleted workspace. It compares the edits with the base, and a deleted workspace has none. Source: the code.
+- Evidence: a damaged list can't look like a deletion. The runtime then changes only the list's health, and it drops a workspace only for a recorded deletion (`DomainWorkspaceContextAuthority`, `reloadExternalChanges`, `refreshFromJournal` and the delete command).
+- Evidence: on the stacked branch, 24 suites of both changes run 632 tests without a failure, with lint and the app build. `testSaveAndExitStaysAfterADeletionThatAnotherSaveOvertook` is new, and the deletion test of item 1 now also damages the workspace list and checks both alerts.
+- Decision: the refactor review led to one change. The function that builds the alert text is private to its file again, as in #716, so a check in the failed creation test that called it directly is gone. Both sentences are checked through real alerts elsewhere. Source: refactor review.
+- Known gap: no test checks that an unexplained failure with a base still advises saving again. A wrong advice there loses no text. Source: orchestrator judgment.
+- Evidence: after the 632 tests, only a comment, that access and that check changed. `PromptEditSaveTests`, with 66 tests, lint and the app build passed again on the final text.
+- Evidence: one build with temporary switches. Each switch takes out one rule, and the test named for it fails:
+
+  | Behavior in the build | Test | Result |
+  | --- | --- | --- |
+  | This branch | all three tests | pass |
+  | **Save & Exit** not refused | deletion test | 13 failures |
+  | The read-only text wins over the deletion | deletion test | 1 failure |
+  | #716's advice without switching, when the base is missing | deletion test | 1 failure |
+  | Only a catalog of a higher revision shows a deletion | the new test | 3 failures: the window left, without an alert |
+  | Old create of item 1 | deletion test, failed creation test | 14 and 3 failures |
+
+- Not changed: a deleted workspace's alert doesn't mention quitting, although a quit loses the edits too. Its sentence is the approved wording of item 1. Source: refactor review.
+- Deferred: #716's log line calls every refused save a manual save, so it now also says that for **Save & Exit**. The reason in the same line, `workspace_deleted`, tells what happened. Source: refactor review.
+- Not built here: a question before a switch, an unpin, a close or a quit leaves a deleted workspace. It gets its own issue on top of this stack. Source: the request.

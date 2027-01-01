@@ -1421,6 +1421,48 @@ import XCTest
             }
         }
 
+        /// A save takes over the revision of the list on disk, but not the deletions in that list. So this window's base has
+        /// the deletion's revision before the window hears of the deletion.
+        func testSaveAndExitStaysAfterADeletionThatAnotherSaveOvertook() async throws {
+            let pinned = ComposeTabState(name: "One", isPinned: true, promptText: "First")
+            try await runQuitRow("a deletion behind another save", firstTab: pinned) { row in
+                let id = row.workspace.id
+                let runtime = row.stage.runtime
+                let other = try await addUnshownWorkspace(on: row.stage)
+                let otherURL = try await runtimeWorkspace(other.id, in: runtime).snapshot.document.fileURL
+                let otherRow = Row(label: "the other workspace", stage: row.stage, workspace: other, fileURL: otherURL)
+                try await waitUntil("the window to link a chat") { row.storedTab(row.first)?.activeChatSessionID != nil }
+                try await typeAndSettle("typed", in: row)
+                try await waitForACleanVersion(row.manager)
+                await finishSaves(in: row)
+
+                // The test's runtimes never reload the list by themselves, so this one can't read the deletion yet.
+                let deletion = try await otherWriter(on: startDomainRuntime(on: row.stage.storage)).delete(
+                    workspaceID: id,
+                    expectedCatalogRevision: nil,
+                    expectedWorkspaceRevision: nil
+                )
+                XCTAssertEqual(deletion.disposition, .applied)
+                try await saveElsewhere(otherRow, thenShow: "saved after the deletion") { _ in }
+                let list = await runtime.workspaceStore.snapshot()
+                XCTAssertEqual(list.catalogRevision, deletion.catalogRevision, "the other save took over the revision")
+                XCTAssertTrue(list.workspaces.contains { $0.document.workspaceID == id }, "but not the deletion")
+
+                store("only here", in: row.second, of: row)
+                _ = await row.manager.pollAndSaveStateWithOutcomeAsync()
+                try await waitUntil("the window to hear of the deletion") { row.manager.baseDigest(of: id) == nil }
+                let message = """
+                "\(row.workspace.name)" was deleted. Your edits are still in this window. \
+                Copy them before switching workspaces or closing this window.
+                """
+                let result = await row.manager.saveAndExitToFallback()
+                XCTAssertEqual(result, .blocked(message))
+                XCTAssertEqual(row.manager.pendingWorkspaceSwitchBlockedNotice?.message, message)
+                XCTAssertEqual(row.manager.activeWorkspaceID, id)
+                XCTAssertEqual(row.storedTab(row.second)?.promptText, "only here")
+            }
+        }
+
         /// The start's own save must not be the first to meet the other window's document.
         func testAnAgentStartTakesInWhatAnotherWindowSaved() async throws {
             try await runQuitRow("an agent start") { row in

@@ -6206,10 +6206,13 @@ class WorkspaceManagerViewModel: ObservableObject {
             domainWorkspaceHealthByID = healthByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainCatalogHealth = catalogHealth
             workspaceIDsDeletedElsewhere.subtract(revisionsByWorkspaceID.keys)
-            // A list can also lack a workspace because the list is older, or because the document can't be decoded.
-            // After a deletion, the catalog's revision is higher and the workspace's own revisions are gone.
+            // A list can lack a workspace that nobody deleted. If its document can't be decoded, its revisions are still
+            // there. If the list is older, its revision is lower than the base's, except just before a creation, when
+            // another save can have taken over the new revision. The next list has the workspace and clears the mark.
+            // A deletion can have the base's own revision, because a save takes over the revision of the list on disk,
+            // but not the deletions in it.
             for (workspaceID, base) in baseDocumentByID
-                where base.version.catalog < catalogRevision && revisionsByWorkspaceID[workspaceID] == nil
+                where base.version.catalog <= catalogRevision && revisionsByWorkspaceID[workspaceID] == nil
             {
                 workspaceIDsDeletedElsewhere.insert(workspaceID)
             }
