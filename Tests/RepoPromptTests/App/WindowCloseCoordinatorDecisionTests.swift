@@ -357,6 +357,53 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
         }
     }
 
+    /// AppKit ends the sheet with `.abort` as soon as the user quits, before it asks the app about the quit. The test
+    /// sends that answer itself, and the run loop's modal and default modes stand in for the open quit question and for
+    /// the time after it.
+    func testACanceledQuitBringsTheCloseQuestionBack() {
+        _ = NSApplication.shared
+        let state = MCPWindowTestSupport.makeWindowWithoutAutoStart()
+        let window = makeTestWindow()
+        state.attachWindow(window)
+        addTeardownBlock { @MainActor in
+            state.attachWindow(nil)
+            await state.tearDown()
+            window.close()
+        }
+        var questions: [(confirmation: WindowCloseConfirmation, answer: @MainActor (NSApplication.ModalResponse) -> Void)] = []
+        state.closeCoordinator.presentConfirmation = { confirmation, _, answer in
+            questions.append((confirmation, answer))
+            return nil
+        }
+        let runs = [UUID(), UUID()]
+        let agent = state.agentModeViewModel
+        agent.setAgentRunActive(runs[0], isActive: true)
+        window.performClose(nil)
+
+        questions.last?.answer(.abort)
+        agent.setAgentRunActive(runs[1], isActive: true)
+        RunLoop.main.run(mode: .modalPanel, before: Date())
+        XCTAssertEqual(questions.count, 1, "while the quit question is open")
+        RunLoop.main.run(mode: .default, before: Date())
+        XCTAssertEqual(
+            questions.map(\.confirmation),
+            [activeWorkConfirmation("1 active agent session"), activeWorkConfirmation("2 active agent sessions")]
+        )
+
+        questions.last?.answer(.abort)
+        runs.forEach { agent.setAgentRunActive($0, isActive: false) }
+        RunLoop.main.run(mode: .default, before: Date())
+        XCTAssertEqual(questions.count, 2, "with nothing at risk anymore")
+        XCTAssertFalse(state.isClosing, "A canceled quit must not close the window.")
+
+        agent.setAgentRunActive(runs[0], isActive: true)
+        window.performClose(nil)
+        questions.last?.answer(.abort)
+        state.requestClose(authorization: .workspaceDelete)
+        RunLoop.main.run(mode: .default, before: Date())
+        XCTAssertEqual(questions.count, 3, "after the window closed")
+    }
+
     private func makeTestWindow() -> CloseTestWindow {
         let window = CloseTestWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),

@@ -179,6 +179,15 @@ final class WindowCloseCoordinator {
 
             if response == .alertFirstButtonReturn {
                 windowState.requestClose(authorization: .userConfirmed)
+            } else if response == .abort {
+                // AppKit ends the sheet before it asks the app about a quit. The run loop is in its default mode again only
+                // when the quit question is over and the app goes on running, so ask then if something is still at risk.
+                RunLoop.main.perform(inModes: [.default]) {
+                    MainActor.assumeIsolated {
+                        guard !windowState.isClosing, let window = windowState.nsWindow else { return }
+                        _ = self.handleCloseAttempt(for: window)
+                    }
+                }
             }
         }
 

@@ -21,14 +21,17 @@ struct WindowContentView: View {
     )
 
     var body: some View {
-        ContentView(windowState: windowState)
-            .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
-            .safeAreaInset(edge: .top, spacing: 0) { ReadOnlyWorkspaceBanner(manager: windowState.workspaceManager) }
-            .debugBuildWindowEdge()
-            .environmentObject(windowState) // If your subviews need it
-            .environment(\.windowIsPresentationVisible, windowState.isPresentationVisible)
-            .environmentObject(sparkleManager)
-            .environmentObject(versionManager) // Pass versionManager to ContentView
+        VStack(spacing: 0) {
+            ContentView(windowState: windowState)
+                .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
+            // The split view's columns don't make room for an inset around them, so this banner has its own row.
+            ReadOnlyWorkspaceBanner(manager: windowState.workspaceManager)
+        }
+        .debugBuildWindowEdge()
+        .environmentObject(windowState) // If your subviews need it
+        .environment(\.windowIsPresentationVisible, windowState.isPresentationVisible)
+        .environmentObject(sparkleManager)
+        .environmentObject(versionManager) // Pass versionManager to ContentView
         #if DEBUG
             .environment(\.agentTranscriptProbeWindowID, windowState.windowID)
         #endif
