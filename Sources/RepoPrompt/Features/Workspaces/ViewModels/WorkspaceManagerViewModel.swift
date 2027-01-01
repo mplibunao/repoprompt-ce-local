@@ -14293,6 +14293,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     func saveAndExitToFallback() async -> WorkspaceSwitchResult {
         let signpost = WorkspaceExitPerf.begin("saveAndExitToFallback")
         defer { WorkspaceExitPerf.end("saveAndExitToFallback", signpost) }
+        // No save can keep these edits, so the window stays. The alert also appears if nothing was edited.
+        if let activeWorkspace, workspaceIDsDeletedElsewhere.contains(activeWorkspace.id) {
+            flushEditors()
+            showSaveFailure(.workspaceDeleted, of: activeWorkspace.id)
+            return .blocked(explanation(of: .workspaceDeleted, for: activeWorkspace))
+        }
         guard let fallback = workspaces.first(where: { $0.isSystemWorkspace }) else {
             return .blocked("No fallback workspace is available.")
         }

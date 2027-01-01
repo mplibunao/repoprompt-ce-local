@@ -1339,38 +1339,51 @@ import XCTest
                 XCTAssertEqual(row.manager.activeWorkspaceID, id)
                 XCTAssertEqual(row.storedTab(row.first)?.isPinned, true)
 
-                store("only here", in: row.second, of: row)
                 let savedVersion = try XCTUnwrap(row.manager.debugLastSavedVersionForWorkspace(id))
                 var notices: [WorkspaceSwitchBlockedNotice] = []
                 let subscription = row.manager.$pendingWorkspaceSwitchBlockedNotice.compactMap(\.self).sink { notices.append($0) }
                 defer { subscription.cancel() }
-                for (label, save, alerts) in [
-                    ("the timer's save", row.manager.test_firePollTimer, 0),
-                    ("a manual save", row.manager.saveWorkspaceManually, 1)
-                ] {
-                    save()
+                await row.manager.saveAndExitToFallback()
+                XCTAssertEqual(row.manager.activeWorkspaceID, id, "Save & Exit without an edit")
+                XCTAssertEqual(notices.count, 1, "Save & Exit without an edit")
+
+                store("only here", in: row.second, of: row)
+                let saves: [(label: String, save: () async -> Void, alerts: Int)] = [
+                    ("the timer's save", { row.manager.test_firePollTimer() }, 1),
+                    ("a manual save", { row.manager.saveWorkspaceManually() }, 2),
+                    ("Save & Exit", {
+                        row.editor.promptText = "still typed"
+                        await row.manager.saveAndExitToFallback()
+                        XCTAssertEqual(row.storedTab(row.first)?.promptText, "still typed")
+                    }, 3)
+                ]
+                for (label, save, alerts) in saves {
+                    await save()
                     await row.manager.waitForSaves()
                     await finishQueuedMainWork()
                     XCTAssertEqual(notices.count, alerts, label)
+                    XCTAssertEqual(row.manager.activeWorkspaceID, id, label)
                     let found = await row.stage.runtime.workspaceStore.canonicalWorkspaceSnapshot(id)
                     XCTAssertNil(found, "\(label): the runtime")
                     XCTAssertEqual(row.storedTab(row.second)?.promptText, "only here", label)
                     XCTAssertEqual(row.manager.debugLastSavedVersionForWorkspace(id), savedVersion, label)
                     XCTAssertGreaterThan(row.manager.debugStateVersionForWorkspace(id), savedVersion, label)
                 }
-                XCTAssertEqual(notices.first?.title, "Workspace Not Saved")
-                XCTAssertEqual(notices.first?.unsavedWorkspaceID, id)
-                XCTAssertEqual(notices.first?.message, """
-                "\(row.workspace.name)" was deleted. Your edits are still in this window. \
-                Copy them before switching workspaces or closing this window.
-                """)
+                for notice in notices {
+                    XCTAssertEqual(notice.title, "Workspace Not Saved")
+                    XCTAssertEqual(notice.unsavedWorkspaceID, id)
+                    XCTAssertEqual(notice.message, """
+                    "\(row.workspace.name)" was deleted. Your edits are still in this window. \
+                    Copy them before switching workspaces or closing this window.
+                    """)
+                }
 
                 // A failure that doesn't say why gets the same advice, because the window has no base.
                 row.manager.setWorkspacePersistenceOutcomeOverrideForTesting(.rejected(reason: "workspace_unavailable"))
                 row.manager.saveWorkspaceManually()
                 await row.manager.waitForSaves()
                 await finishQueuedMainWork()
-                XCTAssertEqual(notices.count, 2)
+                XCTAssertEqual(notices.count, 4)
                 XCTAssertEqual(notices.last?.message, """
                 "\(row.workspace.name)" couldn't be saved. Your edits are still in this window. \
                 Copy them before switching workspaces or closing this window.
