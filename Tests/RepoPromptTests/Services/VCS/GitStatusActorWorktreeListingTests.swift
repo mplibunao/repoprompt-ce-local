@@ -185,7 +185,7 @@ final class GitStatusActorWorktreeListingTests: XCTestCase {
         try FileManager.default.removeItem(at: main.appendingPathComponent(".git/worktrees/z-unregistered"))
         let gate = fixture.sandbox.appendingPathComponent("gate")
         defer { try? FileManager.default.removeItem(at: gate) }
-        let statusActor = GitStatusActor(vcsService: makeVCSService(holding: unregistered, whileExists: gate))
+        let statusActor = GitStatusActor(vcsService: makeVCSService(holdingSecondListingIn: unregistered, whileExists: gate))
         let folders = [main.path, unregistered.path]
         _ = await statusActor.updateRoots(folders)
         await statusActor.setInclusionMode(.all)
@@ -205,6 +205,132 @@ final class GitStatusActorWorktreeListingTests: XCTestCase {
         let polled = await statusActor.refresh(trigger: .backgroundPoll)
         XCTAssertEqual(polled?.gitWorktreeContext?.branch, "switched")
         await statusActor.setInclusionMode(.none)
+    }
+
+    func testStatusReadThatFinishesLateKeepsTheStatusAfterALaterSwitch() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "WorktreeListing")
+        let main = try fixture.makeRepository(named: "main", files: ["a.txt": "a"])
+        try fixture.runGit(["branch", "switched"], at: main)
+        let gate = fixture.sandbox.appendingPathComponent("gate")
+        defer { try? FileManager.default.removeItem(at: gate) }
+        let statusActor = GitStatusActor(vcsService: makeVCSService(holdingSecondListingIn: main, whileExists: gate))
+        _ = await statusActor.updateRoots([main.path])
+
+        try Data().write(to: gate)
+        let finishedReads = CodemapLockedValues<String>()
+        Task {
+            await statusActor.setSelectedRoot(main.path)
+            finishedReads.append("selection")
+        }
+        try await waitUntil { self.listings.values.count(where: { $0 == main.path }) == 2 }
+        _ = try await statusActor.switchGitBranch(GitBranchSwitchRequest(branchName: "switched"), forRootPath: main.path)
+        XCTAssertEqual(finishedReads.values, [])
+        let statusAfterSwitch = await statusActor.getLatestSnapshot()
+        XCTAssertEqual(statusAfterSwitch?.currentBranch, "switched")
+        try FileManager.default.removeItem(at: gate)
+        try await waitUntil { !finishedReads.values.isEmpty }
+
+        let finalStatus = await statusActor.getLatestSnapshot()
+        XCTAssertEqual(finalStatus?.currentBranch, "switched")
+        XCTAssertEqual(finalStatus?.generation, statusAfterSwitch?.generation)
+    }
+
+    func testRepeatChecksOfPlainAndRemovedFoldersRunNoGitCommands() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "WorktreeListing")
+        let plain = fixture.sandbox.appendingPathComponent("plain")
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: false)
+        let repository = try fixture.makeRepository(named: "repository", files: ["a.txt": "a"])
+        let folders = [plain.path, repository.path]
+        let statusActor = GitStatusActor(vcsService: makeVCSService())
+        _ = await statusActor.updateRoots(folders)
+        XCTAssertEqual(commandFolders.values.count(where: { $0 == plain.path }), 1)
+
+        let unchanged = await statusActor.updateRoots(folders)
+        XCTAssertEqual(unchanged.map(\.isGitRepo), [false, true])
+        XCTAssertEqual(commandFolders.values.count(where: { $0 == plain.path }), 1)
+
+        try FileManager.default.removeItem(at: repository.appendingPathComponent(".git"))
+        let commandsBefore = commandFolders.values.count
+        let removed = await statusActor.updateRoots(folders)
+        XCTAssertEqual(removed.map(\.isGitRepo), [false, false])
+        XCTAssertEqual(removed.map { $0.gitWorktreeContext?.branch }, [nil, nil])
+        let enabledFolders = await statusActor.gitEnabledRootPaths()
+        XCTAssertEqual(enabledFolders, [])
+        XCTAssertEqual(commandFolders.values.count, commandsBefore)
+    }
+
+    func testLateRootCheckCannotRestoreRemovedCheckout() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "WorktreeListing")
+        let main = try fixture.makeRepository(named: "main", files: ["a.txt": "a"])
+        let removed = try addWorktree("removed", at: "a-removed", of: main, in: fixture)
+        // The repository has no record of this folder, so the folder needs its own listing after the shared one.
+        let unregistered = try addWorktree("unregistered", at: "z-unregistered", of: main, in: fixture)
+        try FileManager.default.removeItem(at: main.appendingPathComponent(".git/worktrees/z-unregistered"))
+        let gate = fixture.sandbox.appendingPathComponent("gate")
+        defer { try? FileManager.default.removeItem(at: gate) }
+        let statusActor = GitStatusActor(
+            vcsService: makeVCSService(holdingSecondListingIn: unregistered, whileExists: gate)
+        )
+        let folders = [removed.path, main.path, unregistered.path]
+        let beforeRemoval = await statusActor.updateRoots(folders)
+        XCTAssertEqual(beforeRemoval.map(\.isGitRepo), [true, true, true])
+
+        try Data().write(to: gate)
+        let lateBranches = CodemapLockedValues<[String?]>()
+        Task { await lateBranches.append(statusActor.updateRoots(folders).map { $0.gitWorktreeContext?.branch }) }
+        try await waitUntil { self.listings.values.count(where: { $0 == unregistered.path }) == 2 }
+        try FileManager.default.removeItem(at: removed.appendingPathComponent(".git"))
+        let afterRemoval = await statusActor.updateRoots(folders)
+        XCTAssertEqual(afterRemoval.map(\.isGitRepo), [false, true, true])
+        XCTAssertEqual(lateBranches.values, [])
+        try FileManager.default.removeItem(at: gate)
+        try await waitUntil { !lateBranches.values.isEmpty }
+
+        XCTAssertEqual(lateBranches.values, [[]])
+        let enabledFolders = await statusActor.gitEnabledRootPaths()
+        XCTAssertEqual(enabledFolders, [main.path, unregistered.path])
+    }
+
+    func testCheckReadsTheStatusAgainWhenTheLastReadWasOfAnotherCheckout() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "WorktreeListing")
+        let folder = try fixture.makeRepository(named: "folder", files: ["a.txt": "a"])
+        let other = try fixture.makeRepository(named: "other", files: ["b.txt": "b"])
+        try fixture.runGit(["checkout", "-b", "other-branch"], at: other)
+        let gitDirectory = folder.appendingPathComponent(".git")
+        let savedGitDirectory = fixture.sandbox.appendingPathComponent("saved.git")
+        let statusActor = GitStatusActor(vcsService: makeVCSService())
+        _ = await statusActor.updateRoots([folder.path])
+        await statusActor.setSelectedRoot(folder.path)
+
+        try FileManager.default.moveItem(at: gitDirectory, to: savedGitDirectory)
+        try FileManager.default.moveItem(at: other.appendingPathComponent(".git"), to: gitDirectory)
+        let statusOfOther = await statusActor.refresh(trigger: .explicitRefresh)
+        XCTAssertEqual(statusOfOther?.currentBranch, "other-branch")
+        try FileManager.default.removeItem(at: gitDirectory)
+        try FileManager.default.moveItem(at: savedGitDirectory, to: gitDirectory)
+        _ = await statusActor.updateRoots([folder.path])
+
+        let status = await statusActor.getLatestSnapshot()
+        XCTAssertEqual(status?.currentBranch, "main")
+        XCTAssertEqual(status?.unstagedFiles.map(\.path), [])
+    }
+
+    func testLateSelectionCannotReplaceTheCurrentFolder() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "WorktreeListing")
+        let older = try fixture.makeRepository(named: "older", files: ["older.txt": "a"])
+        let newer = try fixture.makeRepository(named: "newer", files: ["newer.txt": "a"])
+        let statusActor = GitStatusActor(vcsService: makeVCSService())
+        _ = await statusActor.updateRoots([older.path, newer.path])
+        await statusActor.setSelectedRoot(newer.path, changeNumber: 1)
+        try fixture.write("changed", to: "newer.txt", at: newer)
+
+        // The user selected the older folder and went back, but the second selection arrives first.
+        await statusActor.setSelectedRoot(newer.path, changeNumber: 3)
+        await statusActor.setSelectedRoot(older.path, changeNumber: 2)
+
+        let snapshot = await statusActor.getLatestSnapshot()
+        XCTAssertEqual(snapshot?.rootPath, newer.path)
+        XCTAssertEqual(snapshot?.unstagedFiles.map(\.path), ["newer.txt"])
     }
 
     func testStatusPollListsNothingAndExplicitRefreshShowsANewBranch() async throws {
@@ -228,9 +354,9 @@ final class GitStatusActorWorktreeListingTests: XCTestCase {
         await statusActor.setInclusionMode(.none)
     }
 
-    /// Records the folder of every Git command and of every `git worktree list`. A listing in `heldFolder`
+    /// Records the folder of every Git command and of every `git worktree list`. The second listing in `heldFolder`
     /// waits while `gate` exists. The wait ends after about a minute, so a failed test leaves no process behind.
-    private func makeVCSService(holding heldFolder: URL? = nil, whileExists gate: URL? = nil) -> VCSService {
+    private func makeVCSService(holdingSecondListingIn heldFolder: URL? = nil, whileExists gate: URL? = nil) -> VCSService {
         let script = "n=0; while [ -e \"$0\" ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; exec \"$@\""
         let service = GitService(processSpawner: { [listings, commandFolders] executable, arguments, environment, folder in
             commandFolders.append(folder)
@@ -238,7 +364,7 @@ final class GitStatusActorWorktreeListingTests: XCTestCase {
                 return try GitService.defaultProcessSpawner(executable, arguments, environment, folder)
             }
             listings.append(folder)
-            guard let gate, folder == heldFolder?.path else {
+            guard let gate, folder == heldFolder?.path, listings.values.count(where: { $0 == folder }) == 2 else {
                 return try GitService.defaultProcessSpawner(executable, arguments, environment, folder)
             }
             let held = ["-c", script, gate.path, executable] + arguments

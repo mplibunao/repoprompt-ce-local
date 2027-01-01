@@ -110,28 +110,13 @@ final class GitViewModelSelectionClearTests: XCTestCase {
         ),
         gitViewModel: GitViewModel
     ) async {
-        let snapshot = GitStatusActor.GitStatusSnapshot(
-            rootPath: "",
+        await gitViewModel.test_applyStatusSnapshot(makeStatusSnapshot(
             gitRootPath: (fixture.targetA.file.fullPath as NSString).deletingLastPathComponent,
-            isGitRepo: true,
-            backendKind: nil,
-            unstagedFiles: changedFiles.map {
+            files: changedFiles.map {
                 VCSUncommittedFile(path: $0.relativePath, status: "M")
             },
-            currentBranch: "main",
-            availableBranches: [],
-            availableRemoteBranches: [],
-            availableTags: [],
-            gitWorktreeContext: nil,
-            contextReadNumber: 0,
-            totalAdditions: 0,
-            totalDeletions: 0,
-            commitDelta: nil,
-            errorMessage: nil,
-            trigger: .explicitRefresh,
             generation: generation
-        )
-        await gitViewModel.test_applyStatusSnapshot(snapshot)
+        ))
     }
 
     private func selectedPaths(in fileManager: WorkspaceFilesViewModel) -> Set<String> {
@@ -193,6 +178,54 @@ final class GitViewModelSelectionClearTests: XCTestCase {
     }
 }
 
+private func makeStatusSnapshot(
+    rootPath: String = "",
+    gitRootPath: String?,
+    files: [VCSUncommittedFile] = [],
+    branch: String = "main",
+    contextReadNumber: Int = 0,
+    generation: Int
+) -> GitStatusActor.GitStatusSnapshot {
+    .init(
+        rootPath: rootPath,
+        gitRootPath: gitRootPath,
+        isGitRepo: true,
+        backendKind: nil,
+        unstagedFiles: files,
+        currentBranch: branch,
+        availableBranches: [],
+        availableRemoteBranches: [],
+        availableTags: [],
+        gitWorktreeContext: nil,
+        contextReadNumber: contextReadNumber,
+        totalAdditions: 0,
+        totalDeletions: 0,
+        commitDelta: nil,
+        errorMessage: nil,
+        trigger: .explicitRefresh,
+        generation: generation
+    )
+}
+
+/// A check of the model itself never has a higher number than these detections.
+private func makeRepoDetection(
+    rootPath: String,
+    isGitRepo: Bool = false,
+    gitWorktreeContext: GitWorktreeContextSummary? = nil,
+    contextReadNumber: Int = 0,
+    checkoutChangeNumber: Int = 0
+) -> GitStatusActor.RepoDetection {
+    .init(
+        rootPath: rootPath,
+        isGitRepo: isGitRepo,
+        backendKind: isGitRepo ? .git : nil,
+        gitWorktreeContext: gitWorktreeContext,
+        contextReadNumber: contextReadNumber,
+        checkNumber: .max,
+        checkoutChangeNumber: checkoutChangeNumber
+    )
+}
+
 @MainActor
 final class GitViewModelPollingBackoffTests: XCTestCase {
     private let base: UInt64 = 2_500_000_000
@@ -214,13 +247,7 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
                 head: nil,
                 isDetached: false
             )
-            return .init(
-                rootPath: root.fullPath,
-                isGitRepo: true,
-                backendKind: .git,
-                gitWorktreeContext: context,
-                contextReadNumber: 0
-            )
+            return makeRepoDetection(rootPath: root.fullPath, isGitRepo: true, gitWorktreeContext: context)
         }
         for expected in [base, 5_000_000_000, 10_000_000_000, 20_000_000_000, 30_000_000_000, 30_000_000_000] {
             try finishRefresh(of: model, with: [detection(branch: "main")])
@@ -277,9 +304,10 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
             try finishRefresh(of: model)
             XCTAssertEqual(model.test_gitContextRefreshDelayNanoseconds, base * 2, activity.name)
             let finishOlderRefresh = try XCTUnwrap(model.test_beginPeriodicGitContextRefresh(), activity.name)
+            let detections = plainFolderDetections(of: model)
             await activity.run()
             XCTAssertEqual(model.test_gitContextRefreshDelayNanoseconds, base, activity.name)
-            finishOlderRefresh([], true)
+            finishOlderRefresh(detections, true)
             XCTAssertEqual(model.test_gitContextRefreshDelayNanoseconds, base, activity.name)
         }
         await model.shutdownForWindowClose()
@@ -299,7 +327,7 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
         model.updateRootFolders([makeRoot("one")])
         let finish = try XCTUnwrap(model.test_beginPeriodicGitContextRefresh())
         XCTAssertNil(model.test_beginPeriodicGitContextRefresh(), "Refreshes must not overlap")
-        finish([], false)
+        finish(plainFolderDetections(of: model), false)
         XCTAssertEqual(model.test_gitContextRefreshDelayNanoseconds, base)
         await model.shutdownForWindowClose()
     }
@@ -309,9 +337,10 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
         let repository = try fixture.makeRepository(named: "main", files: ["a.txt": "a"])
         try fixture.runGit(["branch", "switched"], at: repository)
         let statusActor = GitStatusActor(vcsService: VCSService())
-        let model = GitViewModel(statusActor: statusActor)
+        let model = makeModelWithoutPeriodicChecks(statusActor)
         let root = makeRoot("main", path: repository.path)
         model.updateRootFolders([root])
+        await waitUntil { model.selectedRootFolder != nil }
         let finishOlderRefresh = try XCTUnwrap(model.test_beginPeriodicGitContextRefresh())
         let olderDetections = await statusActor.updateRoots([root.fullPath])
         XCTAssertEqual(olderDetections.first?.gitWorktreeContext?.branch, "main")
@@ -327,6 +356,145 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
         await model.shutdownForWindowClose()
     }
 
+    func testOlderDetectionsCannotRestoreARemovedCheckout() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "GitPicker")
+        let removed = try fixture.makeRepository(named: "removed", files: ["a.txt": "a"])
+        let main = try fixture.makeRepository(named: "main", files: ["a.txt": "a"])
+        let statusActor = GitStatusActor(vcsService: VCSService())
+        let beforeRemoval = await statusActor.updateRoots([removed.path, main.path])
+        XCTAssertEqual(beforeRemoval.map(\.isGitRepo), [true, true])
+        try FileManager.default.removeItem(at: removed.appendingPathComponent(".git"))
+
+        let model = makeModelWithoutPeriodicChecks(statusActor)
+        model.updateRootFolders([makeRoot("removed", path: removed.path), makeRoot("main", path: main.path)])
+        await waitUntil { model.selectedRootFolder != nil }
+        try finishRefresh(of: model, with: beforeRemoval)
+        XCTAssertEqual(model.gitEnabledRootFolders.map(\.fullPath), [main.path])
+        XCTAssertEqual(model.selectedRootFolder?.fullPath, main.path)
+        await model.shutdownForWindowClose()
+    }
+
+    func testPickerFollowsCheckoutChanges() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "GitPicker")
+        let plain = fixture.sandbox.appendingPathComponent("a")
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: false)
+        let repository = try fixture.makeRepository(named: "b", files: ["b.txt": "b"])
+        let statusActor = GitStatusActor(vcsService: VCSService())
+        let model = makeModelWithoutPeriodicChecks(statusActor)
+        XCTAssertEqual(model.gitDiffInclusionMode, .none)
+        let (a, b) = (makeRoot("a", path: plain.path), makeRoot("b", path: repository.path))
+        model.updateRootFolders([a, b])
+        await waitUntil { model.selectedRootFolder != nil }
+        XCTAssertEqual(model.gitEnabledRootFolders.map(\.name), ["b"])
+        XCTAssertEqual(model.selectedRootFolder?.name, "b")
+
+        _ = try fixture.makeRepository(named: "a", files: ["a.txt": "a"])
+        try await checkFolders(of: model, with: statusActor)
+        XCTAssertEqual(model.gitEnabledRootFolders.map(\.name), ["a", "b"])
+        XCTAssertEqual(model.gitWorktreeContext(forStandardizedRootPath: a.standardizedFullPath)?.branch, "main")
+        XCTAssertEqual(model.selectedRootFolder?.name, "b")
+
+        model.selectedRootFolder = a
+        try FileManager.default.removeItem(at: plain.appendingPathComponent(".git"))
+        try await checkFolders(of: model, with: statusActor)
+        XCTAssertEqual(model.gitEnabledRootFolders.map(\.name), ["b"])
+        XCTAssertEqual(model.selectedRootFolder?.name, "b")
+
+        try FileManager.default.removeItem(at: repository.appendingPathComponent(".git"))
+        try await checkFolders(of: model, with: statusActor)
+        XCTAssertEqual(model.gitEnabledRootFolders.map(\.name), [])
+        XCTAssertEqual(model.selectedRootFolder?.name, "a")
+        XCTAssertFalse(model.hasValidRepository)
+        await model.shutdownForWindowClose()
+    }
+
+    func testRestoredSelectionRefreshesWithDiffsOff() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "GitPicker")
+        let repository = try fixture.makeRepository(named: "main", files: ["a.txt": "a"])
+        try fixture.write("changed", to: "a.txt", at: repository)
+        let statusActor = GitStatusActor(vcsService: VCSService())
+        let model = makeModelWithoutPeriodicChecks(statusActor)
+        XCTAssertEqual(model.gitDiffInclusionMode, .none)
+        model.updateRootFolders([makeRoot("main", path: repository.path)])
+        await waitUntil { model.currentBranch == "main" }
+        XCTAssertEqual(model.unstagedFiles.map(\.path), ["a.txt"])
+
+        let gitDirectory = repository.appendingPathComponent(".git")
+        let removedGitDirectory = fixture.sandbox.appendingPathComponent("removed.git")
+        try FileManager.default.moveItem(at: gitDirectory, to: removedGitDirectory)
+        try await checkFolders(of: model, with: statusActor)
+        await waitUntil { model.currentBranch == nil }
+        XCTAssertNil(model.currentBranch)
+        XCTAssertEqual(model.unstagedFiles.map(\.path), [])
+
+        try FileManager.default.moveItem(at: removedGitDirectory, to: gitDirectory)
+        try await checkFolders(of: model, with: statusActor)
+        await waitUntil { model.currentBranch == "main" }
+        XCTAssertEqual(model.currentBranch, "main")
+        XCTAssertEqual(model.unstagedFiles.map(\.path), ["a.txt"])
+
+        let statusReads = await statusActor.getLatestSnapshot()?.generation
+        try await checkFolders(of: model, with: statusActor)
+        let statusReadsAfterUnchangedCheck = await statusActor.getLatestSnapshot()?.generation
+        XCTAssertEqual(statusReadsAfterUnchangedCheck, statusReads)
+        await model.shutdownForWindowClose()
+    }
+
+    func testLateStatusSnapshotsAreIgnored() async throws {
+        let model = GitViewModel()
+        let root = makeRoot("one")
+        model.updateRootFolders([root])
+        try finishRefresh(of: model, with: [
+            makeRepoDetection(rootPath: root.fullPath, isGitRepo: true, contextReadNumber: 5, checkoutChangeNumber: 5)
+        ])
+        let snapshots: [(branch: String, folder: String, contextReadNumber: Int, generation: Int, shown: String?)] = [
+            ("earlier checkout", root.fullPath, 4, 10, nil),
+            ("current", root.fullPath, 5, 11, "current"),
+            ("earlier snapshot", root.fullPath, 5, 10, "current"),
+            ("other folder", "/nonexistent/other", 5, 12, "current")
+        ]
+        for snapshot in snapshots {
+            await model.test_applyStatusSnapshot(makeStatusSnapshot(
+                rootPath: snapshot.folder,
+                gitRootPath: snapshot.folder,
+                branch: snapshot.branch,
+                contextReadNumber: snapshot.contextReadNumber,
+                generation: snapshot.generation
+            ))
+            XCTAssertEqual(model.currentBranch, snapshot.shown, snapshot.branch)
+        }
+        await model.shutdownForWindowClose()
+    }
+
+    /// The model starts with Include set to none, whatever an earlier run saved.
+    private func makeModelWithoutPeriodicChecks(_ statusActor: GitStatusActor) -> GitViewModel {
+        let key = "gitDiffInclusionMode"
+        let saved = UserDefaults.standard.string(forKey: key)
+        UserDefaults.standard.set(GitDiffInclusionMode.none.rawValue, forKey: key)
+        addTeardownBlock {
+            if let saved {
+                UserDefaults.standard.set(saved, forKey: key)
+            } else {
+                UserDefaults.standard.removeObject(forKey: key)
+            }
+        }
+        return GitViewModel(statusActor: statusActor, gitContextRefreshIntervalNanoseconds: 3_600_000_000_000)
+    }
+
+    /// Runs the next periodic check now.
+    private func checkFolders(of model: GitViewModel, with statusActor: GitStatusActor) async throws {
+        let finish = try XCTUnwrap(model.test_beginPeriodicGitContextRefresh())
+        await finish(statusActor.updateRoots(model.availableRootFolders.map(\.fullPath)), true)
+    }
+
+    /// Gives up after ten seconds without a failure, so that the next assertion shows the wrong value.
+    private func waitUntil(_ condition: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(10)
+        while !condition(), ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     private func nextWait(of model: GitViewModel, after previous: Task<Void, Never>?) async throws -> Task<Void, Never> {
         let deadline = ContinuousClock.now + .seconds(10)
         while model.test_gitContextRefreshWaitTask == previous, ContinuousClock.now < deadline {
@@ -338,10 +506,15 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
 
     private func finishRefresh(
         of model: GitViewModel,
-        with detections: [GitStatusActor.RepoDetection] = []
+        with detections: [GitStatusActor.RepoDetection]? = nil
     ) throws {
         let finish = try XCTUnwrap(model.test_beginPeriodicGitContextRefresh())
-        finish(detections, true)
+        finish(detections ?? plainFolderDetections(of: model), true)
+    }
+
+    /// What a check finds in folders without a repository.
+    private func plainFolderDetections(of model: GitViewModel) -> [GitStatusActor.RepoDetection] {
+        model.availableRootFolders.map { makeRepoDetection(rootPath: $0.fullPath) }
     }
 
     private func makeRoot(_ name: String, path: String? = nil) -> FolderViewModel {

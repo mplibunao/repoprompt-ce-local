@@ -29,7 +29,13 @@ final class GitViewModel: ObservableObject {
     @Published var currentBranch: String?
     @Published var errorMessage: String?
     @Published var availableRootFolders: [FolderViewModel] = []
-    @Published private var gitEnabledStatus: [String: Bool] = [:] // fullPath -> isGitRepo
+    /// What the last applied check found in a visible folder.
+    private struct RootStatus: Equatable {
+        let isGitRepo: Bool
+        let checkoutChangeNumber: Int
+    }
+
+    @Published private var rootStatuses: [String: RootStatus] = [:] // By fullPath
     /// Assigned only when it changes, so every change restores the base wait of the refresh loop.
     @Published private(set) var gitWorktreeContextsByRootPath: [String: GitWorktreeContextSummary] = [:] {
         didSet { resetGitContextRefreshBackoff() }
@@ -129,7 +135,11 @@ final class GitViewModel: ObservableObject {
     private weak var fileManager: WorkspaceFilesViewModel?
     private var searchDebounceTask: Task<Void, Never>?
     private var rootUpdateTask: Task<Void, Never>?
+    /// Raised with every update of the visible root paths, so a request with an equal generation has the same paths.
     private var rootUpdateGeneration: Int = 0
+    private var lastAppliedCheckNumber = 0
+    /// Counts the selected paths, so the actor can tell which of two selections is newer.
+    private var selectionChangeNumber = 0
     private var lastVisibleRootPaths: [String] = []
     private var lastVisibleRootRawPaths: [String] = []
     private var gitContextRefreshTask: Task<Void, Never>?
@@ -194,11 +204,7 @@ final class GitViewModel: ObservableObject {
     }
 
     private func apply(_ snapshot: GitStatusActor.GitStatusSnapshot) {
-        // Only apply if this snapshot matches the current selected root
-        // (or if we have no selection yet)
-        if let selected = selectedRootFolder, !snapshot.rootPath.isEmpty {
-            guard selected.fullPath == snapshot.rootPath else { return }
-        }
+        guard isCurrent(snapshot) else { return }
 
         let filesChanged = snapshot.unstagedFiles != unstagedFiles
 
@@ -213,16 +219,11 @@ final class GitViewModel: ObservableObject {
         availableRemoteBranches = snapshot.availableRemoteBranches
         availableTags = snapshot.availableTags
         currentGitRootPath = snapshot.gitRootPath
-        if !snapshot.rootPath.isEmpty {
-            let contextKey = if selectedRootFolder?.fullPath == snapshot.rootPath {
-                selectedRootFolder?.standardizedFullPath ?? snapshot.rootPath
-            } else {
-                snapshot.rootPath
-            }
+        if let selectedRootFolder {
             setGitWorktreeContext(
                 snapshot.gitWorktreeContext,
                 readNumber: snapshot.contextReadNumber,
-                forStandardizedRootPath: contextKey
+                forStandardizedRootPath: selectedRootFolder.standardizedFullPath
             )
         }
         latestStatusGeneration = snapshot.generation
@@ -234,6 +235,15 @@ final class GitViewModel: ObservableObject {
             invalidateDiffCache()
         }
         scheduleResolvedStateRebuild(for: snapshot)
+    }
+
+    /// The selection or its checkout can change while a snapshot waits in the stream. In the actor, a check that finds
+    /// another checkout raises the folder's context number, so a snapshot from before that check has a lower one.
+    /// The snapshot of an empty selection has an empty path.
+    private func isCurrent(_ snapshot: GitStatusActor.GitStatusSnapshot) -> Bool {
+        snapshot.rootPath == selectedRootFolder?.fullPath ?? ""
+            && snapshot.generation >= latestStatusGeneration
+            && snapshot.contextReadNumber >= selectedCheckoutChangeNumber
     }
 
     private struct ResolvedStateInput {
@@ -374,11 +384,15 @@ final class GitViewModel: ObservableObject {
 
         // React to changes in selected root folder
         $selectedRootFolder
+            .map { $0?.fullPath }
+            .removeDuplicates()
             .dropFirst()
-            .sink { [weak self] newFolder in
+            .sink { [weak self] newPath in
                 guard let self else { return }
-                Task { [statusActor = self.statusActor] in
-                    await statusActor.setSelectedRoot(newFolder?.fullPath)
+                invalidateDiffCache()
+                selectionChangeNumber += 1
+                Task { [statusActor, changeNumber = selectionChangeNumber] in
+                    await statusActor.setSelectedRoot(newPath, changeNumber: changeNumber)
                 }
             }
             .store(in: &cancellables)
@@ -440,8 +454,11 @@ final class GitViewModel: ObservableObject {
         guard !isPreparingForWindowClose else { return }
         availableRootFolders = rootFolders
 
-        gitEnabledStatus = gitEnabledStatus.filter { key, _ in
+        let visibleStatuses = rootStatuses.filter { key, _ in
             rootFolders.contains { $0.fullPath == key }
+        }
+        if rootStatuses != visibleStatuses {
+            rootStatuses = visibleStatuses
         }
         let visibleStandardizedPaths = Set(rootFolders.map { CheckoutPathIdentity.canonicalPathOrOriginal($0.standardizedFullPath) })
         setGitWorktreeContextsByRootPath(gitWorktreeContextsByRootPath.filter { key, _ in
@@ -451,7 +468,6 @@ final class GitViewModel: ObservableObject {
 
         let rootPaths = rootFolders.map(\.fullPath)
         let standardizedRootPaths = rootFolders.map { CheckoutPathIdentity.canonicalPathOrOriginal($0.standardizedFullPath) }
-        let standardizedPathByRootPath = Self.standardizedPathByRootPath(for: rootFolders)
         if lastVisibleRootRawPaths != rootPaths || lastVisibleRootPaths != standardizedRootPaths {
             resetGitContextRefreshBackoff()
         }
@@ -459,67 +475,86 @@ final class GitViewModel: ObservableObject {
         lastVisibleRootRawPaths = rootPaths
         updateGitContextRefreshLoop()
         rootUpdateGeneration &+= 1
-        let generation = rootUpdateGeneration
+        let request = makeRootCheckRequest()
         let inclusionMode = gitDiffInclusionMode
 
         rootUpdateTask?.cancel()
-        rootUpdateTask = Task { [weak self, statusActor, rootFolders, rootPaths, standardizedRootPaths, standardizedPathByRootPath, generation, inclusionMode] in
+        rootUpdateTask = Task { [weak self, statusActor, request, inclusionMode] in
             try? await Task.sleep(nanoseconds: 150_000_000)
             guard !Task.isCancelled else { return }
-            let currentInclusionMode = await MainActor.run {
-                self?.gitDiffInclusionMode ?? inclusionMode
-            }
+            let currentInclusionMode = self?.gitDiffInclusionMode ?? inclusionMode
 
             // Ensure the actor has the current inclusion policy before a selected-root change can refresh.
             await statusActor.setInclusionMode(currentInclusionMode)
-            let detections = await statusActor.updateRoots(rootPaths)
+            let detections = await statusActor.updateRoots(request.rootPaths)
             guard !Task.isCancelled else { return }
-
-            let updateResult = await MainActor.run { [weak self] () -> (isCurrent: Bool, selectedRootPath: String?) in
-                guard let self, generation == rootUpdateGeneration, standardizedRootPaths == lastVisibleRootPaths else { return (false, nil) }
-
-                applyRootDetections(detections, standardizedPathByRootPath: standardizedPathByRootPath)
-
-                let gitFolders = gitEnabledRootFolders
-                if selectedRootFolder == nil ||
-                    !gitFolders.contains(where: { $0.id == self.selectedRootFolder?.id })
-                {
-                    selectedRootFolder = gitFolders.first ?? rootFolders.first
-                }
-                return (true, selectedRootFolder?.fullPath)
-            }
-            guard updateResult.isCurrent else { return }
-            await statusActor.setSelectedRoot(updateResult.selectedRootPath)
+            self?.applyRootDetections(detections, for: request)
         }
     }
 
-    private static func standardizedPathByRootPath(for rootFolders: [FolderViewModel]) -> [String: String] {
-        Dictionary(uniqueKeysWithValues: rootFolders.map {
-            ($0.fullPath, CheckoutPathIdentity.canonicalPathOrOriginal($0.standardizedFullPath))
-        })
+    private func makeRootCheckRequest() -> RootCheckRequest {
+        RootCheckRequest(
+            rootUpdateGeneration: rootUpdateGeneration,
+            activityGeneration: gitContextRefreshActivityGeneration,
+            rootPaths: lastVisibleRootRawPaths,
+            standardizedRootPaths: lastVisibleRootPaths
+        )
     }
 
+    /// Applies a finished check of the folders. Returns false and changes nothing if the folders changed since the
+    /// check began, if it found nothing because it was cancelled or overtaken, or if a newer check was applied.
+    @discardableResult
     private func applyRootDetections(
         _ detections: [GitStatusActor.RepoDetection],
-        standardizedPathByRootPath: [String: String]
-    ) {
-        var map: [String: Bool] = [:]
-        var contexts: [String: GitWorktreeContextSummary] = [:]
+        for request: RootCheckRequest
+    ) -> Bool {
+        let checkNumber = detections.first?.checkNumber ?? lastAppliedCheckNumber
+        guard !isPreparingForWindowClose,
+              request.rootUpdateGeneration == rootUpdateGeneration,
+              !detections.isEmpty || request.rootPaths.isEmpty,
+              checkNumber >= lastAppliedCheckNumber
+        else { return false }
+        lastAppliedCheckNumber = checkNumber
+
+        let previousEnabledPaths = gitEnabledRootFolders.map(\.fullPath)
+        let previousChangeNumber = selectedCheckoutChangeNumber
+        let standardizedPaths = Dictionary(uniqueKeysWithValues: zip(request.rootPaths, request.standardizedRootPaths))
+        var statuses = rootStatuses
+        // A snapshot can have added the context of a folder that had just left the workspace.
+        var contexts = gitWorktreeContextsByRootPath.filter { request.standardizedRootPaths.contains($0.key) }
         for detection in detections {
-            map[detection.rootPath] = detection.isGitRepo
-            let standardizedPath = standardizedPathByRootPath[detection.rootPath]
+            statuses[detection.rootPath] = RootStatus(
+                isGitRepo: detection.isGitRepo,
+                checkoutChangeNumber: detection.checkoutChangeNumber
+            )
+            let standardizedPath = standardizedPaths[detection.rootPath]
                 ?? CheckoutPathIdentity.canonicalPathOrOriginal(detection.rootPath)
-            let context = acceptContextRead(detection.contextReadNumber, forKey: standardizedPath)
-                ? detection.gitWorktreeContext
-                : gitWorktreeContextsByRootPath[standardizedPath]
-            if let context {
-                contexts[standardizedPath] = context
+            if acceptContextRead(detection.contextReadNumber, forKey: standardizedPath) {
+                contexts[standardizedPath] = detection.gitWorktreeContext
             }
         }
-        if gitEnabledStatus != map {
-            gitEnabledStatus = map
+        if rootStatuses != statuses {
+            rootStatuses = statuses
         }
         setGitWorktreeContextsByRootPath(contexts)
+
+        let enabledFolders = gitEnabledRootFolders
+        if enabledFolders.map(\.fullPath) != previousEnabledPaths {
+            resetGitContextRefreshBackoff()
+        }
+        if selectedCheckoutChangeNumber != previousChangeNumber {
+            invalidateDiffCache()
+        }
+        let selection = enabledFolders.first { $0.fullPath == selectedRootFolder?.fullPath }
+            ?? enabledFolders.first
+            ?? availableRootFolders.first
+        if selectedRootFolder !== selection {
+            selectedRootFolder = selection
+        }
+        if enabledFolders.isEmpty, selectedDiffBranch != "HEAD" {
+            selectedDiffBranch = "HEAD"
+        }
+        return true
     }
 
     /// A focused window refreshes at once. A refresh that is already running is followed by the base wait.
@@ -689,40 +724,27 @@ final class GitViewModel: ObservableObject {
 
     #endif
 
-    private struct PeriodicGitContextRefreshRequest {
+    /// The state of the model when a check of the folders began.
+    private struct RootCheckRequest {
+        let rootUpdateGeneration: Int
         let activityGeneration: UInt64
         let rootPaths: [String]
         let standardizedRootPaths: [String]
-        let standardizedPathByRootPath: [String: String]
     }
 
-    private func beginPeriodicGitContextRefresh() -> PeriodicGitContextRefreshRequest? {
-        guard !isRefreshingGitContexts else { return nil }
-        let rootPaths = lastVisibleRootRawPaths
-        guard !rootPaths.isEmpty else { return nil }
+    private func beginPeriodicGitContextRefresh() -> RootCheckRequest? {
+        guard !isRefreshingGitContexts, !lastVisibleRootRawPaths.isEmpty else { return nil }
         isRefreshingGitContexts = true
-        return PeriodicGitContextRefreshRequest(
-            activityGeneration: gitContextRefreshActivityGeneration,
-            rootPaths: rootPaths,
-            standardizedRootPaths: lastVisibleRootPaths,
-            standardizedPathByRootPath: Self.standardizedPathByRootPath(for: availableRootFolders)
-        )
+        return makeRootCheckRequest()
     }
 
     private func finishPeriodicGitContextRefresh(
-        _ request: PeriodicGitContextRefreshRequest,
+        _ request: RootCheckRequest,
         detections: [GitStatusActor.RepoDetection],
         shouldApply: Bool
     ) {
         isRefreshingGitContexts = false
-        guard shouldApply,
-              request.rootPaths == lastVisibleRootRawPaths,
-              request.standardizedRootPaths == lastVisibleRootPaths
-        else { return }
-        applyRootDetections(
-            detections,
-            standardizedPathByRootPath: request.standardizedPathByRootPath
-        )
+        guard shouldApply, applyRootDetections(detections, for: request) else { return }
         // Only an unchanged refresh lengthens the wait, and only if nothing reset it since the refresh began.
         guard request.activityGeneration == gitContextRefreshActivityGeneration, !isPopoverVisible else { return }
         let limit: UInt64 = isWindowFocused ? 5_000_000_000 : 30_000_000_000
@@ -796,8 +818,17 @@ final class GitViewModel: ObservableObject {
         return result
     }
 
+    private var selectedRootStatus: RootStatus? {
+        selectedRootFolder.flatMap { rootStatuses[$0.fullPath] }
+    }
+
+    /// Status reads of an earlier checkout in the selected folder have a lower number.
+    private var selectedCheckoutChangeNumber: Int {
+        selectedRootStatus?.checkoutChangeNumber ?? 0
+    }
+
     var hasValidRepository: Bool {
-        selectedRootFolder != nil && errorMessage?.contains("Not a git repository") != true
+        selectedRootStatus?.isGitRepo == true
     }
 
     /// Whether git features are active (mode is not .none)
@@ -808,7 +839,7 @@ final class GitViewModel: ObservableObject {
     /// Returns only folders that are git repositories
     var gitEnabledRootFolders: [FolderViewModel] {
         availableRootFolders.filter { folder in
-            gitEnabledStatus[folder.fullPath] ?? false
+            rootStatuses[folder.fullPath]?.isGitRepo ?? false
         }
     }
 
@@ -845,7 +876,7 @@ final class GitViewModel: ObservableObject {
     var statusText: String {
         if selectedRootFolder == nil {
             "No folders"
-        } else if errorMessage?.contains("Not a git repository") == true {
+        } else if !hasValidRepository {
             "No git"
         } else if unstagedFiles.isEmpty {
             "Clean"
@@ -1296,6 +1327,7 @@ final class GitViewModel: ObservableObject {
             selectedAbs = []
         }
 
+        let changeNumbers = (selectionChangeNumber, selectedCheckoutChangeNumber)
         let diff = await statusActor.generateDiff(
             rootPath: rootPath,
             inclusionMode: gitDiffInclusionMode,
@@ -1303,6 +1335,8 @@ final class GitViewModel: ObservableObject {
             vsBranch: effectiveBranch,
             forceRefreshSnapshot: forceFresh
         )
+        // The diff belongs to the folder and the checkout that were selected when it began.
+        guard changeNumbers == (selectionChangeNumber, selectedCheckoutChangeNumber) else { return nil }
 
         // Cache result
         if let diff {

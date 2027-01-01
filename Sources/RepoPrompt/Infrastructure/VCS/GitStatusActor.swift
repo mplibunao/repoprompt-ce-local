@@ -20,7 +20,9 @@ actor GitStatusActor {
         let isGitRepo: Bool // Kept for compatibility; true for any VCS (git or jj)
         let backendKind: VCSBackendKind?
         let gitWorktreeContext: GitWorktreeContextSummary?
-        let contextReadNumber: Int // Of the read that gave gitWorktreeContext
+        let contextReadNumber: Int // Of the read or checkout change that last set gitWorktreeContext
+        let checkNumber: Int // Of the check that gave isGitRepo
+        let checkoutChangeNumber: Int // Reads of an earlier checkout in this folder have a lower number
     }
 
     struct GitStatusSnapshot {
@@ -35,7 +37,7 @@ actor GitStatusActor {
         let availableRemoteBranches: [VCSBranch]
         let availableTags: [VCSTag]
         let gitWorktreeContext: GitWorktreeContextSummary?
-        let contextReadNumber: Int // Of the read that gave gitWorktreeContext
+        let contextReadNumber: Int // Of the read or checkout change that last set gitWorktreeContext
 
         let totalAdditions: Int
         let totalDeletions: Int
@@ -54,37 +56,82 @@ actor GitStatusActor {
     /// All known workspace roots (from WorkspaceFilesViewModel)
     private var workspaceRoots: [String] = []
 
+    /// The number of the check that last changed `workspaceRoots`
+    private var rootListNumber = 0
+
+    /// The checkout at a resolved root. Another repository at the same path is another checkout.
+    private struct Checkout: Equatable {
+        let rootPath: String
+        let repositoryKey: GitWorkspaceAuthorityRepositoryKey? // Nil for Jujutsu
+
+        /// Reads the disk. Nil if the root holds no checkout now.
+        init?(at resolved: VCSResolvedRepo) {
+            rootPath = resolved.rootURL.path
+            guard resolved.backendKind == .git else {
+                repositoryKey = nil
+                return
+            }
+            guard let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: resolved.rootURL) else { return nil }
+            repositoryKey = GitWorkspaceAuthorityRepositoryKey(layout: layout)
+        }
+    }
+
     /// Info about each root's VCS status
     private struct RootInfo {
-        let isRepo: Bool
-        let repoRootPath: String?
-        let backendKind: VCSBackendKind?
-        let resolvedRepo: VCSResolvedRepo?
-        var gitWorktreeContext: GitWorktreeContextSummary?
-        var contextReadNumber = 0
+        /// Stays while the checkout is missing, so that a repository in a parent folder can't take over the folder.
+        var resolvedRepo: VCSResolvedRepo?
+        private(set) var checkout: Checkout?
+        private(set) var checkoutChangeNumber = 0
+        private(set) var gitWorktreeContext: GitWorktreeContextSummary?
+        private(set) var contextReadNumber = 0
+
+        var isRepo: Bool {
+            checkout != nil
+        }
+
+        /// The context and every later read have at least `number`, and reads of the earlier checkout have a lower one.
+        mutating func changeCheckout(to newCheckout: Checkout?, context: GitWorktreeContextSummary?, number: Int) {
+            checkout = newCheckout
+            checkoutChangeNumber = number
+            gitWorktreeContext = context
+            contextReadNumber = number
+        }
+
+        /// Keeps the context of a read that started later. A folder without a checkout gets no context.
+        mutating func acceptContext(_ context: GitWorktreeContextSummary?, readNumber: Int) {
+            guard contextReadNumber < readNumber, isRepo || context == nil else { return }
+            gitWorktreeContext = context
+            contextReadNumber = readNumber
+        }
     }
 
     private struct RootContextRequest {
         let rootPath: String
         let resolved: VCSResolvedRepo
+        let checkout: Checkout
     }
 
     private struct RootContextResult {
-        let rootPath: String
+        let checkout: Checkout
         let context: GitWorktreeContextSummary?
     }
 
     /// rootPath -> repo info
     private var rootInfos: [String: RootInfo] = [:]
 
-    /// The number of the last read of worktree contexts. A read takes the next number when it starts.
-    private var lastContextReadNumber = 0
+    /// Numbers folder checks, checkout changes, and reads of a worktree context or a status.
+    /// They share one sequence so that a checkout change outranks every read that started before it.
+    private var lastSequenceNumber = 0
+    private var lastAcceptedCheckNumber = 0
 
     private var selectedRootPath: String?
+    private var lastSelectionChangeNumber = 0 // Issued by the model, not part of the sequence above
     private var selectedDiffBranch: String = "HEAD"
     private var inclusionMode: GitDiffInclusionMode = .none
 
     private var snapshotGeneration: Int = 0
+    /// The read and the checkout that the last published status of a root is of. The checkout is nil if the root had none.
+    private var publishedStatus: (readNumber: Int, rootPath: String, checkout: Checkout?)?
     private var latestSnapshot: GitStatusSnapshot?
 
     private var pollingTask: Task<Void, Never>?
@@ -126,70 +173,105 @@ actor GitStatusActor {
 
     // MARK: - Root Management
 
-    /// Update the list of workspace roots and return detection results
+    /// Checks every workspace root and returns what it found, in workspace order.
+    /// The result is empty if the check was cancelled or overtaken by a newer check or another list of roots.
     func updateRoots(_ roots: [String]) async -> [RepoDetection] {
-        let previousRoots = Set(workspaceRoots)
-        let currentRoots = Set(roots)
-        let removedRoots = previousRoots.subtracting(currentRoots)
-        workspaceRoots = roots
-
-        rootInfos = rootInfos.filter { key, _ in currentRoots.contains(key) }
+        guard !Task.isCancelled else { return [] }
+        let checkNumber = nextSequenceNumber()
+        let removedRoots = Set(workspaceRoots).subtracting(roots)
+        if workspaceRoots != roots {
+            workspaceRoots = roots
+            rootListNumber = checkNumber
+            rootInfos = rootInfos.filter { key, _ in roots.contains(key) }
+        }
+        let listNumber = rootListNumber
+        func isCurrent() -> Bool {
+            !Task.isCancelled && rootListNumber == listNumber && lastAcceptedCheckNumber <= checkNumber
+        }
 
         for root in removedRoots {
             await vcsService.invalidateCache(for: URL(fileURLWithPath: root))
         }
+        guard isCurrent() else { return [] }
 
-        let rootsToDetect = roots.filter { rootInfos[$0] == nil }
-        await withTaskGroup(of: (String, RootInfo).self) { group in
-            for root in rootsToDetect {
-                group.addTask { [vcsService] in
-                    let url = URL(fileURLWithPath: root)
-                    if let resolved = await vcsService.resolveRepo(from: url) {
-                        return (root, RootInfo(
-                            isRepo: true,
-                            repoRootPath: resolved.rootURL.path,
-                            backendKind: resolved.backendKind,
-                            resolvedRepo: resolved,
-                            gitWorktreeContext: nil
-                        ))
-                    } else {
-                        return (root, RootInfo(
-                            isRepo: false,
-                            repoRootPath: nil,
-                            backendKind: nil,
-                            resolvedRepo: nil,
-                            gitWorktreeContext: nil
-                        ))
-                    }
-                }
-            }
+        let resolutions = await resolveRoots(roots)
+        guard isCurrent() else { return [] }
 
-            for await (root, detected) in group {
-                // An overlapping update can have stored a context for this folder already.
-                var info = detected
-                info.gitWorktreeContext = rootInfos[root]?.gitWorktreeContext
-                info.contextReadNumber = rootInfos[root]?.contextReadNumber ?? 0
-                rootInfos[root] = info
-            }
+        let contexts = await readGitWorktreeContexts(for: resolutions)
+        guard isCurrent() else { return [] }
+
+        if acceptCheck(checkNumber, resolutions: resolutions, contexts: contexts) {
+            latestSnapshot = nil
+            _ = await refresh(trigger: .rootChanged, listsWorktrees: false)
+            guard isCurrent() else { return [] }
         }
-
-        await refreshGitWorktreeContexts(for: roots)
 
         return roots.map { root in
             let info = rootInfos[root]
+            let isRepo = info?.isRepo ?? false
             return RepoDetection(
                 rootPath: root,
-                isGitRepo: info?.isRepo ?? false,
-                backendKind: info?.backendKind,
+                isGitRepo: isRepo,
+                backendKind: isRepo ? info?.resolvedRepo?.backendKind : nil,
                 gitWorktreeContext: info?.gitWorktreeContext,
-                contextReadNumber: info?.contextReadNumber ?? 0
+                contextReadNumber: info?.contextReadNumber ?? 0,
+                checkNumber: checkNumber,
+                checkoutChangeNumber: info?.checkoutChangeNumber ?? 0
             )
         }
     }
 
-    private func startContextRead() -> Int {
-        lastContextReadNumber += 1
-        return lastContextReadNumber
+    /// The repository of each root that has one. A root keeps the repository it was resolved to.
+    private func resolveRoots(_ roots: [String]) async -> [String: VCSResolvedRepo] {
+        let found = await withTaskGroup(of: (String, VCSResolvedRepo?).self) { group in
+            for root in roots where rootInfos[root]?.resolvedRepo == nil {
+                let isFirstCheck = rootInfos[root] == nil
+                group.addTask { [vcsService] in
+                    await (root, vcsService.resolveRepo(from: URL(fileURLWithPath: root), allowsCommandFallback: isFirstCheck))
+                }
+            }
+            return await group.reduce(into: [String: VCSResolvedRepo]()) { $0[$1.0] = $1.1 }
+        }
+        return roots.reduce(into: found) { resolutions, root in
+            resolutions[root] = rootInfos[root]?.resolvedRepo ?? resolutions[root]
+        }
+    }
+
+    /// Stores the results of a check all at once. Returns whether the status of the selected root has to be read again.
+    private func acceptCheck(
+        _ checkNumber: Int,
+        resolutions: [String: VCSResolvedRepo],
+        contexts: [String: RootContextResult]
+    ) -> Bool {
+        lastAcceptedCheckNumber = checkNumber
+        // Taken now, because reads that started during the check can be of the earlier checkout.
+        let changeNumber = nextSequenceNumber()
+        var needsStatusRead = false
+        for root in workspaceRoots {
+            var info = rootInfos[root] ?? RootInfo()
+            info.resolvedRepo = info.resolvedRepo ?? resolutions[root]
+            // Read again, because the checkout can have changed since its worktrees were listed.
+            let checkout = info.resolvedRepo.flatMap(Checkout.init(at:))
+            let result = contexts[root]
+            let isResultCurrent = result?.checkout == checkout
+            if root == selectedRootPath {
+                // A status can be of a checkout that no check has seen, or its last read can have been cancelled.
+                let isStatusOfAnotherCheckout = publishedStatus?.rootPath == root && publishedStatus?.checkout != checkout
+                needsStatusRead = info.checkout != checkout || isStatusOfAnotherCheckout
+            }
+            if info.checkout != checkout {
+                info.changeCheckout(to: checkout, context: isResultCurrent ? result?.context : nil, number: changeNumber)
+            } else if isResultCurrent {
+                info.acceptContext(result?.context, readNumber: checkNumber)
+            }
+            rootInfos[root] = info
+        }
+        return needsStatusRead
+    }
+
+    private func nextSequenceNumber() -> Int {
+        lastSequenceNumber += 1
+        return lastSequenceNumber
     }
 
     /// Stores what a read found, unless a read that started later is already stored.
@@ -199,37 +281,32 @@ actor GitStatusActor {
         readNumber: Int,
         forRootPath rootPath: String
     ) {
-        guard !Task.isCancelled, var info = rootInfos[rootPath], info.contextReadNumber < readNumber else { return }
-        info.gitWorktreeContext = context
-        info.contextReadNumber = readNumber
+        guard !Task.isCancelled, var info = rootInfos[rootPath] else { return }
+        info.acceptContext(context, readNumber: readNumber)
         rootInfos[rootPath] = info
     }
 
-    private func refreshGitWorktreeContexts(for roots: [String]) async {
-        let readNumber = startContextRead()
-        let requests = roots.compactMap { root -> RootContextRequest? in
-            guard let info = rootInfos[root],
-                  info.backendKind == .git,
-                  let resolved = info.resolvedRepo
-            else { return nil }
-            return RootContextRequest(rootPath: root, resolved: resolved)
+    /// The context of each root that holds a Git checkout now, with the checkout it describes.
+    private func readGitWorktreeContexts(
+        for resolutions: [String: VCSResolvedRepo]
+    ) async -> [String: RootContextResult] {
+        let requests = resolutions.compactMap { root, resolved -> RootContextRequest? in
+            guard resolved.backendKind == .git, let checkout = Checkout(at: resolved) else { return nil }
+            return RootContextRequest(rootPath: root, resolved: resolved, checkout: checkout)
         }
-        guard !requests.isEmpty else { return }
-
         let checkouts = Dictionary(grouping: requests) { request in
             StandardizedPath.absolute(request.resolved.rootURL.path)
         }
-        // The layout comes from disk because a cached one can describe a folder that was deleted or replaced.
-        // A checkout without a layout on disk gets a group of its own.
-        let repositories = Dictionary(grouping: checkouts.sorted { $0.key < $1.key }) { checkoutPath, _ in
-            let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: URL(fileURLWithPath: checkoutPath))
-            return layout.map { StandardizedPath.absolute($0.commonDir.path) } ?? checkoutPath
+        // Checkouts with the same common Git directory belong to one repository, so one listing can cover them.
+        let repositories = Dictionary(grouping: checkouts.sorted { $0.key < $1.key }) { checkoutPath, requests in
+            (requests.first?.checkout.repositoryKey?.standardizedCommonDirectoryPath).map(StandardizedPath.absolute)
+                ?? checkoutPath
         }
 
-        await withTaskGroup(of: [RootContextResult].self) { group in
+        return await withTaskGroup(of: [String: RootContextResult].self) { group in
             for (commonGitDir, checkouts) in repositories {
                 group.addTask { [vcsService] in
-                    var results: [RootContextResult] = []
+                    var results: [String: RootContextResult] = [:]
                     var shared: [GitWorktreeDescriptor] = []
                     for (checkoutPath, requests) in checkouts {
                         guard let resolved = requests.first?.resolved else { continue }
@@ -251,18 +328,13 @@ actor GitStatusActor {
                                 resolved: request.resolved,
                                 worktrees: worktrees
                             )
-                            results.append(RootContextResult(rootPath: request.rootPath, context: context))
+                            results[request.rootPath] = RootContextResult(checkout: request.checkout, context: context)
                         }
                     }
                     return results
                 }
             }
-
-            for await results in group {
-                for result in results {
-                    storeGitWorktreeContext(result.context, readNumber: readNumber, forRootPath: result.rootPath)
-                }
-            }
+            return await group.reduce(into: [:]) { $0.merge($1) { _, new in new } }
         }
     }
 
@@ -270,8 +342,15 @@ actor GitStatusActor {
         workspaceRoots.filter { rootInfos[$0]?.isRepo ?? false }
     }
 
-    func setSelectedRoot(_ rootPath: String?) async {
-        guard selectedRootPath != rootPath else { return }
+    /// Selections from separate tasks can arrive in another order. With `changeNumber`, an older one is ignored.
+    /// A newer one always reads the status, because the model drops a root's snapshots while another is selected.
+    func setSelectedRoot(_ rootPath: String?, changeNumber: Int? = nil) async {
+        if let changeNumber {
+            guard lastSelectionChangeNumber < changeNumber else { return }
+            lastSelectionChangeNumber = changeNumber
+        } else if selectedRootPath == rootPath {
+            return
+        }
         selectedRootPath = rootPath
         await refresh(trigger: .rootChanged)
     }
@@ -320,7 +399,7 @@ actor GitStatusActor {
     ) async throws -> (result: GitBranchSwitchResult, context: GitWorktreeContextSummary?, contextReadNumber: Int) {
         let rootURL = URL(fileURLWithPath: rootPath)
         let result = try await vcsService.switchGitBranch(request, at: rootURL)
-        let readNumber = startContextRead()
+        let readNumber = nextSequenceNumber()
         let context = await vcsService.gitWorktreeContext(for: rootURL)
         for key in rootInfoKeys(matching: rootPath, context: context) {
             storeGitWorktreeContext(context, readNumber: readNumber, forRootPath: key)
@@ -328,7 +407,9 @@ actor GitStatusActor {
         if selectedRootMatches(rootPath, context: context) {
             await refresh(trigger: .branchChanged)
         }
-        return (result, context, readNumber)
+        // A folder that the last check found without a checkout gets its context back with the next check.
+        let isOutsidePicker = rootInfos[rootPath]?.isRepo == false
+        return (result, isOutsidePicker ? nil : context, readNumber)
     }
 
     private func rootInfoKeys(matching rootPath: String, context: GitWorktreeContextSummary?) -> [String] {
@@ -356,7 +437,6 @@ actor GitStatusActor {
         Set([
             key,
             info.gitWorktreeContext?.worktreePath,
-            info.repoRootPath,
             info.resolvedRepo?.rootURL.path
         ].compactMap(CheckoutPathIdentity.init))
     }
@@ -424,32 +504,18 @@ actor GitStatusActor {
 
     // MARK: - Status Refresh
 
+    /// Publishes the status of the selected root. If its checkout is replaced during the read, the new one is read.
+    /// Nil if the read was cancelled or the root left the workspace. Also nil if a newer read is already published,
+    /// or is on its way because another root or comparison was selected.
     @discardableResult
     func refresh(trigger: Trigger) async -> GitStatusSnapshot? {
+        // The poll doesn't list worktrees. It publishes the summary that the last read stored.
+        await refresh(trigger: trigger, listsWorktrees: trigger != .backgroundPoll)
+    }
+
+    private func refresh(trigger: Trigger, listsWorktrees: Bool) async -> GitStatusSnapshot? {
         guard let rootPath = selectedRootPath else {
-            snapshotGeneration &+= 1
-            let snap = GitStatusSnapshot(
-                rootPath: "",
-                gitRootPath: nil,
-                isGitRepo: false,
-                backendKind: nil,
-                unstagedFiles: [],
-                currentBranch: nil,
-                availableBranches: [],
-                availableRemoteBranches: [],
-                availableTags: [],
-                gitWorktreeContext: nil,
-                contextReadNumber: 0,
-                totalAdditions: 0,
-                totalDeletions: 0,
-                commitDelta: nil,
-                errorMessage: "No root folder selected",
-                trigger: trigger,
-                generation: snapshotGeneration
-            )
-            latestSnapshot = snap
-            statusContinuation?.yield(snap)
-            return snap
+            return publishEmptyStatus(at: nil, trigger: trigger)
         }
 
         // For background polls, skip work if git is disabled
@@ -457,40 +523,15 @@ actor GitStatusActor {
             return latestSnapshot
         }
 
-        let rootInfo = rootInfos[rootPath]
-        let isRepo = rootInfo?.isRepo ?? false
-        let gitRootPath = rootInfo?.repoRootPath
-        let backendKind = rootInfo?.backendKind
-
-        // If not a repo, emit an error snapshot.
         // A folder that is no longer a checkout is skipped, and a request for it is refused.
-        guard isRepo, let gitRoot = gitRootPath, let resolvedRepo = rootInfo?.resolvedRepo, resolvedRepo.isCheckout else {
-            storeGitWorktreeContext(nil, readNumber: startContextRead(), forRootPath: rootPath)
-            snapshotGeneration &+= 1
-            let snap = GitStatusSnapshot(
-                rootPath: rootPath,
-                gitRootPath: nil,
-                isGitRepo: false,
-                backendKind: nil,
-                unstagedFiles: [],
-                currentBranch: nil,
-                availableBranches: [],
-                availableRemoteBranches: [],
-                availableTags: [],
-                gitWorktreeContext: rootInfos[rootPath]?.gitWorktreeContext,
-                contextReadNumber: rootInfos[rootPath]?.contextReadNumber ?? 0,
-                totalAdditions: 0,
-                totalDeletions: 0,
-                commitDelta: nil,
-                errorMessage: "Not a VCS repository",
-                trigger: trigger,
-                generation: snapshotGeneration
-            )
-            latestSnapshot = snap
-            statusContinuation?.yield(snap)
-            return snap
+        guard let rootInfo = rootInfos[rootPath], rootInfo.isRepo,
+              let resolvedRepo = rootInfo.resolvedRepo, resolvedRepo.isCheckout
+        else {
+            return publishEmptyStatus(at: rootPath, trigger: trigger)
         }
 
+        let gitRoot = resolvedRepo.rootURL.path
+        let diffBranch = selectedDiffBranch
         let repoURL = URL(fileURLWithPath: gitRoot)
         let backend = await vcsService.backend(forRepoRoot: repoURL)
 
@@ -499,9 +540,12 @@ actor GitStatusActor {
             await fetchIfNeeded(at: repoURL)
         }
 
+        // Taken after the fetch, which is long enough for another checkout to take the folder.
+        let checkout = Checkout(at: resolvedRepo)
+
         // Compute compare spec (normalize HEAD for jj backend)
-        let baseRef = backend.normalizeBaseRef(selectedDiffBranch)
-        let compareSpec: GitDiffCompareSpec = selectedDiffBranch.caseInsensitiveCompare("HEAD") == .orderedSame
+        let baseRef = backend.normalizeBaseRef(diffBranch)
+        let compareSpec: GitDiffCompareSpec = diffBranch.caseInsensitiveCompare("HEAD") == .orderedSame
             ? .uncommitted(base: baseRef)
             : .uncommittedMergeBase(base: baseRef)
 
@@ -523,11 +567,10 @@ actor GitStatusActor {
         async let branchesTask = (try? backend.getLocalBranches(at: repoURL, limit: 50))
         async let remoteBranchesTask = (try? backend.getRemoteBranches(at: repoURL, limit: 10))
         async let tagsTask = (try? backend.getTags(at: repoURL, limit: 50))
-        let readNumber = startContextRead()
-        // The poll doesn't list worktrees. It publishes the summary that the last read stored.
-        async let gitWorktreeContextTask = trigger == .backgroundPoll
-            ? nil
-            : vcsService.gitWorktreeContext(for: URL(fileURLWithPath: rootPath), resolved: resolvedRepo)
+        let readNumber = nextSequenceNumber()
+        async let gitWorktreeContextTask = listsWorktrees
+            ? vcsService.gitWorktreeContext(for: URL(fileURLWithPath: rootPath), resolved: resolvedRepo)
+            : nil
 
         var files: [VCSUncommittedFile] = []
         var currentBranch: String?
@@ -546,15 +589,15 @@ actor GitStatusActor {
         branches = await branchesTask ?? []
         remoteBranches = await remoteBranchesTask ?? []
         tags = await tagsTask ?? []
-        if trigger != .backgroundPoll {
+        if listsWorktrees {
             await storeGitWorktreeContext(gitWorktreeContextTask, readNumber: readNumber, forRootPath: rootPath)
         }
 
         // Ahead/behind for non-tag branches (only when comparing to a branch, not HEAD)
-        if selectedDiffBranch != "HEAD" {
-            let isTag = tags.contains { $0.name == selectedDiffBranch }
+        if diffBranch != "HEAD" {
+            let isTag = tags.contains { $0.name == diffBranch }
             if !isTag {
-                delta = try? await backend.getAheadBehind(vs: selectedDiffBranch, at: repoURL)
+                delta = try? await backend.getAheadBehind(vs: diffBranch, at: repoURL)
             }
         }
 
@@ -563,9 +606,9 @@ actor GitStatusActor {
 
         let sortedBranches = branches.sortedForDisplay(by: .recent)
         var cappedBranches = Array(sortedBranches.prefix(10))
-        if selectedDiffBranch != "HEAD",
-           !cappedBranches.contains(where: { $0.name == selectedDiffBranch }),
-           let selectedBranch = branches.first(where: { $0.name == selectedDiffBranch })
+        if diffBranch != "HEAD",
+           !cappedBranches.contains(where: { $0.name == diffBranch }),
+           let selectedBranch = branches.first(where: { $0.name == diffBranch })
         {
             cappedBranches.insert(selectedBranch, at: 0)
             if cappedBranches.count > 10 {
@@ -576,10 +619,10 @@ actor GitStatusActor {
         // Remote branches are already sorted by most recent commit date from GitService
         // Cap to 10 but keep selected remote branch visible if it's a remote ref
         var cappedRemoteBranches = Array(remoteBranches.prefix(10))
-        if selectedDiffBranch != "HEAD",
-           selectedDiffBranch.contains("/"), // Remote branches contain "/" (e.g., origin/main)
-           !cappedRemoteBranches.contains(where: { $0.name == selectedDiffBranch }),
-           let selectedRemote = remoteBranches.first(where: { $0.name == selectedDiffBranch })
+        if diffBranch != "HEAD",
+           diffBranch.contains("/"), // Remote branches contain "/" (e.g., origin/main)
+           !cappedRemoteBranches.contains(where: { $0.name == diffBranch }),
+           let selectedRemote = remoteBranches.first(where: { $0.name == diffBranch })
         {
             cappedRemoteBranches.insert(selectedRemote, at: 0)
             if cappedRemoteBranches.count > 10 {
@@ -587,29 +630,72 @@ actor GitStatusActor {
             }
         }
 
-        // Read after the last suspension, so a branch switch during this refresh isn't undone.
-        let storedInfo = rootInfos[rootPath]
-        snapshotGeneration &+= 1
-        let snap = GitStatusSnapshot(
-            rootPath: rootPath,
-            gitRootPath: gitRoot,
-            isGitRepo: true,
-            backendKind: backendKind,
-            unstagedFiles: files,
-            currentBranch: currentBranch,
-            availableBranches: cappedBranches,
-            availableRemoteBranches: cappedRemoteBranches,
-            availableTags: tags,
-            gitWorktreeContext: storedInfo?.gitWorktreeContext,
-            contextReadNumber: storedInfo?.contextReadNumber ?? 0,
-            totalAdditions: totalAdd,
-            totalDeletions: totalDel,
-            commitDelta: delta,
-            errorMessage: errorMsg,
-            trigger: trigger,
-            generation: snapshotGeneration
-        )
+        // The reads above suspend, so their result counts only if nothing newer came in between.
+        guard !Task.isCancelled, (publishedStatus?.readNumber ?? 0) < readNumber,
+              selectedRootPath == rootPath, selectedDiffBranch == diffBranch,
+              let storedInfo = rootInfos[rootPath]
+        else { return nil }
+        guard let checkout, checkout == Checkout(at: resolvedRepo) else {
+            return await refresh(trigger: trigger, listsWorktrees: listsWorktrees)
+        }
+        publishedStatus = (readNumber, rootPath, checkout)
+        return publish { generation in
+            GitStatusSnapshot(
+                rootPath: rootPath,
+                gitRootPath: gitRoot,
+                isGitRepo: true,
+                backendKind: resolvedRepo.backendKind,
+                unstagedFiles: files,
+                currentBranch: currentBranch,
+                availableBranches: cappedBranches,
+                availableRemoteBranches: cappedRemoteBranches,
+                availableTags: tags,
+                gitWorktreeContext: storedInfo.gitWorktreeContext,
+                contextReadNumber: storedInfo.contextReadNumber,
+                totalAdditions: totalAdd,
+                totalDeletions: totalDel,
+                commitDelta: delta,
+                errorMessage: errorMsg,
+                trigger: trigger,
+                generation: generation
+            )
+        }
+    }
 
+    /// For a root without a checkout, or for no selected root if `rootPath` is nil.
+    private func publishEmptyStatus(at rootPath: String?, trigger: Trigger) -> GitStatusSnapshot {
+        if let rootPath {
+            let readNumber = nextSequenceNumber()
+            storeGitWorktreeContext(nil, readNumber: readNumber, forRootPath: rootPath)
+            publishedStatus = (readNumber, rootPath, nil)
+        }
+        let info = rootPath.flatMap { rootInfos[$0] }
+        return publish { generation in
+            GitStatusSnapshot(
+                rootPath: rootPath ?? "",
+                gitRootPath: nil,
+                isGitRepo: false,
+                backendKind: nil,
+                unstagedFiles: [],
+                currentBranch: nil,
+                availableBranches: [],
+                availableRemoteBranches: [],
+                availableTags: [],
+                gitWorktreeContext: info?.gitWorktreeContext,
+                contextReadNumber: info?.contextReadNumber ?? 0,
+                totalAdditions: 0,
+                totalDeletions: 0,
+                commitDelta: nil,
+                errorMessage: rootPath == nil ? "No root folder selected" : "Not a VCS repository",
+                trigger: trigger,
+                generation: generation
+            )
+        }
+    }
+
+    private func publish(_ makeSnapshot: (_ generation: Int) -> GitStatusSnapshot) -> GitStatusSnapshot {
+        snapshotGeneration &+= 1
+        let snap = makeSnapshot(snapshotGeneration)
         latestSnapshot = snap
         statusContinuation?.yield(snap)
         return snap
@@ -649,7 +735,7 @@ actor GitStatusActor {
         if !forceRefresh, let snap = latestSnapshot, snap.rootPath == rootPath {
             return snap
         }
-        return await refresh(trigger: .explicitRefresh)
+        return await refresh(trigger: .explicitRefresh) ?? latestSnapshot
     }
 
     func generateDiff(

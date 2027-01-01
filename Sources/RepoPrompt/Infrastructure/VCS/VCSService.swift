@@ -129,6 +129,12 @@ public actor VCSService {
     /// - Parameter url: The starting path to search from.
     /// - Returns: The resolved repo info, or nil if not in a repo.
     public func resolveRepo(from url: URL) async -> VCSResolvedRepo? {
+        await resolveRepo(from: url, allowsCommandFallback: true)
+    }
+
+    /// Without `allowsCommandFallback`, a folder that the walk over the markers doesn't resolve has no repository,
+    /// and neither `jj` nor Git is asked for its root. The walk can still ask once whether `jj` is installed.
+    func resolveRepo(from url: URL, allowsCommandFallback: Bool) async -> VCSResolvedRepo? {
         let standardizedPath = url.standardizedFileURL.path
 
         // Check cache first
@@ -137,7 +143,9 @@ public actor VCSService {
         }
 
         // Detect VCS type and find root
-        if let result = await detectAndResolve(from: url) {
+        if let result = await detectAndResolve(from: url, allowsCommandFallback: allowsCommandFallback) {
+            // The folder of a cancelled search can have left the workspace, which already removed its entries here.
+            guard !Task.isCancelled else { return result }
             // Cache by both the query path and the root path
             resolvedRepoCache[standardizedPath] = result
             resolvedRepoCache[result.rootURL.standardizedFileURL.path] = result
@@ -232,7 +240,7 @@ public actor VCSService {
     // MARK: - Detection Logic
 
     /// Detect the VCS type and find the repository root.
-    private func detectAndResolve(from url: URL) async -> VCSResolvedRepo? {
+    private func detectAndResolve(from url: URL, allowsCommandFallback: Bool) async -> VCSResolvedRepo? {
         let fm = FileManager.default
         let startPath = url.standardizedFileURL.path
 
@@ -246,12 +254,14 @@ public actor VCSService {
         }
 
         while currentURL.path != "/", currentURL.path != "" {
-            let hasJJ = fm.fileExists(atPath: currentURL.appendingPathComponent(".jj").path)
+            let jjPath = currentURL.appendingPathComponent(".jj").path
 
             // Policy: prefer jj when both exist (jj colocates with git)
-            if hasJJ,
+            if fm.fileExists(atPath: jjPath),
                // Verify jj is actually available
-               await isJJAvailable()
+               await isJJAvailable(),
+               // The folder can have been removed during that wait
+               fm.fileExists(atPath: jjPath)
             {
                 return VCSResolvedRepo(rootURL: currentURL, backendKind: .jujutsu)
                 // If jj not available but .jj exists, fall through to git check
@@ -275,6 +285,8 @@ public actor VCSService {
         }
 
         // No .jj or .git found in directory walk
+        guard allowsCommandFallback else { return nil }
+
         // Try command-based detection as fallback
 
         // Try jj first if available
