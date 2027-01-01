@@ -3450,16 +3450,6 @@ func printVersion() {
     print("\(cliDisplayCommand()) (repoprompt-mcp) \(CLI_VERSION)")
 }
 
-private let repoPromptCEReleaseBundleIdentifier = "com.repoprompt.ce"
-private let repoPromptCEDebugBundleIdentifier = "com.pvncher.repoprompt.ce.debug"
-private let repoPromptCEBundleIdentifier: String = {
-    #if DEBUG
-        repoPromptCEDebugBundleIdentifier
-    #else
-        repoPromptCEReleaseBundleIdentifier
-    #endif
-}()
-
 /// Launches the RepoPrompt app that contains this CLI, falling back to Launch Services.
 func launchRepoPromptApp() {
     let executableURL = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
@@ -3471,7 +3461,7 @@ func launchRepoPromptApp() {
     let targetPath: String = if appURL.pathExtension == "app" && FileManager.default.fileExists(atPath: appURL.path) {
         appURL.path
     } else {
-        "-b \(repoPromptCEBundleIdentifier)"
+        "-b \(MCPFilesystemConstants.identity.appBundleIdentifier)"
     }
 
     let process = Process()

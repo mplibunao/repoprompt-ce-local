@@ -179,11 +179,18 @@ enum RuntimePolicyAdministration {
         )
     }
 
+    /// The command that stores a grant for one `tool.action`. The caller says which `--root` values it needs.
+    static func grantCommand(principalFingerprint: String, operation: String) -> String {
+        "\(programName) policy grant --principal-fingerprint \(principalFingerprint) --operation \(operation)"
+    }
+
+    private static let programName = MCPFilesystemConstants.identity.pathCLICommandName
+
     private static let usage = """
     Usage:
-      rpce-cli policy list
-      rpce-cli policy grant --principal-fingerprint <verified-identity-fingerprint> --operation <tool.action> [--operation ...] [--root <path>] [--provider <name>] [--expires-in <seconds>]
-      rpce-cli policy revoke --id <uuid>
+      \(programName) policy list
+      \(grantCommand(principalFingerprint: "<verified-identity-fingerprint>", operation: "<tool.action>")) [--operation ...] [--root <path>] [--provider <name>] [--expires-in <seconds>]
+      \(programName) policy revoke --id <uuid>
     Policy administration requires interactive stdin and stderr TTYs; mutation commands require immediate confirmation.
     """
 }

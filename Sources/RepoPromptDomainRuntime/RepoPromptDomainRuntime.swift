@@ -21,6 +21,10 @@ package struct DomainRuntimeConfiguration: Sendable {
     /// resolve inside `workspaceStorageDirectory`. Isolated debug compositions set it so an
     /// absolute URL carried in copied metadata can never reach another profile's documents.
     package let enforcesWorkspaceStorageBoundary: Bool
+    /// Whether the app's Workspace Approvals approve a `manage_workspaces` action, for a headless server that shares
+    /// the app's profile. Nil for the app, which asks through its own presenter, and for a headless server with its
+    /// own profile folder, which belongs to no app.
+    package let appApprovesWorkspaceAction: (@Sendable (_ action: String) -> Bool)?
 
     package init(
         mode: DomainRuntimeMode,
@@ -34,7 +38,8 @@ package struct DomainRuntimeConfiguration: Sendable {
         externalReloadMaximumInterval: Duration = .seconds(30),
         metrics: DomainRuntimeMetricsSink = .disabled,
         hostDrainTimeout: Duration = .seconds(5),
-        enforcesWorkspaceStorageBoundary: Bool = false
+        enforcesWorkspaceStorageBoundary: Bool = false,
+        appApprovesWorkspaceAction: (@Sendable (_ action: String) -> Bool)? = nil
     ) {
         self.mode = mode
         self.profileIdentifier = profileIdentifier
@@ -49,6 +54,7 @@ package struct DomainRuntimeConfiguration: Sendable {
         self.metrics = metrics
         self.hostDrainTimeout = hostDrainTimeout
         self.enforcesWorkspaceStorageBoundary = enforcesWorkspaceStorageBoundary
+        self.appApprovesWorkspaceAction = appApprovesWorkspaceAction
     }
 }
 
@@ -283,7 +289,8 @@ package actor MCPDomainRuntime {
         let mutationPolicyStore = DomainMutationPolicyStore(
             persistence: persistence,
             identity: runtimeIdentity,
-            profileIdentifier: configuration.profileIdentifier
+            profileIdentifier: configuration.profileIdentifier,
+            appApprovesWorkspaceAction: configuration.appApprovesWorkspaceAction
         )
         self.mutationPolicyStore = mutationPolicyStore
         mutationApprovalBroker = DomainMutationApprovalBroker()

@@ -31,7 +31,7 @@ final class AppDomainRuntimeComposition: Sendable {
     static let shared = AppDomainRuntimeComposition()
 
     private static let legacyRuntimeDefaultKeys = [
-        "workspace.approvalSettings",
+        WorkspaceApprovalSettings.preferencesKey,
         "agentModeAutoEditEnabled"
     ]
 

@@ -4,6 +4,22 @@ import Foundation
 import Logging
 import MCP
 import RepoPromptDomainRuntime
+import RepoPromptShared
+
+extension WorkspaceApprovalOperation {
+    /// The operation whose switch covers a tool's action. Nil for every tool but `manage_workspaces`, because
+    /// `manage_worktree` has a `create` too, and for its actions that the app doesn't ask about.
+    init?(toolName: String, action: String) {
+        guard toolName == "manage_workspaces" else { return nil }
+        switch action {
+        case "create": self = .createWorkspace
+        case "delete": self = .deleteWorkspace
+        case "add_folder": self = .addFolder
+        case "remove_folder": self = .removeFolder
+        default: return nil
+        }
+    }
+}
 
 actor DirectHeadlessMCPService {
     struct PreparedRuntime {
@@ -29,6 +45,8 @@ actor DirectHeadlessMCPService {
         let ephemeralGrantedOperations: Set<String>
     }
 
+    /// What the server's own client changes without a grant, because the app doesn't ask an outside client. Creating a worktree
+    /// isn't here because it changes the repository's branches and makes a new folder, like creating a workspace and adding a folder.
     static let topLevelDefaultMutationOperations: Set<String> = [
         "manage_selection.add",
         "manage_selection.remove",
@@ -39,7 +57,31 @@ actor DirectHeadlessMCPService {
         "prompt.set",
         "prompt.append",
         "prompt.clear",
-        "prompt.select_preset"
+        "prompt.select_preset",
+        "prompt.export",
+        "workspace_context.export",
+        "workspace_context.select_preset",
+        "bind_context.bind",
+        "manage_workspaces.switch",
+        "manage_workspaces.hide",
+        "manage_workspaces.unhide",
+        "manage_workspaces.select_tab",
+        "manage_workspaces.create_tab",
+        "manage_workspaces.close_tab",
+        "file_actions.create",
+        "file_actions.delete",
+        "file_actions.move",
+        "apply_edits.replace",
+        "apply_edits.rewrite",
+        "apply_edits.batch",
+        "manage_worktree.list",
+        "manage_worktree.show",
+        "manage_worktree.bind",
+        "manage_worktree.select",
+        "manage_worktree.unbind",
+        "manage_worktree.apply",
+        "manage_worktree.continue",
+        "manage_worktree.abort"
     ]
 
     private let logger: Logger
@@ -135,6 +177,21 @@ actor DirectHeadlessMCPService {
         }
 
         let childLaunchCoordinator = DirectHeadlessChildLaunchCoordinator()
+        var appApprovesWorkspaceAction: (@Sendable (_ action: String) -> Bool)?
+        if !locations.usesExplicitProfileDirectory {
+            let bundleIdentifier = MCPFilesystemConstants.identity.appBundleIdentifier
+            // Missing or damaged settings count as all switches off, as in the app.
+            let savedSettings: @Sendable () -> WorkspaceApprovalSettings = {
+                guard let data = CFPreferencesCopyAppValue(
+                          WorkspaceApprovalSettings.preferencesKey as CFString,
+                          bundleIdentifier as CFString
+                      ) as? Data,
+                      let settings = try? JSONDecoder().decode(WorkspaceApprovalSettings.self, from: data)
+                else { return WorkspaceApprovalSettings() }
+                return settings
+            }
+            appApprovesWorkspaceAction = { Self.approvesWorkspaceAction($0, settings: savedSettings()) }
+        }
         let runtime = MCPDomainRuntime(configuration: DomainRuntimeConfiguration(
             mode: .standalone,
             profileIdentifier: locations.profileIdentifier,
@@ -143,7 +200,8 @@ actor DirectHeadlessMCPService {
             eventDirectory: locations.eventDirectory,
             temporaryDirectory: locations.temporaryDirectory,
             hostDrainTimeout: .seconds(5),
-            enforcesWorkspaceStorageBoundary: locations.enforcesWorkspaceStorageBoundary
+            enforcesWorkspaceStorageBoundary: locations.enforcesWorkspaceStorageBoundary,
+            appApprovesWorkspaceAction: appApprovesWorkspaceAction
         ), prepareChildLaunch: { toolName, arguments, securityContext in
             try await childLaunchCoordinator.prepare(
                 toolName: toolName,
@@ -329,7 +387,15 @@ actor DirectHeadlessMCPService {
                 ))
                 return Self.successResult(result)
             } catch {
-                return Self.errorResult(String(describing: error))
+                return Self.errorResult(Self.refusalText(
+                    for: error,
+                    operation: MCPDomainProtectedMutationToolProvider.operation(
+                        toolName: params.name,
+                        arguments: params.arguments ?? [:]
+                    ),
+                    fingerprint: connection.principal.verifiedIdentityFingerprint,
+                    sharesAppProfile: prepared.runtime.configuration.appApprovesWorkspaceAction != nil
+                ))
             }
         }
     }
@@ -550,6 +616,49 @@ actor DirectHeadlessMCPService {
             content: [.text(text: text, annotations: nil, _meta: nil)],
             isError: false
         )
+    }
+
+    /// Whether the app's switches approve a `manage_workspaces` action. The settings are read only for an action that
+    /// has a switch.
+    nonisolated static func approvesWorkspaceAction(
+        _ action: String,
+        settings: @autoclosure () -> WorkspaceApprovalSettings
+    ) -> Bool {
+        guard let appSwitch = WorkspaceApprovalOperation(toolName: "manage_workspaces", action: action) else { return false }
+        return settings().autoApproves(appSwitch)
+    }
+
+    /// A policy refusal shows its message and, on a server that shares the app's profile, what opens a workspace
+    /// operation or the creation of a worktree. It never repeats a folder the client sent.
+    nonisolated static func refusalText(
+        for error: Error,
+        operation: DomainProtectedMutationOperation?,
+        fingerprint: String?,
+        sharesAppProfile: Bool
+    ) -> String {
+        guard let refusal = error as? DomainMutationPolicyError else { return String(describing: error) }
+        let message = refusal.errorDescription ?? String(describing: refusal)
+        guard sharesAppProfile,
+              [.grantMissing, .grantExpired, .grantRevoked].contains(refusal),
+              let fingerprint,
+              let operation
+        else { return message }
+        let command = RuntimePolicyAdministration.grantCommand(
+            principalFingerprint: fingerprint,
+            operation: "\(operation.toolName).\(operation.action)"
+        )
+        if let appSwitch = WorkspaceApprovalOperation(toolName: operation.toolName, action: operation.action) {
+            return "\(message) To allow it, turn on \"\(appSwitch.displayName)\" or "
+                + "\"\(WorkspaceApprovalSettings.approveAllLabel)\" under Settings > Workspace Approvals in "
+                + "\(MCPFilesystemConstants.identity.appDisplayName), or run \(command) in a terminal with a --root for "
+                + "every folder of the bound workspace, plus any folder being added."
+        }
+        if operation.toolName == "manage_worktree", operation.action == "create" {
+            return "\(message) The headless server creates a worktree only inside the bound workspace's folders. "
+                + "To allow it there, run \(command) in a terminal with a --root for each bound workspace folder "
+                + "that contains the repository or the new worktree."
+        }
+        return message
     }
 
     private static func errorResult(_ message: String) -> CallTool.Result {

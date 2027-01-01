@@ -164,6 +164,16 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         }
     }
 
+    /// The bundle identifier of the app this identity belongs to, which names the preferences the app saves.
+    public var appBundleIdentifier: String {
+        switch (product, buildFlavor) {
+        case (.repoPromptCE, .debug):
+            "com.pvncher.repoprompt.ce.debug"
+        case (.repoPromptCE, .release):
+            "com.repoprompt.ce"
+        }
+    }
+
     public var killSignalsDirectoryName: String {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug):

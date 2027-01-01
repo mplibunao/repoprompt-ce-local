@@ -5,6 +5,7 @@
 //  Settings view for managing workspace operation permissions.
 //
 
+import RepoPromptShared
 import SwiftUI
 
 struct PermissionsSettingsView: View {
@@ -64,7 +65,7 @@ struct PermissionsSettingsView: View {
 
             // Master toggle
             PermissionToggleRow(
-                title: "Auto-approve All Operations",
+                title: WorkspaceApprovalSettings.approveAllLabel,
                 subtitle: "Skip approval prompts for all workspace operations from all clients",
                 icon: "checkmark.shield.fill",
                 iconColor: .green,
