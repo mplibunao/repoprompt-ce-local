@@ -13,25 +13,45 @@ import XCTest
             let folders = try [makeTestDirectory(name: "First").path, makeTestDirectory(name: "Second").path]
             let workspace = WorkspaceModel(name: "Watched \(UUID().uuidString)", repoPaths: folders)
             _ = try await createSavedWorkspace(workspace, in: runtime, storage: storage)
-            let closing = await makeDomainRuntimeWindow(on: runtime)
             let staying = await makeDomainRuntimeWindow(on: runtime)
-            for window in [closing, staying] {
-                try await switchWindow(window, to: workspace.id)
-                let isWatching = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
-                    let watched = await self.watcherStates(in: window)
-                    return watched.values.allSatisfy(\.self) && Set(folders).isSubset(of: watched.keys)
+            weak var closedFiles: WorkspaceFilesViewModel?
+            weak var closedStore: WorkspaceFileContextStore?
+            // The end of this scope drops the test's last strong reference to the closing window.
+            do {
+                let closing = await makeDomainRuntimeWindow(on: runtime)
+                closedFiles = closing.workspaceFilesViewModel
+                closedStore = closing.workspaceFileContextStore
+                for window in [closing, staying] {
+                    try await switchWindow(window, to: workspace.id)
+                    let isWatching = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) {
+                        let watched = await self.watcherStates(in: window)
+                        return watched.values.allSatisfy(\.self) && Set(folders).isSubset(of: watched.keys)
+                    }
+                    XCTAssertTrue(isWatching, "the window watches its folders before the close")
                 }
-                XCTAssertTrue(isWatching, "the window watches its folders before the close")
+                // A switch loads `_git_data`, the app's own folder, after it returns.
+                await closing.workspaceManager.waitUntilPostSwitchGitDataLoadComplete()
+                let shownFolders = closing.workspaceFilesViewModel.rootFolders.map(\.fullPath)
+                XCTAssertTrue(Set(folders).isSubset(of: shownFolders), "the window shows its folders before the close")
+
+                closing.beginClose()
+                WindowStatesManager.shared.unregisterWindowState(closing)
+                await closing.tearDown()
+
+                let closed = await watcherStates(in: closing)
+                XCTAssertEqual(closed.filter(\.value).keys.sorted(), [], "the closed window's running watchers")
+                // Unloading them would change what the closing window's views show.
+                XCTAssertTrue(Set(folders).isSubset(of: closed.keys), "the closed window's folders stay loaded")
+                XCTAssertEqual(
+                    closing.workspaceFilesViewModel.rootFolders.map(\.fullPath),
+                    shownFolders,
+                    "the folders the closed window shows"
+                )
             }
 
-            closing.beginClose()
-            WindowStatesManager.shared.unregisterWindowState(closing)
-            await closing.tearDown()
-
-            let closed = await watcherStates(in: closing)
-            XCTAssertEqual(closed.filter(\.value).keys.sorted(), [], "the closed window's running watchers")
-            // Unloading them would change what the closing window's views show.
-            XCTAssertTrue(Set(folders).isSubset(of: closed.keys), "the closed window's folders stay loaded")
+            _ = await MCPWindowTestSupport.waitUntil(timeout: .seconds(10)) { closedFiles == nil && closedStore == nil }
+            XCTAssertNil(closedFiles, "the closed window's file list is still in memory")
+            XCTAssertNil(closedStore, "the closed window's file store is still in memory")
             let open = await watcherStates(in: staying)
             XCTAssertEqual(folders.map { open[$0] }, [true, true], "the open window's watchers on the same folders")
         }
