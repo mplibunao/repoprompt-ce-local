@@ -118,12 +118,12 @@ struct GrokBuildACPAgentProvider: ACPAgentProvider {
         GrokBuildACPEventNormalizer.normalize(payload)
     }
 
-    func shouldEmitStderrLine(_ line: String) -> Bool {
+    func stderrLineDisposition(_ line: String) -> ACPStderrLineDisposition {
         // grok's background workers (its own configured MCP servers, auth refresh, leader)
         // log fatal-looking transport errors to stderr when THEY fail; the ACP session
-        // itself is unaffected and reports real failures over JSON-RPC. Suppress that
-        // noise; everything else still surfaces.
-        !line.contains("worker quit with fatal: Transport channel closed")
+        // itself is unaffected and reports real failures over JSON-RPC. Keep that noise
+        // out of the transcript; everything else still surfaces.
+        line.contains("worker quit with fatal: Transport channel closed") ? .diagnosticsOnly : .emit
     }
 
     func preferredAuthMethodID(context _: ACPAuthenticationContext) -> String? {

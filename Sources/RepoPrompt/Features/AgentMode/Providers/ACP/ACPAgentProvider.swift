@@ -4,6 +4,25 @@ enum ACPProviderID: String, Codable, Hashable {
     case openCode
     case cursor
     case grokBuild
+    case antigravity
+
+    var displayName: String {
+        switch self {
+        case .openCode: "OpenCode"
+        case .cursor: "Cursor CLI"
+        case .grokBuild: "Grok Build"
+        case .antigravity: "Antigravity"
+        }
+    }
+}
+
+/// Where a line that the agent's process writes to stderr may go.
+enum ACPStderrLineDisposition {
+    /// Diagnostics, and the transcript as a system event.
+    case emit
+    case diagnosticsOnly
+    /// Nowhere, for lines that can contain prompt or answer text.
+    case discard
 }
 
 enum ACPSupportResult: Equatable {
@@ -116,7 +135,9 @@ struct ACPProviderSessionIdentity: Equatable {
 }
 
 struct ACPRunRequest {
-    let agentKind: AgentProviderKind
+    /// The Agent Mode or Context Builder agent that owns the run. Nil for a provider that only answers
+    /// Oracle questions.
+    let agentKind: AgentProviderKind?
     let modelString: String?
     let workspacePath: String?
     let resumeSessionID: String?
@@ -127,7 +148,7 @@ struct ACPRunRequest {
     let modelParameterSelections: [ACPModelParameterSelection]
 
     init(
-        agentKind: AgentProviderKind,
+        agentKind: AgentProviderKind?,
         modelString: String?,
         workspacePath: String?,
         resumeSessionID: String?,
@@ -329,10 +350,13 @@ protocol ACPAgentProvider: Sendable {
     var supportsParameterizedModelPicker: Bool { get }
     func modelParameterKind(for input: ACPModelParameterClassificationInput) -> ACPModelParameterKind?
 
-    /// Whether a provider's stderr line should be surfaced into the transcript as a system
-    /// event. Must be declared here (not only in the extension) so the controller's call
-    /// through the existential dispatches to provider overrides.
-    func shouldEmitStderrLine(_ line: String) -> Bool
+    /// Asked before the controller keeps any part of a stderr line. Must be declared here (not only in
+    /// the extension) so the controller's call through the existential dispatches to provider overrides.
+    func stderrLineDisposition(_ line: String) -> ACPStderrLineDisposition
+
+    /// False keeps the text of the provider's protocol messages out of error texts, previews and the
+    /// raw capture file. A diagnostic sink still receives the messages.
+    var allowsRawMessageRetention: Bool { get }
 }
 
 extension ACPAgentProvider {
@@ -350,10 +374,11 @@ extension ACPAgentProvider {
 
     func cleanupLaunchArtifacts(for _: ACPLaunchConfiguration) async {}
 
-    /// Whether a provider's stderr line should be surfaced into the transcript as a system
-    /// event. Default surfaces everything; providers with known-noisy background logging
-    /// can suppress specific patterns (diagnostics still record every line).
-    func shouldEmitStderrLine(_: String) -> Bool {
+    func stderrLineDisposition(_: String) -> ACPStderrLineDisposition {
+        .emit
+    }
+
+    var allowsRawMessageRetention: Bool {
         true
     }
 }

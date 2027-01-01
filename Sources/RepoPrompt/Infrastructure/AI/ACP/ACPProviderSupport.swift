@@ -635,15 +635,19 @@ enum ACPPermissionOptionPolicy {
     /// bare kind match would otherwise select it and broaden approval beyond the request.
     static func denylistedAutoSelectOptionIDs(for providerID: ACPProviderID) -> Set<String> {
         switch providerID {
-        case .openCode, .cursor:
+        case .openCode, .cursor, .antigravity:
             []
         case .grokBuild:
             ["enable-always-approve"]
         }
     }
 
-    static func isAutoSelectable(optionID: String?, for providerID: ACPProviderID) -> Bool {
-        guard let normalized = normalizedOptionValue(optionID) else { return false }
-        return !denylistedAutoSelectOptionIDs(for: providerID).contains(normalized)
+    /// `agy` would save a lasting approval in the settings that the user's own sessions share, so it
+    /// only ever gets an approval of the one request.
+    static func isAutoSelectable(optionID: String?, kind: String, for providerID: ACPProviderID) -> Bool {
+        guard let normalized = normalizedOptionValue(optionID),
+              !denylistedAutoSelectOptionIDs(for: providerID).contains(normalized)
+        else { return false }
+        return providerID != .antigravity || normalizedOptionValue(kind) == "allow_once"
     }
 }

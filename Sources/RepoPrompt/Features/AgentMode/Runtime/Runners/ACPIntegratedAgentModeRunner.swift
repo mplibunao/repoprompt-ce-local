@@ -202,6 +202,11 @@ final class ACPIntegratedAgentModeRunner {
         submissionID: UUID?,
         makeLease: @escaping (_ runID: UUID) -> MCPBootstrapLease
     ) async {
+        guard let agentKind = runRequest.agentKind else {
+            log("start rejected: the request names no agent", runID: session.runID ?? UUID())
+            assertionFailure("An Agent Mode run needs a request that names its agent.")
+            return
+        }
         let attachmentReservationID = hooks.attachments.reserveAttachmentsForTurn(attachments, session)
 
         if initialMessageForRun != initialUserMessage, let submissionID {
@@ -220,7 +225,7 @@ final class ACPIntegratedAgentModeRunner {
         session.recordRunProgress(ownership: ownership, kind: .stageTransition, stage: .preparingRuntime)
         session.runState = .running
         hooks.presentation.setAgentRunActive(session, true)
-        setRunningStatus(initialTransportStatusText(for: runRequest.agentKind), source: .transport, session: session, urgent: true)
+        setRunningStatus(initialTransportStatusText(for: agentKind), source: .transport, session: session, urgent: true)
 
         let freshRunRequest = runRequest
         // No idle deadline falls inside a run. Its terminal arms a new timer if it keeps the controller.
@@ -247,11 +252,11 @@ final class ACPIntegratedAgentModeRunner {
                let runID = AgentModeProcessRunIdentity.existingProcessRunID(for: session)
             {
                 guard isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) else { return }
-                let deferredLease = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
+                let deferredLease = agentKind.requiresPrePromptAgentModeMCPRouting
                     ? nil
                     : makeLease(runID)
                 let respawnAdmission = followUpRespawnAdmissions.make(
-                    agentKind: runRequest.agentKind,
+                    agentKind: agentKind,
                     runID: runID,
                     makeLease: makeLease
                 )
@@ -274,7 +279,7 @@ final class ACPIntegratedAgentModeRunner {
                 }
                 session.agentTask = Task { [weak self, weak session] in
                     guard let self, let session else { return }
-                    if let clientNameHint = runRequest.agentKind.mcpClientNameHint {
+                    if let clientNameHint = agentKind.mcpClientNameHint {
                         await startToolTracking(for: session, runID: runID, clientNameHint: clientNameHint)
                     }
                     await withTaskCancellationHandler {
@@ -286,6 +291,7 @@ final class ACPIntegratedAgentModeRunner {
                             initialMessageForRun: initialMessageForRun,
                             attachments: attachments,
                             controller: existingController,
+                            agentKind: agentKind,
                             runRequest: runRequest,
                             deferredLease: deferredLease,
                             respawnAdmission: respawnAdmission,
@@ -307,14 +313,14 @@ final class ACPIntegratedAgentModeRunner {
 
         let provider: any ACPAgentProvider
         do {
-            guard let created = try await providerFactory(runRequest.agentKind, runRequest.modelString) else {
+            guard let created = try await providerFactory(agentKind, runRequest.modelString) else {
                 await failBeforeProviderSend(
                     tabID: tabID,
                     session: session,
                     runID: runID,
                     runAttemptID: runAttemptID,
                     attachmentReservationID: attachmentReservationID,
-                    errorText: "No ACP provider is registered for \(runRequest.agentKind.displayName)."
+                    errorText: "No ACP provider is registered for \(agentKind.displayName)."
                 )
                 return
             }
@@ -360,7 +366,7 @@ final class ACPIntegratedAgentModeRunner {
                 runID: runID,
                 runAttemptID: runAttemptID,
                 attachmentReservationID: attachmentReservationID,
-                errorText: support.reason ?? "\(runRequest.agentKind.displayName) ACP is not available."
+                errorText: support.reason ?? "\(agentKind.displayName) ACP is not available."
             )
             return
         }
@@ -381,7 +387,7 @@ final class ACPIntegratedAgentModeRunner {
 
         await controller.setExpectedMCPRunID(runID)
         session.acpController = controller
-        let requiresPrePromptMCPRouting = runRequest.agentKind.requiresPrePromptAgentModeMCPRouting
+        let requiresPrePromptMCPRouting = agentKind.requiresPrePromptAgentModeMCPRouting
         session.installRunAttemptTerminalResources(ownership: ownership) { [weak self] terminalState in
             let trackerTeardown = self?.prepareToolTrackingTeardown(for: session, matchingRunID: runID)
             return {
@@ -406,7 +412,7 @@ final class ACPIntegratedAgentModeRunner {
         }
         session.agentTask = Task { [weak self, weak session] in
             guard let self, let session else { return }
-            if let clientNameHint = runRequest.agentKind.mcpClientNameHint {
+            if let clientNameHint = agentKind.mcpClientNameHint {
                 await startToolTracking(for: session, runID: runID, clientNameHint: clientNameHint)
             }
             await withTaskCancellationHandler {
@@ -418,6 +424,7 @@ final class ACPIntegratedAgentModeRunner {
                     initialMessageForRun: initialMessageForRun,
                     attachments: attachments,
                     controller: controller,
+                    agentKind: agentKind,
                     runRequest: freshRunRequest,
                     lease: lease,
                     attachmentReservationID: attachmentReservationID
@@ -477,7 +484,7 @@ final class ACPIntegratedAgentModeRunner {
         takeSteers: @MainActor () -> Bool
     ) async -> Bool {
         guard runRequest.agentKind == session.selectedAgent,
-              runRequest.agentKind.acpProviderID != nil,
+              runRequest.agentKind?.acpProviderID != nil,
               session.runState == .running,
               let controller = session.acpController,
               controller === targetController,
@@ -487,7 +494,7 @@ final class ACPIntegratedAgentModeRunner {
               runAttemptID == targetRunAttemptID
         else {
             let diagnosticRunID = session.runID ?? targetRunID ?? UUID()
-            log("active prompt preflight rejected selected=\(session.selectedAgent.rawValue) request=\(runRequest.agentKind.rawValue) state=\(session.runState.rawValue) runID=\(String(describing: session.runID)) targetRunID=\(String(describing: targetRunID)) attempt=\(String(describing: session.activeRunAttemptID)) targetAttempt=\(String(describing: targetRunAttemptID)) hasController=\(session.acpController != nil) controllerMatches=\(session.acpController === targetController)", runID: diagnosticRunID)
+            log("active prompt preflight rejected selected=\(session.selectedAgent.rawValue) request=\(runRequest.agentKind?.rawValue ?? "none") state=\(session.runState.rawValue) runID=\(String(describing: session.runID)) targetRunID=\(String(describing: targetRunID)) attempt=\(String(describing: session.activeRunAttemptID)) targetAttempt=\(String(describing: targetRunAttemptID)) hasController=\(session.acpController != nil) controllerMatches=\(session.acpController === targetController)", runID: diagnosticRunID)
             return false
         }
         guard await controller.isCompatibleWith(request: runRequest) else {
@@ -647,6 +654,7 @@ final class ACPIntegratedAgentModeRunner {
         initialMessageForRun: String,
         attachments: [AgentImageAttachment],
         controller: ACPAgentSessionController,
+        agentKind: AgentProviderKind,
         runRequest: ACPRunRequest,
         lease: MCPBootstrapLease,
         attachmentReservationID: UUID?
@@ -673,7 +681,7 @@ final class ACPIntegratedAgentModeRunner {
         var providerInitializationCompleted = false
         let classification = await Self.executeTransientOperation {
             do {
-                let providerName = runRequest.agentKind.rawValue
+                let providerName = agentKind.rawValue
                 await lease.providerInitializationStarted(provider: providerName)
                 log("bootstrap begin", runID: runID)
                 let bootstrap = try await controller.bootstrap()
@@ -694,7 +702,7 @@ final class ACPIntegratedAgentModeRunner {
                     if isStartupStillCurrent(session: session, runID: runID, runAttemptID: runAttemptID) {
                         session.appendItem(
                             AgentChatItem.system(
-                                Self.resumeFallbackNotice(for: runRequest.agentKind),
+                                Self.resumeFallbackNotice(for: agentKind),
                                 sequenceIndex: session.nextSequenceIndex
                             )
                         )
@@ -706,7 +714,7 @@ final class ACPIntegratedAgentModeRunner {
                     binding: binding,
                     session: session
                 )
-                _ = syncACPSelectedModelFromRegistryIfNeeded(agentKind: runRequest.agentKind, session: session)
+                _ = syncACPSelectedModelFromRegistryIfNeeded(agentKind: agentKind, session: session)
                 session.isDirty = true
                 hooks.persistence.scheduleSave(session)
                 hooks.bindingObservation.updateBindings(session)
@@ -716,18 +724,19 @@ final class ACPIntegratedAgentModeRunner {
                     runID: runID,
                     runAttemptID: runAttemptID,
                     controller: controller,
+                    agentKind: agentKind,
                     runRequest: runRequest
                 ) else {
                     return .superseded
                 }
-                setRunningStatus(waitingForConnectionStatusText(for: runRequest.agentKind), source: .transport, session: session, urgent: true)
+                setRunningStatus(waitingForConnectionStatusText(for: agentKind), source: .transport, session: session, urgent: true)
 
-                if runRequest.agentKind.requiresPrePromptAgentModeMCPRouting {
+                if agentKind.requiresPrePromptAgentModeMCPRouting {
                     let routed = await lease.releaseWhenRouted()
                     log("releaseWhenRouted routed=\(routed)", runID: runID)
                     guard routed else {
                         return .failed(
-                            errorText: "RepoPrompt MCP routing did not complete before \(runRequest.agentKind.displayName) ACP prompt submission."
+                            errorText: "RepoPrompt MCP routing did not complete before \(agentKind.displayName) ACP prompt submission."
                         )
                     }
                 } else {
@@ -743,6 +752,7 @@ final class ACPIntegratedAgentModeRunner {
                     initialMessageForRun: initialMessageForPromptTurn,
                     attachments: attachments,
                     controller: controller,
+                    agentKind: agentKind,
                     runRequest: runRequest,
                     attachmentReservationID: attachmentReservationID,
                     prepareControllerForNextTurn: false
@@ -762,7 +772,7 @@ final class ACPIntegratedAgentModeRunner {
            outcome.kind == .cancelled || outcome.kind == .failed
         {
             await lease.providerInitializationCompleted(
-                provider: runRequest.agentKind.rawValue,
+                provider: agentKind.rawValue,
                 outcome: outcome.kind == .cancelled ? "cancelled" : "failed"
             )
         }
@@ -787,6 +797,7 @@ final class ACPIntegratedAgentModeRunner {
         initialMessageForRun: String,
         attachments: [AgentImageAttachment],
         controller: ACPAgentSessionController,
+        agentKind: AgentProviderKind,
         runRequest: ACPRunRequest,
         deferredLease: MCPBootstrapLease?,
         respawnAdmission: ACPFollowUpRespawnAdmission?,
@@ -795,7 +806,7 @@ final class ACPIntegratedAgentModeRunner {
         let classification = await Self.executeTransientOperation {
             do {
                 guard await controller.hasReusableSession else {
-                    return .failed(errorText: "\(runRequest.agentKind.displayName) ACP session is no longer reusable.")
+                    return .failed(errorText: "\(agentKind.displayName) ACP session is no longer reusable.")
                 }
 
                 guard try await configureControllerForRun(
@@ -803,6 +814,7 @@ final class ACPIntegratedAgentModeRunner {
                     runID: runID,
                     runAttemptID: runAttemptID,
                     controller: controller,
+                    agentKind: agentKind,
                     runRequest: runRequest
                 ) else {
                     return .superseded
@@ -813,7 +825,7 @@ final class ACPIntegratedAgentModeRunner {
                     let acquired = await deferredLease.acquire()
                     guard acquired else {
                         return .failed(
-                            errorText: "RepoPrompt MCP routing policy could not be prepared before \(runRequest.agentKind.displayName) ACP prompt submission."
+                            errorText: "RepoPrompt MCP routing policy could not be prepared before \(agentKind.displayName) ACP prompt submission."
                         )
                     }
                     await deferredLease.releaseGateForDeferredRouting()
@@ -833,6 +845,7 @@ final class ACPIntegratedAgentModeRunner {
                     initialMessageForRun: initialMessageForRun,
                     attachments: attachments,
                     controller: controller,
+                    agentKind: agentKind,
                     runRequest: runRequest,
                     attachmentReservationID: attachmentReservationID,
                     prepareControllerForNextTurn: true
@@ -865,6 +878,7 @@ final class ACPIntegratedAgentModeRunner {
         initialMessageForRun: String,
         attachments: [AgentImageAttachment],
         controller: ACPAgentSessionController,
+        agentKind: AgentProviderKind,
         runRequest: ACPRunRequest,
         attachmentReservationID: UUID?,
         prepareControllerForNextTurn: Bool
@@ -884,7 +898,7 @@ final class ACPIntegratedAgentModeRunner {
         if prepareControllerForNextTurn {
             let prepared = await controller.prepareForNextTurn()
             guard prepared else {
-                return .failed(errorText: "\(runRequest.agentKind.displayName) ACP session is no longer reusable.")
+                return .failed(errorText: "\(agentKind.displayName) ACP session is no longer reusable.")
             }
         }
         let events = await controller.events
@@ -962,6 +976,7 @@ final class ACPIntegratedAgentModeRunner {
         runID: UUID,
         runAttemptID: UUID,
         controller: ACPAgentSessionController,
+        agentKind: AgentProviderKind,
         runRequest: ACPRunRequest
     ) async throws -> Bool {
         let isCurrent = { [self] in
@@ -972,7 +987,12 @@ final class ACPIntegratedAgentModeRunner {
             isCurrent: isCurrent,
             operations: [
                 { [self] in
-                    try await applyExplicitSelectedModelIfNeeded(runRequest, controller: controller, runID: runID)
+                    try await applyExplicitSelectedModelIfNeeded(
+                        runRequest,
+                        agentKind: agentKind,
+                        controller: controller,
+                        runID: runID
+                    )
                 },
                 {
                     let report = try await controller.applySessionModelParameterSelections(
@@ -1020,16 +1040,17 @@ final class ACPIntegratedAgentModeRunner {
 
     private func applyExplicitSelectedModelIfNeeded(
         _ runRequest: ACPRunRequest,
+        agentKind: AgentProviderKind,
         controller: ACPAgentSessionController,
         runID: UUID
     ) async throws {
         guard let model = try Self.explicitSelectedModel(
-            agentKind: runRequest.agentKind,
+            agentKind: agentKind,
             modelString: runRequest.modelString
         ) else {
             return
         }
-        log("applying \(runRequest.agentKind.displayName) selected model=\(model)", runID: runID)
+        log("applying \(agentKind.displayName) selected model=\(model)", runID: runID)
         // OpenCode advertises model-scoped parameter metadata (`effort`) only after a real model
         // set. When a pin is inherited, the ordinary same-model no-op skip would leave `effort`
         // unadvertised, the pin would land in `skipped`, and validation would throw before the
@@ -1037,7 +1058,7 @@ final class ACPIntegratedAgentModeRunner {
         // providers keep the skip. Covers fresh and continue runs (shared helper).
         try await controller.setSessionModel(
             model,
-            forceRPC: runRequest.agentKind == .openCode && !runRequest.modelParameterSelections.isEmpty
+            forceRPC: agentKind == .openCode && !runRequest.modelParameterSelections.isEmpty
         )
     }
 

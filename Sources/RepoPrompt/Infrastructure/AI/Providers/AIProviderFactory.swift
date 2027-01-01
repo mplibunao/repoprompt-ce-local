@@ -438,6 +438,57 @@ struct AIStreamResult {
     }
 }
 
+extension AIStreamResult {
+    private static let successfulStopReasons: Set<String> = [
+        "end_turn",
+        "stop",
+        "stop_sequence",
+        "completed",
+        "complete"
+    ]
+
+    static func isSuccessfulStopReason(_ stopReason: String) -> Bool {
+        successfulStopReasons.contains(stopReason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// A stop whose reason isn't a success becomes an incomplete result. A stop without a reason stays a
+    /// completed one.
+    var normalizedTerminalResult: AIStreamResult {
+        guard type == "message_stop",
+              let stopReason = stopReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !stopReason.isEmpty,
+              !Self.isSuccessfulStopReason(stopReason)
+        else {
+            return self
+        }
+        return replacingType(AIStreamResult.incompleteType)
+    }
+
+    private func replacingType(_ type: String) -> AIStreamResult {
+        AIStreamResult(
+            type: type,
+            text: text,
+            reasoning: reasoning,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            cost: cost,
+            toolName: toolName,
+            toolArgs: toolArgs,
+            toolOutput: toolOutput,
+            toolInvocationID: toolInvocationID,
+            toolResultJSON: toolResultJSON,
+            toolArgsJSON: toolArgsJSON,
+            toolIsError: toolIsError,
+            providerSessionID: providerSessionID,
+            stopReason: stopReason,
+            modelContextWindow: modelContextWindow,
+            contextUsedTokens: contextUsedTokens,
+            contentMessageID: contentMessageID,
+            cleanupHandle: cleanupHandle
+        )
+    }
+}
+
 /// Result type for non-streaming completions, includes token counts
 struct AICompletionResult {
     let text: String

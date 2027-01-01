@@ -7,20 +7,20 @@ final class GrokBuildPermissionAndIdentityTests: XCTestCase {
 
     func testEnableAlwaysApproveIsNeverAutoSelectableForGrok() {
         XCTAssertFalse(
-            ACPPermissionOptionPolicy.isAutoSelectable(optionID: "enable-always-approve", for: .grokBuild)
+            ACPPermissionOptionPolicy.isAutoSelectable(optionID: "enable-always-approve", kind: "allow_once", for: .grokBuild)
         )
-        XCTAssertTrue(ACPPermissionOptionPolicy.isAutoSelectable(optionID: "allow-once", for: .grokBuild))
-        XCTAssertTrue(ACPPermissionOptionPolicy.isAutoSelectable(optionID: "allow-edits-session", for: .grokBuild))
+        XCTAssertTrue(ACPPermissionOptionPolicy.isAutoSelectable(optionID: "allow-once", kind: "allow_once", for: .grokBuild))
+        XCTAssertTrue(ACPPermissionOptionPolicy.isAutoSelectable(optionID: "allow-edits-session", kind: "allow_always", for: .grokBuild))
     }
 
     func testOtherProvidersHaveNoDenylistedOptions() {
-        XCTAssertTrue(ACPPermissionOptionPolicy.isAutoSelectable(optionID: "enable-always-approve", for: .cursor))
-        XCTAssertTrue(ACPPermissionOptionPolicy.isAutoSelectable(optionID: "anything", for: .openCode))
+        XCTAssertTrue(ACPPermissionOptionPolicy.isAutoSelectable(optionID: "enable-always-approve", kind: "allow_once", for: .cursor))
+        XCTAssertTrue(ACPPermissionOptionPolicy.isAutoSelectable(optionID: "anything", kind: "allow_always", for: .openCode))
     }
 
     func testDenylistMatchingNormalizesCaseAndWhitespace() {
         XCTAssertFalse(
-            ACPPermissionOptionPolicy.isAutoSelectable(optionID: "  Enable-Always-Approve ", for: .grokBuild)
+            ACPPermissionOptionPolicy.isAutoSelectable(optionID: "  Enable-Always-Approve ", kind: "allow_once", for: .grokBuild)
         )
     }
 

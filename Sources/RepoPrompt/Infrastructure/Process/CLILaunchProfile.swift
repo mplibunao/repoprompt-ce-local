@@ -72,6 +72,12 @@ enum CLILaunchProfiles {
         supplementalSearchPaths: providerSpecificPathsSupplementedWithNativeDefaults(grokBuildProviderSpecificPaths)
     )
 
+    static let antigravity = CLILaunchProfile(
+        commandName: "agy",
+        preferredBasenames: ["agy"],
+        supplementalSearchPaths: CLINativePathDefaults.defaultAdditionalPaths
+    )
+
     static func nativeDefaultsSupplemented(with providerSpecificPaths: [String]) -> [String] {
         orderedUnique(CLINativePathDefaults.defaultAdditionalPaths + providerSpecificPaths)
     }

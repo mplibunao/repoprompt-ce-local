@@ -123,17 +123,15 @@ final class GrokBuildModelRoutingTests: XCTestCase {
             "future_reason"
         ]
         for stopReason in incompleteStopReasons {
-            let normalized = GrokBuildCLIProvider.test_normalizedTerminalResult(
-                AIStreamResult(
-                    type: "message_stop",
-                    text: nil,
-                    promptTokens: 11,
-                    completionTokens: 7,
-                    providerSessionID: "session-1",
-                    stopReason: stopReason,
-                    contextUsedTokens: 13
-                )
-            )
+            let normalized = AIStreamResult(
+                type: "message_stop",
+                text: nil,
+                promptTokens: 11,
+                completionTokens: 7,
+                providerSessionID: "session-1",
+                stopReason: stopReason,
+                contextUsedTokens: 13
+            ).normalizedTerminalResult
 
             XCTAssertEqual(normalized.type, AIStreamResult.incompleteType, stopReason)
             XCTAssertEqual(normalized.stopReason, stopReason, stopReason)
@@ -153,21 +151,17 @@ final class GrokBuildModelRoutingTests: XCTestCase {
             "complete"
         ]
         for stopReason in successfulStopReasons {
-            let normalized = GrokBuildCLIProvider.test_normalizedTerminalResult(
-                AIStreamResult(
-                    type: "message_stop",
-                    text: nil,
-                    stopReason: stopReason
-                )
-            )
+            let normalized = AIStreamResult(
+                type: "message_stop",
+                text: nil,
+                stopReason: stopReason
+            ).normalizedTerminalResult
 
             XCTAssertEqual(normalized.type, "message_stop", stopReason)
             XCTAssertEqual(normalized.stopReason, stopReason, stopReason)
         }
 
-        let missingReason = GrokBuildCLIProvider.test_normalizedTerminalResult(
-            AIStreamResult(type: "message_stop", text: nil)
-        )
+        let missingReason = AIStreamResult(type: "message_stop", text: nil).normalizedTerminalResult
         XCTAssertEqual(missingReason.type, "message_stop")
     }
 

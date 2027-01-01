@@ -304,10 +304,10 @@ extension GrokBuildACPAgentProviderTests {
 extension GrokBuildACPAgentProviderTests {
     func testBackgroundWorkerStderrNoiseIsSuppressed() throws {
         let (provider, _) = try makeProvider(config: GrokBuildAgentConfig())
-        XCTAssertFalse(provider.shouldEmitStderrLine(
+        XCTAssertEqual(provider.stderrLineDisposition(
             "2026-08-14T13:48:59Z ERROR worker quit with fatal: Transport channel closed, when Auth(AuthorizationRequired)"
-        ))
-        XCTAssertTrue(provider.shouldEmitStderrLine("ERROR something genuinely useful failed"))
-        XCTAssertTrue(provider.shouldEmitStderrLine("warning: low disk space"))
+        ), .diagnosticsOnly)
+        XCTAssertEqual(provider.stderrLineDisposition("ERROR something genuinely useful failed"), .emit)
+        XCTAssertEqual(provider.stderrLineDisposition("warning: low disk space"), .emit)
     }
 }
