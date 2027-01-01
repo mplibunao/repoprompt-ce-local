@@ -226,7 +226,7 @@ struct AgentSessionRow: View {
             // MCP-controlled cue is folded into the existing status plate
             // (orange-tinted dot/chevron + orange running arc) so it no
             // longer pushes the title sideways. See `mcpAccentColor`,
-            // `plateGlyph`, and `AgentRowActivityArc(tint:)` below.
+            // `plateGlyph`, and `AgentActivityWheel(tint:)`.
 
             // Unified 14pt status plate.
             //
@@ -572,8 +572,7 @@ struct AgentSessionRow: View {
             // plate fill and the identity glyph so the chevron/arrow/dot
             // remains visually centered while the ring conveys motion.
             if runState == .running {
-                AgentRowActivityArc(tint: runningAccentColor)
-                    .allowsHitTesting(false)
+                AgentActivityWheel(tint: runningAccentColor)
             }
 
             // Foreground glyph — identity for normal states, attention
@@ -1051,41 +1050,6 @@ struct AgentStashedSessionRow: View {
         .accessibilityLabel("\(stashed.tab.name), archived session")
         .accessibilityValue(isSelected ? "Selected" : "Not selected")
         .accessibilityAction(named: Text(isSelected ? "Deselect chat" : "Select chat"), toggleSelection)
-    }
-}
-
-// MARK: - Agent Row Activity Arc
-
-/// A compact, calm rotating arc used in place of the native `ProgressView`
-/// inside the Agent Mode sidebar row's status slot.
-///
-/// Design goals:
-/// - Match the 14pt status slot so titles stay aligned whether the row shows
-///   a spinner, a waiting dot, a failed dot, or nothing at all.
-/// - Rhyme with the circle-based waiting/failed dots (they all share the same
-///   geometric vocabulary).
-/// - Read as "actively processing" without competing with the green waiting
-///   dot — running is informational, waiting is actionable, so running
-///   should not out-shout it.
-private struct AgentRowActivityArc: View {
-    var tint: Color = .accentColor
-    @State private var rotation: Double = 0
-
-    var body: some View {
-        Circle()
-            .trim(from: 0.0, to: 0.7)
-            .stroke(
-                tint.opacity(0.75),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
-            )
-            .frame(width: 15, height: 15)
-            .rotationEffect(.degrees(rotation))
-            .onAppear {
-                withAnimation(.linear(duration: 1.0).repeatForever(autoreverses: false)) {
-                    rotation = 360
-                }
-            }
-            .accessibilityLabel("Running")
     }
 }
 
