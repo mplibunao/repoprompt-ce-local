@@ -40,6 +40,15 @@ struct AgentMCPStartWorktreeCoordinator {
         }
     }
 
+    /// A worktree that a start created.
+    struct CreatedWorktree {
+        let worktreeID: String
+        let path: String
+        let branch: String?
+        let repo: GitRepoDescriptor
+        let visibleRoots: [WorkspaceRootRef]
+    }
+
     private struct RepositoryContext {
         let repo: GitRepoDescriptor
         let visibleRoots: [WorkspaceRootRef]
@@ -133,13 +142,15 @@ struct AgentMCPStartWorktreeCoordinator {
         )
     }
 
+    /// Returns the worktree only if this call created it, not one that existed before.
+    @discardableResult
     func prepare(
         request: Request,
         target: AgentModeViewModel.MCPSessionTarget,
         targetWindow: WindowState,
         expectedWorkspaceID: UUID,
         startupContext: WorktreeStartupContext? = nil
-    ) async throws {
+    ) async throws -> CreatedWorktree? {
         guard let targetSessionID = target.sessionID else {
             throw MCPError.internalError("\(operationName) target did not resolve a session ID for worktree binding.")
         }
@@ -155,6 +166,7 @@ struct AgentMCPStartWorktreeCoordinator {
             WorktreeStartupInstrumentation.record(.worktreePreparationStarted, context: startupContext)
         }
         try Task.checkCancellation()
+        var createdWorktree: CreatedWorktree?
         if request.hasExplicitWorktreeArgs {
             #if DEBUG
                 var receiptCoordinatorDecision = startupContext.map { _ in
@@ -189,13 +201,10 @@ struct AgentMCPStartWorktreeCoordinator {
                     throw MCPError.internalError("\(operationName) worktree preparation reached an unexpected empty worktree mode.")
                 case let .existing(selector):
                     do {
-                        // Repository selection is the authority boundary for the resulting logical-root binding.
-                        // Searching sibling workspace repositories could bind a foreign worktree under that root.
-                        worktree = try await gitTargetResolver.resolveWorktree(
+                        worktree = try await resolveExistingWorktree(
                             selector: selector,
                             repo: context.repo,
-                            allRepos: [context.repo],
-                            authorizedRoots: context.visibleRoots
+                            visibleRoots: context.visibleRoots
                         )
                         initializationReceipt = nil
                         initializationFallbackReason = nil
@@ -207,7 +216,7 @@ struct AgentMCPStartWorktreeCoordinator {
                         throw MCPError.invalidParams(error.message)
                     }
                 case .create:
-                    let result = try await createWorktree(
+                    let (result, branch) = try await createWorktree(
                         request: request,
                         context: context,
                         sessionID: targetSessionID,
@@ -215,6 +224,13 @@ struct AgentMCPStartWorktreeCoordinator {
                         startupContext: startupContext
                     )
                     worktree = result.descriptor
+                    createdWorktree = CreatedWorktree(
+                        worktreeID: worktree.worktreeID,
+                        path: worktree.path,
+                        branch: branch,
+                        repo: context.repo,
+                        visibleRoots: context.visibleRoots
+                    )
                     initializationReceipt = result.initializationReceipt
                     initializationFallbackReason = result.initializationFallbackReason
                     try await requirePreBindingCommitAuthority(
@@ -389,6 +405,7 @@ struct AgentMCPStartWorktreeCoordinator {
                 expectedWorkspaceID: expectedWorkspaceID
             )
         }
+        return createdWorktree
     }
 
     private func requirePreBindingCommitAuthority(
@@ -433,6 +450,78 @@ struct AgentMCPStartWorktreeCoordinator {
             throw MCPError.internalError(
                 "Workspace admission changed before \(operationName) could bind its new worktree, and the uncommitted worktree could not be removed: \(detail)"
             )
+        }
+    }
+
+    /// The error for a start that the check of its model parameters refuses after its worktree preparation. If the start
+    /// created a worktree, the error says that it's still there, because the same start would fail on the branch that now
+    /// exists. A start that fails between the creation and that check throws its error as it is. Call this after the
+    /// target was discarded.
+    func refusalAfterPreparation(
+        _ error: Error,
+        createdWorktree: CreatedWorktree?,
+        target: AgentModeViewModel.MCPSessionTarget,
+        discardResult: AgentModeViewModel.MCPSessionTargetDiscardResult,
+        agentModeVM: AgentModeViewModel
+    ) async -> Error {
+        guard let createdWorktree, !(error is CancellationError) else { return error }
+        let reuseAdvice = await worktreeReuseAdvice(for: createdWorktree)
+        // The resolver can also answer a cancelled Git call with a refusal.
+        guard !Task.isCancelled else { return CancellationError() }
+        // A tab that existed before the start keeps its session, and with it the new worktree.
+        let isBound = target.sessionID.map { sessionID in
+            agentModeVM.worktreeBindings(forAgentSessionID: sessionID, tabID: target.tabID)
+                .contains { $0.worktreeID == createdWorktree.worktreeID }
+        } ?? false
+        var tabNotice: String?
+        if discardResult != .complete || isBound {
+            tabNotice = (discardResult == .complete ? "" : "RepoPrompt couldn't finish removing the agent session of this start. ")
+                + "The tab of this start may still use them. If it's open, close it or give it another worktree before you "
+                + "remove them."
+        }
+        let keptLines = """
+        No agent was started and no message was sent. RepoPrompt didn't remove the worktree and branch that this start created:
+        path: \(createdWorktree.path)
+        branch: \(createdWorktree.branch ?? "none")
+        worktree_id: \(createdWorktree.worktreeID)
+        """
+        // The commands have placeholders, so that a name with a space or a shell character isn't pasted unquoted.
+        // The path names the repository for `manage_worktree`, whose default can be another worktree of the calling tab.
+        // `@current` keeps a path whole that itself ends like a tree specifier, such as `/work/app@main`.
+        let nextSteps = """
+        \(reuseAdvice)
+        To inspect them, call manage_worktree with op=list and repo_root=<path>@current.
+        To remove them, check the worktree for local changes first. Then run `git worktree remove -- <path>` in another \
+        checkout of the repository and, if nothing else needs the branch, `git branch -d -- <branch>`. Quote both values for \
+        your shell. Git deletes the branch only if its commits are also in its upstream or, without an upstream, in the \
+        checkout where you run the command.
+        """
+        let keptWorktree = [[keptLines, tabNotice].compactMap(\.self).joined(separator: "\n"), nextSteps]
+            .joined(separator: "\n\n")
+        switch error as? MCPError {
+        case let .invalidParams(reason?):
+            return MCPError.invalidParams("\(reason)\n\n\(keptWorktree)")
+        case let .internalError(reason?):
+            return MCPError.internalError("\(reason)\n\n\(keptWorktree)")
+        default:
+            return MCPError.invalidParams("\(mcpErrorRenderingText(error))\n\n\(keptWorktree)")
+        }
+    }
+
+    /// Asks what a start with this `worktree_id` asks. It refuses if the workspace has only a folder inside the repository.
+    private func worktreeReuseAdvice(for createdWorktree: CreatedWorktree) async -> String {
+        do {
+            _ = try await resolveExistingWorktree(
+                selector: "@id:\(createdWorktree.worktreeID)",
+                repo: createdWorktree.repo,
+                visibleRoots: createdWorktree.visibleRoots
+            )
+            return "To reuse them, correct the call and pass worktree_id instead of worktree_create, worktree_branch, "
+                + "worktree_base_ref, worktree_path, and allow_external_worktree_path."
+        } catch let refusal as GitRepoTargetResolverError {
+            return "A start can't reuse them by worktree_id: \(refusal.message)"
+        } catch {
+            return "RepoPrompt couldn't check whether a start can reuse them by worktree_id: \(mcpErrorRenderingText(error))"
         }
     }
 
@@ -553,6 +642,21 @@ struct AgentMCPStartWorktreeCoordinator {
         )
     }
 
+    /// Repository selection is the authority boundary for the resulting logical-root binding. Searching sibling
+    /// workspace repositories could bind a foreign worktree under that root.
+    private func resolveExistingWorktree(
+        selector: String,
+        repo: GitRepoDescriptor,
+        visibleRoots: [WorkspaceRootRef]
+    ) async throws -> GitWorktreeDescriptor {
+        try await gitTargetResolver.resolveWorktree(
+            selector: selector,
+            repo: repo,
+            allRepos: [repo],
+            authorizedRoots: visibleRoots
+        )
+    }
+
     private func validateRuntimeRoot(
         _ logicalRoot: WorkspaceRootRef,
         targetWindow: WindowState,
@@ -575,7 +679,7 @@ struct AgentMCPStartWorktreeCoordinator {
         sessionID: UUID,
         expectedOwnerBindingGeneration: UInt64,
         startupContext: WorktreeStartupContext?
-    ) async throws -> GitWorktreeCreateResult {
+    ) async throws -> (result: GitWorktreeCreateResult, branch: String?) {
         let existingWorktrees = try await vcsService.listGitWorktrees(at: context.repo.rootURL)
         let mainRootPath = existingWorktrees.first(where: \.isMain)?.path ?? context.repo.rootPath
         let plan = try GitWorktreeDefaultPathPlanner.plan(
@@ -694,7 +798,8 @@ struct AgentMCPStartWorktreeCoordinator {
                 initializationContext: initializationContext
             )
         #endif
-        return result
+        // A repository hook can detach the new checkout, which leaves the planned branch behind.
+        return (result, result.descriptor.branch ?? plan.branch)
     }
 
     private func persistVisualIdentity(

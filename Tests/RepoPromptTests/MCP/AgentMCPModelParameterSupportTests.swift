@@ -192,6 +192,33 @@ final class AgentMCPModelParameterSupportTests: XCTestCase {
         }
     }
 
+    /// Which `config_id`s and values OpenCode offers depends on the agent's checkout. A start can refuse every other
+    /// mistake in an OpenCode request before it creates one.
+    func testPreparationDefersOnlyOpenCodeRequestsThatACheckoutCanAccept() throws {
+        let model = "ollama-cloud/kimi-k3"
+        let effort: Value = ["config_id": "effort", "value": "high"]
+        let refused: [(parameters: Value, model: String?, reason: String)] = [
+            ([["config_id": "effort"]], model, "model_parameters[0].value must be a non-empty string."),
+            ([effort, effort], model, "model_parameters contains duplicate config_id 'effort'."),
+            ([effort], nil, "Model parameter metadata is unavailable for the selected model.")
+        ]
+        for (parameters, model, reason) in refused {
+            XCTAssertThrowsError(
+                try AgentMCPModelParameterSupport.prepare(value: parameters, agent: .openCode, modelRaw: model), reason
+            ) { error in
+                guard case let .invalidParams(message) = error as? MCPError else { return XCTFail("\(reason): \(error)") }
+                XCTAssertEqual(message, reason)
+            }
+        }
+
+        let prepared = try AgentMCPModelParameterSupport.prepare(value: [effort], agent: .openCode, modelRaw: model)
+        guard case let .needsOpenCodeObservation(requests, modelRaw) = prepared else {
+            return XCTFail("Expected a deferred request, got \(prepared)")
+        }
+        XCTAssertEqual(requests, [.init(configID: "effort", valueRaw: "high")])
+        XCTAssertEqual(modelRaw, model)
+    }
+
     /// OpenCode explicit parameters are demand-scoped: the synchronous resolver cannot satisfy
     /// them, so it rejects with the existing "metadata unavailable" argument error rather than
     /// reading a provider-global snapshot.

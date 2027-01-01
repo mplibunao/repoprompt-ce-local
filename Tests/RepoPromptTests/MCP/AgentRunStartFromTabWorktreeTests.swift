@@ -51,6 +51,36 @@ import XCTest
             }
         }
 
+        /// Git doesn't create a branch twice, so a refused start that left its branch behind would block the corrected one.
+        func testRefusedModelParameterLeavesNothingThatBlocksTheCorrectedStart() async throws {
+            let fixture = try await makeFixture(owner: .agentSession)
+            let git = try XCTUnwrap(repositories.last)
+            func worktreesAndBranches() throws -> [String] {
+                try [["worktree", "list", "--porcelain"], ["for-each-ref", "refs/heads"]].map { try git.runGit($0, at: fixture.root) }
+            }
+            let gitBefore = try worktreesAndBranches()
+            let tabsBefore = tabsAndSessions(in: fixture.window)
+            var arguments: [String: Value] = [
+                "worktree_create": true,
+                "worktree_branch": "feature/retry",
+                "model_parameters": [["config_id": "effort", "value": "maximum"]]
+            ]
+
+            guard case let .invalidParams(reason) = try await refusal(of: "wrong value", in: fixture, arguments) else {
+                return XCTFail("Expected a refusal of the parameter")
+            }
+            XCTAssertEqual(
+                reason, "Unknown value 'maximum' for model parameter 'effort'. Allowed values: low, medium, high, xhigh."
+            )
+            XCTAssertEqual(try worktreesAndBranches(), gitBefore)
+            XCTAssertEqual(tabsAndSessions(in: fixture.window), tabsBefore)
+
+            arguments["model_parameters"] = [["config_id": "effort", "value": "high"]]
+            try await start("corrected", in: fixture, arguments)
+            let folder = try XCTUnwrap(folders["corrected"])
+            XCTAssertEqual(try git.runGit(["branch", "--show-current"], at: folder), "feature/retry\n")
+        }
+
         /// Starts that load one worktree at the same moment can displace each other's load.
         func testOverlappingStartsRunInTheWorktreeOrAskForARetry() async throws {
             let fixture = try await makeFixture(owner: .agentSession)
@@ -154,20 +184,14 @@ import XCTest
                 let fixture = Fixture(
                     window: window, tabID: agent.tabID, root: agent.root, worktree: agent.worktree, binding: agent.binding
                 )
-                let manager = fixture.window.workspaceManager
-                let sessions = fixture.window.agentModeViewModel
-                @MainActor
-                func tabsAndSessions() -> [[UUID?]] {
-                    manager.workspaces.flatMap(\.composeTabs).map { [$0.id, $0.activeAgentSessionID, sessions.sessions[$0.id]?.tabID] }
-                }
-                let before = tabsAndSessions()
+                let before = tabsAndSessions(in: window)
                 do {
                     try await start(message, in: fixture, ["model_id": .string("unknown")], connectionID: run.connectionID, purpose: .agentModeRun)
                     XCTFail("\(message): expected a refusal")
                 } catch {
                     XCTAssertTrue(String(describing: error).contains("Unknown model_id"), "\(message): \(error)")
                 }
-                XCTAssertEqual(tabsAndSessions(), before, message)
+                XCTAssertEqual(tabsAndSessions(in: window), before, message)
 
                 let reply = try await start(message, in: fixture, connectionID: run.connectionID, purpose: .agentModeRun)
                 let child = reply.objectValue?["session"]?.objectValue
@@ -220,6 +244,12 @@ import XCTest
                 await manager.debugRemoveConnection(connectionID)
             }
             return (connectionID, runID)
+        }
+
+        private func tabsAndSessions(in window: WindowState) -> [[UUID?]] {
+            window.workspaceManager.workspaces.flatMap(\.composeTabs).map {
+                [$0.id, $0.activeAgentSessionID, window.agentModeViewModel.sessions[$0.id]?.tabID]
+            }
         }
 
         private func close(_ fixture: Fixture) {
@@ -301,10 +331,11 @@ import XCTest
         private func result(
             of message: String,
             in fixture: Fixture,
+            _ arguments: [String: Value] = [:],
             connectionID: UUID? = nil
         ) async -> Result<Value, Error> {
             do {
-                return try await .success(start(message, in: fixture, connectionID: connectionID))
+                return try await .success(start(message, in: fixture, arguments, connectionID: connectionID))
             } catch {
                 return .failure(error)
             }
@@ -313,9 +344,10 @@ import XCTest
         private func refusal(
             of message: String,
             in fixture: Fixture,
+            _ arguments: [String: Value] = [:],
             connectionID: UUID? = nil
         ) async throws -> MCPError {
-            guard case let .failure(error) = await result(of: message, in: fixture, connectionID: connectionID) else {
+            guard case let .failure(error) = await result(of: message, in: fixture, arguments, connectionID: connectionID) else {
                 throw MCPError.internalError("\(message): the start was accepted")
             }
             XCTAssertNil(folders[message])

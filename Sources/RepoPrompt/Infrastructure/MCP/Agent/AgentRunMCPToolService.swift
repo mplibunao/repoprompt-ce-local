@@ -293,6 +293,7 @@ struct AgentRunMCPToolService {
             _ agentModeVM: AgentModeViewModel
         ) async throws -> AgentModeViewModel.MCPInstructionDispatch)?
     #endif
+    var openCodeOneShotObservationProvider = AgentMCPModelParameterSupport.liveOneShotObservationProvider
     var vcsService: VCSService = .shared
     var gitTargetResolver: GitRepoTargetResolver = .init()
 
@@ -516,6 +517,12 @@ struct AgentRunMCPToolService {
             availability: targetWindow.apiSettingsViewModel.agentModeAvailabilityContext,
             workspaceID: workspace.id
         )
+        // Refuses what it can before a target or a worktree exists, so that a corrected call finds no leftover branch.
+        let preparedModelParameters = try AgentMCPModelParameterSupport.prepare(
+            value: args["model_parameters"],
+            agent: selection.agentRaw.flatMap { AgentProviderKind(rawValue: $0) },
+            modelRaw: selection.modelRaw
+        )
 
         #if DEBUG
             if let rawToken = normalizedString(args["_worktree_startup_benchmark_token"]) {
@@ -604,6 +611,7 @@ struct AgentRunMCPToolService {
             servingControl: worktreeStartupServingControl
         )
         WorktreeStartupInstrumentation.record(.agentRunStarted, context: worktreeStartupContext)
+        let createdWorktree: AgentMCPStartWorktreeCoordinator.CreatedWorktree?
         var expectedRoutedWorktreeBindings: [AgentSessionWorktreeBinding]?
         do {
             #if DEBUG
@@ -627,32 +635,7 @@ struct AgentRunMCPToolService {
                     target: target
                 )
             }
-            #if DEBUG
-                if let worktreeStartupBenchmarkToken {
-                    try await WorktreeStartupBenchmarkDiagnostics.$currentPendingStart.withValue(
-                        DebugWorktreeStartupBenchmarkPendingStart(
-                            token: worktreeStartupBenchmarkToken,
-                            startAttemptID: UUID()
-                        )
-                    ) {
-                        try await startWorktreeCoordinator.prepare(
-                            request: worktreeStartRequest,
-                            target: target,
-                            targetWindow: targetWindow,
-                            expectedWorkspaceID: workspace.id,
-                            startupContext: worktreeStartupContext
-                        )
-                    }
-                } else {
-                    try await startWorktreeCoordinator.prepare(
-                        request: worktreeStartRequest,
-                        target: target,
-                        targetWindow: targetWindow,
-                        expectedWorkspaceID: workspace.id,
-                        startupContext: worktreeStartupContext
-                    )
-                }
-            #else
+            func prepareWorktree() async throws -> AgentMCPStartWorktreeCoordinator.CreatedWorktree? {
                 try await startWorktreeCoordinator.prepare(
                     request: worktreeStartRequest,
                     target: target,
@@ -660,6 +643,22 @@ struct AgentRunMCPToolService {
                     expectedWorkspaceID: workspace.id,
                     startupContext: worktreeStartupContext
                 )
+            }
+            #if DEBUG
+                if let worktreeStartupBenchmarkToken {
+                    createdWorktree = try await WorktreeStartupBenchmarkDiagnostics.$currentPendingStart.withValue(
+                        DebugWorktreeStartupBenchmarkPendingStart(
+                            token: worktreeStartupBenchmarkToken,
+                            startAttemptID: UUID()
+                        )
+                    ) {
+                        try await prepareWorktree()
+                    }
+                } else {
+                    createdWorktree = try await prepareWorktree()
+                }
+            #else
+                createdWorktree = try await prepareWorktree()
             #endif
             if let expectedRoutedWorktreeBindings,
                let spawnParentSessionID
@@ -727,28 +726,28 @@ struct AgentRunMCPToolService {
                 "targetOrigin": String(describing: target.origin)
             ])
         #endif
-        // Resolve the parameter-validation workspace and acquire/validate parameters AFTER the
-        // worktree binding is reconciled and prepared, and inside a discard-on-failure scope.
-        //
-        // Ordering matters: OpenCode's advertised values are per-installation, so a run that
-        // creates or inherits a worktree must be validated against that worktree's config. When
-        // this ran before worktree preparation it validated against the repo root, and an
-        // explicit value that the worktree's `opencode.json` enables was rejected outright —
-        // runtime validation never got the chance to accept it. A throw here must not leak the
-        // allocated target, and the parameters are still rejected before any configuration is
-        // applied; the authority/target recheck after this suspension is the guard that follows.
-        let runParameterWorkspacePath: String?
+        // OpenCode's choices can depend on the `opencode.json` in the agent's own checkout, so these requests are only
+        // checked now that the worktree is bound.
         let modelParameterSelections: [ACPModelParameterSelection]
         do {
-            runParameterWorkspacePath = try agentModeVM.session(for: target.tabID, createIfNeeded: false)
-                .flatMap { try agentModeVM.effectiveWorkspacePath(for: $0) }
-                ?? workspace.repoPaths.first
-            let explicitModelParameterSelections = try await AgentMCPModelParameterSupport.resolve(
-                value: args["model_parameters"],
-                agent: selection.agentRaw.flatMap { AgentProviderKind(rawValue: $0) },
-                modelRaw: selection.modelRaw,
-                workspacePath: runParameterWorkspacePath
+            func effectiveWorkspacePath() throws -> String? {
+                try agentModeVM.session(for: target.tabID, createIfNeeded: false)
+                    .flatMap { try agentModeVM.effectiveWorkspacePath(for: $0) }
+                    ?? workspace.repoPaths.first
+            }
+            let observedWorkspacePath = try effectiveWorkspacePath()
+            let explicitModelParameterSelections = try await AgentMCPModelParameterSupport.complete(
+                preparedModelParameters,
+                workspacePath: observedWorkspacePath,
+                oneShot: openCodeOneShotObservationProvider
             )
+            // The observation can take seconds, and its choices hold only for the folder that was observed.
+            try agentModeVM.requireCurrentMCPWorkspaceTarget(target, expectedWorkspaceID: workspace.id)
+            guard try effectiveWorkspacePath() == observedWorkspacePath else {
+                throw MCPError.invalidParams(
+                    "The new agent's working folder changed while its model_parameters were checked."
+                )
+            }
             // A role-label start inherits the role's stored pin as a baseline, captured with the
             // role resolution (never re-read after awaited setup). Explicit request parameters
             // override matching identities; a compound model_id inherits nothing, because the
@@ -759,8 +758,14 @@ struct AgentRunMCPToolService {
                 explicit: explicitModelParameterSelections
             )
         } catch {
-            await agentModeVM.mcpDiscardSessionTarget(target)
-            throw error
+            let discardResult = await agentModeVM.mcpDiscardSessionTarget(target)
+            throw await startWorktreeCoordinator.refusalAfterPreparation(
+                error,
+                createdWorktree: createdWorktree,
+                target: target,
+                discardResult: discardResult,
+                agentModeVM: agentModeVM
+            )
         }
         let outcome: AgentExternalMCPRunStarter.StartOutcome
         var lifecycleAdmissionAttempted = false
