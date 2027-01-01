@@ -276,7 +276,7 @@ final class DirectModelCatalogRefreshTests: XCTestCase {
         switch model {
         case .openAIServiceTierVariant, .openrouterCustom, .openaiCustom, .openaiCustomResponses, .openaiCustomReasoning,
              .anthropicCustom, .geminiCustom, .deepseekCustom, .fireworksCustom, .azureCustom, .grokCustom, .groqCustom,
-             .zaiCustom, .codexCustom, .openCodeCustom, .cursorCustom, .grokBuildCustom,
+             .zaiCustom, .codexCustom, .openCodeCustom, .cursorCustom, .grokBuildCustom, .antigravityCustom,
              .customProvider, .customProviderUser, .claudeCodeModel:
             false
         case .gpt41, .gpt5, .gpt5Low, .gpt5High, .gpt5XHigh,
@@ -488,6 +488,19 @@ final class DirectModelCatalogRefreshTests: XCTestCase {
                 list.name
             )
         }
+    }
+
+    func testAntigravityRequiresExplicitSelection() {
+        let antigravity = AIModel.antigravityCustom(name: "gemini-4-neon-high")
+        for format in [PromptViewModel.FileEditFormat.diff, .whole] {
+            XCTAssertNil(AIModel.findBestAvailableModel(in: [antigravity], desiredFormat: format, priorities: [antigravity]))
+            XCTAssertEqual(
+                AIModel.findBestAvailableModel(in: [antigravity, .claudeSonnet55], desiredFormat: format, priorities: [antigravity]),
+                .claudeSonnet55
+            )
+        }
+        XCTAssertNil(AIModel.firstAutomaticallyEligibleModel(in: [antigravity]))
+        XCTAssertEqual(AIModel.fromModelName(antigravity.rawValue), antigravity)
     }
 
     func testRestrictedMythosIsNeverAnAutomaticFallback() {

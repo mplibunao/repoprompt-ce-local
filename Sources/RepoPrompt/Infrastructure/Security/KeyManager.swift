@@ -71,6 +71,7 @@ extension AIProviderType {
         case .openCode: .openCodeCLIAPI
         case .cursor: .cursorCLIAPI
         case .grokBuild: .grokAPI
+        case .antigravity: .antigravityCLIAPI
         case .zAI: .zAIAPI
         }
     }

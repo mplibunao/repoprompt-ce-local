@@ -1,5 +1,7 @@
 import Foundation
+import os
 @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import SwiftOpenAI
 import XCTest
 
@@ -514,6 +516,81 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
         await ending.value
     }
 
+    func testSendPromptPassesProjectAccessOnlyToFullAgentOracles() async throws {
+        let access = try XCTUnwrap(OracleProjectAccess.make(
+            mappings: [DomainMutationPhysicalRootMapping(canonicalRoot: "/work/main", physicalRoot: "/work/wt")],
+            contentRecords: []
+        ))
+        let message = AIMessage(
+            systemPrompt: "",
+            conversationMessages: [ConversationEntry(role: .user, content: "Question")],
+            temperature: nil,
+            promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+            disabledPromptSections: [],
+            projectAccess: access
+        )
+        let cases: [(model: AIModel, expected: OracleProjectAccess?)] = [
+            (.antigravityCustom(name: "gemini-4-neon-high"), access),
+            (.gpt5, nil)
+        ]
+        for (model, expected) in cases {
+            let received = OSAllocatedUnfairLock(initialState: [OracleProjectAccess?]())
+            let service = makeQueriesService(ScriptedProvider { message in
+                received.withLock { $0.append(message.projectAccess) }
+                return AsyncThrowingStream {
+                    $0.yield(AIStreamResult(type: "message_stop", text: nil))
+                    $0.finish()
+                }
+            })
+
+            for try await _ in try await service.sendPrompt(message, model: model).stream {}
+
+            XCTAssertEqual(received.withLock { $0 }, [expected], model.rawValue)
+        }
+    }
+
+    func testAntigravityProgressReachesTheCallerBeforeTheAnswer() async throws {
+        let (results, agent) = AsyncThrowingStream.makeStream(of: AIStreamResult.self)
+        defer { agent.finish() }
+        let service = makeQueriesService(ScriptedProvider { _ in results })
+        let note = "Reading the tests."
+        agent.yield(AIStreamResult(type: "reasoning", text: nil, reasoning: note))
+        let (_, stream) = try await service.sendPrompt(
+            AIMessage(systemPrompt: "", userMessage: "Question"),
+            model: .antigravityCustom(name: "gemini-4-neon-high")
+        )
+        let noteArrived = expectation(description: "the note arrived while the answer was held back")
+        let reader = Task {
+            var outputs: [ChatStreamOutput] = []
+            for try await output in stream {
+                outputs.append(output)
+                if outputs.count == 1 {
+                    noteArrived.fulfill()
+                }
+            }
+            return outputs
+        }
+        await fulfillment(of: [noteArrived], timeout: 10)
+
+        agent.yield(AIStreamResult(type: "content", text: "The answer."))
+        agent.yield(AIStreamResult(type: "message_stop", text: nil))
+        agent.finish()
+
+        let outputs = try await reader.value
+        XCTAssertEqual(outputs.first?.text, "")
+        XCTAssertNil(outputs.first?.terminalOutcome)
+        XCTAssertEqual(outputs.compactMap(\.reasoning).filter { !$0.isEmpty }, [note])
+        XCTAssertEqual(outputs.map(\.text).joined(), "The answer.")
+        XCTAssertEqual(outputs.last?.terminalOutcome, .completed)
+    }
+
+    private func makeQueriesService(_ provider: ScriptedProvider) -> AIQueriesService {
+        AIQueriesService(
+            keyManager: KeyManager(secureService: SecureKeysService(secureStorage: TestSecureStorageBackend())),
+            createProviderOverride: { _ in provider }
+        )
+    }
+
     // MARK: - Claude stream-json completion
 
     func testClaudeStreamJSONPreservesOrderedTopLevelText() throws {
@@ -838,6 +915,21 @@ final class OracleTransportActivityPropagationTests: XCTestCase {
             chatData: ChatDataService()
         )
     }
+}
+
+/// Answers each message with the stream that the test makes for it.
+private struct ScriptedProvider: AIProvider {
+    let respond: @Sendable (AIMessage) -> AsyncThrowingStream<AIStreamResult, Error>
+
+    func streamMessage(_ message: AIMessage, model _: AIModel, maxTokens _: Int?) async throws -> AsyncThrowingStream<AIStreamResult, Error> {
+        respond(message)
+    }
+
+    func completeMessage(_: AIMessage, model _: AIModel, maxTokens _: Int?) async throws -> AICompletionResult {
+        throw CancellationError()
+    }
+
+    func dispose() async {}
 }
 
 /// Answers until it's stopped, and then holds its disposal, as a provider does while its process ends.

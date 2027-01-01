@@ -248,6 +248,18 @@ OpenCode 2.x reaches MCP tools only through its built-in `execute` tool, which i
 - Auth: RepoPrompt never sends ACP `authenticate`; Grok's own precedence (config.toml key → `~/.grok/auth.json` → `XAI_API_KEY` env, the last injected from the existing `.grokAPI` keychain account at provider construction) applies.
 - MCP client name is `grok-shell-<injected server name>`; `MCPClientIdentity` maps the `grok-shell` prefix family.
 
+### Antigravity Oracle notes
+
+Antigravity is an Oracle only: `AIProviderType.antigravity` with `AIModel.antigravityCustom`, and no `AgentProviderKind` case. For each question, `AntigravityOracleProvider` starts `agy acp` in the project's working folder, with one `--add-dir` for each further folder, and the process ends with the answer. `ACPRunRequest.agentKind` is nil for these runs. `docs/adr/2027-01-02-antigravity-oracle-works-as-a-full-agent.md` records why.
+
+- `OracleAccessLevel.level(for:)` decides what an Oracle gets. Antigravity is `.fullAgent`: it receives `AIMessage.projectAccess` and works in the project's folders with `agy`'s own prompt and tools. Every other provider is `.packedContext`, and `AIQueriesService.sendPrompt` removes the project access before it hands the message over.
+- `agy` stays in its mode `default`, which asks before commands and edits, and RepoPrompt approves each request once. RepoPrompt passes no skip-permissions flag, no `--sandbox`, and no MCP server, and adds no limits of its own.
+- The answer is the text after the last tool call. A turn that ends without one is reported as incomplete, with the text so far, and nothing is sent again.
+- **Settings → CLI Providers → Antigravity:** Connect and Refresh models start `agy acp` in an empty temporary folder, open a session, save the models it lists, and end the process. They send no prompt and no authentication call. Nothing runs on a timer or at app start, and RepoPrompt never reads Antigravity's usage or quota.
+- Only the user picks an Antigravity model. `AIModel.isEligibleForAutomaticSelection` is false for all of them, so no fallback chooses one.
+- RepoPrompt never keeps, logs, or quotes `agy`'s protocol messages, because the first answer names the account's plan. Lines on stderr that carry raw messages are discarded.
+- Don't use this Oracle on a branch you don't trust. It runs commands there without asking, and `agy` runs the hooks that a project defines, as Google documents.
+
 ## How a new provider plugs in
 
 The recommended pattern when adding (for example) a hypothetical `acmeAgent` family:

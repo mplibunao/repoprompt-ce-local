@@ -43,8 +43,9 @@ struct AIMessage {
     /// Duplicate the user‑instruction block at the very top of the prompt
     let duplicateUserInstructionsAtTop: Bool
 
-    /// Nil when no folder is open, and for messages that weren't packed from a workspace.
-    let projectAccess: OracleProjectAccess?
+    /// Nil when no folder is open, for messages that weren't packed from a workspace, and for an Oracle that answers
+    /// from the packed context alone.
+    private(set) var projectAccess: OracleProjectAccess?
 
     // MARK: - XML Getter Properties
 
@@ -220,6 +221,18 @@ struct AIMessage {
         }
 
         return parts.joined(separator: "\n\n")
+    }
+
+    /// The message that an Oracle at this level receives.
+    func forOracle(at level: OracleAccessLevel) -> AIMessage {
+        switch level {
+        case .packedContext:
+            var message = self
+            message.projectAccess = nil
+            return message
+        case .fullAgent:
+            return self
+        }
     }
 
     /// The conversation as one text for a program that takes a single prompt, with `tail` before the last user message.

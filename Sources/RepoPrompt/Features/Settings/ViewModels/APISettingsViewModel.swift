@@ -311,6 +311,12 @@ public class APISettingsViewModel: ObservableObject {
     @Published var grokBuildError: String? = nil
     @Published private(set) var availableGrokBuildModelOptions: [AgentModelOption] = []
     private var grokBuildLogCollector: CLIProcessLogCollector?
+    // Antigravity CLI / ACP, an Oracle only
+    @Published private(set) var isAntigravityConnected: Bool = UserDefaults.standard.bool(forKey: "AntigravityCLIConnected")
+    @Published private(set) var antigravityError: String? = nil
+    @Published private(set) var isAntigravityConnecting = false
+    /// Counts Connect and Disconnect, so that a connect that ends after a Disconnect changes nothing.
+    private var antigravityConnectGeneration = 0
 
     /// CLI connection flags are persisted configuration hints, not proof that the provider is
     /// usable in the current process. Context Builder restoration waits for this validation pass
@@ -685,6 +691,23 @@ public class APISettingsViewModel: ObservableObject {
             }
         }
         .store(in: &cliConnectionCancellables)
+
+        NotificationCenter.default.publisher(for: .antigravityConnectionChanged)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] notification in
+                guard let self, notification.object as? APISettingsViewModel !== self else { return }
+                isAntigravityConnected = UserDefaults.standard.bool(forKey: "AntigravityCLIConnected")
+                antigravityError = nil
+                if !isAntigravityConnected {
+                    // The other window disconnected, so a connect still running here must not connect again.
+                    antigravityConnectGeneration += 1
+                    isAntigravityConnecting = false
+                }
+                Task { [weak self] in
+                    await self?.updateAvailableModels()
+                }
+            }
+            .store(in: &cliConnectionCancellables)
     }
 
     private func applyAuthoritativeCodexDisconnectedState() {
@@ -719,6 +742,7 @@ public class APISettingsViewModel: ObservableObject {
         isOpenCodeConnected = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected")
         isCursorConnected = UserDefaults.standard.bool(forKey: "CursorCLIConnected")
         isGrokBuildConnected = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected")
+        isAntigravityConnected = UserDefaults.standard.bool(forKey: "AntigravityCLIConnected")
         if wasGrokBuildConnected != isGrokBuildConnected {
             if isGrokBuildConnected {
                 startGrokBuildModelsSubscriptionIfNeeded(workspacePath: nil)
@@ -1911,6 +1935,11 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func updateAvailableModels() async {
+        if isAntigravityConnected {
+            await AgentACPModelRegistry.shared.warmStandardStoreIfNeeded()
+            guard !hasPreparedForWindowClose else { return }
+        }
+
         var modelSet = Set<AIModel>()
 
         // ── Key-/token-based providers ─────────────────────────────────────────
@@ -2030,6 +2059,10 @@ public class APISettingsViewModel: ObservableObject {
             modelSet.formUnion(AIModel.modelsForProvider(.grokBuild))
         }
 
+        if isAntigravityConnected {
+            modelSet.formUnion(AIModel.modelsForProvider(.antigravity))
+        }
+
         // ── Custom provider (OpenAI compatible) ────────────────────────────────
         if isCustomProviderValid,
            let config = try? CustomProviderConfiguration.load()
@@ -2095,6 +2128,7 @@ public class APISettingsViewModel: ObservableObject {
         case .azure: "azure"
         case .cursor: "cursor"
         case .grokBuild: "grok_build"
+        case .antigravity: "antigravity"
         case .ollama: "ollama"
         case .claudeCode: "claude_code"
         case .codex: "codex"
@@ -2175,6 +2209,8 @@ public class APISettingsViewModel: ObservableObject {
                 break
             case .grokBuild:
                 break
+            case .antigravity:
+                break
             }
 
             await updateAvailableModels()
@@ -2236,6 +2272,8 @@ public class APISettingsViewModel: ObservableObject {
         case .cursor:
             break
         case .grokBuild:
+            break
+        case .antigravity:
             break
         }
         await updateAvailableModels()
@@ -4058,6 +4096,42 @@ public class APISettingsViewModel: ObservableObject {
         if clearModels {
             availableGrokBuildModelOptions = []
         }
+    }
+
+    // MARK: - Antigravity CLI / ACP
+
+    /// Connect and Refresh models. Reads the models that the user's `agy` offers and saves them, without sending a
+    /// prompt. A failed refresh keeps the saved list and the connected state.
+    func connectAntigravity(launchResolver: AntigravityLaunchResolver = AntigravityLaunchResolver()) async {
+        antigravityConnectGeneration += 1
+        let generation = antigravityConnectGeneration
+        isAntigravityConnecting = true
+        await CLIEnvironmentCache.shared.invalidate()
+        do {
+            try await AntigravityModelDiscovery.discover(launchResolver: launchResolver)
+            guard generation == antigravityConnectGeneration else { return }
+            isAntigravityConnected = true
+            antigravityError = nil
+            UserDefaults.standard.set(true, forKey: "AntigravityCLIConnected")
+            NotificationCenter.default.post(name: .antigravityConnectionChanged, object: self)
+        } catch {
+            guard generation == antigravityConnectGeneration else { return }
+            antigravityError = error.localizedDescription
+        }
+        isAntigravityConnecting = false
+        await updateAvailableModels()
+    }
+
+    func disconnectAntigravity() {
+        antigravityConnectGeneration += 1
+        isAntigravityConnecting = false
+        isAntigravityConnected = false
+        antigravityError = nil
+        UserDefaults.standard.set(false, forKey: "AntigravityCLIConnected")
+        Task {
+            await updateAvailableModels()
+        }
+        NotificationCenter.default.post(name: .antigravityConnectionChanged, object: self)
     }
 
     func isCustomModelEnabled(_ modelName: String) -> Bool {

@@ -20,6 +20,7 @@ enum SecureStorageAccount: CaseIterable, Hashable, Identifiable {
     case codexCLIAPI
     case openCodeCLIAPI
     case cursorCLIAPI
+    case antigravityCLIAPI
     case zAIAPI
 
     // Claude-compatible backend accounts.
@@ -66,6 +67,8 @@ enum SecureStorageAccount: CaseIterable, Hashable, Identifiable {
             "OpenCodeCLIAPI"
         case .cursorCLIAPI:
             "CursorCLIAPI"
+        case .antigravityCLIAPI:
+            "AntigravityCLIAPI"
         case .zAIAPI:
             "ZAIAPI"
         case .claudeCompatibleKimiAPIKey:
@@ -126,6 +129,7 @@ enum SecureStorageAccount: CaseIterable, Hashable, Identifiable {
         case .codexCLIAPI: "Codex CLI API key"
         case .openCodeCLIAPI: "OpenCode CLI API key"
         case .cursorCLIAPI: "Cursor CLI API key"
+        case .antigravityCLIAPI: "Antigravity CLI API key"
         case .zAIAPI: "Z.AI API key"
         case .claudeCompatibleKimiAPIKey: "Kimi compatible API key"
         case .claudeCompatibleCustomAPIKey: "Custom Claude-compatible API key"
@@ -191,6 +195,7 @@ enum SecureStorageAccountCatalog {
         .codexCLIAPI,
         .openCodeCLIAPI,
         .cursorCLIAPI,
+        .antigravityCLIAPI,
         .zAIAPI
     ]
 

@@ -1,6 +1,8 @@
+import Combine
 import Foundation
 import os
 @_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 /// Runs questions against a fake `agy` that answers the way the recorded one does.
@@ -115,6 +117,116 @@ final class AntigravityACPBridgeTests: XCTestCase {
         try await waitUntil("the process ends") { kill(pid, 0) == -1 && errno == ESRCH }
     }
 
+    func testCancellingOneQuestionLeavesTheOtherRunning() async throws {
+        let agy = try FakeAgy(.neverAnswers, in: makeTestDirectory(name: "AntigravityACPBridgeTests"))
+        let provider = AntigravityOracleProvider(launchResolver: agy.resolver)
+        var pids: [pid_t] = []
+        var questions: [Task<Void, Error>] = []
+        defer { questions.forEach { $0.cancel() } }
+        for count in 1 ... 2 {
+            questions.append(Task { try await agy.ask(provider) })
+            try await waitUntil("prompt \(count) arrives") {
+                try agy.requests().count { $0.method == "session/prompt" } == count
+            }
+            pids = try agy.pids()
+        }
+        defer { pids.forEach { kill($0, SIGKILL) } }
+
+        questions[0].cancel()
+
+        try await waitUntil("the first process ends") { kill(pids[0], 0) == -1 && errno == ESRCH }
+        try await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(kill(pids[1], 0), 0, "The other question's process ended too.")
+        await provider.dispose()
+        XCTAssertTrue(kill(pids[1], 0) == -1 && errno == ESRCH, "The second process outlived the disposal.")
+    }
+
+    func testThePrivateFolderIsRemovedAfterACancel() async throws {
+        let directory = try makeTestDirectory(name: "AntigravityACPBridgeTests")
+        let agy = try FakeAgy(.neverAnswers, in: directory)
+        let temporary = directory.appendingPathComponent("temporary", isDirectory: true)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        let provider = AntigravityOracleProvider(launchResolver: agy.resolver, temporaryDirectory: temporary)
+        let diff = String(repeating: "+ added line\n", count: AntigravityOraclePrompt.byteLimit / 10)
+        let question = Task { try await agy.ask(provider, gitDiff: diff) }
+        defer { question.cancel() }
+        try await waitUntil("the prompt arrives") { try agy.requests().contains { $0.method == "session/prompt" } }
+        let pid = try agy.pid()
+        defer { kill(pid, SIGKILL) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temporary.path).count, 1)
+
+        question.cancel()
+
+        try await waitUntil("the folder is removed") {
+            try FileManager.default.contentsOfDirectory(atPath: temporary.path).isEmpty
+        }
+    }
+
+    func testConnectingReadsTheModelsWithoutAPromptOrASignIn() async throws {
+        let directory = try makeTestDirectory(name: "AntigravityACPBridgeTests")
+        let agy = try FakeAgy(.answers, in: directory)
+
+        try await AntigravityModelDiscovery.discover(launchResolver: agy.resolver, temporaryDirectory: directory)
+
+        XCTAssertEqual(try agy.requests().map(\.method), ["initialize", "session/new"])
+        XCTAssertTrue(AIModel.modelsForProvider(.antigravity).contains(.antigravityCustom(name: FakeAgy.model)))
+    }
+
+    @MainActor
+    func testConnectionChangesAndModelRefreshesReachOtherWindows() async throws {
+        let directory = try makeTestDirectory(name: "AntigravityACPBridgeTests")
+        let agy = try FakeAgy(.answers, in: directory)
+        setAntigravityConnected(false)
+        let first = try makeIsolatedAPISettingsFixture().apiSettings
+        let second = try makeIsolatedAPISettingsFixture().apiSettings
+        let original = AIModel.antigravityCustom(name: FakeAgy.modelWithoutLevel)
+        let refreshed = AIModel.antigravityCustom(name: "gemini-refreshed")
+
+        let connected = expectModels(of: second) { $0.contains(original) }
+        await first.connectAntigravity(launchResolver: agy.resolver)
+        await fulfillment(of: [connected], timeout: 20)
+
+        let updated = expectModels(of: second) { $0.contains(refreshed) && !$0.contains(original) }
+        let changed = try FakeAgy(.answers, in: directory, modelWithoutLevel: refreshed.modelName)
+        await first.connectAntigravity(launchResolver: changed.resolver)
+        await fulfillment(of: [updated], timeout: 20)
+
+        let disconnected = expectModels(of: second) { !$0.contains { $0.providerType == .antigravity } }
+        first.disconnectAntigravity()
+        await fulfillment(of: [disconnected], timeout: 20)
+    }
+
+    @MainActor
+    func testADisconnectInAnotherWindowWinsOverARunningConnect() async throws {
+        let agy = try FakeAgy(.answers, in: makeTestDirectory(name: "AntigravityACPBridgeTests"))
+        setAntigravityConnected(false)
+        let first = try makeIsolatedAPISettingsFixture().apiSettings
+        let second = try makeIsolatedAPISettingsFixture().apiSettings
+        let launch = ContextBuilderTestGate()
+        let path = agy.script.deletingLastPathComponent().path
+        let connect = Task {
+            await first.connectAntigravity(launchResolver: AntigravityLaunchResolver(environment: {
+                await launch.wait()
+                return ["PATH": path]
+            }))
+        }
+        await launch.waitUntilEntered()
+        XCTAssertTrue(first.isAntigravityConnecting)
+        let stopped = expectation(description: "the disconnect reached the first window")
+        let observer = first.$isAntigravityConnecting.first { !$0 }.sink { _ in stopped.fulfill() }
+
+        second.disconnectAntigravity()
+        await fulfillment(of: [stopped], timeout: 20)
+        observer.cancel()
+        await launch.open()
+        await connect.value
+
+        XCTAssertEqual(try agy.requests().map(\.method), ["initialize", "session/new"])
+        XCTAssertFalse(first.isAntigravityConnected)
+        XCTAssertFalse(first.isAntigravityConnecting)
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: "AntigravityCLIConnected"))
+    }
+
     func testRawMessagesOnStderrDoNotReachDiagnostics() async throws {
         let agy = try FakeAgy(.neverAnswers, in: makeTestDirectory(name: "AntigravityACPBridgeTests"))
         let lines = OSAllocatedUnfairLock(initialState: [String]())
@@ -131,6 +243,17 @@ final class AntigravityACPBridgeTests: XCTestCase {
         try await waitUntil("the ordinary line arrives") { lines.withLock { $0.contains("An ordinary line.") } }
 
         XCTAssertEqual(lines.withLock { $0 }, ["An ordinary line."])
+    }
+
+    @MainActor
+    private func expectModels(
+        of settings: APISettingsViewModel,
+        _ condition: @escaping ([AIModel]) -> Bool
+    ) -> XCTestExpectation {
+        let arrived = expectation(description: "The other window lists the expected models")
+        let observer = settings.$availableModels.first(where: condition).sink { _ in arrived.fulfill() }
+        addTeardownBlock { observer.cancel() }
+        return arrived
     }
 
     private func waitUntil(_ what: String, _ condition: () throws -> Bool) async throws {
@@ -173,7 +296,7 @@ private struct FakeAgy {
         return AntigravityLaunchResolver(environment: { ["PATH": path] })
     }
 
-    init(_ behavior: Behavior, in folder: URL) throws {
+    init(_ behavior: Behavior, in folder: URL, modelWithoutLevel: String = Self.modelWithoutLevel) throws {
         self.folder = folder
         script = folder.appendingPathComponent("agy")
         record = folder.appendingPathComponent("received.jsonl")
@@ -181,7 +304,7 @@ private struct FakeAgy {
         try Self.source
             .replacingOccurrences(of: "__BEHAVIOR__", with: behavior.rawValue)
             .replacingOccurrences(of: "__RECORD__", with: record.path)
-            .replacingOccurrences(of: "__WITHOUT_LEVEL__", with: Self.modelWithoutLevel)
+            .replacingOccurrences(of: "__WITHOUT_LEVEL__", with: modelWithoutLevel)
             .write(to: script, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: script.path)
     }
@@ -203,6 +326,26 @@ private struct FakeAgy {
         return collector.completion()
     }
 
+    /// Asks through the Oracle provider, with the fake's folder as the project, and waits for the stream to end.
+    func ask(_ provider: AntigravityOracleProvider, gitDiff: String? = nil) async throws {
+        let message = PromptPackagingService.buildAIMessage(
+            systemPrompt: "Answer the question.",
+            metaInstructions: [],
+            fileTree: "",
+            fileContents: [],
+            gitDiff: gitDiff,
+            conversation: [ConversationEntry(role: .user, content: "A question.")],
+            temperature: nil,
+            promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
+            disabledPromptSections: [],
+            projectAccess: OracleProjectAccess.make(
+                mappings: [DomainMutationPhysicalRootMapping(canonicalRoot: folder.path, physicalRoot: folder.path)],
+                contentRecords: []
+            )
+        )
+        for try await _ in try await provider.streamMessage(message, model: .antigravityCustom(name: Self.model)) {}
+    }
+
     /// Every message the fake received, after a first line with its process ID.
     func messages() throws -> [[String: Any]] {
         try String(contentsOf: record, encoding: .utf8)
@@ -219,6 +362,11 @@ private struct FakeAgy {
 
     func pid() throws -> pid_t {
         try pid_t(XCTUnwrap(messages().first?["pid"] as? Int))
+    }
+
+    /// The process IDs of every fake that started, in order.
+    func pids() throws -> [pid_t] {
+        try messages().compactMap { ($0["pid"] as? Int).map(pid_t.init) }
     }
 
     private static let source = #"""

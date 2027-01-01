@@ -1,6 +1,24 @@
 import Foundation
 import RepoPromptDomainRuntime
 
+/// What an Oracle may do with the project while it answers.
+enum OracleAccessLevel {
+    /// It answers from the packed context alone.
+    case packedContext
+    /// It works in the project's folders as an agent with its own tools.
+    case fullAgent
+
+    static func level(for model: AIModel) -> OracleAccessLevel {
+        switch model.providerType {
+        case .antigravity:
+            .fullAgent
+        case .anthropic, .openAI, .ollama, .azure, .openRouter, .gemini, .deepseek, .customProvider, .fireworks, .grok,
+             .groq, .zAI, .claudeCode, .codex, .openCode, .cursor, .grokBuild:
+            .packedContext
+        }
+    }
+}
+
 /// The project's folders and the selected files of one question to an Oracle, whichever Oracle answers it.
 struct OracleProjectAccess: Equatable {
     struct Root: Equatable {

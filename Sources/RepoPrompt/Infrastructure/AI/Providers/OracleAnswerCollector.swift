@@ -28,6 +28,10 @@ struct OracleAnswerCollector {
         }
     }
 
+    var endedInRefusal: Bool {
+        terminal?.stopReason == "refusal"
+    }
+
     /// The answer, once the run has ended. Without one, all text of the run, reported as incomplete.
     func completion() -> AICompletionResult {
         let answer = Self.joined(parts.suffix(1))

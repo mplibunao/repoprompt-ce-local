@@ -377,11 +377,17 @@ enum ACPAIModelCatalog {
         grokBuildModelOptionsFromStore().map { .grokBuildCustom(name: $0.rawValue) }
     }
 
+    /// The models that the last session of `agy` listed, with its compound IDs.
+    static func antigravityModelsFromStore() -> [AIModel] {
+        antigravityModelOptionsFromStore().map { .antigravityCustom(name: $0.rawValue) }
+    }
+
+    static func antigravityModelOption(for rawValue: String) -> AgentModelOption? {
+        modelOption(for: rawValue, in: antigravityModelOptionsFromStore)
+    }
+
     static func openCodeModelOption(for rawValue: String) -> AgentModelOption? {
-        let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return nil }
-        return openCodeModelOptionsFromStore()
-            .first { $0.rawValue.caseInsensitiveCompare(normalized) == .orderedSame }
+        modelOption(for: rawValue, in: openCodeModelOptionsFromStore)
     }
 
     static func cursorModelOption(for rawValue: String) -> AgentModelOption? {
@@ -389,10 +395,7 @@ enum ACPAIModelCatalog {
     }
 
     static func grokBuildModelOption(for rawValue: String) -> AgentModelOption? {
-        let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !normalized.isEmpty else { return nil }
-        return grokBuildModelOptionsFromStore()
-            .first { $0.rawValue.caseInsensitiveCompare(normalized) == .orderedSame }
+        modelOption(for: rawValue, in: grokBuildModelOptionsFromStore)
     }
 
     static func normalizedCursorModelAlias(_ value: String) -> String {
@@ -412,6 +415,19 @@ enum ACPAIModelCatalog {
     /// catalog makes the non-Agent picker immediately available without an ACP session.
     private static func cursorModelOptionsForPicker() -> [AgentModelOption] {
         CursorAIModelCatalog.options
+    }
+
+    private static func modelOption(
+        for rawValue: String,
+        in options: () -> [AgentModelOption]
+    ) -> AgentModelOption? {
+        let normalized = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        return options().first { $0.rawValue.caseInsensitiveCompare(normalized) == .orderedSame }
+    }
+
+    private static func antigravityModelOptionsFromStore() -> [AgentModelOption] {
+        AgentACPModelRegistry.shared.resolvedSnapshot(for: .antigravity)?.options ?? []
     }
 
     private static func grokBuildModelOptionsFromStore() -> [AgentModelOption] {

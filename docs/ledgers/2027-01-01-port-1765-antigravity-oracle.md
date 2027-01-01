@@ -4,13 +4,13 @@ Request: none · Plan: `antigravity-provider-2027-01-01.md`
 
 Let the app ask Google Antigravity's models through the installed `agy` program, as the primary or an additional Oracle. An Oracle is one question to a model with a packed context. This run covers the plan's item 1 only.
 
-Base: `main` at `bac1fc876`.
+Base: `main` at `05e4d40f2`. The items were built on `bac1fc876` and `0f6b8bde3`, and rebased without a conflict.
 
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. Launch trust, ACP provider and answer collector | done | pair · Orchestrate 1/4: trust, ACP contract, read-only rule; engineer · Refactor: agy part 1 | `fix(process): trust programs in Homebrew's install folders`, `feat(ai): run a question through the Antigravity CLI` |
 | 2. Project folders and oversized messages | done | pair · Orchestrate 2/3: project folders and oversized messages; engineer · Refactor: agy part 2 | `feat(ai): tell an Oracle where the project is` |
-| 3. Oracle provider, models, settings and documents | pending | | |
+| 3. Oracle provider, models, settings and documents | done | pair · Orchestrate 3/3: Oracle provider, models, settings, documents; engineer · Refactor: agy part 3 | `feat(ai): ask Antigravity's models as an Oracle` |
 
 ## Before item 1: what `agy` 1.6.4 does
 
@@ -60,3 +60,18 @@ ACP, the Agent Client Protocol, is JSON-RPC over a child process's pipes. `agy a
 - Review: the correctness review took three rounds and ended with one rejected finding, the repeated list below, and a minor one. The refactor review led to five changes. Its follow-up ended with nits and one declined point: a lookup context that covers everything loaded would bring in other sessions' worktrees, but no caller passes one.
 - Not changed: a saved section order that names a section twice repeats the list of paths, as it repeats the section for every provider. The folders are read just after the files are packed, so a workspace that changes in that moment could give another folder. The message names the folder.
 - Not shown: whether `agy` can read the private folder.
+
+## 3. Oracle provider, models, settings and documents
+
+- Decision: Antigravity is an Oracle only. It has a provider type and a model case of its own, and no Agent Mode agent. Its models can be the primary or an additional Oracle, and the model in Built-in Chat. Source: approved plan.
+- Decision: each question starts its own `agy` process, which ends with the answer. Canceling one question leaves the others running. Source: approved plan.
+- Decision: the app reads the list of models only when the user presses Connect or Refresh models, and from the session that a question opens anyway. Nothing runs on a timer or at launch. Source: approved plan.
+- Decision: only the user picks an Antigravity model. No automatic choice and no fallback takes one, because this Oracle runs commands in the project and uses the user's own account. Source: refactor review.
+- Decision: after a launch, the saved list is loaded before the models are shown. Connecting, refreshing and disconnecting in one window update the others. Source: refactor review.
+- Decision: questions run through the class that already runs the model checks of Cursor, OpenCode and Grok Build, and it is renamed from `ACPModelCheckRunner` to `ACPTaskRunner`. At quit, those checks still get two seconds. An Oracle's shutdown waits until every process has ended. Source: refactor review.
+- Decision: a progress note from `agy` is shown at once, because its answer arrives whole at the end. Source: refactor review.
+- Decision: the reasons for the full agent and for approving each request once are in the architecture decision record [`2027-01-02-antigravity-oracle-works-as-a-full-agent.md`](../adr/2027-01-02-antigravity-oracle-works-as-a-full-agent.md).
+- Evidence: 47 suites with 727 tests passed on `05e4d40f2`. They include the suites of items 1 and 2. The app, format, lint and guardrails had no findings. With each of these switched off, exactly its own test fails: loading the saved list, telling other windows, leaving Antigravity out of the automatic choice, canceling every task before waiting for the first, showing a progress note at once, letting a disconnect in another window end a running connect, and removing the project access for an Oracle that only gets the packed context. An earlier run showed the same for canceling one question only.
+- Review: the correctness review took one round and a follow-up, and two of its findings are fixed. The refactor review led to nine changes. Its follow-up found that a connect which is still running could undo a disconnect in another window. That and three small points are fixed as the reviewers proposed, and a test covers the disconnect. There was no third round.
+- Not changed: the account name without a stored key, the two lists of agent programs in the code, and the startup of a discovery session repeat what the other agent programs do. A private folder can be removed while a process that is already being stopped still ends. A refresh that ends after a disconnect still saves its list.
+- Not shown: nobody has run the real `agy` from the app, and nobody has looked at the settings card on screen. The live checks in the debug app cover both.

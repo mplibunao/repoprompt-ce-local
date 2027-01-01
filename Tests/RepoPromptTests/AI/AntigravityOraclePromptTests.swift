@@ -55,6 +55,8 @@ final class AntigravityOraclePromptTests: XCTestCase {
         </user_instructions>
         """)
         XCTAssertNil(prompt.privateFolder)
+        XCTAssertEqual(prompt.workingFolder, worktree)
+        XCTAssertEqual(prompt.additionalFolders, [])
     }
 
     func testTheLimitIsCountedInUTF8Bytes() throws {
@@ -104,10 +106,18 @@ final class AntigravityOraclePromptTests: XCTestCase {
         for disabled in [[], [PromptSection.fileContents]] as [Set<PromptSection>] {
             let label = "disabled sections: \(disabled)"
             let prompt = try AntigravityOraclePrompt.make(
-                for: message(files: [("\(worktree)/a.txt", "small file", nil)], fileTree: fileMap, gitDiff: diff, disabledSections: disabled),
+                for: message(
+                    files: [("\(worktree)/a.txt", "small file", nil)],
+                    fileTree: fileMap,
+                    gitDiff: diff,
+                    disabledSections: disabled,
+                    otherRoots: [DomainMutationPhysicalRootMapping(canonicalRoot: "/work/library", physicalRoot: "/work/library-wt")]
+                ),
                 temporaryDirectory: makeTestDirectory()
             )
             let folder = try XCTUnwrap(prompt.privateFolder, label)
+            XCTAssertEqual(prompt.workingFolder, worktree, label)
+            XCTAssertEqual(prompt.additionalFolders, ["/work/library-wt", folder.path], label)
 
             let written = try FileManager.default.contentsOfDirectory(atPath: folder.path).map { folder.appendingPathComponent($0) }
             let contents = try written.map { try Data(contentsOf: $0) }
@@ -145,14 +155,15 @@ final class AntigravityOraclePromptTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temporaryDirectory.path), [])
     }
 
-    /// Packs `files` the way the app does, with the worktree as the project's one folder.
+    /// Packs `files` the way the app does, with the worktree as the project's first folder.
     private func message(
         files: [(physicalPath: String, content: String?, lineRanges: [LineRange]?)],
         fileTree: String = "",
         gitDiff: String? = nil,
         history: [ConversationEntry] = [],
         question: String = "Why does it fail?",
-        disabledSections: Set<PromptSection> = []
+        disabledSections: Set<PromptSection> = [],
+        otherRoots: [DomainMutationPhysicalRootMapping] = []
     ) -> AIMessage {
         let worktreeRootID = UUID()
         let entries = files.map { file in
@@ -191,7 +202,7 @@ final class AntigravityOraclePromptTests: XCTestCase {
             promptSectionsOrder: PromptAssemblyBuilder.defaultSectionOrder,
             disabledPromptSections: disabledSections,
             projectAccess: OracleProjectAccess.make(
-                mappings: [DomainMutationPhysicalRootMapping(canonicalRoot: mainCheckout, physicalRoot: worktree)],
+                mappings: [DomainMutationPhysicalRootMapping(canonicalRoot: mainCheckout, physicalRoot: worktree)] + otherRoots,
                 contentRecords: fileContext.contentRecords
             )
         )

@@ -12,6 +12,16 @@ struct AntigravityOraclePrompt {
     /// Holds the file map and the diff when the message is over the limit without the file contents. `agy` has to
     /// get it as a folder of its workspace, and it has to be removed once the process has ended.
     let privateFolder: URL?
+    let workingFolder: String
+    /// The project's other folders, then the private folder.
+    let additionalFolders: [String]
+
+    private init(text: String, access: OracleProjectAccess, privateFolder: URL? = nil) {
+        self.text = text
+        self.privateFolder = privateFolder
+        workingFolder = access.roots[0].physicalPath
+        additionalFolders = access.roots.dropFirst().map(\.physicalPath) + [privateFolder?.path].compactMap(\.self)
+    }
 
     /// The first of these that is within the limit: the whole message, then the selected files replaced by their
     /// paths, then also the file map and the diff written to a private folder. A message over the limit even then
@@ -25,7 +35,7 @@ struct AntigravityOraclePrompt {
         }
         let whole = render(message, access: access, replacing: [:])
         if whole.utf8.count <= byteLimit {
-            return AntigravityOraclePrompt(text: whole, privateFolder: nil)
+            return AntigravityOraclePrompt(text: whole, access: access)
         }
 
         // A saved order can name a section twice.
@@ -44,7 +54,7 @@ struct AntigravityOraclePrompt {
                 replacing: replacements(readList: readList, moved: [], sent: sent)
             )
             if withoutFiles.utf8.count <= byteLimit {
-                return AntigravityOraclePrompt(text: withoutFiles, privateFolder: nil)
+                return AntigravityOraclePrompt(text: withoutFiles, access: access)
             }
         }
 
@@ -74,7 +84,7 @@ struct AntigravityOraclePrompt {
         if let folder {
             try writePrivateFolder(folder, files: moved.map { ($0.fileName, $0.content) })
         }
-        return AntigravityOraclePrompt(text: shortest, privateFolder: folder)
+        return AntigravityOraclePrompt(text: shortest, access: access, privateFolder: folder)
     }
 
     /// Call once the `agy` process has ended, also after a cancel or a failure.
