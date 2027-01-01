@@ -203,6 +203,54 @@ final class OpenCodeACPLaunchResolverTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path))
     }
 
+    func testOnlyHomebrewInstallFoldersMayBeWritableByTheAdminGroup() {
+        let cask = "/opt/homebrew/Caskroom/tool/1.0/bin/tool"
+        let formula = "/usr/local/Cellar/tool/1.0/bin/tool"
+        let user: uid_t = 501
+        let admin: gid_t = 80
+        let cases: [(label: String, executable: String, folder: String, mode: mode_t, owner: uid_t, group: gid_t, trusted: Bool)] = [
+            ("Caskroom", cask, "/opt/homebrew/Caskroom", 0o775, user, admin, true),
+            ("prefix above Caskroom", cask, "/opt/homebrew", 0o775, user, admin, true),
+            ("folder of the cask", cask, "/opt/homebrew/Caskroom/tool/1.0", 0o775, 0, admin, true),
+            ("Cellar on Intel", formula, "/usr/local/Cellar", 0o775, user, admin, true),
+            ("world-writable", cask, "/opt/homebrew/Caskroom", 0o777, user, admin, false),
+            ("owned by another user", cask, "/opt/homebrew/Caskroom", 0o775, 502, admin, false),
+            ("writable by another group", cask, "/opt/homebrew/Caskroom", 0o775, user, 20, false),
+            ("executable outside the install folders", "/opt/homebrew/bin/tool", "/opt/homebrew", 0o775, user, admin, false),
+            ("folder with a similar name", "/opt/homebrew/Caskrooms/tool", "/opt/homebrew/Caskrooms", 0o775, user, admin, false),
+            ("outside Homebrew", "/Users/Shared/Caskroom/tool", "/Users/Shared/Caskroom", 0o775, user, admin, false)
+        ]
+
+        for testCase in cases {
+            XCTAssertEqual(
+                ExecutableFileIdentity.permitsAdminGroupWritableDirectory(
+                    canonicalPath: testCase.executable,
+                    directoryPath: testCase.folder,
+                    mode: testCase.mode,
+                    ownerUID: testCase.owner,
+                    groupGID: testCase.group,
+                    effectiveUID: user
+                ),
+                testCase.trusted,
+                testCase.label
+            )
+        }
+    }
+
+    func testAnACLEntryIsSeenAlthoughTheModeBitsStayTheSame() throws {
+        let directory = try makeTemporaryDirectory()
+        XCTAssertTrue(ExecutableFileIdentity.directoryHasNoExtendedACL(atPath: directory.path))
+
+        let chmod = Process()
+        chmod.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        chmod.arguments = ["+a", "user:nobody allow add_file,delete_child", directory.path]
+        try chmod.run()
+        chmod.waitUntilExit()
+        XCTAssertEqual(chmod.terminationStatus, 0)
+
+        XCTAssertFalse(ExecutableFileIdentity.directoryHasNoExtendedACL(atPath: directory.path))
+    }
+
     func testCachedIdentityDriftFailsBeforeSpawn() async throws {
         let directory = try makeTemporaryDirectory()
         let executable = try makeExecutable(in: directory)

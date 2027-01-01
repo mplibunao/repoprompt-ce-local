@@ -65,8 +65,52 @@ struct ExecutableFileIdentity: Equatable {
         try Self.validateTrustedOwnershipAndPermissions(atCanonicalPath: canonicalPath)
     }
 
+    /// Homebrew lets the `admin` group write to the folders it installs into. Members of that group can
+    /// become root, so the group's access adds nobody who could replace the executable.
+    static func permitsAdminGroupWritableDirectory(
+        canonicalPath: String,
+        directoryPath: String,
+        mode: mode_t,
+        ownerUID: uid_t,
+        groupGID: gid_t,
+        effectiveUID: uid_t
+    ) -> Bool {
+        let adminGID: gid_t = 80
+        guard mode & mode_t(S_IWOTH) == 0,
+              ownerUID == 0 || ownerUID == effectiveUID,
+              groupGID == adminGID
+        else { return false }
+        return ["/opt/homebrew", "/usr/local"].contains { prefix in
+            ["Cellar", "Caskroom"].contains { folder in
+                let installRoot = "\(prefix)/\(folder)"
+                return canonicalPath.hasPrefix(installRoot + "/")
+                    && (directoryPath == prefix
+                        || directoryPath == installRoot
+                        || directoryPath.hasPrefix(installRoot + "/"))
+            }
+        }
+    }
+
+    /// An extended ACL can give another user write access that the mode bits don't show. A folder that
+    /// can't be inspected counts as having one.
+    static func directoryHasNoExtendedACL(atPath directoryPath: String) -> Bool {
+        let descriptor = open(directoryPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+
+        errno = 0
+        guard let acl = acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else { return errno == ENOENT }
+        defer { acl_free(UnsafeMutableRawPointer(acl)) }
+
+        // Removing the last entry can leave an empty list behind, for which macOS reports EINVAL.
+        var entry: acl_entry_t?
+        errno = 0
+        return acl_get_entry(acl, Int32(ACL_FIRST_ENTRY.rawValue), &entry) == -1 && errno == EINVAL
+    }
+
     private static func validateTrustedOwnershipAndPermissions(atCanonicalPath canonicalPath: String) throws {
-        let trustedUIDs: Set<uid_t> = [0, geteuid()]
+        let effectiveUID = geteuid()
+        let trustedUIDs: Set<uid_t> = [0, effectiveUID]
         var executableInfo = stat()
         guard stat(canonicalPath, &executableInfo) == 0 else {
             throw ExecutableFileIdentityError.unavailable(canonicalPath)
@@ -93,7 +137,15 @@ struct ExecutableFileIdentity: Equatable {
             let isGroupOrWorldWritable = directoryInfo.st_mode & mode_t(S_IWGRP | S_IWOTH) != 0
             let isRootOwnedStickyDirectory = directoryInfo.st_uid == 0
                 && directoryInfo.st_mode & mode_t(S_ISVTX) != 0
-            guard !isGroupOrWorldWritable || isRootOwnedStickyDirectory else {
+            let isTrustedHomebrewDirectory = permitsAdminGroupWritableDirectory(
+                canonicalPath: canonicalPath,
+                directoryPath: directoryPath,
+                mode: directoryInfo.st_mode,
+                ownerUID: directoryInfo.st_uid,
+                groupGID: directoryInfo.st_gid,
+                effectiveUID: effectiveUID
+            ) && directoryHasNoExtendedACL(atPath: directoryPath)
+            guard !isGroupOrWorldWritable || isRootOwnedStickyDirectory || isTrustedHomebrewDirectory else {
                 throw ExecutableFileIdentityError.untrustedWritableDirectory(directoryPath, directoryInfo.st_mode)
             }
 
