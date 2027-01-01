@@ -457,7 +457,6 @@ class OracleViewModel: ObservableObject {
     private var recentDisplayedSessionIDs: [UUID] = []
     private let recentDisplayedSessionLimit = 2
     private var sessionSwitchGeneration: Int = 0
-    private var generatedSelectionGeneration = 0
     private(set) var workspaceChatSessionLoadGeneration: UInt64 = 0
     private var workspaceChatSessionLoadTasks: [UUID: Task<Void, Never>] = [:]
     private let workspaceSwitchChatStubLoadConcurrency = 4
@@ -2723,27 +2722,6 @@ class OracleViewModel: ObservableObject {
         await workspaceManager.restoreChatSessionState(currentSession, restoreSelection: false)
         guard sessionSwitchGeneration == switchGeneration else { return }
         unloadNonCurrentSessions()
-    }
-
-    /// Selects a session by its short ID (e.g., "plan-ABC123")
-    @MainActor
-    func selectSession(byShortID shortID: String) {
-        generatedSelectionGeneration += 1
-        let request = generatedSelectionGeneration
-        guard let workspaceID = workspaceManager.activeWorkspaceID, let tabID = promptViewModel.activeComposeTabID else { return }
-        let binding = workspaceManager.activeChatSessionID(forTabID: tabID)
-        let generation = sessionSwitchGeneration
-        Task {
-            let target: ChatSession? = if let cached = sessions.first(where: { $0.shortID == shortID }) {
-                cached.isListStub ? await ensureSessionLoadedForBackground(cached) : cached
-            } else {
-                await resolveExactSessionForPopover(chatID: shortID, workspaceID: workspaceID, tabID: tabID)
-            }
-            guard let session = target, generation == sessionSwitchGeneration, request == generatedSelectionGeneration,
-                  workspaceManager.activeWorkspaceID == workspaceID, promptViewModel.activeComposeTabID == tabID,
-                  workspaceManager.activeChatSessionID(forTabID: tabID) == binding else { return }
-            await switchToSession(session.id)
-        }
     }
 
     @MainActor
