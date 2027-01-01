@@ -330,6 +330,7 @@ extension MCPServerViewModel {
         return (reply, data)
     }
 
+    /// `selection` has checkout paths, because a preview is built from converted inputs and isn't saved.
     @MainActor
     func buildSelectionPreviewReply(
         selection: StoredSelection,
@@ -342,16 +343,21 @@ extension MCPServerViewModel {
         virtualContext: TabContextSnapshot? = nil,
         reviewGitContext: FrozenPromptGitReviewContext? = nil
     ) async -> ToolResultDTOs.SelectionReply {
-        await buildTabSelectionReply(
-            from: selection,
+        // The tool has already converted the selection of `virtualContext` to checkout paths. Token accounting converts
+        // it again, so it needs the selection as saved.
+        var savedContext = virtualContext
+        if let virtualContext {
+            savedContext = await stabilizedVirtualContext(for: virtualContext)
+        }
+        return await buildTabSelectionReplyCore(
+            checkoutSelection: selection,
+            lookupContext: lookupContext,
             includeBlocks: includeBlocks,
             display: display,
             extraInvalid: extraInvalid,
             viewMode: viewMode,
-            codeMapUsageOverride: codeMapUsageOverride,
-            virtualContext: virtualContext,
-            lookupContextOverride: lookupContext,
-            ingressPolicy: .alreadyAwaited,
+            effectiveOverride: effectiveMCPCodeMapUsage(codeMapUsageOverride ?? .auto),
+            virtualContext: savedContext,
             reviewGitContextOverride: reviewGitContext,
             statusOverride: "preview"
         )
@@ -368,57 +374,7 @@ extension MCPServerViewModel {
         virtualContext: TabContextSnapshot? = nil,
         lookupContextOverride: WorkspaceLookupContext? = nil,
         ingressPolicy: SelectionReplyIngressPolicy = .awaitPending,
-        reviewGitContextOverride: FrozenPromptGitReviewContext? = nil,
-        statusOverride: String = "ok"
-    ) async -> ToolResultDTOs.SelectionReply {
-        await buildTabSelectionReplyCore(
-            from: selection,
-            includeBlocks: includeBlocks,
-            display: display,
-            extraInvalid: extraInvalid,
-            viewMode: viewMode,
-            codeMapUsageOverride: codeMapUsageOverride,
-            virtualContext: virtualContext,
-            lookupContextOverride: lookupContextOverride,
-            ingressPolicy: ingressPolicy,
-            reviewGitContextOverride: reviewGitContextOverride,
-            codemapPresentationOverride: nil,
-            statusOverride: statusOverride
-        )
-    }
-
-    @MainActor
-    func buildBorrowedTabSelectionReply(
-        codemapPresentation: WorkspaceCodemapOperationPresentation,
-        from selection: StoredSelection,
-        includeBlocks: Bool,
-        display: FilePathDisplay,
-        lookupContext: WorkspaceLookupContext
-    ) async -> ToolResultDTOs.SelectionReply {
-        await buildTabSelectionReplyCore(
-            from: selection,
-            includeBlocks: includeBlocks,
-            display: display,
-            lookupContextOverride: lookupContext,
-            ingressPolicy: .alreadyAwaited,
-            codemapPresentationOverride: codemapPresentation
-        )
-    }
-
-    @MainActor
-    private func buildTabSelectionReplyCore(
-        from selection: StoredSelection,
-        includeBlocks: Bool,
-        display: FilePathDisplay,
-        extraInvalid: [String] = [],
-        viewMode: String? = nil,
-        codeMapUsageOverride: CodeMapUsage? = nil,
-        virtualContext: TabContextSnapshot? = nil,
-        lookupContextOverride: WorkspaceLookupContext? = nil,
-        ingressPolicy: SelectionReplyIngressPolicy = .awaitPending,
-        reviewGitContextOverride: FrozenPromptGitReviewContext? = nil,
-        codemapPresentationOverride: WorkspaceCodemapOperationPresentation? = nil,
-        statusOverride: String = "ok"
+        reviewGitContextOverride: FrozenPromptGitReviewContext? = nil
     ) async -> ToolResultDTOs.SelectionReply {
         // Always use .auto mode for manage_selection (normalized view)
         let effectiveOverride = effectiveMCPCodeMapUsage(codeMapUsageOverride ?? .auto)
@@ -432,7 +388,51 @@ extension MCPServerViewModel {
         if ingressPolicy == .awaitPending {
             _ = await promptVM.workspaceFileContextStore.awaitAppliedIngress(rootScope: lookupContext.rootScope)
         }
-        let effectiveSelection = lookupContext.physicalizeSelection(selection)
+        return await buildTabSelectionReplyCore(
+            checkoutSelection: lookupContext.physicalizeSelection(selection),
+            lookupContext: lookupContext,
+            includeBlocks: includeBlocks,
+            display: display,
+            extraInvalid: extraInvalid,
+            viewMode: viewMode,
+            effectiveOverride: effectiveOverride,
+            virtualContext: virtualContext,
+            reviewGitContextOverride: reviewGitContextOverride
+        )
+    }
+
+    @MainActor
+    func buildBorrowedTabSelectionReply(
+        codemapPresentation: WorkspaceCodemapOperationPresentation,
+        from selection: StoredSelection,
+        includeBlocks: Bool,
+        display: FilePathDisplay,
+        lookupContext: WorkspaceLookupContext
+    ) async -> ToolResultDTOs.SelectionReply {
+        await buildTabSelectionReplyCore(
+            checkoutSelection: lookupContext.physicalizeSelection(selection),
+            lookupContext: lookupContext,
+            includeBlocks: includeBlocks,
+            display: display,
+            effectiveOverride: effectiveMCPCodeMapUsage(.auto),
+            codemapPresentationOverride: codemapPresentation
+        )
+    }
+
+    @MainActor
+    private func buildTabSelectionReplyCore(
+        checkoutSelection effectiveSelection: StoredSelection,
+        lookupContext: WorkspaceLookupContext,
+        includeBlocks: Bool,
+        display: FilePathDisplay,
+        extraInvalid: [String] = [],
+        viewMode: String? = nil,
+        effectiveOverride: CodeMapUsage,
+        virtualContext: TabContextSnapshot? = nil,
+        reviewGitContextOverride: FrozenPromptGitReviewContext? = nil,
+        codemapPresentationOverride: WorkspaceCodemapOperationPresentation? = nil,
+        statusOverride: String = "ok"
+    ) async -> ToolResultDTOs.SelectionReply {
         let selectionHasGitArtifactCandidates = !SelectedGitArtifactSelectionClassifier
             .artifactCandidatePaths(from: effectiveSelection, capability: nil)
             .isEmpty

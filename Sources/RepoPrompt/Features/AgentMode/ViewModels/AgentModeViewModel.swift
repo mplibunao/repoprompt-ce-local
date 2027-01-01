@@ -19836,7 +19836,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         paths: [String],
         lookupContext: WorkspaceLookupContext = .visibleWorkspace
     ) -> StoredSelection {
-        let logicalSelection = lookupContext.logicalizeSelection(selection)
+        let logicalSelection = lookupContext.logicalizeSavedSelection(selection)
         let promotedPaths = StoredSelectionPathNormalization.standardizedPaths(paths)
         guard !promotedPaths.isEmpty else { return logicalSelection == selection ? selection : logicalSelection }
 

@@ -1059,28 +1059,120 @@ import XCTest
         }
 
         /// The workspace folder can lie inside the worktree it's bound to. Its selected files and line ranges
-        /// keep their paths.
+        /// keep their paths, also when a tool creates a file.
         @MainActor
         func testSelectionInAFolderInsideItsWorktreeKeepsItsPaths() async throws {
-            let worktree = try makeTemporaryRoot()
-            let root = worktree.appendingPathComponent("w", isDirectory: true)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-            try "one\ntwo\nthree".write(
-                to: worktree.appendingPathComponent("Selected.swift"), atomically: true, encoding: .utf8
-            )
-            let binding = worktreeBinding(logicalRoot: root, worktreeRoot: worktree)
-            let fixture = try await makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: [binding])
+            let (fixture, root) = try await makeNestedConnection(files: ["Selected.swift": "one\ntwo\nthree"])
             let file = root.appendingPathComponent("Selected.swift").path
-            try await call(MCPWindowToolName.manageSelection, [
-                "op": .string("add"),
-                "slices": .array([.object([
-                    "path": .string("Selected.swift"),
-                    "ranges": .array([.object(["start_line": .int(1), "end_line": .int(2)])])
-                ])])
+            for (input, lines, savedLines) in [(file, 1 ... 2, 1 ... 2), ("Selected.swift", 2 ... 3, 1 ... 3)] {
+                try await addLines(lines, of: input, in: fixture)
+                let saved = selection(in: fixture)
+                XCTAssertEqual(saved?.selectedPaths, [file], input)
+                XCTAssertEqual(
+                    saved?.slices, [file: [LineRange(start: savedLines.lowerBound, end: savedLines.upperBound)]], input
+                )
+            }
+
+            let created = root.appendingPathComponent("Created.swift").path
+            try await call(MCPWindowToolName.fileActions, [
+                "action": .string("create"), "path": .string(created), "content": .string("one")
             ], in: fixture)
-            let saved = selection(in: fixture)
-            XCTAssertEqual(saved?.selectedPaths, [file])
-            XCTAssertEqual(saved?.slices, [file: [LineRange(start: 1, end: 2)]])
+            XCTAssertEqual(selection(in: fixture)?.selectedPaths, [file, created])
+            XCTAssertEqual(selection(in: fixture)?.slices, [file: [LineRange(start: 1, end: 3)]])
+        }
+
+        /// A read selects its file. If the workspace folder lies inside its worktree, the files that are already
+        /// selected keep their paths, whether the read's file is one of them or a new one.
+        @MainActor
+        func testReadingASelectedFileKeepsBothWorkspacePaths() async throws {
+            let names = ["A.swift", "B.swift", "C.swift"]
+            let (fixture, root) = try await makeNestedConnection(
+                files: Dictionary(uniqueKeysWithValues: names.map { ($0, "// \($0)") })
+            )
+            let paths = names.map { root.appendingPathComponent($0).path }
+            // A read turns automatic code maps off, which would count as a change of its own.
+            try await call(MCPWindowToolName.manageSelection, [
+                "op": .string("clear"), "mode": .string("codemap_only")
+            ], in: fixture)
+            try await call(MCPWindowToolName.manageSelection, [
+                "op": .string("set"), "mode": .string("full"), "paths": .array([.string("A.swift"), .string("B.swift")])
+            ], in: fixture)
+            XCTAssertEqual(selection(in: fixture)?.selectedPaths, Array(paths.prefix(2)))
+            XCTAssertEqual(selection(in: fixture)?.codemapAutoEnabled, false)
+
+            for (name, selected) in [("A.swift", Array(paths.prefix(2))), ("C.swift", paths)] {
+                let value = try await call(MCPWindowToolName.readFile, ["path": .string(name)], in: fixture)
+                let reply = try XCTUnwrap(value.decode(ToolResultDTOs.ReadFileReply.self))
+                XCTAssertTrue(reply.content.contains("// \(name)"), reply.content)
+                XCTAssertEqual(selection(in: fixture)?.selectedPaths, selected, "after reading \(name)")
+            }
+        }
+
+        /// An older selection can have a file under both its workspace path and its path in the worktree. Reading the
+        /// file again leaves both entries as they were.
+        @MainActor
+        func testReadingAFileSavedUnderBothItsPathsKeepsBothEntries() async throws {
+            let (fixture, root) = try await makeNestedConnection(files: ["A.swift": "// A.swift"])
+            let both = [root, root.deletingLastPathComponent()].map { $0.appendingPathComponent("A.swift").path }
+            await fixture.window.selectionCoordinator.persistVirtualSelection(
+                StoredSelection(selectedPaths: both, codemapAutoEnabled: false),
+                for: WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID)
+            )
+            try await call(MCPWindowToolName.readFile, ["path": .string("A.swift")], in: fixture)
+            XCTAssertEqual(selection(in: fixture)?.selectedPaths, both)
+        }
+
+        /// The workspace folder and its worktree can each have a file with the same name. A preview shows the one that
+        /// its path selects.
+        @MainActor
+        func testPreviewShowsTheFileInsideAFolderThatLiesInItsWorktree() async throws {
+            let (fixture, root) = try await makeNestedConnection(
+                files: ["File.swift": "struct Outer {}", "w/File.swift": "struct Inner {}"]
+            )
+            let value = try await call(MCPWindowToolName.manageSelection, [
+                "op": .string("preview"), "view": .string("content"),
+                "paths": .array([.string(root.appendingPathComponent("w/File.swift").path)])
+            ], in: fixture)
+            let reply = try XCTUnwrap(value.decode(ToolResultDTOs.SelectionReply.self))
+            XCTAssertEqual(reply.files?.count, 1)
+            XCTAssertEqual(reply.blocks?.joined().contains("struct Inner {}"), true)
+        }
+
+        /// The context drawer has a row for each selected file. If a file in the workspace folder and one at the top of
+        /// its worktree have the same name, a row shows its own lines, and clearing them leaves the other file alone.
+        @MainActor
+        func testDrawerRowsOfFilesWithTheSameNameStaySeparate() async throws {
+            let (fixture, root) = try await makeNestedConnection(
+                files: ["File.swift": "one\ntwo", "w/File.swift": "one\ntwo"]
+            )
+            let top = root.appendingPathComponent("File.swift").path
+            let inFolder = root.appendingPathComponent("w/File.swift").path
+            try await addLines(1 ... 1, of: top, in: fixture)
+            try await call(MCPWindowToolName.manageSelection, [
+                "op": .string("add"), "paths": .array([.string(inFolder)])
+            ], in: fixture)
+            let lookup = await fixture.window.mcpServer.resolveFileToolLookupContext(from: metadata(for: fixture))
+            let model = try await AgentContextExportResolver.resolveModel(
+                source: AgentContextExportSource(
+                    workspaceID: fixture.workspace.id, tabID: fixture.contextID, promptText: "",
+                    selection: XCTUnwrap(selection(in: fixture)), selectedMetaPromptIDs: [], tabName: nil,
+                    activeAgentSessionID: UUID(),
+                    worktreeBindings: XCTUnwrap(lookup.bindingProjection).boundRootsForMetadata.map(\.binding)
+                ),
+                store: fixture.window.workspaceFileContextStore, filePathDisplay: .relative, codeMapUsage: .none
+            )
+            // The path in the worktree of the file in the folder is also the workspace path of the one at the top.
+            let row = try XCTUnwrap(model.rows.first { $0.physicalPath == top })
+            XCTAssertNil(row.lineRanges)
+
+            try await addLines(2 ... 2, of: inFolder, in: fixture)
+            _ = try await fixture.window.selectionCoordinator.clearSlicesInSelection(
+                checkoutPaths: [XCTUnwrap(row.physicalPath)],
+                for: WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: fixture.contextID),
+                expectedCurrentSelection: XCTUnwrap(selection(in: fixture)),
+                lookupContext: lookup
+            )
+            XCTAssertEqual(selection(in: fixture)?.slices, [top: [LineRange(start: 1, end: 1)]])
         }
 
         /// A tab whose worktree folder is gone can still drop its whole selection. Everything that needs a file
@@ -1825,20 +1917,46 @@ import XCTest
             return fixture
         }
 
+        /// Binds a connection to a workspace folder `w` that lies inside its own worktree. `files` are written to the
+        /// worktree.
+        @MainActor
+        private func makeNestedConnection(files: [String: String]) async throws -> (fixture: Fixture, root: URL) {
+            let worktree = try makeTemporaryRoot()
+            let root = worktree.appendingPathComponent("w", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            for (path, content) in files {
+                try content.write(to: worktree.appendingPathComponent(path), atomically: true, encoding: .utf8)
+            }
+            let binding = worktreeBinding(logicalRoot: root, worktreeRoot: worktree)
+            return try await (makeBackgroundAgentConnection(root: root, sessionID: UUID(), bindings: [binding]), root)
+        }
+
+        @MainActor
+        private func addLines(_ lines: ClosedRange<Int>, of path: String, in fixture: Fixture) async throws {
+            try await call(MCPWindowToolName.manageSelection, [
+                "op": .string("add"),
+                "slices": .array([.object([
+                    "path": .string(path),
+                    "ranges": .array([.object(["start_line": .int(lines.lowerBound), "end_line": .int(lines.upperBound)])])
+                ])])
+            ], in: fixture)
+        }
+
         /// Calls a window tool over the fixture's connection.
         @MainActor
+        @discardableResult
         private func call(
             _ toolName: String,
             _ arguments: [String: Value],
             as metadata: MCPServerViewModel.RequestMetadata? = nil,
             in fixture: Fixture
-        ) async throws {
+        ) async throws -> Value {
             let server = fixture.window.mcpServer
             server.setRequestMetadataOverrideForTesting(metadata ?? self.metadata(for: fixture))
             defer { server.setRequestMetadataOverrideForTesting(nil) }
             let tools = await server.windowMCPTools
             let tool = try XCTUnwrap(tools.first { $0.name == toolName })
-            _ = try await tool(arguments)
+            return try await tool(arguments)
         }
 
         @MainActor

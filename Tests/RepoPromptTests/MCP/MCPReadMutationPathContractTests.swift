@@ -2876,6 +2876,75 @@ final class MCPReadMutationPathContractTests: XCTestCase {
         XCTAssertTrue(match.canonicalPath.hasSuffix("//Sources/App.swift"))
     }
 
+    /// The workspace folder can lie inside its own checkout. The relative path, the checkout's path and the workspace
+    /// path of a file then name one file, even if the workspace path is also the literal path of another file.
+    func testNestedWorkspacePathsResolveTheSameCheckoutFile() async throws {
+        let checkout = try makeTemporaryDirectory(name: "NestedWorkspace")
+        let workspace = checkout.appendingPathComponent("w", isDirectory: true)
+        let outerFile = checkout.appendingPathComponent("File.swift")
+        let innerFile = workspace.appendingPathComponent("File.swift")
+        try write("outer\n", to: outerFile)
+        try write("inner\n", to: innerFile)
+        try write("inner\n", to: workspace.appendingPathComponent("ShadowOnly.swift"))
+
+        let store = WorkspaceFileContextStore()
+        _ = try await store.loadRoot(path: checkout.path)
+        let roots = await store.rootRefs(scope: .allLoaded)
+        let physicalRoot = try XCTUnwrap(roots.first)
+        let logicalRoot = WorkspaceRootRef(id: UUID(), name: "w", fullPath: workspace.path)
+        let projection = WorkspaceRootBindingProjection(
+            sessionID: UUID(),
+            boundRoots: [.init(
+                logicalRoot: logicalRoot,
+                physicalRoot: physicalRoot,
+                binding: AgentSessionWorktreeBinding(
+                    id: "binding-nested-workspace",
+                    repositoryID: "repo-nested-workspace",
+                    repoKey: "repo-key",
+                    logicalRootPath: logicalRoot.fullPath,
+                    logicalRootName: logicalRoot.name,
+                    worktreeID: "worktree-nested-workspace",
+                    worktreeRootPath: physicalRoot.fullPath,
+                    source: "test"
+                )
+            )]
+        )
+        let namespace = WorkspaceLookupContext(
+            rootScope: projection.lookupRootScope,
+            bindingProjection: projection
+        ).exactFileNamespace(storeRoots: roots)
+
+        var fileIDs: [URL: Set<UUID>] = [:]
+        for (input, file) in [
+            ("File.swift", outerFile),
+            (outerFile.path, outerFile),
+            (workspace.appendingPathComponent("File.swift").path, outerFile),
+            (workspace.appendingPathComponent("w/File.swift").path, innerFile)
+        ] {
+            let resolution = try await store.resolveExactExistingWorkspaceFile(
+                WorkspaceExactFileInput.parse(input),
+                namespace: namespace
+            )
+            guard case let .matched(match) = resolution else {
+                XCTFail("Expected a file for \(input), got \(resolution)")
+                continue
+            }
+            XCTAssertEqual(match.file.rootID, physicalRoot.id, input)
+            XCTAssertEqual(match.file.standardizedFullPath, StandardizedPath.absolute(file.path), input)
+            if file == outerFile {
+                XCTAssertEqual(match.canonicalPath, "File.swift", input)
+            }
+            fileIDs[file, default: []].insert(match.file.id)
+        }
+        XCTAssertEqual(fileIDs[outerFile]?.count, 1)
+
+        let shadowOnly = try await store.resolveExactExistingWorkspaceFile(
+            WorkspaceExactFileInput.parse(workspace.appendingPathComponent("ShadowOnly.swift").path),
+            namespace: namespace
+        )
+        XCTAssertEqual(shadowOnly, .claimedMissing)
+    }
+
     func testNestedBoundLogicalAbsolutePathResolvesWorktree() async throws {
         let parent = try makeTemporaryDirectory(name: "NestedBoundLogicalRoot")
         let canonicalRootURL = parent.appendingPathComponent("repo", isDirectory: true)

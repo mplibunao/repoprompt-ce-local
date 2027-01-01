@@ -706,7 +706,7 @@ struct AgentContextDrawerFilesTab: View {
         guard row.canPromoteToFullFile else { return }
         mutateSelectionPath(row, model: model) { selectionCoordinator, path, lookupContext, target in
             await selectionCoordinator.promotePathsInSelection(
-                paths: [path],
+                checkoutPaths: [path],
                 for: target.identity,
                 expectedCurrentSelection: target.expectedSelection,
                 lookupContext: lookupContext
@@ -718,7 +718,7 @@ struct AgentContextDrawerFilesTab: View {
         guard row.canDemoteToCodemap else { return }
         mutateSelectionPath(row, model: model) { selectionCoordinator, path, lookupContext, target in
             await selectionCoordinator.demotePathsInSelection(
-                paths: [path],
+                checkoutPaths: [path],
                 for: target.identity,
                 expectedCurrentSelection: target.expectedSelection,
                 lookupContext: lookupContext
@@ -730,7 +730,7 @@ struct AgentContextDrawerFilesTab: View {
         guard row.canClearSlices else { return }
         mutateSelectionPath(row, model: model) { selectionCoordinator, path, lookupContext, target in
             await selectionCoordinator.clearSlicesInSelection(
-                paths: [path],
+                checkoutPaths: [path],
                 for: target.identity,
                 expectedCurrentSelection: target.expectedSelection,
                 lookupContext: lookupContext
@@ -749,9 +749,9 @@ struct AgentContextDrawerFilesTab: View {
         ) async -> Void
     ) {
         guard let selectionCoordinator = exportContext.selectionCoordinator,
-              let target = exportContext.activeSelectionMutationTarget(for: model.source)
+              let target = exportContext.activeSelectionMutationTarget(for: model.source),
+              let path = row.physicalPath
         else { return }
-        let path = row.physicalPath ?? row.displayPath
         Task {
             await operation(selectionCoordinator, path, model.lookupContext, target)
             await MainActor.run { refresh(after: target) }

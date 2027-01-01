@@ -127,8 +127,17 @@ struct WorkspaceRootBindingProjection: Equatable {
         let standardized = expanded.hasPrefix("/") ? StandardizedPath.absolute(expanded) : StandardizedPath.relative(expanded)
 
         if standardized.hasPrefix("/") {
-            if pathIsUnderAnyPhysicalRoot(standardized) {
-                return standardized
+            if let boundRoot = boundRoot(containingPhysicalAbsolutePath: standardized) {
+                let physicalRootPath = boundRoot.physicalRoot.standardizedFullPath
+                let prefix = Self.projectedInputPrefix(
+                    for: standardized,
+                    physicalRootPath: physicalRootPath,
+                    clientRoots: replacementsByLogicalRootPath.values
+                        .filter { $0.physicalRoot.standardizedFullPath == physicalRootPath }
+                        .map(\.logicalRoot)
+                )
+                guard prefix != physicalRootPath else { return standardized }
+                return replacePrefix(in: standardized, from: prefix, to: physicalRootPath)
             }
             if let boundRoot = boundRoot(containingLogicalAbsolutePath: standardized) {
                 return replacePrefix(
@@ -258,30 +267,35 @@ struct WorkspaceRootBindingProjection: Equatable {
     }
 
     func logicalizeSelection(_ selection: StoredSelection) -> StoredSelection {
-        var slices: [String: [LineRange]] = [:]
-        for (path, ranges) in selection.slices {
-            let logicalPath = logicalDisplayPath(forPhysicalPath: path, display: .full)
-            slices[logicalPath] = SliceRangeMath.normalize((slices[logicalPath] ?? []) + ranges)
-        }
-        return StoredSelection(
-            selectedPaths: selection.selectedPaths.map { logicalDisplayPath(forPhysicalPath: $0, display: .full) },
-            manualCodemapPaths: selection.manualCodemapPaths.map {
-                logicalDisplayPath(forPhysicalPath: $0, display: .full)
-            },
-            slices: slices,
-            codemapAutoEnabled: selection.codemapAutoEnabled
-        )
+        convertPaths(in: selection) { logicalDisplayPath(forPhysicalPath: $0, display: .full) }
     }
 
     func physicalizeSelection(_ selection: StoredSelection) -> StoredSelection {
+        convertPaths(in: selection) { translateInputPath($0) }
+    }
+
+    /// A saved selection in the form that checkout paths can be added to. If a workspace folder lies inside its own
+    /// checkout, a saved path can also be the checkout path of another file, so a path that lies in a checkout is
+    /// converted. Every other path stays as it was saved.
+    func selectionForMergingCheckoutPaths(_ selection: StoredSelection) -> StoredSelection {
+        convertPaths(in: selection) { path in
+            boundRoot(containingPhysicalAbsolutePath: StandardizedPath.absolute(path)) == nil
+                ? path
+                : translateInputPath(path)
+        }
+    }
+
+    /// The converted `selectedPaths` keep their number and order, because the context drawer pairs them with the saved
+    /// ones.
+    private func convertPaths(in selection: StoredSelection, _ convert: (String) -> String) -> StoredSelection {
         var slices: [String: [LineRange]] = [:]
         for (path, ranges) in selection.slices {
-            let physicalPath = translateInputPath(path)
-            slices[physicalPath] = SliceRangeMath.normalize((slices[physicalPath] ?? []) + ranges)
+            let converted = convert(path)
+            slices[converted] = SliceRangeMath.normalize((slices[converted] ?? []) + ranges)
         }
         return StoredSelection(
-            selectedPaths: selection.selectedPaths.map { translateInputPath($0) },
-            manualCodemapPaths: selection.manualCodemapPaths.map { translateInputPath($0) },
+            selectedPaths: selection.selectedPaths.map(convert),
+            manualCodemapPaths: selection.manualCodemapPaths.map(convert),
             slices: slices,
             codemapAutoEnabled: selection.codemapAutoEnabled
         )
@@ -334,8 +348,22 @@ struct WorkspaceRootBindingProjection: Equatable {
         return matches.first { $0.physicalRoot.standardizedFullPath.count == longestRootPathLength }
     }
 
-    private func pathIsUnderAnyPhysicalRoot(_ path: String) -> Bool {
-        boundRoot(containingPhysicalAbsolutePath: path) != nil
+    /// The part of an absolute input that stands for the checkout at `physicalRootPath`. A workspace folder can lie
+    /// inside its own checkout, so the input can be under both. It is a workspace path then, even if a file exists at
+    /// the literal path, because saved paths have that form. If several such folders contain it, the first in lexical
+    /// order counts, because `boundRootsForMetadata` picks that one when a path is saved.
+    static func projectedInputPrefix(
+        for standardizedInput: String,
+        physicalRootPath: String,
+        clientRoots: [WorkspaceRootRef]
+    ) -> String {
+        clientRoots
+            .map(\.standardizedFullPath)
+            .filter {
+                StandardizedPath.isDescendant($0, of: physicalRootPath)
+                    && StandardizedPath.isDescendant(standardizedInput, of: $0)
+            }
+            .min() ?? physicalRootPath
     }
 
     private func replacePrefix(in path: String, from oldRoot: String, to newRoot: String) -> String {
@@ -742,6 +770,8 @@ struct WorkspaceLookupContext: Equatable {
 
     static let visibleWorkspace = WorkspaceLookupContext(rootScope: .visibleWorkspace, bindingProjection: nil)
 
+    /// Converts `path`, as a tool call or a saved selection gives it, to a checkout path. The result must not go through
+    /// here again, because a workspace folder can lie inside its own checkout.
     func translateInputPath(_ path: String) -> String {
         bindingProjection?.translateInputPath(path) ?? path
     }
@@ -758,12 +788,26 @@ struct WorkspaceLookupContext: Equatable {
         bindingProjection?.logicalDisplayPath(forPhysicalPath: path, display: display) ?? path
     }
 
+    /// Converts `selection`, which has checkout paths, to the workspace paths that a saved selection has.
     func logicalizeSelection(_ selection: StoredSelection) -> StoredSelection {
         bindingProjection?.logicalizeSelection(selection) ?? selection
     }
 
+    /// Converts `selection`, which has workspace paths as saved, to checkout paths, which must not go through here
+    /// again, because a workspace folder can lie inside its own checkout.
     func physicalizeSelection(_ selection: StoredSelection) -> StoredSelection {
         bindingProjection?.physicalizeSelection(selection) ?? selection
+    }
+
+    func selectionForMergingCheckoutPaths(_ selection: StoredSelection) -> StoredSelection {
+        bindingProjection?.selectionForMergingCheckoutPaths(selection) ?? selection
+    }
+
+    /// `selection` as saved, but with the workspace path of a file that was saved under its checkout path.
+    /// `logicalizeSelection` alone takes every path for a checkout path. In a folder that lies inside its own checkout,
+    /// it would turn a saved path into the workspace path of another file.
+    func logicalizeSavedSelection(_ selection: StoredSelection) -> StoredSelection {
+        logicalizeSelection(selectionForMergingCheckoutPaths(selection))
     }
 
     func exactFileNamespace(storeRoots: [WorkspaceRootRef]) -> WorkspaceExactFileNamespace {

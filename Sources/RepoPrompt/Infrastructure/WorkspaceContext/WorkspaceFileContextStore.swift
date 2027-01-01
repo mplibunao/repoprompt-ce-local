@@ -19221,10 +19221,12 @@ actor WorkspaceFileContextStore {
             }
             .max { $0.lookupRoot.standardizedFullPath.count < $1.lookupRoot.standardizedFullPath.count }
         if let physicalMatch {
-            return (
-                physicalMatch,
-                relativePath(for: standardized, rootPath: physicalMatch.lookupRoot.standardizedFullPath)
+            let prefix = WorkspaceRootBindingProjection.projectedInputPrefix(
+                for: standardized,
+                physicalRootPath: physicalMatch.lookupRoot.standardizedFullPath,
+                clientRoots: physicalMatch.clientRoots
             )
+            return (physicalMatch, relativePath(for: standardized, rootPath: prefix))
         }
 
         let clientMatch = namespace.rootBindings.flatMap { binding in
