@@ -7845,15 +7845,30 @@ class WorkspaceManagerViewModel: ObservableObject {
         #endif
     }
 
+    /// The save that an agent start waits for before it starts a provider.
+    ///
+    /// Right after a restore, a new chat link and the tab's changed state can each interrupt one attempt. A start
+    /// whose save gives up is refused, so this save may start over twice.
+    ///
+    /// The caller holds the workspace's admission lease. The retry of a retained recovery waits for the same
+    /// lease, so it has to run after the caller releases it.
+    func saveForAgentAdmission(
+        workspaceID: UUID,
+        source: WorkspaceSaveSource
+    ) async -> WorkspacePersistenceOutcome {
+        await pollAndSaveStateWithOutcomeAsync(
+            workspaceID: workspaceID,
+            source: source,
+            allowRetainedAgentAdmissionRecoveryRetry: false,
+            preparationRetryCount: 2
+        )
+    }
+
     func persistAgentAdmission(
         _ identity: AgentProvisionalAdmissionIdentity,
         source: WorkspaceSaveSource = WorkspaceSaveSource("agentSessionLifecycleAdmission")
     ) async -> AgentAdmissionPersistenceReceipt {
-        let outcome = await pollAndSaveStateWithOutcomeAsync(
-            workspaceID: identity.workspaceID,
-            source: source,
-            allowRetainedAgentAdmissionRecoveryRetry: false
-        )
+        let outcome = await saveForAgentAdmission(workspaceID: identity.workspaceID, source: source)
         guard let workspace = workspace(withID: identity.workspaceID), !workspace.isEphemeral else {
             return AgentAdmissionPersistenceReceipt(outcome: outcome, commitEvidence: .none)
         }
@@ -9226,12 +9241,13 @@ class WorkspaceManagerViewModel: ObservableObject {
         _ = await pollAndSaveStateWithOutcomeAsync(source: source)
     }
 
-    /// `allowRetainedAgentAdmissionRecoveryRetry` is false at leased admission save call sites:
-    /// a retained recovery retry acquires the same workspace lease and must run after release.
+    /// A caller passes false for `allowRetainedAgentAdmissionRecoveryRetry` if that retry would wait for the caller.
+    /// `preparationRetryCount` is how often the save may start over because the workspace changed before the write.
     func pollAndSaveStateWithOutcomeAsync(
         workspaceID requestedWorkspaceID: UUID? = nil,
         source: WorkspaceSaveSource = .pollAndSaveStateAsync,
-        allowRetainedAgentAdmissionRecoveryRetry: Bool = true
+        allowRetainedAgentAdmissionRecoveryRetry: Bool = true,
+        preparationRetryCount: Int = 1
     ) async -> WorkspacePersistenceOutcome {
         guard let wsID = requestedWorkspaceID ?? activeWorkspace?.id,
               let currentWorkspace = workspace(withID: wsID)
@@ -9258,7 +9274,7 @@ class WorkspaceManagerViewModel: ObservableObject {
 
         // Only the visible workspace has editor state to capture and tabs to reload.
         guard wsID == activeWorkspaceID else {
-            return await saveStoredWorkspace(withID: wsID, source: source)
+            return await saveStoredWorkspace(withID: wsID, source: source, preparationRetryCount: preparationRetryCount)
         }
 
         // Call before-save listeners for the workspace this admission is saving.
@@ -9279,10 +9295,14 @@ class WorkspaceManagerViewModel: ObservableObject {
         if let snapshot {
             composeTabSnapshotSubject.send(snapshot)
         }
-        return await saveStoredWorkspace(withID: wsID, source: source)
+        return await saveStoredWorkspace(withID: wsID, source: source, preparationRetryCount: preparationRetryCount)
     }
 
-    private func saveStoredWorkspace(withID wsID: UUID, source: WorkspaceSaveSource) async -> WorkspacePersistenceOutcome {
+    private func saveStoredWorkspace(
+        withID wsID: UUID,
+        source: WorkspaceSaveSource,
+        preparationRetryCount: Int = 1
+    ) async -> WorkspacePersistenceOutcome {
         guard let target = workspace(withID: wsID) else {
             return .rejected(reason: "workspace_unavailable")
         }
@@ -9295,7 +9315,8 @@ class WorkspaceManagerViewModel: ObservableObject {
         let saveResult = await saveWorkspaceAsync(
             workspaceID: wsID,
             fileURL: fileURL,
-            source: source
+            source: source,
+            remainingRetryCount: preparationRetryCount
         )
         let savedStateVersion: Int
         switch saveResult {

@@ -2075,6 +2075,97 @@ import XCTest
             }
         }
 
+        /// Each edit interrupts its own attempt to save the start, so only a third attempt can store all three.
+        func testAStartIsSavedTogetherWithTwoEditsThatInterruptItsSave() async throws {
+            let open = ComposeTabState(name: "Open")
+            let fixture = try await DurableAgentAdmissionFixture.make(tabs: [ComposeTabState(name: "Front"), open])
+            let manager = fixture.window.workspaceManager
+            trackCleanup {
+                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+                await fixture.cleanup()
+            }
+            for (label, targetTabID) in [("a start in a new tab", nil), ("a start in an open tab", open.id)] {
+                let chatID = UUID()
+                let recorder = AdmissionProviderRecorder(expectedCount: 1, blockProviders: false)
+                let service = makeAgentRunStartService(
+                    window: fixture.window,
+                    recorder: recorder,
+                    targetTabID: targetTabID,
+                    validateBeforeProviderDispatch: { pair in
+                        if let targetTabID {
+                            XCTAssertEqual(pair.tabID, targetTabID, "\(label): its tab")
+                        }
+                        for (place, workspace) in try await self.storedWorkspaces(of: fixture) {
+                            let tabs = workspace.composeTabs
+                            XCTAssertTrue(tabs.containsIdentity(pair), "\(label): the session in \(place)")
+                            let edited = tabs.first { $0.id == open.id }
+                            XCTAssertEqual(edited?.activeChatSessionID, chatID, "\(label): the chat in \(place)")
+                            XCTAssertEqual(edited?.promptText, label, "\(label): the prompt in \(place)")
+                        }
+                    }
+                )
+                let attempts = try await editDuringEachSaveAttempt(of: fixture) { attempt in
+                    if attempt == 1 {
+                        manager.setActiveChatSessionID(chatID, forTabID: open.id)
+                    } else if attempt == 2, var tab = manager.composeTab(with: open.id) {
+                        tab.promptText = label
+                        manager.updateComposeTabStoredOnly(tab)
+                    }
+                }
+
+                do {
+                    _ = try await service.execute(args: [
+                        "op": .string("start"),
+                        "message": .string(label),
+                        "detach": .bool(true),
+                        "timeout": .int(0)
+                    ])
+                } catch {
+                    XCTFail("\(label): \(error)")
+                }
+                XCTAssertEqual(attempts.retriesLeft, [2, 1, 0], "\(label): the retries left in each attempt")
+                let dispatches = await recorder.count()
+                XCTAssertEqual(dispatches, 1, "\(label): the dispatches")
+            }
+        }
+
+        func testAStartIsRefusedIfAnEditInterruptsEveryAttemptToSaveIt() async throws {
+            let tabs = [ComposeTabState(name: "Front"), ComposeTabState(name: "Open")]
+            let fixture = try await DurableAgentAdmissionFixture.make(tabs: tabs)
+            let manager = fixture.window.workspaceManager
+            trackCleanup {
+                manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+                await fixture.cleanup()
+            }
+            for (label, targetTabID) in [("a start in a new tab", nil), ("a start in an open tab", tabs[1].id)] {
+                let recorder = AdmissionProviderRecorder(expectedCount: 1, blockProviders: false)
+                let service = makeAgentRunStartService(window: fixture.window, recorder: recorder, targetTabID: targetTabID)
+                let attempts = try await editDuringEachSaveAttempt(of: fixture) { _ in
+                    manager.markWorkspaceDirty(workspaceID: fixture.workspaceID)
+                }
+
+                do {
+                    _ = try await service.execute(args: [
+                        "op": .string("start"),
+                        "message": .string(label),
+                        "detach": .bool(true),
+                        "timeout": .int(0)
+                    ])
+                    XCTFail("\(label) was accepted")
+                } catch {
+                    XCTAssertTrue(error.localizedDescription.contains("No provider was started"), "\(label): \(error)")
+                }
+                XCTAssertEqual(attempts.retriesLeft, [2, 1, 0], "\(label): the retries left in each attempt")
+                let dispatches = await recorder.count()
+                XCTAssertEqual(dispatches, 0, "\(label): the dispatches")
+                let shown = try XCTUnwrap(manager.activeWorkspace)
+                for (place, workspace) in try await storedWorkspaces(of: fixture) + [("the window", shown)] {
+                    XCTAssertEqual(workspace.composeTabs.map(\.id), tabs.map(\.id), "\(label): the tabs in \(place)")
+                    XCTAssertEqual(workspace.composeTabs.compactMap(\.activeAgentSessionID), [], "\(label): the sessions in \(place)")
+                }
+            }
+        }
+
         func testQueuedAgentRunCancellationMutatesNoDurableStateAndDispatchesNoProvider() async throws {
             let fixture = try await DurableAgentAdmissionFixture.make()
             trackCleanup {
@@ -2487,7 +2578,7 @@ import XCTest
             XCTAssertEqual(coordinator.snapshot().trackedWorkspaceCount, 0)
         }
 
-        func testAgentAdmissionSaveRetriesOnceThenPersistsNewestState() async throws {
+        func testSaveRetriesOnceThenPersistsNewestState() async throws {
             let root = try makeTemporaryDirectory(named: "RetrySuccess")
             defer { try? FileManager.default.removeItem(at: root) }
             let fixture = makePersistentWorkspaceFixture(root: root)
@@ -2513,7 +2604,7 @@ import XCTest
 
             let outcome = await fixture.manager.pollAndSaveStateWithOutcomeAsync(
                 workspaceID: fixture.workspace.id,
-                source: WorkspaceSaveSource("agentSessionLifecycleAdmissionTest")
+                source: WorkspaceSaveSource("ordinarySaveTest")
             )
 
             guard case .persisted = outcome else {
@@ -2532,7 +2623,7 @@ import XCTest
             XCTAssertEqual(saved.currentPromptText, "newest state")
         }
 
-        func testAgentAdmissionSaveReportsLocalRetryExhaustionAfterTwoAttempts() async throws {
+        func testSaveReportsLocalRetryExhaustionAfterTwoAttempts() async throws {
             let root = try makeTemporaryDirectory(named: "RetryExhaustion")
             defer { try? FileManager.default.removeItem(at: root) }
             let fixture = makePersistentWorkspaceFixture(root: root)
@@ -2559,7 +2650,7 @@ import XCTest
 
             let outcome = await fixture.manager.pollAndSaveStateWithOutcomeAsync(
                 workspaceID: fixture.workspace.id,
-                source: WorkspaceSaveSource("agentSessionLifecycleAdmissionTest")
+                source: WorkspaceSaveSource("ordinarySaveTest")
             )
 
             XCTAssertEqual(
@@ -2628,9 +2719,41 @@ import XCTest
             }
         }
 
+        /// Waits until nothing is left to save, then runs `edit` in each attempt to save the fixture's workspace.
+        /// At that point the attempt has read the workspace, but hasn't checked yet that it is still the same.
+        /// The returned attempts include those of other saves. Only an agent start begins with two retries left.
+        private func editDuringEachSaveAttempt(
+            of fixture: DurableAgentAdmissionFixture,
+            _ edit: @escaping @MainActor (_ attempt: Int) -> Void
+        ) async throws -> AdmissionSaveAttempts {
+            let manager = fixture.window.workspaceManager
+            let attempts = AdmissionSaveAttempts()
+            manager.setWorkspaceSavePreparationDidFinishHandlerForTesting(nil)
+            await manager.waitForSaves()
+            try await waitForACleanVersion(manager)
+            manager.setWorkspaceSavePreparationDidFinishHandlerForTesting { workspaceID, _, retriesLeft in
+                guard workspaceID == fixture.workspaceID else { return }
+                await MainActor.run {
+                    attempts.retriesLeft.append(retriesLeft)
+                    edit(attempts.retriesLeft.count)
+                }
+            }
+            return attempts
+        }
+
+        private func storedWorkspaces(
+            of fixture: DurableAgentAdmissionFixture
+        ) async throws -> [(place: String, workspace: WorkspaceModel)] {
+            try await [
+                ("the runtime", runtimeWorkspace(fixture.workspaceID, in: fixture.runtime).model),
+                ("the file", savedWorkspace(at: fixture.workspaceFileURL))
+            ]
+        }
+
         private func makeAgentRunStartService(
             window: WindowState,
             recorder: AdmissionProviderRecorder,
+            targetTabID: UUID? = nil,
             validateBeforeProviderDispatch: ((AdmissionIdentityPair) async throws -> Void)? = nil
         ) -> AgentRunMCPToolService {
             var service = AgentRunMCPToolService(
@@ -2643,7 +2766,7 @@ import XCTest
                     )
                 },
                 requireTargetWindow: { window },
-                resolveRequestedTabID: { _ in nil },
+                resolveRequestedTabID: { _ in targetTabID },
                 resolveSpawnParentSourceTabID: { _ in nil },
                 callingAgent: { _ in nil },
                 withHeartbeat: { _, _, _, _, operation in try await operation() },
@@ -3448,6 +3571,11 @@ import XCTest
             releaseWaiters.removeAll()
             waiters.forEach { $0.resume() }
         }
+    }
+
+    @MainActor
+    private final class AdmissionSaveAttempts {
+        var retriesLeft: [Int] = []
     }
 
     private actor AdmissionSaveGate {
