@@ -406,7 +406,8 @@ struct WorkspaceRootBindingProjectionMaterializer {
             bindings: bindings,
             visibleRoots: visibleRoots,
             startupContext: startupContext,
-            initializationHintsByBindingID: initializationHintsByBindingID
+            initializationHintsByBindingID: initializationHintsByBindingID,
+            isLookup: false
         )
         AgentSelectedFilesDiagnostics.durationEvent(
             "projection.prepare",
@@ -420,12 +421,13 @@ struct WorkspaceRootBindingProjectionMaterializer {
         return preparation
     }
 
-    func prepare(
+    private func prepare(
         sessionID: UUID,
         bindings: [AgentSessionWorktreeBinding],
         visibleRoots: [WorkspaceRootRef],
         startupContext: WorktreeStartupContext?,
-        initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint]
+        initializationHintsByBindingID: [String: WorkspaceRootMaterializationHint],
+        isLookup: Bool
     ) async throws -> WorkspaceRootBindingProjectionPreparation {
         var visibleRootsByPath: [String: WorkspaceRootRef] = [:]
         for root in visibleRoots {
@@ -477,13 +479,23 @@ struct WorkspaceRootBindingProjectionMaterializer {
                 )
             }
         #endif
-        let ownership = try await store.prepareSessionWorktreeOwnership(
-            ownerID: sessionID,
-            bindingFingerprint: AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(bindings),
-            physicalRootPaths: bindings.map(\.worktreeRootPath),
-            startupContext: startupContext,
-            initializationHintsByPhysicalRootPath: initializationHintsByPhysicalRootPath
-        )
+        let bindingFingerprint = AgentWorkspaceLookupContextSource.worktreeBindingFingerprint(bindings)
+        // A lookup without bindings releases the owner's worktrees, which is a change of its own.
+        let ownership = if isLookup, !bindings.isEmpty {
+            try await store.installSessionWorktreeOwnershipForLookup(
+                ownerID: sessionID,
+                bindingFingerprint: bindingFingerprint,
+                physicalRootPaths: bindings.map(\.worktreeRootPath)
+            )
+        } else {
+            try await store.prepareSessionWorktreeOwnership(
+                ownerID: sessionID,
+                bindingFingerprint: bindingFingerprint,
+                physicalRootPaths: bindings.map(\.worktreeRootPath),
+                startupContext: startupContext,
+                initializationHintsByPhysicalRootPath: initializationHintsByPhysicalRootPath
+            )
+        }
         AgentSelectedFilesDiagnostics.durationEvent(
             "projection.prepareOwnership",
             startMS: ownershipStartMS,
@@ -598,7 +610,10 @@ struct WorkspaceRootBindingProjectionMaterializer {
             )
             return projection
         } catch {
-            await store.releaseSessionWorktreeOwnership(ownerID: preparation.sessionID)
+            // Other lookups may use an installation that this preparation didn't make.
+            if !preparation.ownership.reusesInstalledOwnership {
+                await store.releaseSessionWorktreeOwnership(ifOwnedBy: preparation.ownership.token)
+            }
             throw error
         }
     }
@@ -678,7 +693,8 @@ struct WorkspaceRootBindingProjectionMaterializer {
                 bindings: bindings,
                 visibleRoots: visibleRoots,
                 startupContext: nil,
-                initializationHintsByBindingID: [:]
+                initializationHintsByBindingID: [:],
+                isLookup: true
             )
             #if DEBUG
                 prepareNanoseconds = WorkspaceFileSearchDebugTiming.elapsed(
