@@ -463,20 +463,26 @@ final class AgentTabSession: ObservableObject {
     /// will never come.
     @MainActor
     final class CodexDispatchSerialGate {
+        /// What ended the run that the waiting messages were for.
+        enum StopReason {
+            case userStop
+            case processExited
+        }
+
         private var nextTicket: UInt64 = 0
         private var servingTicket: UInt64 = 0
         private var cancelledTickets: Set<UInt64> = []
         private var waiters: [UInt64: CheckedContinuation<Bool, Never>] = [:]
 
-        private var stopHandlers: [UInt64: () -> Void] = [:]
+        private var stopHandlers: [UInt64: (StopReason) -> Void] = [:]
         /// Handlers of the sends that answer a stop themselves, until those sends have ended.
-        private var claimedHandlers: [UInt64: () -> Void] = [:]
+        private var claimedHandlers: [UInt64: (StopReason) -> Void] = [:]
         private var preparingTicket: UInt64?
         private var stoppedSteerReports: [UInt64: [() -> Void]] = [:]
 
         /// `whilePreparing` marks the send being served. A stop takes its message, but its turn still
         /// ends with `finish`, so the next send can't overlap what is left of its preparation.
-        func onStop(_ ticket: UInt64, whilePreparing: Bool = false, _ handler: @escaping () -> Void) {
+        func onStop(_ ticket: UInt64, whilePreparing: Bool = false, _ handler: @escaping (StopReason) -> Void) {
             stopHandlers[ticket] = handler
             if whilePreparing {
                 preparingTicket = ticket
@@ -492,12 +498,19 @@ final class AgentTabSession: ObservableObject {
 
         /// Returns the ticket whose steer reports the caller makes after the stop, or nil if a send in
         /// progress makes them when it ends.
-        func stopWaitingSubmissions(excluding startup: AgentRunStartupTicket?) -> UInt64? {
+        func stopWaitingSubmissions(
+            excluding startup: AgentRunStartupTicket?,
+            reason: StopReason = .userStop
+        ) -> UInt64? {
             // Each restored draft goes above the previous one. Claim them before waking any task.
             let head = servingTicket
+            // A stop cancels the send being prepared, which then returns its message. An exit leaves it waiting.
+            if reason == .processExited, preparingTicket == head, let handler = claimedHandlers.removeValue(forKey: head) {
+                stopHandlers[head] = handler
+            }
             for ticket in stopHandlers.keys.sorted(by: >) where ticket >= head && !cancelledTickets.contains(ticket) {
                 guard startup?.followerDispatchGateTickets.contains(ticket) != true else { continue }
-                stopHandlers.removeValue(forKey: ticket)?()
+                stopHandlers.removeValue(forKey: ticket)?(reason)
                 if ticket != preparingTicket {
                     cancel(ticket)
                 }
@@ -514,7 +527,7 @@ final class AgentTabSession: ObservableObject {
             stopHandlers.removeAll()
             claimedHandlers.removeAll()
             for (ticket, handler) in handlers.sorted(by: { $0.key > $1.key }) {
-                handler()
+                handler(.userStop)
                 if ticket != servingTicket {
                     cancel(ticket)
                 }

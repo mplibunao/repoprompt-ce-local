@@ -169,6 +169,7 @@ import XCTest
             let generationAfterStarts = await client.debugTransportGeneration()
             XCTAssertEqual(generationAfterStarts, transportGeneration, "startup replaced the test transport")
             await shutDown()
+            XCTAssertFalse(controller.hasObservedUnexpectedTransportEnd, "a planned shutdown counted as an exit")
         }
 
         /// A client whose process is a test transport, and the options its controller starts with.
@@ -212,15 +213,7 @@ import XCTest
         /// answer a request and what the process wrote last reads like a sign-in failure.
         func testProcessEndingBeforeAReplyDoesNotSendTheMessageAgain() async throws {
             let (client, defaults) = await makeStartableClient(registrations: PIDRegistrationRecorder())
-            let exited = CodexAppServerClient.ClientError.processExited(.init(
-                executablePath: "/usr/local/bin/codex",
-                launchDirectory: "/tmp",
-                pid: 4242,
-                status: .exited(code: 1),
-                stderrTail: Data("external auth is active".utf8),
-                stderrWasTruncated: false,
-                stderrWasSettled: true
-            ))
+            let exited = startupTestProcessExit(lastOutput: "external auth is active")
             var options = defaults
             options.authTokensRefreshHandler = { _ in
                 await client.debugBeginTransportFailure(exited)
@@ -262,10 +255,9 @@ import XCTest
             ))
             let ended = await startupTestWaitBounded { !fixture.session.runState.isActive }
             XCTAssertTrue(ended, "the run went on without its process")
+            XCTAssertTrue(controller.hasObservedUnexpectedTransportEnd)
             XCTAssertEqual(fixture.session.lastTerminalCommitRevision?.failureReason, .processCrash)
-            XCTAssertEqual(fixture.errorTexts, [
-                "Codex's process ended before it finished. The conversation is kept. Send a message to continue."
-            ])
+            XCTAssertEqual(fixture.errorTexts, [startupTestProcessEndedMessage])
             XCTAssertEqual(turns.count, 1)
             XCTAssertEqual(fixture.controller.startUserTurnTexts, [], "the message went out again")
         }
@@ -713,15 +705,7 @@ import XCTest
         /// refresh's guidance instead of the exit, and the next send still gets a new controller.
         func testSendAfterTheProcessExitsDuringAStartGetsANewController() async throws {
             typealias ClientError = CodexAppServerClient.ClientError
-            let authExit = ClientError.processExited(.init(
-                executablePath: "/usr/local/bin/codex",
-                launchDirectory: "/tmp",
-                pid: 4242,
-                status: .exited(code: 1),
-                stderrTail: Data("external auth is active".utf8),
-                stderrWasTruncated: false,
-                stderrWasSettled: true
-            ))
+            let authExit = startupTestProcessExit(lastOutput: "external auth is active")
             let signIn = "Sign in to Codex again."
             let missing = "The Codex executable is unavailable."
             let cases: [(label: String, savedThreadID: String?, exit: ClientError, refresh: CodexManagedAuthRefreshResult?, reported: Error)] = [

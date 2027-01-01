@@ -488,6 +488,77 @@ import XCTest
             XCTAssertEqual(fixture.terminalPublicationAttempts, 0)
         }
 
+        /// `/goal` during a run adds its row before Codex is ready for it. If Codex's process exits meanwhile,
+        /// the run's error is the only one, and the goal isn't sent, also when nothing has noticed the exit yet.
+        /// A connection that is ready has given up its startup claim by then. One that has to be rebuilt still
+        /// holds it, and so does a new one.
+        func testProcessExitDuringActiveGoalPreparationReportsOnlyTheRunFailure() async throws {
+            enum Connection: CaseIterable {
+                case ready
+                case readyWithAnUnnoticedExit
+                case rebuiltAfterTheTurn
+                case new
+            }
+            for connection in Connection.allCases {
+                let label = "\(connection)"
+                let fixture = makeFixture()
+                let session = fixture.session
+                let coordinator = fixture.viewModel.test_codexCoordinator
+                fixture.controller.liveEvents = AsyncStream.makeStream()
+                let hold = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(hold)
+                if connection == .new {
+                    fixture.controller.startupHook = { _ in await hold.wait() }
+                    fixture.controller.startupError = startupTestProcessExit(lastOutput: "")
+                    fixture.viewModel.ensureRunServiceMaterializedForRunStart()
+                    session.runState = .running
+                    session.beginRunAttempt(source: "codex-startup-settlement-goal")
+                } else {
+                    let first = try fixture.submit("first")
+                    try await startupTestJoin(first.task)
+                    session.codexNeedsReconnect = connection == .rebuiltAfterTheTurn
+                    coordinator.test_setReadySessionToolTrackingGate { await hold.wait() }
+                }
+                let owner = try XCTUnwrap(session.activeRunOwnership, label)
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "/goal Make the build pass", tabID: fixture.tabID),
+                    .submittedControlPlaneCommand,
+                    label
+                )
+                try await eventually { hold.isWaiting }
+                XCTAssertEqual(
+                    coordinator.test_hasCodexStartupClaim(for: session),
+                    connection == .rebuiltAfterTheTurn || connection == .new,
+                    label
+                )
+
+                switch connection {
+                case .ready, .rebuiltAfterTheTurn:
+                    fixture.controller.loseTransport()
+                case .readyWithAnUnnoticedExit:
+                    fixture.controller.loseTransport(endsEvents: false)
+                    hold.release()
+                case .new:
+                    hold.release()
+                }
+                let ended = await startupTestWaitBounded { !session.runState.isActive && !session.terminalCommitInProgress }
+                XCTAssertTrue(ended, "\(label): the run went on without its process")
+                hold.release()
+                try await eventually { session.nativeControlProgressID == nil }
+                let revision = session.lastTerminalCommitRevision
+                XCTAssertEqual(revision?.ownership, owner, label)
+                XCTAssertEqual(revision?.failureReason, .processCrash, label)
+                XCTAssertEqual(fixture.terminalPublicationAttempts, 1, label)
+                XCTAssertEqual(
+                    session.items.filter { $0.kind == .user }.map(\.text),
+                    (connection == .new ? [] : ["first"]) + ["Make the build pass"],
+                    label
+                )
+                XCTAssertEqual(fixture.errorTexts, [startupTestProcessEndedMessage], label)
+                XCTAssertEqual(fixture.controller.goalObjectives, [], label)
+            }
+        }
+
         // MARK: - Fixture
 
         /// Adds publication recording and the coordinator's startup gates to the shared fixture.

@@ -538,7 +538,7 @@ import XCTest
         }
 
         /// Completes the active native turn as the app-server reports it: started, then completed.
-        func completeActiveTurn(turnID: String, on source: StartupTestCodexController? = nil) async throws {
+        func completeActiveTurn(turnID: String?, on source: StartupTestCodexController? = nil) async throws {
             let coordinator = viewModel.test_codexCoordinator
             let controller = source ?? controller
             await coordinator.test_handleCodexNativeEvent(.turnStarted(turnID: turnID), session: session, sourceController: controller)
@@ -618,6 +618,23 @@ import XCTest
                 return await viewModel.test_publishTerminalCommit(revision, successorKind: successorKind, for: session)
             }
         }
+    }
+
+    /// Written out instead of read from the app, so that a changed wording fails the tests.
+    let startupTestProcessEndedMessage =
+        "Codex's process ended before it finished. The conversation is kept. Send a message to continue."
+
+    /// What a request gets when Codex's process exits, with the last text that the process wrote.
+    func startupTestProcessExit(lastOutput: String) -> CodexAppServerClient.ClientError {
+        .processExited(.init(
+            executablePath: "/usr/local/bin/codex",
+            launchDirectory: "/tmp",
+            pid: 4242,
+            status: .exited(code: 1),
+            stderrTail: Data(lastOutput.utf8),
+            stderrWasTruncated: false,
+            stderrWasSettled: true
+        ))
     }
 
     /// Gives `session` prior Codex history whose saved thread needs a reconnect, as a restored or
@@ -1369,7 +1386,9 @@ import XCTest
         /// Reports a running thread without naming the turn, as when the turn ends between the two
         /// requests of one read.
         var snapshotIsActiveWithoutTurnID = false
-        /// Holds each thread snapshot back after it was taken, so its answer can be out of date.
+        /// Answers a full thread read when set. The watchdog's probe keeps its own answer.
+        var fullSnapshot: CodexNativeSessionController.ThreadSnapshot?
+        /// Holds the answer to each full thread read back, also a failed one, so it can be out of date.
         var snapshotHold: StartupTestHeldGate?
         /// Fails every later thread snapshot.
         var snapshotError: Error?
@@ -1429,17 +1448,28 @@ import XCTest
             continuation: AsyncStream<CodexNativeSessionController.Event>.Continuation
         )?
         private var lostTransport = false
+        var hasObservedUnexpectedTransportEnd: Bool {
+            lostTransport
+        }
+
+        /// Every objective that reached the controller. Setting one always fails.
+        private(set) var goalObjectives: [String] = []
 
         /// Does what the real controller does when its process exits: reports the closed transport,
-        /// ends `liveEvents`, and refuses every later start.
-        func loseTransport() {
+        /// ends `liveEvents`, and refuses every later start. Without `endsEvents`, whoever reads the events
+        /// hasn't noticed yet.
+        func loseTransport(endsEvents: Bool = true) {
             lostTransport = true
+            guard endsEvents else { return }
             liveEvents?.continuation.yield(.error("Codex transport closed unexpectedly."))
             liveEvents?.continuation.finish()
         }
 
+        private(set) var hasListener = false
+
         var events: AsyncStream<CodexNativeSessionController.Event> {
-            liveEvents?.stream ?? AsyncStream { _ in }
+            hasListener = true
+            return liveEvents?.stream ?? AsyncStream { _ in }
         }
 
         func ensureEventsStreamReady() {}
@@ -1533,9 +1563,12 @@ import XCTest
             includeTurns _: Bool,
             timeout _: TimeInterval?
         ) async throws -> CodexNativeSessionController.ThreadSnapshot {
-            let snapshot = try readSnapshot(omittingActiveTurnID: snapshotIsActiveWithoutTurnID)
+            let answer = Result {
+                let snapshot = try readSnapshot(omittingActiveTurnID: snapshotIsActiveWithoutTurnID)
+                return fullSnapshot ?? snapshot
+            }
             await snapshotHold?.wait()
-            return snapshot
+            return try answer.get()
         }
 
         /// Leaves out the ID of a running turn, as the real probe does on a paginated thread.
@@ -1646,7 +1679,8 @@ import XCTest
             nil
         }
 
-        func setThreadGoalObjective(_: String) async throws -> CodexNativeSessionController.ThreadGoal {
+        func setThreadGoalObjective(_ objective: String) async throws -> CodexNativeSessionController.ThreadGoal {
+            goalObjectives.append(objective)
             throw CancellationError()
         }
 
