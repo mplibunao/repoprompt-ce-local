@@ -658,6 +658,8 @@ struct ResolvedPromptFileBlockRecord: Equatable {
     let file: WorkspaceFileRecord
     let text: String
     let isCodemap: Bool
+    /// The lines that `text` holds, after clamping and merging the selected ranges. Nil for a whole file or a codemap.
+    let renderedLineRanges: [LineRange]?
 }
 
 struct ResolvedPromptFileEntryID: Hashable {

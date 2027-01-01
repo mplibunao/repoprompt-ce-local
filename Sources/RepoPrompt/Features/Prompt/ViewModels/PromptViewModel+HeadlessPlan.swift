@@ -116,35 +116,35 @@ extension PromptViewModel {
             sourceTabID: snapshot.tabID,
             finalReviewAuthorization: snapshot.finalReviewAuthorization
         ) { preAssembly in
-            let (_, codeEntries) = PromptPackagingService.partitionPromptEntriesForGitDiff(
-                preAssembly.entries
-            )
             let displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = if snapshot.lookupContext != nil {
                 { entry in preAssembly.displayPath(for: entry) }
             } else {
                 nil
             }
-            let partitionedBlocks = PromptPackagingService.generatePartitionedFileBlocks(
-                codeEntries,
+            let fileContext = PromptPackagingService.packageFileContext(
+                files: preAssembly.entries,
+                fileTreeContent: preAssembly.fileTreeContent,
                 filePathDisplay: self.filePathDisplayOption,
                 codemapPresentation: preAssembly.codemapPresentation,
                 displayPathResolver: displayPathResolver
             )
-            let fileTree = PromptPackagingService.combinedFileMapContent(
-                fileTreeContent: preAssembly.fileTreeContent,
-                codemapBlocks: partitionedBlocks.codemapBlocks
-            ) ?? ""
+            let projectAccess = await OracleProjectAccess.make(
+                tabLookupContext: snapshot.lookupContext,
+                store: self.workspaceFileContextStore,
+                contentRecords: fileContext.contentRecords
+            )
             return PromptPackagingService.buildAIMessage(
                 systemPrompt: systemPrompt,
                 metaInstructions: [],
-                fileTree: fileTree,
-                fileContents: partitionedBlocks.contentBlocks,
+                fileTree: fileContext.fileTree,
+                fileContents: fileContext.contentBlocks,
                 gitDiff: preAssembly.gitDiff,
                 conversation: conversation,
                 temperature: self.setModelTemperature ? self.modelTemperature : nil,
                 promptSectionsOrder: self.promptSectionsOrder,
                 disabledPromptSections: self.disabledPromptSections,
-                duplicateUserInstructionsAtTop: self.duplicateUserInstructionsAtTop
+                duplicateUserInstructionsAtTop: self.duplicateUserInstructionsAtTop,
+                projectAccess: projectAccess
             )
         }
     }

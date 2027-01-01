@@ -62,7 +62,8 @@ enum PromptPackagingService {
         temperature: Double?,
         promptSectionsOrder: [PromptSection],
         disabledPromptSections: Set<PromptSection>,
-        duplicateUserInstructionsAtTop: Bool = false
+        duplicateUserInstructionsAtTop: Bool = false,
+        projectAccess: OracleProjectAccess? = nil
     ) -> AIMessage {
         // 1️⃣  Turn meta-instructions into prompt strings
         let metaPrompts: [String] = metaInstructions.map { meta in
@@ -95,7 +96,8 @@ enum PromptPackagingService {
             temperature: temperature,
             promptSectionsOrder: promptSectionsOrder,
             disabledPromptSections: disabledPromptSections,
-            duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop
+            duplicateUserInstructionsAtTop: duplicateUserInstructionsAtTop,
+            projectAccess: projectAccess
         )
     }
 
@@ -221,23 +223,47 @@ enum PromptPackagingService {
         codemapPresentation: WorkspaceCodemapOperationPresentation,
         displayPathResolver: ((ResolvedPromptFileEntry) -> String?)? = nil
     ) -> (codemapBlocks: [String], contentBlocks: [String]) {
+        let (codemaps, contents) = partitionedFileBlockRecords(files, filePathDisplay: filePathDisplay, codemapPresentation: codemapPresentation, displayPathResolver: displayPathResolver)
+        return (codemaps.map(\.text), contents.map(\.text))
+    }
+
+    /// The file map and the file contents of a packed message. `contentRecords` has one record for each of
+    /// `contentBlocks`, in the same order.
+    static func packageFileContext(
+        files: [ResolvedPromptFileEntry],
+        fileTreeContent: String?,
+        filePathDisplay: FilePathDisplay,
+        codemapPresentation: WorkspaceCodemapOperationPresentation,
+        displayPathResolver: ((ResolvedPromptFileEntry) -> String?)?
+    ) -> (fileTree: String, contentBlocks: [String], contentRecords: [ResolvedPromptFileBlockRecord]) {
+        let (codemaps, contents) = partitionedFileBlockRecords(files, filePathDisplay: filePathDisplay, codemapPresentation: codemapPresentation, displayPathResolver: displayPathResolver)
+        let fileTree = combinedFileMapContent(fileTreeContent: fileTreeContent, codemapBlocks: codemaps.map(\.text)) ?? ""
+        return (fileTree, contents.map(\.text), contents)
+    }
+
+    private static func partitionedFileBlockRecords(
+        _ files: [ResolvedPromptFileEntry],
+        filePathDisplay: FilePathDisplay,
+        codemapPresentation: WorkspaceCodemapOperationPresentation,
+        displayPathResolver: ((ResolvedPromptFileEntry) -> String?)?
+    ) -> (codemaps: [ResolvedPromptFileBlockRecord], contents: [ResolvedPromptFileBlockRecord]) {
         let (_, codeEntries) = partitionPromptEntriesForGitDiff(files)
         let detailed = generateFileBlocksDetailed(files: codeEntries, filePathDisplay: filePathDisplay, codemapPresentation: codemapPresentation, displayPathResolver: displayPathResolver)
-        var codemapBlocks: [String] = []
-        var contentBlocks: [String] = []
+        var codemaps: [ResolvedPromptFileBlockRecord] = []
+        var contents: [ResolvedPromptFileBlockRecord] = []
 
         for record in detailed {
             if record.text.isEmpty {
                 continue
             }
             if record.isCodemap {
-                codemapBlocks.append(record.text)
+                codemaps.append(record)
             } else {
-                contentBlocks.append(record.text)
+                contents.append(record)
             }
         }
 
-        return (codemapBlocks, contentBlocks)
+        return (codemaps, contents)
     }
 
     static func generateFileBlocksDetailed(
@@ -258,7 +284,7 @@ enum PromptPackagingService {
 
             if entry.isCodemap {
                 if let rendered = codemapPresentation.renderedEntriesByFileID[file.id] {
-                    blocks.append(ResolvedPromptFileBlockRecord(entry: entry, file: file, text: rendered.text, isCodemap: true))
+                    blocks.append(ResolvedPromptFileBlockRecord(entry: entry, file: file, text: rendered.text, isCodemap: true, renderedLineRanges: nil))
                 }
                 continue
             }
@@ -266,13 +292,15 @@ enum PromptPackagingService {
             guard let content = entry.loadedContent else { continue }
             let startFence = codeFenceStart(for: file.name)
             let text: String
+            var renderedLineRanges: [LineRange]?
             if let ranges = entry.lineRanges, !ranges.isEmpty {
                 let assembly = SliceAssemblyBuilder.build(from: content, ranges: ranges)
                 text = renderFileBlock(selectedPath: selectedPath, startFence: startFence, content: content, assembly: assembly)
+                renderedLineRanges = assembly.isFullFile ? nil : assembly.usedRanges
             } else {
                 text = renderFullFileBlock(selectedPath: selectedPath, startFence: startFence, content: content)
             }
-            blocks.append(ResolvedPromptFileBlockRecord(entry: entry, file: file, text: text, isCodemap: false))
+            blocks.append(ResolvedPromptFileBlockRecord(entry: entry, file: file, text: text, isCodemap: false, renderedLineRanges: renderedLineRanges))
         }
 
         return blocks
@@ -441,7 +469,7 @@ enum PromptPackagingService {
         input.escapedString()
     }
 
-    private static func formatRange(_ range: LineRange) -> String {
+    static func formatRange(_ range: LineRange) -> String {
         range.start == range.end ? "\(range.start)" : "\(range.start)-\(range.end)"
     }
 

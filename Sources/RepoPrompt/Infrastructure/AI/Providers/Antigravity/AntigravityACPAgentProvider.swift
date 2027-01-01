@@ -3,6 +3,7 @@ import Foundation
 /// Runs `agy acp`, the ACP server of Google's Antigravity CLI, with its own prompt, tools and sign-in.
 struct AntigravityACPAgentProvider: ACPAgentProvider {
     private static let notInstalled = "Install the Antigravity CLI, then sign in by running `agy` in a terminal."
+    static let needsProjectFolder = "Antigravity needs an open project folder."
 
     /// Nil when the program isn't installed.
     private let executable: ExecutableFileIdentity?
@@ -104,7 +105,7 @@ struct AntigravityACPAgentProvider: ACPAgentProvider {
 
     private func workingFolder(of request: ACPRunRequest) throws -> String {
         guard let folder = request.workspacePath, !folder.isEmpty else {
-            throw AIProviderError.invalidConfiguration(detail: "Antigravity needs an open project folder.")
+            throw AIProviderError.invalidConfiguration(detail: Self.needsProjectFolder)
         }
         return folder
     }

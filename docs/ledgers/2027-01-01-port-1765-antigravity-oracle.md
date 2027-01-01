@@ -9,7 +9,7 @@ Base: `main` at `bac1fc876`.
 | Item | Outcome | Agent session | Commits |
 |------|---------|---------------|---------|
 | 1. Launch trust, ACP provider and answer collector | done | pair · Orchestrate 1/4: trust, ACP contract, read-only rule; engineer · Refactor: agy part 1 | `fix(process): trust programs in Homebrew's install folders`, `feat(ai): run a question through the Antigravity CLI` |
-| 2. Project folders and oversized messages | pending | | |
+| 2. Project folders and oversized messages | done | pair · Orchestrate 2/3: project folders and oversized messages; engineer · Refactor: agy part 2 | `feat(ai): tell an Oracle where the project is` |
 | 3. Oracle provider, models, settings and documents | pending | | |
 
 ## Before item 1: what `agy` 1.6.4 does
@@ -48,3 +48,15 @@ ACP, the Agent Client Protocol, is JSON-RPC over a child process's pipes. `agy a
 - Review: the correctness review ended with nits from one reviewer. The other asked for five more changes, of which two are fixed, one moved to item 3, and two were declined. The refactor review led to nine changes, and its follow-up ended with nits and one declined request, to hide the text of errors that `agy` returns.
 - Not changed, older than this run: a malformed permission request gets no answer, stopping while the program is still being located doesn't stop its launch, and the error for a request without a one-time approval speaks of "headless discovery".
 - Not shown: nobody has run the real `agy` with this code. How its answer text arrives after a tool call wasn't recorded either.
+
+## 2. Project folders and oversized messages
+
+- Decision: a packed question names the project's folders and the selected files, whichever Oracle answers. In a tab with a worktree these are the worktree's folders. Without a tab context they are the workspace's visible folders, because the scope that packing uses then also holds other sessions' worktrees. The app's Git data folder is never one of them. Source: approved plan, and the refactor review for the last point.
+- Decision: the working folder is the one that holds the most selected files. Source: approved plan.
+- Decision: a message may hold 180,000 UTF-8 bytes. An older version of `agy` dropped everything after 192,000 without an error, and nobody has recorded whether 1.6.4 still does. Over the limit, the contents of the selected files are replaced by their paths and line ranges. If that isn't enough, the file map and the diff go into a private folder, which only the user can open and which is removed when the process has ended. A message that is still too long is refused with its size. Source: approved plan.
+- Decision: in such a message every selected file is listed by its path, also one outside the project's folders. The plan kept those in the message because the agent couldn't have read them, and that reason went away with full access. Source: orchestrator judgment.
+- Decision: both places that pack a question now share one function, which goes through the files once. What other providers receive stays the same. Source: refactor review.
+- Evidence: 21 suites with 395 tests passed, and the app, format, lint and guardrails had no findings. A comparison of the packing code before and after this item gave the same bytes in 21,660 cases. With each of these switched off, a test fails: the worktree's folder, the visible folders without a tab context, the exclusion of Git data, and counting bytes instead of characters.
+- Review: the correctness review took three rounds and ended with one rejected finding, the repeated list below, and a minor one. The refactor review led to five changes. Its follow-up ended with nits and one declined point: a lookup context that covers everything loaded would bring in other sessions' worktrees, but no caller passes one.
+- Not changed: a saved section order that names a section twice repeats the list of paths, as it repeats the section for every provider. The folders are read just after the files are packed, so a workspace that changes in that moment could give another folder. The message names the folder.
+- Not shown: whether `agy` can read the private folder.
