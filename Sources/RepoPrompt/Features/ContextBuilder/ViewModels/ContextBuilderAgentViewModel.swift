@@ -5637,10 +5637,10 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     if error is OracleLaneFailure || completionError == .emptyProcessedContent || completionError == .toolRequestOnly {
                         throw error
                     }
-                    throw OracleLaneFailure(
-                        code: error is CancellationError ? .cancelled : .providerFailed,
-                        message: error.localizedDescription, partialResponse: partial
-                    )
+                    if error is CancellationError {
+                        throw OracleGroupCoordinator.cancelled(partialResponse: partial)
+                    }
+                    throw OracleLaneFailure(code: .providerFailed, message: error.localizedDescription, partialResponse: partial)
                 }
             }
 
