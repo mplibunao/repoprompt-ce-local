@@ -22,7 +22,7 @@ struct IsolatedAPISettingsFixture {
 extension XCTestCase {
     /// Sets the connection flag that every settings view model reads, and restores it at teardown.
     func setAntigravityConnected(_ connected: Bool) {
-        let key = "AntigravityCLIConnected"
+        let key = AntigravityModelDiscovery.connectedKey
         let saved = UserDefaults.standard.object(forKey: key)
         addTeardownBlock { UserDefaults.standard.set(saved, forKey: key) }
         UserDefaults.standard.set(connected, forKey: key)

@@ -224,7 +224,7 @@ final class AntigravityACPBridgeTests: XCTestCase {
         XCTAssertEqual(try agy.requests().map(\.method), ["initialize", "session/new"])
         XCTAssertFalse(first.isAntigravityConnected)
         XCTAssertFalse(first.isAntigravityConnecting)
-        XCTAssertFalse(UserDefaults.standard.bool(forKey: "AntigravityCLIConnected"))
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey))
     }
 
     func testRawMessagesOnStderrDoNotReachDiagnostics() async throws {

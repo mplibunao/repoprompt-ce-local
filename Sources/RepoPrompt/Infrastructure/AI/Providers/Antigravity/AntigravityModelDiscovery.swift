@@ -2,6 +2,9 @@ import Foundation
 
 /// Reads the models that the user's `agy` offers, for the settings' Connect and Refresh models.
 enum AntigravityModelDiscovery {
+    /// The `UserDefaults` flag that Connect sets and Disconnect clears. The saved models stay after a Disconnect.
+    static let connectedKey = "AntigravityCLIConnected"
+
     /// Starts `agy acp` in an empty folder of its own, opens a session and ends the process. It sends no prompt and
     /// no authentication call. The controller saves the models that the session lists.
     static func discover(

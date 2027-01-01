@@ -11,6 +11,7 @@ Base: `main` at `05e4d40f2`. The items were built on `bac1fc876` and `0f6b8bde3`
 | 1. Launch trust, ACP provider and answer collector | done | pair · Orchestrate 1/4: trust, ACP contract, read-only rule; engineer · Refactor: agy part 1 | `fix(process): trust programs in Homebrew's install folders`, `feat(ai): run a question through the Antigravity CLI` |
 | 2. Project folders and oversized messages | done | pair · Orchestrate 2/3: project folders and oversized messages; engineer · Refactor: agy part 2 | `feat(ai): tell an Oracle where the project is` |
 | 3. Oracle provider, models, settings and documents | done | pair · Orchestrate 3/3: Oracle provider, models, settings, documents; engineer · Refactor: agy part 3 | `feat(ai): ask Antigravity's models as an Oracle` |
+| 4. Follow-up after the live checks | done | engineer · Orchestrate 1/1: follow-up after the debug-app round | `fix(chat): drop the blank lines a chat name leaves behind`, `fix(oracle): report a stopped Oracle in plain words`, `feat(ai): say what else an Antigravity Oracle can reach` |
 
 ## Before item 1: what `agy` 1.6.4 does
 
@@ -47,7 +48,7 @@ ACP, the Agent Client Protocol, is JSON-RPC over a child process's pipes. `agy a
 - Evidence: 25 suites with 309 tests passed, and the app, format, lint and guardrails had no findings. Seven of the tests run questions against a fake `agy` built from the recording. With each of these switched off, a test fails: confirming mode and model, sending the model that is already current, approving a request, and approving it only once.
 - Review: the correctness review ended with nits from one reviewer. The other asked for five more changes, of which two are fixed, one moved to item 3, and two were declined. The refactor review led to nine changes, and its follow-up ended with nits and one declined request, to hide the text of errors that `agy` returns.
 - Not changed, older than this run: a malformed permission request gets no answer, stopping while the program is still being located doesn't stop its launch, and the error for a request without a one-time approval speaks of "headless discovery".
-- Not shown: nobody has run the real `agy` with this code. How its answer text arrives after a tool call wasn't recorded either.
+- Not shown by the tests: the real `agy` with this code. Item 4 has the live checks.
 
 ## 2. Project folders and oversized messages
 
@@ -59,7 +60,7 @@ ACP, the Agent Client Protocol, is JSON-RPC over a child process's pipes. `agy a
 - Evidence: 21 suites with 395 tests passed, and the app, format, lint and guardrails had no findings. A comparison of the packing code before and after this item gave the same bytes in 21,660 cases. With each of these switched off, a test fails: the worktree's folder, the visible folders without a tab context, the exclusion of Git data, and counting bytes instead of characters.
 - Review: the correctness review took three rounds and ended with one rejected finding, the repeated list below, and a minor one. The refactor review led to five changes. Its follow-up ended with nits and one declined point: a lookup context that covers everything loaded would bring in other sessions' worktrees, but no caller passes one.
 - Not changed: a saved section order that names a section twice repeats the list of paths, as it repeats the section for every provider. The folders are read just after the files are packed, so a workspace that changes in that moment could give another folder. The message names the folder.
-- Not shown: whether `agy` can read the private folder.
+- Not shown by the tests: whether `agy` can read the private folder. It can, as item 4 says.
 
 ## 3. Oracle provider, models, settings and documents
 
@@ -74,4 +75,20 @@ ACP, the Agent Client Protocol, is JSON-RPC over a child process's pipes. `agy a
 - Evidence: 47 suites with 727 tests passed on `05e4d40f2`. They include the suites of items 1 and 2. The app, format, lint and guardrails had no findings. With each of these switched off, exactly its own test fails: loading the saved list, telling other windows, leaving Antigravity out of the automatic choice, canceling every task before waiting for the first, showing a progress note at once, letting a disconnect in another window end a running connect, and removing the project access for an Oracle that only gets the packed context. An earlier run showed the same for canceling one question only.
 - Review: the correctness review took one round and a follow-up, and two of its findings are fixed. The refactor review led to nine changes. Its follow-up found that a connect which is still running could undo a disconnect in another window. That and three small points are fixed as the reviewers proposed, and a test covers the disconnect. There was no third round.
 - Not changed: the account name without a stored key, the two lists of agent programs in the code, and the startup of a discovery session repeat what the other agent programs do. A private folder can be removed while a process that is already being stopped still ends. A refresh that ends after a disconnect still saves its list.
-- Not shown: nobody has run the real `agy` from the app, and nobody has looked at the settings card on screen. The live checks in the debug app cover both.
+- Not shown by the tests: the real `agy`, and the settings card on screen. Item 4 has the live checks.
+
+## 4. Follow-up after the live checks
+
+The debug app ran the first three items with the real `agy` 1.6.4, and six checks passed. Connecting listed 23 models, and they were still there after a relaunch. The Oracle read the worktree's files and a second project folder, ran commands and a small test without leaving a file behind, and read a message over the limit through the private folder. It answered beside a Codex Oracle, and stopping it ended only its own process within a second. The checks also found four small faults and one fact that the texts left out.
+
+- Decision: the project note tells the Oracle that its tools may reach beyond the project, and to use them only as far as the question needs. `agy` loads the MCP servers of the user's own configuration by itself, and the app approves their requests like all others. Source: coordinator, who settles the Oracle's own prompt text under the owner's standing decision.
+- Decision: the settings card and the documentation name those servers too. Source: coordinator.
+- Decision: the app doesn't limit those servers or ask about them. That follows from the decision above that the Oracle is a full agent without limits by the app. Source: user, January 1.
+- Decision: an answer that starts with a chat name tag now starts at its first line. The app cut the tag out and left the blank lines behind it. This was older than the port and affected every Oracle, so the fix is in the shared extractor and in a commit of its own. Source: live checks.
+- Decision: an Oracle that is stopped alone reports "Oracle lane was cancelled." instead of Swift's raw error, in a question to several Oracles and in Context Builder's follow-up answer. This was older than the port too, and has a commit of its own. Source: live checks, and the review for Context Builder.
+- Decision: the subtitle on a provider's settings card shows code as code. That also corrects the cards of Claude Code and Grok Build. Source: live checks.
+- Decision: `app_settings` lists Antigravity's models only while it is connected, as the model picker does. Disconnecting keeps the saved list. Source: live checks.
+- Evidence: 52 suites with 756 tests passed on `05e4d40f2`, including the suites of items 1 to 3. The app, format, lint and guardrails had no findings. With each of these switched off, exactly its own test fails: the cut behind the chat name tag, the text of a stopped Oracle in both places, and the connection check in `app_settings`.
+- Review: the correctness review found no fault in the app's code and ended with one small change to a test. The refactor review found nothing to restructure. Both asked for a test to keep the saved models that it clears. That was declined, because every test process has a home folder of its own.
+- Deferred: `app_settings` still lists the models of other providers that aren't connected. The partial answer of a stopped or failed Oracle can still hold the chat name tag.
+- Not changed: a link in an answer to a file in the private folder is dead once the answer has arrived, because the folder is removed.

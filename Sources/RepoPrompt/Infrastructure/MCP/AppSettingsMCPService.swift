@@ -1529,8 +1529,10 @@ private enum AppSettingsMCPRegistry {
         request: AppSettingCandidateRequest
     ) throws -> AppSettingCandidatesResult {
         let filteredProvider = request.agentFilter.flatMap(aiProviderType(for:))
+        let isAntigravityConnected = UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey)
         let models = AIModel.allModels()
             .filter(\.isAvailable)
+            .filter { $0.providerType != .antigravity || isAntigravityConnected }
             .filter { model in
                 guard let filteredProvider else { return true }
                 return model.providerType == filteredProvider

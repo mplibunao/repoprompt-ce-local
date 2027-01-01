@@ -98,6 +98,7 @@ struct OracleProjectAccess: Equatable {
         You are working in this project while you answer. Your working folder is \(roots[0].physicalPath).
         \(folderLines)The files above were picked for this question. Read other files, search, and run what you need to check your answer: commands, tests, builds.
         Someone else may be working in this folder at the same time. To try a change, make your own copy first (a temporary folder or a Git worktree of your own), test there, and remove it when you are done. Change the files in this folder only if the question asks you to.
+        Your tools may reach beyond this project, for example other agents, other apps or the screen. Use them only as far as the question needs, and don't start agents, ask another Oracle, send messages or control the Mac unless the question asks for it.
         End with your complete answer in one message. Text you write before a tool call is treated as a progress note.
         </project_access>
         """

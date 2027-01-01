@@ -312,7 +312,7 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var availableGrokBuildModelOptions: [AgentModelOption] = []
     private var grokBuildLogCollector: CLIProcessLogCollector?
     // Antigravity CLI / ACP, an Oracle only
-    @Published private(set) var isAntigravityConnected: Bool = UserDefaults.standard.bool(forKey: "AntigravityCLIConnected")
+    @Published private(set) var isAntigravityConnected: Bool = UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey)
     @Published private(set) var antigravityError: String? = nil
     @Published private(set) var isAntigravityConnecting = false
     /// Counts Connect and Disconnect, so that a connect that ends after a Disconnect changes nothing.
@@ -696,7 +696,7 @@ public class APISettingsViewModel: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] notification in
                 guard let self, notification.object as? APISettingsViewModel !== self else { return }
-                isAntigravityConnected = UserDefaults.standard.bool(forKey: "AntigravityCLIConnected")
+                isAntigravityConnected = UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey)
                 antigravityError = nil
                 if !isAntigravityConnected {
                     // The other window disconnected, so a connect still running here must not connect again.
@@ -742,7 +742,7 @@ public class APISettingsViewModel: ObservableObject {
         isOpenCodeConnected = UserDefaults.standard.bool(forKey: "OpenCodeCLIConnected")
         isCursorConnected = UserDefaults.standard.bool(forKey: "CursorCLIConnected")
         isGrokBuildConnected = UserDefaults.standard.bool(forKey: "GrokBuildCLIConnected")
-        isAntigravityConnected = UserDefaults.standard.bool(forKey: "AntigravityCLIConnected")
+        isAntigravityConnected = UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey)
         if wasGrokBuildConnected != isGrokBuildConnected {
             if isGrokBuildConnected {
                 startGrokBuildModelsSubscriptionIfNeeded(workspacePath: nil)
@@ -4112,7 +4112,7 @@ public class APISettingsViewModel: ObservableObject {
             guard generation == antigravityConnectGeneration else { return }
             isAntigravityConnected = true
             antigravityError = nil
-            UserDefaults.standard.set(true, forKey: "AntigravityCLIConnected")
+            UserDefaults.standard.set(true, forKey: AntigravityModelDiscovery.connectedKey)
             NotificationCenter.default.post(name: .antigravityConnectionChanged, object: self)
         } catch {
             guard generation == antigravityConnectGeneration else { return }
@@ -4127,7 +4127,7 @@ public class APISettingsViewModel: ObservableObject {
         isAntigravityConnecting = false
         isAntigravityConnected = false
         antigravityError = nil
-        UserDefaults.standard.set(false, forKey: "AntigravityCLIConnected")
+        UserDefaults.standard.set(false, forKey: AntigravityModelDiscovery.connectedKey)
         Task {
             await updateAvailableModels()
         }

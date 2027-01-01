@@ -26,7 +26,7 @@ Upstream's Antigravity Oracle (upstream PR 1765 and later changes) starts `agy a
 
 ## Consequences
 
-The Oracle can change the project. It runs commands, tests, and builds there without asking the user, and only the prompt tells it to try a change in a copy of its own. `agy` also runs the hooks that a project defines, as Google documents. The settings card and `docs/architecture/provider-plugins.md` therefore advise against using this Oracle on a branch you don't trust.
+The Oracle can change the project. It runs commands, tests, and builds there without asking the user, and only the prompt tells it to try a change in a copy of its own. `agy` also runs the hooks that a project defines, as Google documents. It loads the MCP servers of the user's own configuration by itself, and their requests are approved like all others. The settings card and `docs/architecture/provider-plugins.md` therefore advise against using this Oracle on a branch you don't trust.
 
 Each question starts its own `agy` process and waits for it to start.
 

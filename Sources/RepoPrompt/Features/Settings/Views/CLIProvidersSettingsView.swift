@@ -232,7 +232,7 @@ struct CLIProvidersSettingsView: View {
 
     private func providerCard(
         title: String,
-        subtitle: String,
+        subtitle: LocalizedStringKey,
         infoURL: String,
         isConnected: Bool,
         connectedLabel: String = "Connected",
@@ -655,7 +655,7 @@ struct CLIProvidersSettingsView: View {
     private func claudeCompatibleBackendSubtitle(
         for backendID: ClaudeCodeCompatibleBackendID,
         config: ClaudeCodeCompatibleBackendConfig
-    ) -> String {
+    ) -> LocalizedStringKey {
         switch backendID {
         case .glmZAI:
             if case let .claudeSlotMapping(mapping) = config.modelBehavior {
@@ -1967,7 +1967,7 @@ struct CLIProvidersSettingsView: View {
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("Don't use this Oracle on a branch you don't trust: it runs commands there without asking, and `agy` runs the hooks that a project defines.")
+                Text("Don't use this Oracle on a branch you don't trust: it runs commands there without asking, and `agy` runs the hooks that a project defines. It also has the MCP servers of your own `agy` setup, and their requests are approved like all others.")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
