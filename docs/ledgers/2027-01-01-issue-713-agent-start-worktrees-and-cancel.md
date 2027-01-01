@@ -26,6 +26,7 @@ A refused `agent_run` start can leave a Git branch that blocks the corrected ret
 - Evidence: in a temporary repository, the removal commands from the refusal removed a clean worktree and a branch whose name has a quote and a dollar sign. A start with the same name worked after that. Git refused to remove a worktree with a local change and to delete an unmerged branch.
 - Deferred, no issue yet: if binding the new worktree fails, the start still returns its bare error without the worktree's path, as it did before this change.
 - Deferred, no issue yet: many tests build an OpenCode snapshot by hand. A shared builder would touch tests outside this change.
+- Rebase: the commit moved from build 92 to build 93 (`0f6b8bde3`) unchanged and without a conflict. Build 93 changes none of its files. After the rebase of all four items, 1089 tests in 34 suites pass, and both products build.
 
 ## 2. Save the Agent tab through two edits (#704)
 
@@ -36,6 +37,7 @@ A refused `agent_run` start can leave a Git branch that blocks the corrected ret
 - Evidence: 156 tests in four suites pass (`ConcurrentSameWorkspaceAgentRunAdmissionTests` 48, `AgentAdmissionRecoveryTests` 41, `PromptEditSaveTests` 57, `WorkspaceDuplicateCleanupTests` 10), and the product builds. With one retry, as before, a start that two edits interrupt is refused and nothing is dispatched, in a new tab and in an open one. With three retries for a start, or two for ordinary saves, the tests of those limits fail.
 - Evidence: in one-time runs, a start whose file can't be written was refused without a dispatch, and the file didn't change. An edit during the write stayed unsaved, and the next save stored it.
 - Deferred, no issue yet: some settings of the visible tab, such as its selected prompts, reach the workspace only when a save captures the tab. If one changes while a save is being prepared, the save starts over without it, and the workspace counts as saved until something else changes. Every save that starts over did this before. An agent start can now do it in its second attempt too, where it was refused before.
+- Rebase: moved to build 93 unchanged and without a conflict. Build 93 also edits `AgentModeViewModel.swift` and `WorkspaceManagerViewModel.swift` (#611, #650, #697, #702, #716, #735). In the save path, they change only the write and the alerts. The retry of this item comes before the write.
 
 ## 3. Share a worktree's first load between starts (#695)
 
@@ -52,6 +54,7 @@ A refused `agent_run` start can leave a Git branch that blocks the corrected ret
 - Evidence: a one-time run made 2000 lookups in 400 rounds and cancelled, released or rebound them at random moments. Every lookup ended, and none was left waiting. In rounds that only cancelled lookups, every other lookup got its worktree.
 - Evidence: 406 tests in twelve suites pass, among them `WorkspaceRootBindingProjectionTests` (22) and `AgentRunStartFromTabWorktreeTests` (8), and the product builds. In one-time runs, each part of the change was switched off alone. Each time the test for that part failed. The check for a start that is cancelled at the last moment has no test, and a one-time run shows it.
 - Deferred, no issue yet: `unloadRoots` marks a folder as unloading only after it has waited for two caches. By reading, a load of the same folder that starts in between loses its configuration, and the next session that needs the folder is refused. The code was like this before. Marking the folder before the first wait would fix it.
+- Rebase: moved to build 93 unchanged and without a conflict. Build 93 also edits `WorkspaceFileContextStore.swift` and `WorkspaceRootBindingProjection.swift` (#611, #723). Those edits change how paths are translated and when a folder without Git is checked again, not how a worktree is loaded.
 
 ## 4. Cancel the work that was there on arrival (#721)
 
@@ -71,3 +74,4 @@ A refused `agent_run` start can leave a Git branch that blocks the corrected ret
 - Deferred, no issue yet: if a start is replaced while its turn is being set up, its turn stays open. If the next start is then cancelled before it has a turn of its own, a caller that waits for the first start waits until its timeout. Before this change, the cancel ended that wait. By reading, this needs two starts within a moment.
 - Deferred, no issue yet: a message that reaches a running Codex turn between the arrival of a cancel and the stop goes back together with that turn, as before. The plan identifies an active run by its session, run and attempt, and such a message belongs to the same attempt.
 - Deferred, no issue yet: a start that arrives while the app gives up control of a failed or cancelled start can be refused, as before.
+- Rebase: moved to build 93 unchanged and without a conflict. Build 93 also edits `CodexAgentModeCoordinator.swift`, `AgentModeViewModel.swift`, `AgentTabSession.swift` and `AgentRunStartupTestSupport.swift` (mainly #697, #735 and #737). When Codex's process exits, the queued messages now go back before the run ends, so a cancel that comes later finds none of them. The suites of #737 pass together with this item.
