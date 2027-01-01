@@ -365,6 +365,8 @@ class PromptViewModel: ObservableObject {
     }
 
     var prepareChatDeletion: (@MainActor (ChatDeletion, Set<UUID>, WorkspaceModel) async throws -> Void)?
+    /// Before archiving, links tabs with an unsent message to a new chat or back to their own chat, which keeps the message.
+    var linkDraftsBeforeArchive: (@MainActor (_ tabIDs: Set<UUID>, _ workspaceID: UUID) -> Void)?
 
     typealias AgentSessionCascadeSnapshotResolver = @MainActor (
         _ composeTabIDs: Set<UUID>,
@@ -4159,6 +4161,10 @@ class PromptViewModel: ObservableObject {
         func resolve() -> AgentSessionCascadePlan {
             guard expandCascade else { return .init() }
             return agentSessionCascadeSnapshotResolver?(ids, archivedRoots, reason, source) ?? .init()
+        }
+        if reason == .stash {
+            // The plan has to include the chats linked here. One that appears later makes the command stop below.
+            linkDraftsBeforeArchive?(ids, workspace.id)
         }
         let plan = resolve()
         onCascadeResolved?(plan)

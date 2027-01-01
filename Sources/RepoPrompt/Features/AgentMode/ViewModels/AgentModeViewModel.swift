@@ -3947,6 +3947,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         promptManager.prepareChatDeletion = { [weak self] deletion, ids, workspace in
             try await self?.prepareChatDeletion(deletion, ids: ids, workspace: workspace)
         }
+        promptManager.linkDraftsBeforeArchive = { [weak self] tabIDs, workspaceID in
+            self?.linkDraftsBeforeArchive(in: tabIDs, of: workspaceID)
+        }
         promptManager.agentSessionCascadeSnapshotResolver = { [weak self] composeTabIDs, archivedTargets, reason, source in
             guard let self else { return .init() }
             // Only a sidebar row identifies a chat when its tab has no link.
@@ -5592,6 +5595,16 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             invalidateAsyncWork: true,
             isNewSession: true
         )?.sessionID
+    }
+
+    /// Gives a tab without a chat a new one, or returns false if the tab refuses the link. The link puts the
+    /// transcript of a shown tab into its loading state, which only a refresh ends.
+    private func linkToNewChat(_ session: TabSession) -> Bool {
+        guard ensureSessionBoundToTab(session) != nil else { return false }
+        if session.tabID == currentTabID {
+            applySessionToBindings(session)
+        }
+        return true
     }
 
     private func makePersistentBindingResolutionSnapshot() -> PersistentBindingResolutionSnapshot {
@@ -16122,7 +16135,61 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                 message: "A target session changed after required persistence completed."
             ))
         }
+        if reason == .stash, let tabID = tabIDs.first(where: { holdsDraftWithoutLink($0, in: workspaceID) }) {
+            return .abort(.init(
+                stage: .requiredSessionFlush,
+                tabID: tabID,
+                message: showsEarlierChat(tabID, in: workspaceID)
+                    ? "The sidebar shows an earlier chat for this tab, and the unsent message can't be archived with it. Send or clear the message first."
+                    : "The unsent message in this tab couldn't be saved, so the tab is still open. Try again, or send or clear the message first."
+            ))
+        }
         return .proceed
+    }
+
+    /// Whether archiving the tab would lose its unsent message. Only a chat's file keeps one, and only the
+    /// tab's link leads back to the file.
+    private func holdsDraftWithoutLink(_ tabID: UUID, in workspaceID: UUID) -> Bool {
+        guard workspaceManager?.activeAgentSessionID(forTabID: tabID, inWorkspaceID: workspaceID) == nil else { return false }
+        if let session = sessions[tabID] {
+            return session.unsentMessage?.hasContent == true
+        }
+        // The text of a tab without a session can be blank, because an earlier archive leaves it as it was.
+        return AgentUnsentMessage(text: tabDraftText[tabID] ?? "", images: [], taggedFiles: [], workflowID: nil).hasContent
+    }
+
+    /// Whether a tab without a chat stands for an earlier one, whose file names the tab and which no tab links
+    /// to. If the tab got a new chat, neither the sidebar nor the archive would show the earlier one.
+    private func showsEarlierChat(_ tabID: UUID, in workspaceID: UUID) -> Bool {
+        let identity = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+        guard sessions[tabID]?.activeAgentSessionID == nil, let tab = workspaceManager?.composeTab(for: identity) else { return false }
+        return shouldShowArchivedSession(for: StashedTab(tab: tab))
+    }
+
+    /// Links the open tabs that hold an unsent message without a link. `preflightComposeTabsRemoval` refuses
+    /// to archive those that can't be linked here.
+    private func linkDraftsBeforeArchive(in tabIDs: Set<UUID>, of workspaceID: UUID) {
+        // Until the sidebar's list has loaded, an earlier chat of a tab can be missing from it.
+        guard savesChats, ownerValidatedSessionListCacheReady else { return }
+        for tabID in tabIDs where holdsDraftWithoutLink(tabID, in: workspaceID) && !showsEarlierChat(tabID, in: workspaceID) {
+            let session = session(for: tabID)
+            guard session.workspaceID ?? workspaceID == workspaceID,
+                  !session.bindingTransitionInProgress, !session.isComposerSubmissionInFlight
+            else { continue }
+            if let chatID = session.activeAgentSessionID {
+                // The tab lost the link to its chat, for example while an earlier archive saved it. Its session still
+                // has the chat, so it never counts as showing an earlier one. If another tab has the chat since, a
+                // link would archive that tab too.
+                guard !hasChatBinding(chatID, in: workspaceID, excluding: tabID) else { continue }
+                workspaceManager?.compareAndSetActiveAgentSessionID(
+                    expected: nil, replacement: chatID, forTabID: tabID, inWorkspaceID: workspaceID
+                )
+            } else if linkToNewChat(session), session.editorText == nil {
+                // The editor stored this text before the session existed. It stores it again when it leaves
+                // the tab, and that must not count as new text.
+                session.editorText = session.draftText
+            }
+        }
     }
 
     /// The archive removes the tab's MCP routing before it drops the chat. A Codex start that waits for
@@ -17482,13 +17549,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             message: ""
         )
         guard source.unsentMessage?.hasContent == true else { return }
-        guard ensureSessionBoundToTab(source) != nil else {
+        guard linkToNewChat(source) else {
             // The new chat keeps its copies, because they are the only ones that get saved.
             print("[AgentModeVM] Failed to save session: the tab of an interrupted first message couldn't get a chat.")
             return
-        }
-        if source.tabID == currentTabID {
-            applySessionToBindings(source)
         }
 
         guard let destination = send.destination, let newChat = destination.session,
