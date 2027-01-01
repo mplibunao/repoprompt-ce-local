@@ -732,6 +732,7 @@ enum WorkspacePersistenceFailureCategory: String, CaseIterable, Equatable {
     case cancelled
     case persistenceFailure = "persistence_failure"
     case workspaceChanged = "workspace_changed"
+    case workspaceDeleted = "workspace_deleted"
     case durabilityUncertain = "durability_uncertain"
     case unrecoverableDocument = "unrecoverable_document"
 
@@ -741,14 +742,16 @@ enum WorkspacePersistenceFailureCategory: String, CaseIterable, Equatable {
              .lockTimedOut, .cancelled, .persistenceFailure, .durabilityUncertain:
             true
         case .authorityExternalConflict, .authorityReadOnly, .workspaceChanged,
-             .unrecoverableDocument:
+             .workspaceDeleted, .unrecoverableDocument:
             false
         }
     }
 
     /// The text of an alert about a workspace whose edits couldn't be saved. Callers go through the manager's
-    /// `explanation(of:for:)`, which picks the read-only text when the runtime refuses writes.
-    fileprivate func explanation(for workspaceName: String) -> String {
+    /// `explanation(of:for:)`, which picks the read-only text when the runtime refuses writes. `isMissingBase` says
+    /// that the window has no document from the runtime to save against. Then saving again wouldn't help, and a switch
+    /// isn't stopped either.
+    fileprivate func explanation(for workspaceName: String, isMissingBase: Bool) -> String {
         let problem = switch self {
         case .localSavePreparationRetryExhausted, .authorityRevisionConflict:
             "changed while it was being saved."
@@ -760,12 +763,24 @@ enum WorkspacePersistenceFailureCategory: String, CaseIterable, Equatable {
             "couldn't be saved. Another process is using its file."
         case .durabilityUncertain:
             "couldn't be saved. An agent start that failed is still being undone."
+        case .workspaceDeleted:
+            "was deleted."
+        case .workspaceChanged where isMissingBase:
+            "couldn't be saved."
         case .cancelled, .persistenceFailure, .workspaceChanged, .unrecoverableDocument:
             "couldn't be saved. Its file couldn't be written."
         }
-        let advice = self == .authorityReadOnly
-            ? "Copy them before you close this window or quit."
-            : "Save the workspace again."
+        let advice = switch self {
+        case .workspaceDeleted,
+             .workspaceChanged where isMissingBase:
+            "Copy them before switching workspaces or closing this window."
+        case .authorityReadOnly where isMissingBase:
+            "Copy them before you switch workspaces, close this window, or quit."
+        case .authorityReadOnly:
+            "Copy them before you close this window or quit."
+        default:
+            "Save the workspace again."
+        }
         return "\"\(workspaceName)\" \(problem) Your edits are still in this window. \(advice)"
     }
 
@@ -919,6 +934,9 @@ class WorkspaceManagerViewModel: ObservableObject {
     private var activationSnapshotSuspendedTabIDs: Set<UUID> = []
     /// Workspaces whose creation is still running. The runtime's list may not have them yet.
     private var workspaceIDsBeingCreated: Set<UUID> = []
+    /// Workspaces that this window still lists after somebody else deleted them. A pinned tab or a loaded chat keeps
+    /// them in the list, so that the user can copy unsaved edits.
+    private var workspaceIDsDeletedElsewhere: Set<UUID> = []
 
     // Guard to suppress cross-tab snapshot emissions during MCP tab-context apply
     @Published private var applyingTabContextID: UUID? = nil
@@ -5417,7 +5435,7 @@ class WorkspaceManagerViewModel: ObservableObject {
         guard !workspace.isEphemeral,
               !agentAdmissionRecoveryOwnsWorkspace(workspace.id),
               let domainWorkspaceAuthorityClient,
-              // The runtime doesn't have a workspace without a base yet. Its first save creates it.
+              // The runtime has nothing to replace while a workspace is being created, or after it was deleted.
               let base = baseDocumentByID[workspace.id]?.version
         else { return }
         abandonAgentAdmissionRecoveryWorkingCommits(workspaceID: workspace.id)
@@ -6194,6 +6212,17 @@ class WorkspaceManagerViewModel: ObservableObject {
             domainWorkspaceDigestsByID = digestsByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceHealthByID = healthByWorkspaceID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainCatalogHealth = catalogHealth
+            workspaceIDsDeletedElsewhere.subtract(revisionsByWorkspaceID.keys)
+            // A list can lack a workspace that nobody deleted. If its document can't be decoded, its revisions are still
+            // there. If the list is older, its revision is lower than the base's, except just before a creation, when
+            // another save can have taken over the new revision. The next list has the workspace and clears the mark.
+            // A deletion can have the base's own revision, because a save takes over the revision of the list on disk,
+            // but not the deletions in it.
+            for (workspaceID, base) in baseDocumentByID
+                where base.version.catalog <= catalogRevision && revisionsByWorkspaceID[workspaceID] == nil
+            {
+                workspaceIDsDeletedElsewhere.insert(workspaceID)
+            }
             baseDocumentByID = baseDocumentByID.filter { persistedWorkspaceIDs.contains($0.key) }
             domainWorkspaceCatalogRevision = catalogRevision
             forgetOlderDocuments()
@@ -6206,6 +6235,9 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
         showWorkspaces(localProjection, merged: mergedWorkspaceIDs, unsaved: unsavedWorkspaceIDs)
         let reconciledWorkspaces = workspaces
+        if !workspaceIDsDeletedElsewhere.isEmpty {
+            workspaceIDsDeletedElsewhere.formIntersection(reconciledWorkspaces.map(\.id))
+        }
         scheduleAuthorityIncompleteRestoreClassification(
             workspaces: reconciledWorkspaces,
             fileURLsByWorkspaceID: domainWorkspaceFileURLsByID,
@@ -9149,9 +9181,13 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     /// A save can fail for another reason before it finds out that the workspace is read-only. Trying again doesn't
-    /// help then.
+    /// help then. A deletion stays the reason, because the workspace doesn't come back when the runtime takes writes again.
     private func explanation(of failure: WorkspacePersistenceFailureCategory, for workspace: WorkspaceModel) -> String {
-        (runtimeRefusesWrites(to: workspace) ? .authorityReadOnly : failure).explanation(for: workspace.name)
+        let isReadOnly = failure != .workspaceDeleted && runtimeRefusesWrites(to: workspace)
+        return (isReadOnly ? .authorityReadOnly : failure).explanation(
+            for: workspace.name,
+            isMissingBase: domainWorkspaceAuthorityClient != nil && baseDocumentByID[workspace.id] == nil
+        )
     }
 
     /// Stores the text that this window still holds back while the user types.
@@ -13100,13 +13136,18 @@ class WorkspaceManagerViewModel: ObservableObject {
                     willSend: willSend,
                     didCommit: { self.confirmSentDocument(of: workspace.id, by: $0) }
                 )
-            } else {
-                // Only a workspace that this window has just created has no base.
+            } else if workspaceIDsDeletedElsewhere.contains(workspace.id) {
+                throw WorkspacePersistenceFailure(category: .workspaceDeleted)
+            } else if source == .createWorkspace, workspaceIDsBeingCreated.contains(workspace.id) {
+                // The runtime would also create a deleted workspace again, so only the first write of a new ID gets
+                // here. The set alone doesn't identify that write, because it keeps the ID until the index is written.
                 try await domainWorkspaceAuthorityClient.create(
                     workspace,
                     fileURL: targetURL,
                     willSend: willSend
                 )
+            } else {
+                throw WorkspacePersistenceFailure(category: .workspaceChanged)
             }
             applyDomainAuthorityOutcome(outcome, workspaceID: workspace.id)
             if takeInNewerDocument(from: outcome, than: base?.version ?? (0, 0), of: workspace.id),
@@ -14262,6 +14303,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     func saveAndExitToFallback() async -> WorkspaceSwitchResult {
         let signpost = WorkspaceExitPerf.begin("saveAndExitToFallback")
         defer { WorkspaceExitPerf.end("saveAndExitToFallback", signpost) }
+        // No save can keep these edits, so the window stays. The alert also appears if nothing was edited.
+        if let activeWorkspace, workspaceIDsDeletedElsewhere.contains(activeWorkspace.id) {
+            flushEditors()
+            showSaveFailure(.workspaceDeleted, of: activeWorkspace.id)
+            return .blocked(explanation(of: .workspaceDeleted, for: activeWorkspace))
+        }
         guard let fallback = workspaces.first(where: { $0.isSystemWorkspace }) else {
             return .blocked("No fallback workspace is available.")
         }
