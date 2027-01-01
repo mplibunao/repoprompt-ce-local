@@ -20,7 +20,9 @@ import XCTest
         private var repositories: [ReviewGitRepositoryFixture] = []
         /// The folder each accepted start would run in, by its message.
         private var folders: [String: URL] = [:]
-        private var hasHeldLoad = false
+        /// The messages of accepted starts handed to a provider.
+        private var dispatchedMessages: [String] = []
+        private var worktreeLoadCount = 0
 
         func testMissingWorktreeRefusalNamesArgumentsThatStart() async throws {
             for owner in MissingWorktreeOwner.allCases {
@@ -81,16 +83,17 @@ import XCTest
             XCTAssertEqual(try git.runGit(["branch", "--show-current"], at: folder), "feature/retry\n")
         }
 
-        /// Starts that load one worktree at the same moment can displace each other's load.
-        func testOverlappingStartsRunInTheWorktreeOrAskForARetry() async throws {
+        /// The second start arrives while the first one still loads the worktree of the tab that sent both.
+        func testOverlappingStartsShareTheFirstLoadOfTheWorktree() async throws {
             let fixture = try await makeFixture(owner: .agentSession)
             let store = fixture.window.promptManager.workspaceFileContextStore
             let firstLoads = expectation(description: "The first start loads the worktree")
             let secondWaits = expectation(description: "The second start waits for that load")
             secondWaits.assertForOverFulfill = false
             let worktree = fixture.worktree
-            await store.setRootLoadDidJoinInFlightHandler { path in
-                if URL(fileURLWithPath: path).resolvingSymlinksInPath() == worktree {
+            let parent = try XCTUnwrap(fixture.window.agentModeViewModel.sessions[fixture.tabID]?.activeAgentSessionID)
+            await store.setSessionWorktreeLookupDidQueueHandler { owner, paths in
+                if owner == parent, paths.map({ URL(fileURLWithPath: $0).resolvingSymlinksInPath() }) == [worktree] {
                     secondWaits.fulfill()
                 }
             }
@@ -98,24 +101,33 @@ import XCTest
                 guard URL(fileURLWithPath: path).resolvingSymlinksInPath() == worktree else { return }
                 await self.holdFirstLoad(reporting: firstLoads, until: secondWaits)
             }
-            let second = Task { @MainActor in
-                await self.fulfillment(of: [firstLoads], timeout: 10)
-                return await self.result(of: "second", in: fixture)
+            let first = Task { @MainActor in await self.result(of: "first", in: fixture) }
+            await fulfillment(of: [firstLoads], timeout: 10)
+            let second = Task { @MainActor in await self.result(of: "second", in: fixture) }
+            let bothEnd = expectation(description: "Both starts end")
+            Task {
+                _ = await (first.value, second.value)
+                bothEnd.fulfill()
+            }
+            guard await XCTWaiter.fulfillment(of: [bothEnd], timeout: 30) == .completed else {
+                return XCTFail("A start didn't end")
             }
 
-            let results = await [("first", result(of: "first", in: fixture)), ("second", second.value)]
-
+            let results = await [("first", first.value), ("second", second.value)]
+            var children: Set<String> = []
             for (message, result) in results {
                 switch result {
-                case .success:
-                    XCTAssertEqual(folders[message], fixture.worktree)
+                case let .success(reply):
+                    let child = reply.objectValue?["session"]?.objectValue?["id"]?.stringValue
+                    try children.insert(XCTUnwrap(child, "\(message): \(reply)"))
                 case let .failure(error):
-                    assertAsksForARetry(error)
-                    XCTAssertNil(folders[message])
+                    XCTFail("\(message): \(error)")
                 }
+                XCTAssertEqual(folders[message], fixture.worktree, message)
             }
-            try await start("retry", in: fixture)
-            XCTAssertEqual(folders["retry"], fixture.worktree)
+            XCTAssertEqual(children.count, 2)
+            XCTAssertEqual(dispatchedMessages.sorted(), ["first", "second"])
+            XCTAssertEqual(worktreeLoadCount, 1)
         }
 
         func testStartFromATabWithItsOwnWorktreeNamesHowToRunThere() async throws {
@@ -286,8 +298,8 @@ import XCTest
             reporting firstLoads: XCTestExpectation,
             until secondWaits: XCTestExpectation
         ) async {
-            guard !hasHeldLoad else { return }
-            hasHeldLoad = true
+            worktreeLoadCount += 1
+            guard worktreeLoadCount == 1 else { return }
             firstLoads.fulfill()
             await fulfillment(of: [secondWaits], timeout: 10)
         }
@@ -316,6 +328,7 @@ import XCTest
                 )
             ))
             server.setAgentRunDispatchOverrideForTesting { _, tabID, message, _, agentMode in
+                self.dispatchedMessages.append(message)
                 self.folders[message] = try agentMode.effectiveWorkspacePath(for: agentMode.session(for: tabID))
                     .map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() }
                 return .startedRun

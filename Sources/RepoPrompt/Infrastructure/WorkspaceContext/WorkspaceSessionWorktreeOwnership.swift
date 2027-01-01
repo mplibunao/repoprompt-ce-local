@@ -73,6 +73,7 @@ struct WorkspaceSessionWorktreeOwnershipPreparation {
     let token: WorkspaceSessionWorktreeOwnershipToken
     let bindingFingerprint: String
     let roots: [WorkspaceSessionWorktreeOwnedRoot]
+    /// This preparation uses an existing or shared installation, so one caller's failure must not release it.
     let reusesInstalledOwnership: Bool
     let materializationHintObservationsByPhysicalRootPath: [
         String: WorkspaceRootMaterializationHintObservation

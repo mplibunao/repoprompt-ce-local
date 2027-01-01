@@ -1078,6 +1078,27 @@ actor WorkspaceFileContextStore {
         let pendingSeededRootIDs: [WorkspacePendingSeededRootID]
     }
 
+    private struct SessionWorktreeLookupKey: Hashable {
+        let ownerID: UUID
+        let bindingFingerprint: String
+        let standardizedPhysicalPaths: [String]
+    }
+
+    /// Equal lookups of one owner's worktrees. The holder installs them, and the waiters get its result.
+    private struct SessionWorktreeLookupQueue {
+        struct Waiter {
+            let id: UUID
+            /// Resumes with the installation, or with nil when it's this lookup's turn to install.
+            let continuation: CheckedContinuation<WorkspaceSessionWorktreeOwnershipPreparation?, Error>
+        }
+
+        var holderID: UUID
+        /// The owner's generation since the holder took its turn. Another value means that the owner got a new
+        /// preparation, was released or lost a worktree after these lookups began.
+        var generation: UInt64
+        var waiters: [Waiter] = []
+    }
+
     private struct SessionWorktreeReservedLoadFlight {
         let ownerID: UUID
         let standardizedPath: String
@@ -1514,6 +1535,7 @@ actor WorkspaceFileContextStore {
         private var sessionWorktreeDrainDidEnterLoadFlightWaitHandler: (@Sendable () -> Void)?
         private var sessionWorktreeDrainLoadFlightWaiterCount = 0
         private var rootLoadDidJoinInFlightHandler: (@Sendable (String) async -> Void)?
+        private var sessionWorktreeLookupDidQueueHandler: (@Sendable (UUID, [String]) -> Void)?
         private var rootUnloadDidDetachHandler: (@Sendable ([String]) async -> Void)?
         private var ensureIndexedFilesEligibilityDidResolveHandler: (@Sendable (UUID, String) async -> Void)?
         private var contextBuilderSelectionCandidateEligibilityDidResolveHandler: (@Sendable (UUID) async -> Void)?
@@ -2259,6 +2281,11 @@ actor WorkspaceFileContextStore {
 
         func setRootLoadDidJoinInFlightHandler(_ handler: (@Sendable (String) async -> Void)?) {
             rootLoadDidJoinInFlightHandler = handler
+        }
+
+        /// Called with the owner and the worktree paths as soon as a lookup waits for an equal one.
+        func setSessionWorktreeLookupDidQueueHandler(_ handler: (@Sendable (UUID, [String]) -> Void)?) {
+            sessionWorktreeLookupDidQueueHandler = handler
         }
 
         func setRootUnloadDidDetachHandler(_ handler: (@Sendable ([String]) async -> Void)?) {
@@ -3585,6 +3612,7 @@ actor WorkspaceFileContextStore {
     private var sessionWorktreeReservationTokensByStandardizedPath: [String: Set<WorkspaceSessionWorktreeOwnershipToken>] = [:]
     private var sessionWorktreeReservedPathsByToken: [WorkspaceSessionWorktreeOwnershipToken: Set<String>] = [:]
     private var sessionWorktreeReservationLoadFlightsByToken: [WorkspaceSessionWorktreeOwnershipToken: [String: RootLoadFlight]] = [:]
+    private var sessionWorktreeLookupQueuesByKey: [SessionWorktreeLookupKey: SessionWorktreeLookupQueue] = [:]
     #if DEBUG
         private var sessionWorktreeOrphanLoadCleanupsByID: [UUID: SessionWorktreeOrphanLoadCleanup] = [:]
         private var sessionWorktreeOrphanLoadCleanupOverflowCount = 0
@@ -5315,6 +5343,191 @@ actor WorkspaceFileContextStore {
         }
     }
 
+    /// Installs the worktrees an owner is bound to, for a lookup that leaves the binding as it is. Each preparation
+    /// displaces the owner's previous one, so equal lookups queue: one installs, and the others use its installation.
+    /// They all give up if the owner gets another preparation, is released or loses a worktree meanwhile.
+    func installSessionWorktreeOwnershipForLookup(
+        ownerID: UUID,
+        bindingFingerprint: String,
+        physicalRootPaths: [String]
+    ) async throws -> WorkspaceSessionWorktreeOwnershipPreparation {
+        let key = SessionWorktreeLookupKey(
+            ownerID: ownerID,
+            bindingFingerprint: bindingFingerprint,
+            standardizedPhysicalPaths: Self.standardizedSessionWorktreePaths(physicalRootPaths)
+        )
+        if let installed = reusableSessionWorktreeOwnership(
+            ownerID: ownerID,
+            bindingFingerprint: bindingFingerprint,
+            standardizedPaths: key.standardizedPhysicalPaths
+        ) {
+            // A new preparation would displace a pending change of the binding.
+            return installed
+        }
+
+        let lookupID = UUID()
+        let generation = latestSessionWorktreeOwnershipGenerationByOwnerID[ownerID] ?? 0
+        if let queue = sessionWorktreeLookupQueuesByKey[key], !sessionWorktreeLookupIsCurrent(queue, for: key) {
+            // Those lookups began before the owner's last change and give up. This one began after it.
+            finishSessionWorktreeLookup(
+                key,
+                holderID: queue.holderID,
+                with: .failure(WorkspaceSessionWorktreeOwnershipError.staleUpdate)
+            )
+        }
+        if sessionWorktreeLookupQueuesByKey[key] == nil {
+            sessionWorktreeLookupQueuesByKey[key] = SessionWorktreeLookupQueue(holderID: lookupID, generation: generation)
+        } else if let installed = try await waitForSessionWorktreeLookup(key, lookupID: lookupID) {
+            try Task.checkCancellation()
+            return installed
+        }
+        do {
+            let installed = try await takeSessionWorktreeLookupTurn(key, lookupID: lookupID)
+            finishSessionWorktreeLookup(key, holderID: lookupID, with: .success(installed))
+            return installed
+        } catch {
+            // An ordinary failure to load the worktrees has ended the queue already. This call matters for a cancelled
+            // holder, a failed commit, and a holder that gives up before it loads anything.
+            finishSessionWorktreeLookup(key, holderID: lookupID, with: .failure(error), passesTurn: Task.isCancelled)
+            throw error
+        }
+    }
+
+    private func waitForSessionWorktreeLookup(
+        _ key: SessionWorktreeLookupKey,
+        lookupID: UUID
+    ) async throws -> WorkspaceSessionWorktreeOwnershipPreparation? {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                sessionWorktreeLookupQueuesByKey[key]?.waiters.append(.init(id: lookupID, continuation: continuation))
+                #if DEBUG
+                    sessionWorktreeLookupDidQueueHandler?(key.ownerID, key.standardizedPhysicalPaths)
+                #endif
+            }
+        } onCancel: {
+            Task { await self.cancelSessionWorktreeLookupWaiter(key, lookupID: lookupID) }
+        }
+    }
+
+    private func cancelSessionWorktreeLookupWaiter(_ key: SessionWorktreeLookupKey, lookupID: UUID) {
+        guard let index = sessionWorktreeLookupQueuesByKey[key]?.waiters.firstIndex(where: { $0.id == lookupID }),
+              let waiter = sessionWorktreeLookupQueuesByKey[key]?.waiters.remove(at: index)
+        else { return }
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func takeSessionWorktreeLookupTurn(
+        _ key: SessionWorktreeLookupKey,
+        lookupID: UUID
+    ) async throws -> WorkspaceSessionWorktreeOwnershipPreparation {
+        try Task.checkCancellation()
+        guard !isWindowClosed,
+              let queue = sessionWorktreeLookupQueuesByKey[key],
+              queue.holderID == lookupID,
+              sessionWorktreeLookupIsCurrent(queue, for: key)
+        else {
+            throw WorkspaceSessionWorktreeOwnershipError.staleUpdate
+        }
+        // While this lookup waited for its turn, an earlier installation can have become current again.
+        if let installed = reusableSessionWorktreeOwnership(
+            ownerID: key.ownerID,
+            bindingFingerprint: key.bindingFingerprint,
+            standardizedPaths: key.standardizedPhysicalPaths
+        ) {
+            return installed
+        }
+        // The preparation takes this generation before it first suspends.
+        sessionWorktreeLookupQueuesByKey[key]?.generation = nextSessionWorktreeOwnershipGeneration(ownerID: key.ownerID)
+        let preparation = try await prepareNewSessionWorktreeOwnership(
+            ownerID: key.ownerID,
+            bindingFingerprint: key.bindingFingerprint,
+            standardizedPaths: key.standardizedPhysicalPaths,
+            willCleanUpAfterFailure: { error in
+                // A lookup that comes during the cleanup starts over, because it must not get this earlier failure.
+                if !Task.isCancelled {
+                    self.finishSessionWorktreeLookup(key, holderID: lookupID, with: .failure(error))
+                }
+            }
+        )
+        do {
+            return try await WorkspaceSessionWorktreeOwnershipPreparation(
+                token: preparation.token,
+                bindingFingerprint: key.bindingFingerprint,
+                roots: commitSessionWorktreeOwnership(preparation),
+                reusesInstalledOwnership: true
+            )
+        } catch {
+            await abortSessionWorktreeOwnership(preparation)
+            throw error
+        }
+    }
+
+    /// Ends the holder's turn. Its result goes to all waiters, unless it `passesTurn` to the next one because only the
+    /// holder itself was cancelled.
+    private func finishSessionWorktreeLookup(
+        _ key: SessionWorktreeLookupKey,
+        holderID: UUID,
+        with result: Result<WorkspaceSessionWorktreeOwnershipPreparation, Error>,
+        passesTurn: Bool = false
+    ) {
+        guard var queue = sessionWorktreeLookupQueuesByKey[key], queue.holderID == holderID else { return }
+        if passesTurn, !queue.waiters.isEmpty {
+            let next = queue.waiters.removeFirst()
+            queue.holderID = next.id
+            sessionWorktreeLookupQueuesByKey[key] = queue
+            next.continuation.resume(returning: nil)
+            return
+        }
+        sessionWorktreeLookupQueuesByKey.removeValue(forKey: key)
+        for waiter in queue.waiters {
+            waiter.continuation.resume(with: result.map(Optional.some))
+        }
+    }
+
+    private func sessionWorktreeLookupIsCurrent(
+        _ queue: SessionWorktreeLookupQueue,
+        for key: SessionWorktreeLookupKey
+    ) -> Bool {
+        queue.generation == latestSessionWorktreeOwnershipGenerationByOwnerID[key.ownerID] ?? 0
+    }
+
+    /// Makes the lookups that wait for an unloaded worktree give up. Before it reserves its worktrees, a lookup has no
+    /// token that the unload could invalidate, so this raises the owner's generation instead.
+    private func endPendingSessionWorktreeLookups(for roots: [WorkspaceRootRecord]) {
+        let worktreePaths = Set(roots.filter { $0.kind == .sessionWorktree }.map(\.standardizedFullPath))
+        for (key, queue) in sessionWorktreeLookupQueuesByKey
+            where sessionWorktreeLookupIsCurrent(queue, for: key)
+            && !worktreePaths.isDisjoint(with: key.standardizedPhysicalPaths)
+        {
+            latestSessionWorktreeOwnershipGenerationByOwnerID[key.ownerID, default: 0] &+= 1
+        }
+    }
+
+    private static func standardizedSessionWorktreePaths(_ paths: [String]) -> [String] {
+        Set(paths.map { StandardizedPath.absolute(($0 as NSString).expandingTildeInPath) }).sorted()
+    }
+
+    /// The owner's installation, if it's current and serves this binding and exactly these folders.
+    /// `standardizedPaths` comes from `standardizedSessionWorktreePaths`.
+    private func reusableSessionWorktreeOwnership(
+        ownerID: UUID,
+        bindingFingerprint: String,
+        standardizedPaths: [String]
+    ) -> WorkspaceSessionWorktreeOwnershipPreparation? {
+        guard let token = installedSessionWorktreeOwnershipTokenByOwnerID[ownerID],
+              let record = sessionWorktreeOwnershipRecordsByToken[token],
+              record.bindingFingerprint == bindingFingerprint,
+              record.roots.map(\.standardizedPhysicalPath).sorted() == standardizedPaths,
+              sessionWorktreeOwnershipRecordIsCurrent(record)
+        else { return nil }
+        return WorkspaceSessionWorktreeOwnershipPreparation(
+            token: token,
+            bindingFingerprint: bindingFingerprint,
+            roots: record.roots,
+            reusesInstalledOwnership: true
+        )
+    }
+
     func prepareSessionWorktreeOwnership(
         ownerID: UUID,
         bindingFingerprint: String,
@@ -5322,20 +5535,15 @@ actor WorkspaceFileContextStore {
         startupContext: WorktreeStartupContext? = nil,
         initializationHintsByPhysicalRootPath: [String: WorkspaceRootMaterializationHint] = [:]
     ) async throws -> WorkspaceSessionWorktreeOwnershipPreparation {
-        #if DEBUG
-            var receiptConsumptionDecision = WorktreeStartupInstrumentation.ReceiptConsumptionDecision()
-        #endif
-        let standardizedPaths = Array(Set(physicalRootPaths.map {
-            StandardizedPath.absolute(($0 as NSString).expandingTildeInPath)
-        })).sorted()
-        if let installedToken = installedSessionWorktreeOwnershipTokenByOwnerID[ownerID],
-           let installedRecord = sessionWorktreeOwnershipRecordsByToken[installedToken],
-           installedRecord.bindingFingerprint == bindingFingerprint,
-           installedRecord.roots.map(\.standardizedPhysicalPath).sorted() == standardizedPaths,
-           sessionWorktreeOwnershipRecordIsCurrent(installedRecord)
-        {
+        let standardizedPaths = Self.standardizedSessionWorktreePaths(physicalRootPaths)
+        if let installed = reusableSessionWorktreeOwnership(
+            ownerID: ownerID,
+            bindingFingerprint: bindingFingerprint,
+            standardizedPaths: standardizedPaths
+        ) {
             #if DEBUG
                 if let startupContext {
+                    var receiptConsumptionDecision = WorktreeStartupInstrumentation.ReceiptConsumptionDecision()
                     receiptConsumptionDecision.ownershipReused = true
                     receiptConsumptionDecision.finalObservation = .disabled
                     WorktreeStartupInstrumentation.recordReceiptConsumptionDecision(
@@ -5344,16 +5552,31 @@ actor WorkspaceFileContextStore {
                     )
                 }
             #endif
-            return WorkspaceSessionWorktreeOwnershipPreparation(
-                token: installedToken,
-                bindingFingerprint: bindingFingerprint,
-                roots: installedRecord.roots,
-                reusesInstalledOwnership: true
-            )
+            return installed
         }
+        return try await prepareNewSessionWorktreeOwnership(
+            ownerID: ownerID,
+            bindingFingerprint: bindingFingerprint,
+            standardizedPaths: standardizedPaths,
+            startupContext: startupContext,
+            initializationHintsByPhysicalRootPath: initializationHintsByPhysicalRootPath
+        )
+    }
 
-        let generation = (latestSessionWorktreeOwnershipGenerationByOwnerID[ownerID] ?? 0) &+ 1
+    /// Prepares the worktrees under a new generation, for a caller that found no installation to reuse.
+    /// `willCleanUpAfterFailure` runs on this actor when loading the worktrees fails, after the failed token is removed
+    /// and before the cleanup is awaited. It doesn't run if the owner's generation changes before the loading begins.
+    private func prepareNewSessionWorktreeOwnership(
+        ownerID: UUID,
+        bindingFingerprint: String,
+        standardizedPaths: [String],
+        startupContext: WorktreeStartupContext? = nil,
+        initializationHintsByPhysicalRootPath: [String: WorkspaceRootMaterializationHint] = [:],
+        willCleanUpAfterFailure: ((Error) -> Void)? = nil
+    ) async throws -> WorkspaceSessionWorktreeOwnershipPreparation {
+        let generation = nextSessionWorktreeOwnershipGeneration(ownerID: ownerID)
         #if DEBUG
+            var receiptConsumptionDecision = WorktreeStartupInstrumentation.ReceiptConsumptionDecision()
             receiptConsumptionDecision.ownershipReused = false
         #endif
         latestSessionWorktreeOwnershipGenerationByOwnerID[ownerID] = generation
@@ -5735,6 +5958,7 @@ actor WorkspaceFileContextStore {
                 }
             #endif
             let resources = removeSessionWorktreeOwnershipToken(token)
+            willCleanUpAfterFailure?(error)
             await cleanupOrphanedSessionWorktreeResources(resources)
             throw error
         }
@@ -6336,15 +6560,11 @@ actor WorkspaceFileContextStore {
         bindingFingerprint: String,
         physicalRootPaths: Set<String>
     ) -> Bool {
-        guard let token = installedSessionWorktreeOwnershipTokenByOwnerID[ownerID],
-              let record = sessionWorktreeOwnershipRecordsByToken[token],
-              record.bindingFingerprint == bindingFingerprint,
-              Set(record.roots.map(\.standardizedPhysicalPath)) == Set(physicalRootPaths.map {
-                  StandardizedPath.absolute(($0 as NSString).expandingTildeInPath)
-              }),
-              sessionWorktreeOwnershipRecordIsCurrent(record)
-        else { return false }
-        return true
+        reusableSessionWorktreeOwnership(
+            ownerID: ownerID,
+            bindingFingerprint: bindingFingerprint,
+            standardizedPaths: Self.standardizedSessionWorktreePaths(Array(physicalRootPaths))
+        ) != nil
     }
 
     func installedSessionWorktreeRoots(
@@ -6804,7 +7024,8 @@ actor WorkspaceFileContextStore {
                   rootStatesByID[root.rootID]?.root.kind == .sessionWorktree,
                   rootStatesByID[root.rootID]?.root.standardizedFullPath == root.standardizedPhysicalPath
             else { continue }
-            await unloadRoot(id: root.rootID)
+            // This cleans up after a cancelled or displaced preparation. The lookup that follows it loads the root again.
+            await unloadRoots(ids: [root.rootID], endsPendingWorktreeLookups: false)
         }
     }
 
@@ -12518,7 +12739,7 @@ actor WorkspaceFileContextStore {
         await unloadRoots(ids: [rootID])
     }
 
-    func unloadRoots(ids rootIDs: [UUID]) async {
+    func unloadRoots(ids rootIDs: [UUID], endsPendingWorktreeLookups: Bool = true) async {
         var seenRootIDs = Set<UUID>()
         let orderedRootIDs = rootIDs.filter { seenRootIDs.insert($0).inserted }
         guard !orderedRootIDs.isEmpty else { return }
@@ -12622,6 +12843,9 @@ actor WorkspaceFileContextStore {
                 removeCodemapPathFenceToken(id: tokenID)
             }
             statesToUnload.append((rootID, state))
+        }
+        if endsPendingWorktreeLookups {
+            endPendingSessionWorktreeLookups(for: statesToUnload.map(\.state.root))
         }
         for claim in seededAuthorityClaimsToRelease {
             await claim.release()
