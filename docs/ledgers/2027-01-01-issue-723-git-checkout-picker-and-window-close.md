@@ -9,7 +9,7 @@ Base: `main` at `bac1fc876`, build 92. The run started on `0958d53ca`, the port 
 | Item | Outcome | Agent session | Commits |
 | --- | --- | --- | --- |
 | 1. Use the checkout on disk (#723) | done | pair · Orchestrate 1/3: 723 use the checkout on disk; engineer · Refactor: 723 use the checkout on disk | `fix(git): use the checkout that is at a folder now` |
-| 2. Refresh the Git picker (#726) | pending | | |
+| 2. Refresh the Git picker (#726) | done | pair · Orchestrate 2/3: 726 refresh the Git picker; engineer · Refactor: 726 refresh the Git picker | `fix(git): update the Git picker when a checkout appears or goes away` |
 | 3. Stop a closed window's Git status work (#724) | pending | | |
 
 ## 1. Use the checkout on disk (#723)
@@ -37,3 +37,28 @@ Base: `main` at `bac1fc876`, build 92. The run started on `0958d53ca`, the port 
 
 - Evidence: with one part of the change switched off at a time, at least one test failed for each: the two services' reads from disk, the rule for a folder that lost its checkout, and the new check of such a folder.
 - Not checked in this run: the change in the debug app.
+
+## 2. Refresh the Git picker (#726)
+
+- Decision: the folder check that already runs looks for new and removed checkouts, without a new timer. It checks a folder found plain before by its markers on disk, without `jj root` or `git rev-parse`. A repository that only a command can find shows up when the folder is added again. Source: approved plan.
+- Decision: a folder keeps the repository it was resolved to while its checkout is missing. It leaves the picker, and a repository in a parent folder doesn't replace it. Source: approved plan.
+- Decision: a check collects its results aside and stores them all at once. It stores nothing if it was cancelled, if the folders changed, or if a newer check finished first. Source: approved plan.
+- Decision: a removed selection moves to the first repository in workspace order, or to the first folder if none is left. A changed checkout in the selected folder causes one status read, also with Include set to None. Source: approved plan.
+- Decision, differs from the plan: a changed checkout gets its number when the check stores it, not when the check starts. A status read that began during the check could otherwise pass for one of the new checkout. Source: review finding.
+- Decision, not in the plan: the actor remembers which checkout the shown status is of, and the next check reads the status again if that isn't the checkout it finds. This replaced several special cases for cancelled and overlapping reads. Source: review finding.
+- Decision, not in the plan: status reads count in the order in which they started. An older read that finishes late could otherwise bring back the branch from before a switch. Source: review finding.
+- Known limit: `git init` in a subfolder whose parent repository was removed doesn't add it to the picker until the folder is added again, because a folder keeps its resolution. Source: approved plan.
+- Known limit: when a check finds a replaced checkout while a branch switch in it finishes, the label can show the branch from before the switch until the next check.
+- Outside this change: the periodic check doesn't notice a new repository that is nearer to a folder than the one it uses. It doesn't follow a switch between `jj` and Git either, or the removal of `.jj`. Source: approved plan.
+- Decision: the refactor pass gave the actor one function that publishes a status and one that hands out numbers, and a parameter now says whether looking for a repository may run commands. Source: refactor review.
+- Declined from the refactor review: a result type for a check, because the plan settles on an empty list. The reading part of a status refresh stays where it is, because the next item edits it. The actor's record of a checkout isn't merged with the one in `GitService`, which also holds the identity of `.git` on disk. A cache of path mappings saves too little. Source: orchestrator judgment.
+- Evidence: 53 tests in 9 suites pass on the final code, and the app builds. This item adds nine tests and extends the builders they share.
+- Evidence: what the picker's model shows when the periodic check finds the change, with the old code and with this change:
+
+  | Change on disk | Old code | This change |
+  | --- | --- | --- |
+  | A second folder gets a repository | only the first one | both, in workspace order |
+  | The last checkout is removed | the removed one, still selected, with its branch | no repository and no branch |
+
+- Evidence: in each of 23 runs with one part of the change switched off, at least one check failed. Two of the runs also switched off the part that would have hidden the fault. The tests in this commit cover fourteen of the runs. Temporary checks, deleted afterwards, covered the other nine.
+- Not checked in this run: the change in the debug app. `jj` isn't installed on this Mac, so a repository that only `jj` finds was checked by reading the code.
