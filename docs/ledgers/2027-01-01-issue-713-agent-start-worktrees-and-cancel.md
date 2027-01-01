@@ -7,7 +7,7 @@ A refused `agent_run` start can leave a Git branch that blocks the corrected ret
 | Item | Outcome | Agent session | Commits |
 | --- | --- | --- | --- |
 | 1. Check parameters before creating a worktree (#713) | done | pair · Orchestrate 1/4; engineer · Refactor | `fix(mcp): check agent start parameters before creating a worktree` |
-| 2. Save the Agent tab through two edits (#704) | pending | | |
+| 2. Save the Agent tab through two edits (#704) | done | pair · Orchestrate 2/4; engineer · Refactor | `fix(agent): save an agent start through two edits that interrupt it` |
 | 3. Share a worktree's first load between starts (#695) | pending | | |
 | 4. Cancel the work that was there on arrival (#721) | pending | | |
 
@@ -26,3 +26,13 @@ A refused `agent_run` start can leave a Git branch that blocks the corrected ret
 - Evidence: in a temporary repository, the removal commands from the refusal removed a clean worktree and a branch whose name has a quote and a dollar sign. A start with the same name worked after that. Git refused to remove a worktree with a local change and to delete an unmerged branch.
 - Deferred, no issue yet: if binding the new worktree fails, the start still returns its bare error without the worktree's path, as it did before this change.
 - Deferred, no issue yet: many tests build an OpenCode snapshot by hand. A shared builder would touch tests outside this change.
+
+## 2. Save the Agent tab through two edits (#704)
+
+- Decision: the two saves that an agent start waits for, in a new tab and in an open one, may start over twice if the workspace changes before the write. Every other save keeps its one retry. Source: approved plan.
+- Decision: the number of retries is an argument, `preparationRetryCount`, and the save's source name doesn't set it. Source: approved plan. Both saves go through one method, `saveForAgentAdmission`, so the number and its reason are in one place. Source: refactor review.
+- Decision: a third change still refuses the start, so that a start can't wait for as long as someone types. Source: approved plan.
+- Decision: a start goes through if its tab and session are in the saved file, also when the last attempt met another change. That check is older than this change and stays. Source: approved plan, raised again in the review.
+- Evidence: 156 tests in four suites pass (`ConcurrentSameWorkspaceAgentRunAdmissionTests` 48, `AgentAdmissionRecoveryTests` 41, `PromptEditSaveTests` 57, `WorkspaceDuplicateCleanupTests` 10), and the product builds. With one retry, as before, a start that two edits interrupt is refused and nothing is dispatched, in a new tab and in an open one. With three retries for a start, or two for ordinary saves, the tests of those limits fail.
+- Evidence: in one-time runs, a start whose file can't be written was refused without a dispatch, and the file didn't change. An edit during the write stayed unsaved, and the next save stored it.
+- Deferred, no issue yet: some settings of the visible tab, such as its selected prompts, reach the workspace only when a save captures the tab. If one changes while a save is being prepared, the save starts over without it, and the workspace counts as saved until something else changes. Every save that starts over did this before. An agent start can now do it in its second attempt too, where it was refused before.

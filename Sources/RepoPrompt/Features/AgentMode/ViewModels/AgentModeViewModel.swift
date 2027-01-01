@@ -10055,10 +10055,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
 
             try Task.checkCancellation()
-            let persistence = await workspaceManager.pollAndSaveStateWithOutcomeAsync(
+            let persistence = await workspaceManager.saveForAgentAdmission(
                 workspaceID: expectedWorkspaceID,
-                source: WorkspaceSaveSource("agentSessionLifecycleExistingTabAdmission"),
-                allowRetainedAgentAdmissionRecoveryRetry: false
+                source: WorkspaceSaveSource("agentSessionLifecycleExistingTabAdmission")
             )
             #if DEBUG
                 await test_afterProvisionalExistingTabBindingInstalled?()
