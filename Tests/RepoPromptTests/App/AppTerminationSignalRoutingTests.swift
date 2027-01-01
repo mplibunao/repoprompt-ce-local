@@ -1,5 +1,5 @@
+import AppKit
 import Darwin
-import Foundation
 @testable import RepoPromptApp
 import XCTest
 
@@ -121,6 +121,70 @@ final class AppTerminationSignalRoutingTests: XCTestCase {
         signalCallbackReturned = true
         await fulfillment(of: [terminationRequested], timeout: 1)
         XCTAssertTrue(requestObservedCallbackReturn)
+    }
+
+    @MainActor
+    func testAQuitWithNothingAtRiskAsksNothing() {
+        let coordinator = AppQuitCoordinator()
+        coordinator.findReadOnlyEdits = { ([:], nil) }
+        coordinator.presentConfirmation = { _ in
+            XCTFail("nothing is at risk")
+            return .abort
+        }
+        var shutdowns = 0
+
+        XCTAssertEqual(coordinator.admitTermination { shutdowns += 1 }, .terminateLater)
+        XCTAssertEqual(shutdowns, 1)
+    }
+
+    @MainActor
+    func testSignalTerminationDoesNotAskForReadOnlyConsent() {
+        let coordinator = AppQuitCoordinator()
+        coordinator.findReadOnlyEdits = { ([UUID(): "Draft"], nil) }
+        var (questions, interruptions, shutdowns) = (0, 0, 0)
+        let quit = { coordinator.admitTermination { shutdowns += 1 } }
+        coordinator.interruptConfirmation = { interruptions += 1 }
+        coordinator.presentConfirmation = { _ in
+            questions += 1
+            return .alertSecondButtonReturn
+        }
+
+        // AppKit can refuse a signal's quit before it asks the app. The next quit then asks as usual.
+        coordinator.terminateOnSignal {}
+        XCTAssertEqual(quit(), .terminateCancel)
+        coordinator.terminateOnSignal { XCTAssertEqual(quit(), .terminateLater) }
+        XCTAssertEqual(questions, 1)
+        XCTAssertEqual(interruptions, 0)
+
+        coordinator.terminateOnSignal { XCTFail("the shutdown has begun") }
+        XCTAssertEqual(quit(), .terminateLater)
+        XCTAssertEqual(shutdowns, 1)
+    }
+
+    @MainActor
+    func testSignalTerminationEndsAnOpenReadOnlyConsentQuestion() {
+        let coordinator = AppQuitCoordinator()
+        coordinator.findReadOnlyEdits = { ([UUID(): "Draft"], nil) }
+        var (questions, interruptions, shutdowns) = (0, 0, 0)
+        let quit = { coordinator.admitTermination { shutdowns += 1 } }
+        coordinator.interruptConfirmation = { interruptions += 1 }
+        // The presenter and the coordinator hold each other.
+        defer { coordinator.presentConfirmation = { _ in .abort } }
+        coordinator.presentConfirmation = { _ in
+            questions += 1
+            coordinator.terminateOnSignal {
+                XCTFail("terminate during the question ends the app at once, without the saves")
+            }
+            return .abort
+        }
+
+        XCTAssertEqual(quit(), .terminateLater)
+        XCTAssertEqual(questions, 1)
+        XCTAssertEqual(interruptions, 1)
+
+        coordinator.terminateOnSignal { XCTFail("the shutdown has begun") }
+        XCTAssertEqual(quit(), .terminateLater)
+        XCTAssertEqual(shutdowns, 1)
     }
 }
 

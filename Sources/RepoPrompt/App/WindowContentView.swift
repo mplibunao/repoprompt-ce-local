@@ -21,13 +21,17 @@ struct WindowContentView: View {
     )
 
     var body: some View {
-        ContentView(windowState: windowState)
-            .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
-            .debugBuildWindowEdge()
-            .environmentObject(windowState) // If your subviews need it
-            .environment(\.windowIsPresentationVisible, windowState.isPresentationVisible)
-            .environmentObject(sparkleManager)
-            .environmentObject(versionManager) // Pass versionManager to ContentView
+        VStack(spacing: 0) {
+            ContentView(windowState: windowState)
+                .safeAreaInset(edge: .top) { GlobalSettingsPersistenceBlockBanner(allowsSessionDismissal: true) }
+            // The split view's columns don't make room for an inset around them, so this banner has its own row.
+            ReadOnlyWorkspaceBanner(manager: windowState.workspaceManager)
+        }
+        .debugBuildWindowEdge()
+        .environmentObject(windowState) // If your subviews need it
+        .environment(\.windowIsPresentationVisible, windowState.isPresentationVisible)
+        .environmentObject(sparkleManager)
+        .environmentObject(versionManager) // Pass versionManager to ContentView
         #if DEBUG
             .environment(\.agentTranscriptProbeWindowID, windowState.windowID)
         #endif
@@ -81,6 +85,24 @@ struct WindowContentView: View {
             .sheet(isPresented: $versionManager.shouldShowVersionPopup) {
                 VersionPopupView(isPresented: $versionManager.shouldShowVersionPopup)
             }
+    }
+}
+
+private struct ReadOnlyWorkspaceBanner: View {
+    @ObservedObject var manager: WorkspaceManagerViewModel
+
+    var body: some View {
+        if let warning = manager.readOnlyWorkspaceWarning {
+            Label {
+                Text(warning).fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            }
+            .font(.callout)
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.orange.opacity(0.12))
+        }
     }
 }
 

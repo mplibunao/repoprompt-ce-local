@@ -465,6 +465,7 @@ final class DomainWorkspacePresentationBridge {
                 revisionsByWorkspaceID: revisions,
                 digestsByWorkspaceID: nextDigests,
                 healthByWorkspaceID: nextHealth,
+                catalogHealth: snapshot.health,
                 catalogRevision: snapshot.catalogRevision,
                 publicationSequence: snapshot.publicationSequence
             )
@@ -514,6 +515,7 @@ final class DomainWorkspacePresentationBridge {
             revisionsByWorkspaceID: revisions,
             digestsByWorkspaceID: nextDigests,
             healthByWorkspaceID: nextHealth,
+            catalogHealth: snapshot.health,
             catalogRevision: snapshot.catalogRevision,
             preferredActiveWorkspaceID: workspaceManager?.activeWorkspaceID,
             publicationSequence: snapshot.publicationSequence

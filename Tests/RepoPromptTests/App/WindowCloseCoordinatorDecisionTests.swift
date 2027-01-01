@@ -51,7 +51,11 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
         for testCase in cases {
             XCTAssertEqual(
-                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: testCase.authorization),
+                WindowCloseCoordinator.decide(
+                    snapshot: testCase.snapshot,
+                    authorization: testCase.authorization,
+                    readOnlyEdits: [UUID(): "Draft"]
+                ),
                 .allow,
                 testCase.name
             )
@@ -92,9 +96,41 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
         for testCase in cases {
             XCTAssertEqual(
-                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: nil),
+                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: nil, readOnlyEdits: [:]),
                 testCase.expected,
                 testCase.name
+            )
+        }
+    }
+
+    func testConfirmationNamesReadOnlyWorkspacesWithEdits() {
+        let running = activity(id: "a-session", count: 1, singular: "active agent session", plural: "active agent sessions")
+        let advice = "Closing this window may lose unsaved edits. Cancel and copy them first."
+        let cases: [(names: [String], activeItems: [WindowCloseActivityItem], message: String, button: String)] = [
+            (["Draft"], [], "Draft is read-only. \(advice)", "Close Anyway"),
+            (["Notes", "Draft"], [], "Draft and Notes are read-only. \(advice)", "Close Anyway"),
+            (["Notes", "Draft", "Draft"], [], "Draft, Draft, and Notes are read-only. \(advice)", "Close Anyway"),
+            (
+                ["Draft"],
+                [running],
+                "Closing this window will terminate 1 active agent session. Draft is read-only. \(advice)",
+                "Close and End Sessions"
+            )
+        ]
+
+        for testCase in cases {
+            XCTAssertEqual(
+                WindowCloseCoordinator.decide(
+                    snapshot: makeSnapshot(activeItems: testCase.activeItems),
+                    authorization: nil,
+                    readOnlyEdits: Dictionary(uniqueKeysWithValues: testCase.names.map { (UUID(), $0) })
+                ),
+                .confirm(WindowCloseConfirmation(
+                    title: "Close Window?",
+                    message: testCase.message,
+                    confirmButtonTitle: testCase.button
+                )),
+                testCase.message
             )
         }
     }
@@ -113,7 +149,7 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
         for testCase in cases {
             XCTAssertEqual(
-                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: nil),
+                WindowCloseCoordinator.decide(snapshot: testCase.snapshot, authorization: nil, readOnlyEdits: [:]),
                 testCase.expected,
                 testCase.name
             )
@@ -211,7 +247,7 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
 
             let impact = try XCTUnwrap(snapshot)
             XCTAssertEqual(
-                WindowCloseCoordinator.decide(snapshot: impact, authorization: nil),
+                WindowCloseCoordinator.decide(snapshot: impact, authorization: nil, readOnlyEdits: [:]),
                 .confirm(activeWorkConfirmation("1 active agent session")),
                 "Creating one worktree for two tabs must count once"
             )
@@ -319,6 +355,53 @@ final class WindowCloseCoordinatorPolicyTests: XCTestCase {
             await state.tearDown()
             window.close()
         }
+    }
+
+    /// AppKit ends the sheet with `.abort` as soon as the user quits, before it asks the app about the quit. The test
+    /// sends that answer itself, and the run loop's modal and default modes stand in for the open quit question and for
+    /// the time after it.
+    func testACanceledQuitBringsTheCloseQuestionBack() {
+        _ = NSApplication.shared
+        let state = MCPWindowTestSupport.makeWindowWithoutAutoStart()
+        let window = makeTestWindow()
+        state.attachWindow(window)
+        addTeardownBlock { @MainActor in
+            state.attachWindow(nil)
+            await state.tearDown()
+            window.close()
+        }
+        var questions: [(confirmation: WindowCloseConfirmation, answer: @MainActor (NSApplication.ModalResponse) -> Void)] = []
+        state.closeCoordinator.presentConfirmation = { confirmation, _, answer in
+            questions.append((confirmation, answer))
+            return nil
+        }
+        let runs = [UUID(), UUID()]
+        let agent = state.agentModeViewModel
+        agent.setAgentRunActive(runs[0], isActive: true)
+        window.performClose(nil)
+
+        questions.last?.answer(.abort)
+        agent.setAgentRunActive(runs[1], isActive: true)
+        RunLoop.main.run(mode: .modalPanel, before: Date())
+        XCTAssertEqual(questions.count, 1, "while the quit question is open")
+        RunLoop.main.run(mode: .default, before: Date())
+        XCTAssertEqual(
+            questions.map(\.confirmation),
+            [activeWorkConfirmation("1 active agent session"), activeWorkConfirmation("2 active agent sessions")]
+        )
+
+        questions.last?.answer(.abort)
+        runs.forEach { agent.setAgentRunActive($0, isActive: false) }
+        RunLoop.main.run(mode: .default, before: Date())
+        XCTAssertEqual(questions.count, 2, "with nothing at risk anymore")
+        XCTAssertFalse(state.isClosing, "A canceled quit must not close the window.")
+
+        agent.setAgentRunActive(runs[0], isActive: true)
+        window.performClose(nil)
+        questions.last?.answer(.abort)
+        state.requestClose(authorization: .workspaceDelete)
+        RunLoop.main.run(mode: .default, before: Date())
+        XCTAssertEqual(questions.count, 3, "after the window closed")
     }
 
     private func makeTestWindow() -> CloseTestWindow {

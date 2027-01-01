@@ -161,6 +161,7 @@ import XCTest
                 revisionsByWorkspaceID: [:],
                 digestsByWorkspaceID: [:],
                 healthByWorkspaceID: [:],
+                catalogHealth: .writable,
                 catalogRevision: 1,
                 preferredActiveWorkspaceID: ephemeral.id,
                 publicationSequence: 1
