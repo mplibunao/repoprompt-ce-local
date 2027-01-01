@@ -56,11 +56,6 @@ public actor VCSService {
     /// Key: repo root path, Value: backend kind.
     private var backendKindCache: [String: VCSBackendKind] = [:]
 
-    /// Cache of Git repository layouts (for worktree awareness).
-    /// Key: repo root path, Value: resolved layout
-    /// Only populated for confirmed Git repos; absence means not yet resolved.
-    private var gitLayoutCache: [String: GitRepositoryLayout] = [:]
-
     /// Whether jj is available on this system (cached after first check).
     private var _jjAvailable: Bool?
 
@@ -189,7 +184,6 @@ public actor VCSService {
     public func clearCache() {
         resolvedRepoCache.removeAll()
         backendKindCache.removeAll()
-        gitLayoutCache.removeAll()
     }
 
     /// Remove a specific path from the cache.
@@ -203,13 +197,11 @@ public actor VCSService {
         // Remove caches for the input path
         resolvedRepoCache.removeValue(forKey: path)
         backendKindCache.removeValue(forKey: path)
-        gitLayoutCache.removeValue(forKey: path)
 
         // Also remove caches for the resolved root if different
         if let rootPath, rootPath != path {
             resolvedRepoCache.removeValue(forKey: rootPath)
             backendKindCache.removeValue(forKey: rootPath)
-            gitLayoutCache.removeValue(forKey: rootPath)
         }
     }
 
@@ -234,19 +226,7 @@ public actor VCSService {
             return nil
         }
 
-        // Check cache first
-        if let cached = gitLayoutCache[rootPath] {
-            return cached
-        }
-
-        // Resolve layout
-        guard let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: rootURL) else {
-            return nil
-        }
-
-        // Cache and return
-        gitLayoutCache[rootPath] = layout
-        return layout
+        return GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: rootURL)
     }
 
     // MARK: - Detection Logic
@@ -266,11 +246,7 @@ public actor VCSService {
         }
 
         while currentURL.path != "/", currentURL.path != "" {
-            let jjPath = currentURL.appendingPathComponent(".jj").path
-            let gitPath = currentURL.appendingPathComponent(".git").path
-
-            let hasJJ = fm.fileExists(atPath: jjPath)
-            let hasGit = fm.fileExists(atPath: gitPath)
+            let hasJJ = fm.fileExists(atPath: currentURL.appendingPathComponent(".jj").path)
 
             // Policy: prefer jj when both exist (jj colocates with git)
             if hasJJ,
@@ -281,28 +257,9 @@ public actor VCSService {
                 // If jj not available but .jj exists, fall through to git check
             }
 
-            if hasGit {
-                // For .git files (worktrees/submodules), verify it's a valid gitfile
-                // before treating as a Git repo. This avoids false positives from
-                // arbitrary files named .git.
-                var isGitDir: ObjCBool = false
-                _ = fm.fileExists(atPath: gitPath, isDirectory: &isGitDir)
-
-                if isGitDir.boolValue {
-                    // .git is a directory - definitely a Git repo
-                    let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: currentURL)
-                    if let layout {
-                        gitLayoutCache[currentURL.standardizedFileURL.path] = layout
-                    }
-                    return VCSResolvedRepo(rootURL: currentURL, backendKind: .git)
-                } else {
-                    // .git is a file - only treat as Git if it's a valid gitfile
-                    if let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: currentURL) {
-                        gitLayoutCache[currentURL.standardizedFileURL.path] = layout
-                        return VCSResolvedRepo(rootURL: currentURL, backendKind: .git)
-                    }
-                    // Invalid gitfile - continue searching up the tree
-                }
+            // An arbitrary file named .git isn't a checkout, so the search continues in the parent folder.
+            if GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: currentURL) != nil {
+                return VCSResolvedRepo(rootURL: currentURL, backendKind: .git)
             }
 
             // A folder below a known root belongs to that root.
@@ -331,10 +288,6 @@ public actor VCSService {
         // Try git
         let git = gitBackend()
         if let root = try? await git.findRepoRoot(from: url) {
-            // Cache the Git layout for worktree awareness
-            if let layout = GitRepositoryLayoutResolver.resolve(atWorkTreeRoot: root) {
-                gitLayoutCache[root.standardizedFileURL.path] = layout
-            }
             return VCSResolvedRepo(rootURL: root, backendKind: .git)
         }
 

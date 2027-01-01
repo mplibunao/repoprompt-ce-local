@@ -28,8 +28,8 @@ actor GitBackend: VCSBackend {
         await gitService.isGitRepository(at: url)
     }
 
-    func cacheLayout(ofCheckoutAt root: URL) async {
-        await gitService.cacheLayout(ofCheckoutAt: root)
+    func rememberCheckout(at root: URL) async {
+        await gitService.rememberCheckout(at: root)
     }
 
     // MARK: - Reference Operations
