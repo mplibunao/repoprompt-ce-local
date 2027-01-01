@@ -80,7 +80,7 @@ final class GitViewModel: ObservableObject {
         forStandardizedRootPath path: String
     ) {
         let key = CheckoutPathIdentity.canonicalPathOrOriginal(path)
-        guard acceptContextRead(readNumber, forKey: key) else { return }
+        guard !isPreparingForWindowClose, acceptContextRead(readNumber, forKey: key) else { return }
         if let context {
             guard gitWorktreeContextsByRootPath[key] != context else { return }
             var next = gitWorktreeContextsByRootPath
@@ -204,7 +204,7 @@ final class GitViewModel: ObservableObject {
     }
 
     private func apply(_ snapshot: GitStatusActor.GitStatusSnapshot) {
-        guard isCurrent(snapshot) else { return }
+        guard !isPreparingForWindowClose, isCurrent(snapshot) else { return }
 
         let filesChanged = snapshot.unstagedFiles != unstagedFiles
 
@@ -283,6 +283,7 @@ final class GitViewModel: ObservableObject {
         generation: Int,
         rootPath: String?
     ) {
+        guard !isPreparingForWindowClose else { return }
         let rebuildGeneration = supersedeResolvedStateRebuild()
 
         guard let fileManager, let baseRootPath else {
@@ -646,6 +647,7 @@ final class GitViewModel: ObservableObject {
 
     func shutdownForWindowClose() async {
         prepareForWindowClose()
+        await statusActor.shutdown()
         let tasks = pendingWindowCloseTasks
         for task in tasks {
             await task.value
@@ -766,6 +768,7 @@ final class GitViewModel: ObservableObject {
     }
 
     func fetchUnstagedFiles(trigger: GitStatusActor.Trigger) async {
+        guard !isPreparingForWindowClose else { return }
         if trigger == .explicitRefresh || trigger == .popoverOpen {
             resetGitContextRefreshBackoff()
         }
@@ -787,7 +790,7 @@ final class GitViewModel: ObservableObject {
         // Delegate to actor - snapshot will arrive via statusStream
         await statusActor.refresh(trigger: trigger)
 
-        if showLoading {
+        if showLoading, !isPreparingForWindowClose {
             isLoadingStatus = false
         }
     }
@@ -861,6 +864,7 @@ final class GitViewModel: ObservableObject {
     }
 
     private func pauseFilteringTemporarily() async {
+        guard !isPreparingForWindowClose else { return }
         isFilteringPaused = true
 
         searchDebounceTask?.cancel()

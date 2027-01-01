@@ -133,12 +133,29 @@ actor GitStatusActor {
     /// The read and the checkout that the last published status of a root is of. The checkout is nil if the root had none.
     private var publishedStatus: (readNumber: Int, rootPath: String, checkout: Checkout?)?
     private var latestSnapshot: GitStatusSnapshot?
+    private var activeRefreshes = 0
+    private var refreshDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    #if DEBUG
+        private var test_refreshDrainStarted: (@Sendable () -> Void)?
+    #endif
 
     private var pollingTask: Task<Void, Never>?
+    private var waitForNextPoll: @Sendable () async throws -> Void = {
+        try await Task.sleep(nanoseconds: 5_000_000_000)
+    }
+
+    /// Set for good when the window closes.
+    private var isShutDown = false
+
+    /// Work that a closed window left running ends like cancelled work, without storing or publishing its result.
+    private var isStopped: Bool {
+        isShutDown || Task.isCancelled
+    }
 
     /// Timestamp of last fetch to throttle network calls
     private var lastFetchTime: Date?
     private let fetchThrottleInterval: TimeInterval = 30 // seconds
+    private var activeFetches: Set<Task<Void, any Error>> = []
 
     /// AsyncStream for consumers
     private var statusContinuation: AsyncStream<GitStatusSnapshot>.Continuation?
@@ -154,6 +171,10 @@ actor GitStatusActor {
     }
 
     private func setStatusContinuation(_ continuation: AsyncStream<GitStatusSnapshot>.Continuation) {
+        guard !isShutDown else {
+            continuation.finish()
+            return
+        }
         statusContinuation = continuation
         if let snap = latestSnapshot {
             continuation.yield(snap)
@@ -174,9 +195,10 @@ actor GitStatusActor {
     // MARK: - Root Management
 
     /// Checks every workspace root and returns what it found, in workspace order.
-    /// The result is empty if the check was cancelled or overtaken by a newer check or another list of roots.
+    /// The result is empty if the check was cancelled, overtaken by a newer check or another list of roots, or ended
+    /// by the close of the window.
     func updateRoots(_ roots: [String]) async -> [RepoDetection] {
-        guard !Task.isCancelled else { return [] }
+        guard !isStopped else { return [] }
         let checkNumber = nextSequenceNumber()
         let removedRoots = Set(workspaceRoots).subtracting(roots)
         if workspaceRoots != roots {
@@ -186,7 +208,7 @@ actor GitStatusActor {
         }
         let listNumber = rootListNumber
         func isCurrent() -> Bool {
-            !Task.isCancelled && rootListNumber == listNumber && lastAcceptedCheckNumber <= checkNumber
+            !isStopped && rootListNumber == listNumber && lastAcceptedCheckNumber <= checkNumber
         }
 
         for root in removedRoots {
@@ -275,13 +297,13 @@ actor GitStatusActor {
     }
 
     /// Stores what a read found, unless a read that started later is already stored.
-    /// A cancelled read isn't stored because its context can lack the branch.
+    /// A stopped read isn't stored. The context of a cancelled one can lack the branch.
     private func storeGitWorktreeContext(
         _ context: GitWorktreeContextSummary?,
         readNumber: Int,
         forRootPath rootPath: String
     ) {
-        guard !Task.isCancelled, var info = rootInfos[rootPath] else { return }
+        guard !isStopped, var info = rootInfos[rootPath] else { return }
         info.acceptContext(context, readNumber: readNumber)
         rootInfos[rootPath] = info
     }
@@ -345,6 +367,7 @@ actor GitStatusActor {
     /// Selections from separate tasks can arrive in another order. With `changeNumber`, an older one is ignored.
     /// A newer one always reads the status, because the model drops a root's snapshots while another is selected.
     func setSelectedRoot(_ rootPath: String?, changeNumber: Int? = nil) async {
+        guard !isShutDown else { return }
         if let changeNumber {
             guard lastSelectionChangeNumber < changeNumber else { return }
             lastSelectionChangeNumber = changeNumber
@@ -358,7 +381,7 @@ actor GitStatusActor {
     // MARK: - Mode & Branch Management
 
     func setInclusionMode(_ mode: GitDiffInclusionMode) async {
-        guard inclusionMode != mode else { return }
+        guard !isShutDown, inclusionMode != mode else { return }
         inclusionMode = mode
 
         if mode == .none {
@@ -370,7 +393,7 @@ actor GitStatusActor {
     }
 
     func setSelectedDiffBranch(_ branch: String) async {
-        guard selectedDiffBranch != branch else { return }
+        guard !isShutDown, selectedDiffBranch != branch else { return }
         selectedDiffBranch = branch
         await refresh(trigger: .branchChanged)
     }
@@ -400,6 +423,8 @@ actor GitStatusActor {
         let rootURL = URL(fileURLWithPath: rootPath)
         let result = try await vcsService.switchGitBranch(request, at: rootURL)
         let readNumber = nextSequenceNumber()
+        // After the close nobody uses the new context, so it isn't read.
+        guard !isShutDown else { return (result, nil, readNumber) }
         let context = await vcsService.gitWorktreeContext(for: rootURL)
         for key in rootInfoKeys(matching: rootPath, context: context) {
             storeGitWorktreeContext(context, readNumber: readNumber, forRootPath: key)
@@ -473,28 +498,31 @@ actor GitStatusActor {
 
     // MARK: - Fetch Management
 
-    /// Fetch from remotes if enough time has passed since last fetch
-    /// Returns true if fetch was performed, false if throttled
-    @discardableResult
-    private func fetchIfNeeded(at repoURL: URL) async -> Bool {
+    /// Fetches from the remotes, unless the work is stopped or a fetch ended less than `fetchThrottleInterval` ago.
+    /// A failed or cancelled fetch counts too, so that an unreachable remote isn't asked again at once.
+    private func fetchIfNeeded(at repoURL: URL) async {
+        guard !isStopped else { return }
+
         // Check if we should throttle
         if let lastFetch = lastFetchTime,
            Date().timeIntervalSince(lastFetch) < fetchThrottleInterval
         {
-            return false
+            return
         }
 
-        // Perform fetch
-        do {
+        // Perform fetch. It has its own task so that the close of the window can cancel it: a slow network must not
+        // hold up the close, which waits for the refresh that asked for the fetch.
+        let fetch = Task { [vcsService] in
             try await vcsService.fetch(at: repoURL)
-            lastFetchTime = Date()
-            return true
-        } catch {
-            // Fetch failed (maybe no network), but don't block the rest of the operation
-            // Just update timestamp to avoid retrying too frequently
-            lastFetchTime = Date()
-            return false
         }
+        activeFetches.insert(fetch)
+        defer { activeFetches.remove(fetch) }
+        try? await withTaskCancellationHandler {
+            try await fetch.value
+        } onCancel: {
+            fetch.cancel()
+        }
+        lastFetchTime = Date()
     }
 
     /// Check if a branch name looks like a remote branch (contains "/")
@@ -505,8 +533,8 @@ actor GitStatusActor {
     // MARK: - Status Refresh
 
     /// Publishes the status of the selected root. If its checkout is replaced during the read, the new one is read.
-    /// Nil if the read was cancelled or the root left the workspace. Also nil if a newer read is already published,
-    /// or is on its way because another root or comparison was selected.
+    /// Nil if the read was cancelled, the window closed or the root left the workspace. Also nil if a newer read is
+    /// already published, or is on its way because another root or comparison was selected.
     @discardableResult
     func refresh(trigger: Trigger) async -> GitStatusSnapshot? {
         // The poll doesn't list worktrees. It publishes the summary that the last read stored.
@@ -514,6 +542,16 @@ actor GitStatusActor {
     }
 
     private func refresh(trigger: Trigger, listsWorktrees: Bool) async -> GitStatusSnapshot? {
+        guard !isStopped else { return nil }
+        activeRefreshes += 1
+        defer {
+            activeRefreshes -= 1
+            if activeRefreshes == 0 {
+                let waiters = refreshDrainWaiters
+                refreshDrainWaiters.removeAll()
+                waiters.forEach { $0.resume() }
+            }
+        }
         guard let rootPath = selectedRootPath else {
             return publishEmptyStatus(at: nil, trigger: trigger)
         }
@@ -539,6 +577,7 @@ actor GitStatusActor {
         if trigger == .popoverOpen {
             await fetchIfNeeded(at: repoURL)
         }
+        guard !isStopped else { return nil }
 
         // Taken after the fetch, which is long enough for another checkout to take the folder.
         let checkout = Checkout(at: resolvedRepo)
@@ -592,6 +631,7 @@ actor GitStatusActor {
         if listsWorktrees {
             await storeGitWorktreeContext(gitWorktreeContextTask, readNumber: readNumber, forRootPath: rootPath)
         }
+        guard !isStopped else { return nil }
 
         // Ahead/behind for non-tag branches (only when comparing to a branch, not HEAD)
         if diffBranch != "HEAD" {
@@ -631,7 +671,7 @@ actor GitStatusActor {
         }
 
         // The reads above suspend, so their result counts only if nothing newer came in between.
-        guard !Task.isCancelled, (publishedStatus?.readNumber ?? 0) < readNumber,
+        guard !isStopped, (publishedStatus?.readNumber ?? 0) < readNumber,
               selectedRootPath == rootPath, selectedDiffBranch == diffBranch,
               let storedInfo = rootInfos[rootPath]
         else { return nil }
@@ -704,12 +744,12 @@ actor GitStatusActor {
     // MARK: - Polling
 
     private func startPollingIfNeeded() {
-        guard pollingTask == nil, inclusionMode != .none else { return }
+        guard !isShutDown, pollingTask == nil, inclusionMode != .none else { return }
 
         pollingTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
-                if Task.isCancelled {
+                try? await waitForNextPoll()
+                if isStopped {
                     break
                 }
 
@@ -725,9 +765,49 @@ actor GitStatusActor {
     }
 
     func restartPollingIfNeeded() {
+        guard !isShutDown else { return }
         stopPolling()
         startPollingIfNeeded()
     }
+
+    // MARK: - Shutdown
+
+    /// Ends the work of a closed window. Returns when the poll and every refresh that had begun have ended, for each
+    /// caller and even if the caller is cancelled. Later events change nothing.
+    func shutdown() async {
+        isShutDown = true
+        pollingTask?.cancel()
+        activeFetches.forEach { $0.cancel() }
+        statusContinuation?.finish()
+        statusContinuation = nil
+        // The handle stays until the poll has ended, so that another caller waits for it too.
+        await pollingTask?.value
+        pollingTask = nil
+        // A refresh can also belong to an observer, or to a poll whose handle a mode change has cleared.
+        if activeRefreshes > 0 {
+            await withCheckedContinuation { continuation in
+                refreshDrainWaiters.append(continuation)
+                #if DEBUG
+                    test_refreshDrainStarted?()
+                #endif
+            }
+        }
+    }
+
+    #if DEBUG
+        func test_setRefreshDrainStarted(_ callback: (@Sendable () -> Void)?) {
+            test_refreshDrainStarted = callback
+        }
+
+        func test_setPollingWait(_ wait: @escaping @Sendable () async throws -> Void) {
+            precondition(pollingTask == nil && !isShutDown)
+            waitForNextPoll = wait
+        }
+
+        var test_pollingTask: Task<Void, Never>? {
+            pollingTask
+        }
+    #endif
 
     // MARK: - Diff Generation
 
@@ -761,6 +841,7 @@ actor GitStatusActor {
         if isRemoteBranch(effectiveBranch) {
             await fetchIfNeeded(at: repoURL)
         }
+        guard !isStopped else { return nil }
 
         let scope: GitDiffScope = (inclusionMode == .all) ? .all : .selected
         let selectedAbs = (inclusionMode == .selectedFiles) ? selectedAbsolutePaths : []

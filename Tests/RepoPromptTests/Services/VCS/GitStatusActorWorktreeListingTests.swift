@@ -354,11 +354,56 @@ final class GitStatusActorWorktreeListingTests: XCTestCase {
         await statusActor.setInclusionMode(.none)
     }
 
+    func testShutdownWaitsForAnExplicitRefreshAndDiscardsItsResult() async throws {
+        let fixture = try ReviewGitRepositoryFixture(name: "WorktreeListing")
+        let main = try fixture.makeRepository(named: "main", files: ["a.txt": "a"])
+        let gate = fixture.sandbox.appendingPathComponent("gate")
+        defer { try? FileManager.default.removeItem(at: gate) }
+        let admission = GitProcessAdmissionController(globalLimit: 8, perRepositoryLimit: 8)
+        let statusActor = GitStatusActor(
+            vcsService: makeVCSService(holdingSecondListingIn: main, whileExists: gate, admission: admission)
+        )
+        // With the folder already selected, the check lists once and reads the status without another listing.
+        await statusActor.setSelectedRoot(main.path)
+        _ = await statusActor.updateRoots([main.path])
+        let statusBefore = await statusActor.getLatestSnapshot()
+        XCTAssertEqual(statusBefore?.currentBranch, "main")
+
+        try Data().write(to: gate)
+        let refresh = Task { await statusActor.refresh(trigger: .explicitRefresh) }
+        try await waitUntil { self.listings.values.count == 2 }
+        let waitingCallers = CodemapLockedValues<Void>()
+        await statusActor.test_setRefreshDrainStarted { waitingCallers.append(()) }
+        let commandsRunningAtReturn = CodemapLockedValues<Int>()
+        let callers = (0 ..< 2).map { _ in
+            Task {
+                await statusActor.shutdown()
+                await commandsRunningAtReturn.append(admission.snapshot().activeGlobal)
+            }
+        }
+        try await waitUntil { waitingCallers.values.count + commandsRunningAtReturn.values.count == 2 }
+        callers[0].cancel()
+        try FileManager.default.removeItem(at: gate)
+        let lateStatus = await refresh.value
+        for caller in callers {
+            await caller.value
+        }
+
+        XCTAssertEqual(commandsRunningAtReturn.values, [0, 0])
+        XCTAssertNil(lateStatus)
+        let statusAfter = await statusActor.getLatestSnapshot()
+        XCTAssertEqual(statusAfter?.generation, statusBefore?.generation)
+    }
+
     /// Records the folder of every Git command and of every `git worktree list`. The second listing in `heldFolder`
     /// waits while `gate` exists. The wait ends after about a minute, so a failed test leaves no process behind.
-    private func makeVCSService(holdingSecondListingIn heldFolder: URL? = nil, whileExists gate: URL? = nil) -> VCSService {
+    private func makeVCSService(
+        holdingSecondListingIn heldFolder: URL? = nil,
+        whileExists gate: URL? = nil,
+        admission: GitProcessAdmissionController = .shared
+    ) -> VCSService {
         let script = "n=0; while [ -e \"$0\" ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; exec \"$@\""
-        let service = GitService(processSpawner: { [listings, commandFolders] executable, arguments, environment, folder in
+        let service = GitService(processAdmissionController: admission, processSpawner: { [listings, commandFolders] executable, arguments, environment, folder in
             commandFolders.append(folder)
             guard arguments.contains("worktree"), arguments.contains("list") else {
                 return try GitService.defaultProcessSpawner(executable, arguments, environment, folder)

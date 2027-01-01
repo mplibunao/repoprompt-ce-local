@@ -466,6 +466,63 @@ final class GitViewModelPollingBackoffTests: XCTestCase {
         await model.shutdownForWindowClose()
     }
 
+    func testWindowCloseStopsStatusPollingAndRejectsLateUpdates() async throws {
+        let statusActor = GitStatusActor(vcsService: VCSService())
+        let (ticks, clock) = AsyncStream.makeStream(of: Void.self)
+        let waits = CodemapLockedValues<Void>()
+        await statusActor.test_setPollingWait {
+            waits.append(())
+            for await _ in ticks {
+                return
+            }
+        }
+        let model = makeModelWithoutPeriodicChecks(statusActor)
+        // Ends the poll even if closing the model doesn't.
+        addTeardownBlock { await statusActor.shutdown() }
+        model.gitDiffInclusionMode = .all
+        await waitUntil { waits.values.count == 1 }
+        let initialSnapshot = await statusActor.getLatestSnapshot()
+        let initialStatus = try XCTUnwrap(initialSnapshot)
+        clock.yield()
+        await waitUntil { waits.values.count == 2 }
+        let polledStatus = await statusActor.getLatestSnapshot()
+        XCTAssertEqual(polledStatus?.generation, initialStatus.generation + 1)
+        let pollingTask = await statusActor.test_pollingTask
+        let poll = try XCTUnwrap(pollingTask)
+
+        model.prepareForWindowClose()
+        await model.shutdownForWindowClose()
+        XCTAssertTrue(poll.isCancelled)
+        XCTAssertEqual(model.test_pendingWindowCloseTaskCount, 0)
+
+        await model.test_applyStatusSnapshot(makeStatusSnapshot(gitRootPath: nil, branch: "late", generation: .max))
+        XCTAssertNil(model.currentBranch)
+        clock.yield()
+        await statusActor.setInclusionMode(.none)
+        await statusActor.setInclusionMode(.all)
+        await statusActor.setSelectedRoot("/nonexistent/late")
+        await statusActor.setSelectedDiffBranch("late")
+        await statusActor.restartPollingIfNeeded()
+        let lateDetections = await statusActor.updateRoots(["/nonexistent/late"])
+        let lateStatus = await statusActor.refresh(trigger: .explicitRefresh)
+        let lateStreams = CodemapLockedValues<[Int]>()
+        let subscriber = Task {
+            await lateStreams.append(statusActor.statusStream.reduce(into: []) { $0.append($1.generation) })
+        }
+        defer { subscriber.cancel() }
+        await waitUntil { !lateStreams.values.isEmpty }
+        XCTAssertEqual(lateStreams.values, [[]], "A late stream ends at once without a snapshot")
+
+        let pollAfterClose = await statusActor.test_pollingTask
+        XCTAssertNil(pollAfterClose)
+        XCTAssertEqual(lateDetections.map(\.rootPath), [])
+        XCTAssertNil(lateStatus)
+        let diffBranch = await statusActor.getSelectedDiffBranch()
+        XCTAssertEqual(diffBranch, "HEAD")
+        let statusAfterClose = await statusActor.getLatestSnapshot()
+        XCTAssertEqual(statusAfterClose?.generation, polledStatus?.generation)
+    }
+
     /// The model starts with Include set to none, whatever an earlier run saved.
     private func makeModelWithoutPeriodicChecks(_ statusActor: GitStatusActor) -> GitViewModel {
         let key = "gitDiffInclusionMode"
