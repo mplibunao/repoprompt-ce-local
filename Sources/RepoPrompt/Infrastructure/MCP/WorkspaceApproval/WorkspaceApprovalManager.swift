@@ -9,6 +9,7 @@ import AppKit
 import Combine
 import Foundation
 import RepoPromptDomainRuntime
+import RepoPromptShared
 
 /// AppKit presenter and compatibility-policy façade for the domain mutation approval broker.
 /// Queueing, timeout, cancellation, and late-response authority are AppKit-free and runtime-owned.
@@ -20,14 +21,13 @@ public final class WorkspaceApprovalManager: ObservableObject {
     @Published public var isApprovalOverlayVisible: Bool = false
     @Published public private(set) var settings: WorkspaceApprovalSettings
 
-    private static let settingsKey = "workspace.approvalSettings"
     private let broker = AppDomainRuntimeComposition.shared.runtime.mutationApprovalBroker
     private var requestsByID: [UUID: WorkspaceApprovalRequest] = [:]
     private var outstandingRequestIDs: Set<UUID> = []
     private var presenterRegistered = false
 
     private init() {
-        if let data = UserDefaults.standard.data(forKey: Self.settingsKey),
+        if let data = UserDefaults.standard.data(forKey: WorkspaceApprovalSettings.preferencesKey),
            let decoded = try? JSONDecoder().decode(WorkspaceApprovalSettings.self, from: data)
         {
             settings = decoded
@@ -226,7 +226,7 @@ public final class WorkspaceApprovalManager: ObservableObject {
 
     private func saveSettings() {
         guard let data = try? JSONEncoder().encode(settings) else { return }
-        UserDefaults.standard.set(data, forKey: Self.settingsKey)
+        UserDefaults.standard.set(data, forKey: WorkspaceApprovalSettings.preferencesKey)
     }
 
     private func bringWindowToFront(windowID: Int?) {

@@ -85,9 +85,9 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         return (global, installation)
     }
 
-    /// A verified client that may change only what `granted` names, such as `manage_selection.set`.
+    /// A verified client that may change only what `granted` names, such as `manage_selection.set`, inside `roots`.
     private func client(
-        of runtime: MCPDomainRuntime, connectionID: UUID, generation: UInt64, granted: Set<String>
+        of runtime: MCPDomainRuntime, connectionID: UUID, generation: UInt64, granted: Set<String>, roots: Set<String> = []
     ) -> DomainToolInvocationSecurityContext {
         DomainToolInvocationSecurityContext(
             principal: DomainClientPrincipal(
@@ -97,13 +97,13 @@ final class DirectHeadlessCompositionTests: XCTestCase {
             ),
             connectionID: connectionID, connectionGeneration: generation, invocationID: UUID(),
             runtimeID: runtime.identity.runtimeID, runtimeGeneration: runtime.identity.lifecycleGeneration,
-            authorizedCanonicalRoots: [], hasAuthoritativeRoutingContext: true,
+            authorizedCanonicalRoots: roots, hasAuthoritativeRoutingContext: true,
             ephemeralGrantedToolNames: [], ephemeralGrantedOperations: granted
         )
     }
 
     /// Gives `body` a function that calls an installed tool. The client is bound to a workspace whose only folder
-    /// isn't a Git repository.
+    /// isn't a Git repository, and may change things inside that folder, as the server's client may.
     private func withInstalledTools(
         granted: Set<String> = [],
         _ body: (_ folder: URL, _ call: (String, [String: Value]) async throws -> Value) async throws -> Void
@@ -121,14 +121,16 @@ final class DirectHeadlessCompositionTests: XCTestCase {
                 argumentsJSON: JSONEncoder().encode(workspace), securityContext: nil
             ))
             let connection = try await runtime.standaloneScopeCoordinator.snapshot(scopeID: scopeID).registration
-            try await body(folder.standardizedFileURL.resolvingSymlinksInPath()) { tool, arguments in
+            let boundFolder = folder.standardizedFileURL.resolvingSymlinksInPath()
+            try await body(boundFolder) { tool, arguments in
                 let resolution = await runtime.toolRegistry.resolve(
                     toolName: tool,
                     scope: MCPGlobalToolName.orderedToolNames.contains(tool) ? .application : .standalone(id: scopeID)
                 )
                 let binding = try XCTUnwrap(resolution, tool).binding
                 let caller = client(
-                    of: runtime, connectionID: connection.connectionID, generation: connection.generation, granted: granted
+                    of: runtime, connectionID: connection.connectionID, generation: connection.generation,
+                    granted: granted, roots: [boundFolder.path]
                 )
                 return try await MCPDomainInvocationSecurityContext.$current.withValue(caller) {
                     try await binding(arguments)
@@ -325,6 +327,110 @@ final class DirectHeadlessCompositionTests: XCTestCase {
                     XCTAssertFalse(isRefused, granted)
                 }
             }
+        }
+    }
+
+    /// The client that started the server edits the bound workspace without a grant. An edit outside its folders stays
+    /// refused, and so do the four workspace operations and creating a worktree, even inside them.
+    func testTheServersClientEditsTheBoundWorkspaceWithoutAGrant() async throws {
+        try await withInstalledTools(granted: DirectHeadlessMCPService.topLevelDefaultMutationOperations) { folder, call in
+            let inside = folder.appendingPathComponent("Inside.txt")
+            _ = try await call("apply_edits", ["path": .string(inside.path), "rewrite": "inside", "on_missing": "create"])
+            XCTAssertEqual(try String(contentsOf: inside, encoding: .utf8), "inside")
+
+            let outside = folder.deletingLastPathComponent().appendingPathComponent("Outside.txt")
+            do {
+                let reply = try await call("apply_edits", ["path": .string(outside.path), "rewrite": "outside", "on_missing": "create"])
+                XCTFail("An edit outside the workspace wasn't refused: \(reply)")
+            } catch DirectHeadlessDomainContext.Error.pathOutsideWorkspace {
+                XCTAssertFalse(FileManager.default.fileExists(atPath: outside.path))
+            }
+            let new = Value.string(folder.appendingPathComponent("New").path)
+            let needingAGrant: [(tool: String, arguments: [String: Value])] = [
+                ("manage_workspaces", ["action": "create", "name": "New", "folder_path": new]),
+                ("manage_workspaces", ["action": "delete", "workspace": "Test"]),
+                ("manage_workspaces", ["action": "add_folder", "folder_path": new]),
+                ("manage_workspaces", ["action": "remove_folder", "folder_path": .string(folder.path)]),
+                ("manage_worktree", ["op": "create", "path": new])
+            ]
+            for (tool, arguments) in needingAGrant {
+                do {
+                    let reply = try await call(tool, arguments)
+                    XCTFail("\(tool) \(arguments) wasn't refused: \(reply)")
+                } catch {
+                    XCTAssertEqual(error as? DomainMutationPolicyError, .grantMissing, "\(tool) \(arguments)")
+                }
+            }
+        }
+    }
+
+    /// Each switch opens its own workspace action, approving everything opens the four actions, and a trusted client
+    /// opens none. An action without a switch stays closed.
+    func testEachSwitchOpensOnlyItsWorkspaceOperation() {
+        let switches: [(action: String, operation: WorkspaceApprovalOperation)] = [
+            ("create", .createWorkspace), ("delete", .deleteWorkspace),
+            ("add_folder", .addFolder), ("remove_folder", .removeFolder)
+        ]
+        let trusted = WorkspaceApprovalClientPolicy(
+            clientID: "test client", allowedOperations: Set(WorkspaceApprovalOperation.allCases)
+        )
+        var cases: [(settings: WorkspaceApprovalSettings, opened: [String])] = switches.map {
+            (WorkspaceApprovalSettings(autoApproveOperations: [$0.operation]), [$0.action])
+        }
+        cases.append((WorkspaceApprovalSettings(autoApproveAll: true), switches.map(\.action)))
+        cases.append((WorkspaceApprovalSettings(clientPolicies: ["test client": trusted]), []))
+        for (settings, opened) in cases {
+            let open = (switches.map(\.action) + ["hide"]).filter {
+                DirectHeadlessMCPService.approvesWorkspaceAction($0, settings: settings)
+            }
+            XCTAssertEqual(open, opened, "\(settings)")
+        }
+    }
+
+    /// A refusal without a grant says what opens a workspace operation or the creation of a worktree. Any other
+    /// policy refusal shows only its message.
+    func testARefusalSaysWhatOpensTheOperation() {
+        func refusal(
+            _ error: DomainMutationPolicyError, _ tool: String, _ arguments: [String: Value],
+            fingerprint: String? = "0a1b2c", sharesAppProfile: Bool = true
+        ) -> String {
+            DirectHeadlessMCPService.refusalText(
+                for: error,
+                operation: MCPDomainProtectedMutationToolProvider.operation(toolName: tool, arguments: arguments),
+                fingerprint: fingerprint,
+                sharesAppProfile: sharesAppProfile
+            )
+        }
+        let command = "\(MCPFilesystemConstants.identity.pathCLICommandName) policy grant --principal-fingerprint 0a1b2c --operation"
+
+        let folder = refusal(.grantMissing, "manage_workspaces", ["action": "add_folder"])
+        for text in [
+            "no active grant covers this operation",
+            #"turn on "Add Folder" or "Auto-approve All Operations" under Settings > Workspace Approvals"#,
+            "run \(command) manage_workspaces.add_folder in a terminal with a --root for every folder of the bound workspace, plus any folder being added."
+        ] {
+            XCTAssertTrue(folder.contains(text), folder)
+        }
+
+        let worktree = refusal(.grantExpired, "manage_worktree", ["op": "create"])
+        for text in [
+            "The headless server creates a worktree only inside the bound workspace's folders.",
+            "run \(command) manage_worktree.create in a terminal with a --root for each bound workspace folder "
+                + "that contains the repository or the new worktree."
+        ] {
+            XCTAssertTrue(worktree.contains(text), worktree)
+        }
+        XCTAssertFalse(worktree.contains("Workspace Approvals"), worktree)
+
+        let missing = DomainMutationPolicyError.grantMissing
+        let unrouted = DomainMutationPolicyError.routingContextUnavailable
+        for (text, error) in [
+            (refusal(missing, "manage_workspaces", ["action": "delete"], sharesAppProfile: false), missing),
+            (refusal(missing, "manage_workspaces", ["action": "delete"], fingerprint: nil), missing),
+            (refusal(missing, "manage_workspaces", ["action": "hide"]), missing),
+            (refusal(unrouted, "manage_workspaces", ["action": "delete"]), unrouted)
+        ] {
+            XCTAssertEqual(text, error.errorDescription)
         }
     }
 

@@ -1,5 +1,6 @@
 import Foundation
 import MCP
+import os
 @testable import RepoPromptDomainRuntime
 import XCTest
 
@@ -450,6 +451,78 @@ final class DomainProtectedMutationSecurityTests: XCTestCase {
         XCTAssertEqual(callCount, 0)
     }
 
+    /// An action the app approves needs no grant, also for a folder outside the bound workspace, and a change counts at
+    /// the next call. The app's approval never opens the creation of a worktree.
+    func testAnActionTheAppApprovesNeedsNoGrant() async throws {
+        let approved = OSAllocatedUnfairLock<Set<String>>(initialState: ["create"])
+        let fixture = try RuntimeFixture(
+            mode: .standalone, appApprovesWorkspaceAction: { action in approved.withLock { $0.contains(action) } }
+        )
+        let approvingFixture = try RuntimeFixture(mode: .standalone, appApprovesWorkspaceAction: { _ in true })
+        func isOpen(_ action: String, tool: String = "manage_workspaces", in fixture: RuntimeFixture) async throws -> Bool {
+            let caller = fixture.context(
+                kind: .runScoped, assurance: .verifiedProcess, authorizedCanonicalRoots: ["/bound"], ephemeralGrantedToolNames: []
+            )
+            do {
+                let authorization = try await fixture.runtime.mutationPolicyStore.authorize(
+                    context: caller, toolName: tool, action: action, canonicalRoots: ["/bound", "/outside"]
+                )
+                XCTAssertNil(authorization.grantID, action)
+                return true
+            } catch DomainMutationPolicyError.grantMissing {
+                return false
+            }
+        }
+        for approvedAction in ["create", "delete"] {
+            approved.withLock { $0 = [approvedAction] }
+            for action in ["create", "delete"] {
+                let open = try await isOpen(action, in: fixture)
+                XCTAssertEqual(open, action == approvedAction, "\(action) while the app approves \(approvedAction)")
+            }
+        }
+        let createsWorktree = try await isOpen("create", tool: "manage_worktree", in: approvingFixture)
+        XCTAssertFalse(createsWorktree)
+    }
+
+    /// Approving everything opens nothing for a child agent, a connection without routing or a damaged policy file.
+    func testApprovingEverythingKeepsThePolicyBoundaries() async throws {
+        let fixture = try RuntimeFixture(
+            mode: .standalone, appApprovesWorkspaceAction: { _ in true }
+        )
+        func assertDeletionIsRefused(
+            _ expected: DomainMutationPolicyError, assurance: DomainClientPrincipalAssurance = .verifiedProcess,
+            isRouted: Bool = true
+        ) async {
+            let context = fixture.context(
+                kind: .runScoped, assurance: assurance, authorizedCanonicalRoots: ["/bound"],
+                hasAuthoritativeRoutingContext: isRouted, ephemeralGrantedToolNames: []
+            )
+            await XCTAssertThrowsErrorAsync(
+                try await fixture.runtime.mutationPolicyStore.authorize(
+                    context: context, toolName: "manage_workspaces", action: "delete", canonicalRoots: ["/bound"]
+                )
+            ) { error in
+                XCTAssertEqual(error as? DomainMutationPolicyError, expected)
+            }
+        }
+        await assertDeletionIsRefused(.grantMissing, assurance: .hostLaunchToken)
+        await assertDeletionIsRefused(.routingContextUnavailable, isRouted: false)
+
+        let configuration = fixture.runtime.configuration
+        let policyFile = DomainRuntimeConfiguration.stateFileURL(
+            .protectedMutations,
+            runtimeRoot: DomainRuntimeConfiguration.runtimeRootDirectory(
+                storageDirectory: configuration.storageDirectory,
+                profileIdentifier: configuration.profileIdentifier
+            )
+        )
+        try FileManager.default.createDirectory(
+            at: policyFile.deletingLastPathComponent(), withIntermediateDirectories: true
+        )
+        try Data("damaged".utf8).write(to: policyFile)
+        await assertDeletionIsRefused(.policyReadOnly("corrupt_policy"))
+    }
+
     func testPolicyAdministrationRequiresLocalTTYPrincipalAndRejectsStaleRevision() async throws {
         let fixture = try RuntimeFixture(mode: .standalone)
         let grant = DomainHeadlessMutationGrant(
@@ -520,7 +593,11 @@ private final class RuntimeFixture: @unchecked Sendable {
     let runtime: MCPDomainRuntime
     private let storage: URL
 
-    init(mode: DomainRuntimeMode, storage: URL? = nil) throws {
+    init(
+        mode: DomainRuntimeMode,
+        storage: URL? = nil,
+        appApprovesWorkspaceAction: (@Sendable (_ action: String) -> Bool)? = nil
+    ) throws {
         let storage = storage ?? FileManager.default.temporaryDirectory
             .appendingPathComponent("m4-runtime-\(UUID().uuidString)", isDirectory: true)
         self.storage = storage
@@ -532,7 +609,8 @@ private final class RuntimeFixture: @unchecked Sendable {
                 storageDirectory: storage,
                 eventDirectory: storage.appendingPathComponent("events", isDirectory: true),
                 temporaryDirectory: storage.appendingPathComponent("tmp", isDirectory: true),
-                externalReloadInterval: nil
+                externalReloadInterval: nil,
+                appApprovesWorkspaceAction: appApprovesWorkspaceAction
             ),
             runtimeID: UUID(),
             lifecycleGeneration: 7,

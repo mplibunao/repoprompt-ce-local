@@ -6,16 +6,11 @@
 //
 
 import Foundation
+import RepoPromptShared
 
-// MARK: - Workspace Approval Operation Types
+// MARK: - Workspace Approval Operation Display
 
-/// The type of workspace operation requiring approval.
-public enum WorkspaceApprovalOperation: String, Codable, Sendable, CaseIterable {
-    case createWorkspace = "create_workspace"
-    case deleteWorkspace = "delete_workspace"
-    case addFolder = "add_folder"
-    case removeFolder = "remove_folder"
-
+extension WorkspaceApprovalOperation {
     /// Human-readable action verb for display.
     var actionVerb: String {
         switch self {
@@ -23,16 +18,6 @@ public enum WorkspaceApprovalOperation: String, Codable, Sendable, CaseIterable 
         case .deleteWorkspace: "delete"
         case .addFolder: "add a folder to"
         case .removeFolder: "remove a folder from"
-        }
-    }
-
-    /// Human-readable operation name for display.
-    var displayName: String {
-        switch self {
-        case .createWorkspace: "Create Workspace"
-        case .deleteWorkspace: "Delete Workspace"
-        case .addFolder: "Add Folder"
-        case .removeFolder: "Remove Folder"
         }
     }
 
@@ -161,68 +146,12 @@ public struct WorkspaceApprovalRequest: Identifiable, Sendable {
     }
 }
 
-// MARK: - Approval Policies
-
-/// Per-client auto-approval policy for workspace operations.
-public struct WorkspaceApprovalClientPolicy: Codable, Sendable, Identifiable {
-    public var id: String {
-        clientID
-    }
-
-    public let clientID: String
-    public var allowedOperations: Set<WorkspaceApprovalOperation>
-    public var createdAt: Date
-    public var lastUsedAt: Date?
-
-    public init(clientID: String, allowedOperations: Set<WorkspaceApprovalOperation> = []) {
-        self.clientID = clientID
-        self.allowedOperations = allowedOperations
-        createdAt = Date()
-        lastUsedAt = nil
-    }
-
-    /// Check if an operation is allowed for this client.
-    public func allows(_ operation: WorkspaceApprovalOperation) -> Bool {
-        allowedOperations.contains(operation)
-    }
-}
-
 // MARK: - Global Approval Settings
 
-/// Global settings for workspace operation approvals.
-public struct WorkspaceApprovalSettings: Codable, Sendable {
-    /// When true, all workspace operations from all clients are auto-approved.
-    public var autoApproveAll: Bool
-
-    /// Per-operation global auto-approve settings.
-    public var autoApproveOperations: Set<WorkspaceApprovalOperation>
-
-    /// Per-client policies.
-    public var clientPolicies: [String: WorkspaceApprovalClientPolicy]
-
-    public init(
-        autoApproveAll: Bool = false,
-        autoApproveOperations: Set<WorkspaceApprovalOperation> = [],
-        clientPolicies: [String: WorkspaceApprovalClientPolicy] = [:]
-    ) {
-        self.autoApproveAll = autoApproveAll
-        self.autoApproveOperations = autoApproveOperations
-        self.clientPolicies = clientPolicies
-    }
-
+public extension WorkspaceApprovalSettings {
     /// Check if an operation should be auto-approved.
-    public func shouldAutoApprove(operation: WorkspaceApprovalOperation, clientID: String) -> Bool {
-        // Global auto-approve
-        if autoApproveAll {
-            return true
-        }
-
-        // Per-operation global setting
-        if autoApproveOperations.contains(operation) {
-            return true
-        }
-
-        return clientPolicies.contains { storedClientID, policy in
+    func shouldAutoApprove(operation: WorkspaceApprovalOperation, clientID: String) -> Bool {
+        autoApproves(operation) || clientPolicies.contains { storedClientID, policy in
             MCPClientIdentity.matches(storedClientID, clientID) && policy.allows(operation)
         }
     }
@@ -241,20 +170,5 @@ public enum WorkspaceApprovalResult: Sendable {
             return true
         }
         return false
-    }
-}
-
-// MARK: - Hashable Conformance
-
-extension WorkspaceApprovalOperation: Hashable {}
-
-extension WorkspaceApprovalClientPolicy: Hashable {
-    public static func == (lhs: WorkspaceApprovalClientPolicy, rhs: WorkspaceApprovalClientPolicy) -> Bool {
-        lhs.clientID == rhs.clientID && lhs.allowedOperations == rhs.allowedOperations
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(clientID)
-        hasher.combine(allowedOperations)
     }
 }

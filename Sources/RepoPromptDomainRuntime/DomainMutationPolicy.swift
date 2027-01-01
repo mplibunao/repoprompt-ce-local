@@ -138,6 +138,7 @@ package actor DomainMutationPolicyStore {
     private let persistence: DomainPersistenceCoordinator
     private let identity: DomainRuntimeIdentity
     private let profileIdentifier: String
+    private let appApprovesWorkspaceAction: (@Sendable (_ action: String) -> Bool)?
     private var document: DomainMutationPolicyDocument
     private var documentDigest: String?
     private var health: DomainMutationPolicyHealth = .ready
@@ -146,11 +147,13 @@ package actor DomainMutationPolicyStore {
     package init(
         persistence: DomainPersistenceCoordinator,
         identity: DomainRuntimeIdentity,
-        profileIdentifier: String
+        profileIdentifier: String,
+        appApprovesWorkspaceAction: (@Sendable (_ action: String) -> Bool)?
     ) {
         self.persistence = persistence
         self.identity = identity
         self.profileIdentifier = profileIdentifier
+        self.appApprovesWorkspaceAction = appApprovesWorkspaceAction
         document = DomainMutationPolicyDocument(
             profileIdentifier: profileIdentifier,
             revision: 0,
@@ -201,20 +204,29 @@ package actor DomainMutationPolicyStore {
         }
 
         let operation = "\(toolName).\(action)"
+        let allowedWithoutGrant = DomainMutationAuthorizationSnapshot(
+            policyRevision: document.revision,
+            grantID: nil,
+            grantRevision: nil,
+            operation: operation,
+            canonicalRoots: canonicalRoots
+        )
         if identity.mode == .app,
            context.principal.kind == .appProxy,
            context.principal.assurance == .verifiedProcess
         {
-            return DomainMutationAuthorizationSnapshot(
-                policyRevision: document.revision,
-                grantID: nil,
-                grantRevision: nil,
-                operation: operation,
-                canonicalRoots: canonicalRoots
-            )
+            return allowedWithoutGrant
         }
         guard context.hasAuthoritativeRoutingContext else {
             throw DomainMutationPolicyError.routingContextUnavailable
+        }
+        // Only the server's own client follows the app's switches, read at every check. A switch opens its operation
+        // without comparing folders, as in the app.
+        if toolName == "manage_workspaces",
+           context.principal.assurance == .verifiedProcess,
+           appApprovesWorkspaceAction?(action) == true
+        {
+            return allowedWithoutGrant
         }
         let hasEphemeralGrant = context.ephemeralGrantedToolNames.contains(toolName)
             || context.ephemeralGrantedOperations.contains(operation)
@@ -223,13 +235,7 @@ package actor DomainMutationPolicyStore {
            Self.roots(canonicalRoots, areCoveredBy: context.authorizedCanonicalRoots),
            context.principal.assurance == .verifiedProcess || context.principal.assurance == .hostLaunchToken
         {
-            return DomainMutationAuthorizationSnapshot(
-                policyRevision: document.revision,
-                grantID: nil,
-                grantRevision: nil,
-                operation: operation,
-                canonicalRoots: canonicalRoots
-            )
+            return allowedWithoutGrant
         }
 
         guard let principalFingerprint = context.principal.verifiedIdentityFingerprint else {
