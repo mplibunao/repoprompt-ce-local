@@ -801,10 +801,14 @@ import XCTest
             )
         }
 
-        private func holdPublicationWithQueuedFollowUp(on fixture: Fixture) async throws -> StartupTestHeldGate {
+        private func holdPublicationWithQueuedFollowUp(
+            on fixture: Fixture,
+            image: AgentImageAttachment? = nil,
+            sentBy steer: (() async -> Void)? = nil
+        ) async throws -> StartupTestHeldGate {
             let session = fixture.session
             let coordinator = fixture.viewModel.test_codexCoordinator
-            try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+            try await queueFollowUp(behindTurn: "turn-1", on: fixture, image: image, sentBy: steer)
             let publication = StartupTestHeldGate()
             fixture.cleanup.heldGates.append(publication)
             fixture.viewModel.test_beforeTerminalPublication = { [weak viewModel = fixture.viewModel] in
@@ -2290,61 +2294,381 @@ import XCTest
         }
 
         /// A cancel that arrives while a follow-up is queued behind a finished turn stops the follow-up's run, also when
-        /// that run begins while the cancel waits.
+        /// that run begins while the cancel waits. A stop of the run would also take a message that was queued behind it
+        /// since, so the cancel then stops nothing and says so.
         func testAgentCancelStopsTheRunOfTheQueuedFollowUpThatItFound() async throws {
-            let context = try await AgentRunMCPControlledSessionContext.make(
-                workspaceNamePrefix: "Cancel Follow-Up",
-                workspaceSwitchReason: "agentRunStartupSnapshotTests",
-                clientName: "agent-run-cancel-follow-up-tests",
-                unusedStartRunMessage: "A cancel must not start a run"
-            )
-            addTeardownBlock { await context.cleanup() }
+            try await cancelTheRunOfAQueuedFollowUp(withALaterMessage: false)
+            try await cancelTheRunOfAQueuedFollowUp(withALaterMessage: true)
+        }
+
+        private func cancelTheRunOfAQueuedFollowUp(withALaterMessage hasLaterMessage: Bool) async throws {
             let fixture = makeFixture()
             let session = fixture.session
-            try await queueFollowUp(behindTurn: "turn-1", on: fixture)
-            let publication = StartupTestHeldGate()
+            var service = try await makeAgentRunService(on: fixture)
+            let publication = try await holdPublicationWithQueuedFollowUp(on: fixture)
             let request = StartupTestHeldGate()
             let state = StartupTestHeldGate()
-            fixture.cleanup.heldGates.append(contentsOf: [publication, request, state])
-            fixture.viewModel.test_beforeTerminalPublication = { [weak viewModel = fixture.viewModel] in
-                viewModel?.test_beforeTerminalPublication = nil
-                await publication.wait()
-            }
-            let completion = Task { @MainActor in
-                await fixture.viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
-                    .turnCompleted(turnID: "turn-1", status: .completed),
-                    session: session,
-                    sourceController: fixture.controller
-                )
-            }
-            fixture.cleanup.join(completion)
-            try await eventually { publication.isWaiting }
+            fixture.cleanup.heldGates.append(contentsOf: [request, state])
             XCTAssertTrue(session.mcpFollowUpRunPending)
 
-            var service = context.service
-            service.testAgentModeViewModel = fixture.viewModel
             service.currentSnapshotProvider = { _, _ in
                 await state.wait()
                 return nil
             }
-            let sessionID = fixture.sessionID.uuidString
-            let cancel = Task { @MainActor [service] in
-                try await service.execute(args: ["op": .string("cancel"), "session_id": .string(sessionID)])
-            }
+            let cancel = StartupTestAgentRunCall("cancel", sessionID: fixture.sessionID, through: service)
             try await eventually { state.isWaiting }
             fixture.controller.startUserTurnHold = request
             publication.release()
             try await eventually { request.isWaiting }
             XCTAssertEqual(session.runState, .running)
+            if hasLaterMessage {
+                try await queueTypedFollowUp("later", on: fixture)
+            }
             state.release()
 
-            let reply = try await cancel.value
+            let returned = await cancel.value()
+            let reply = try XCTUnwrap(returned)
+            guard !hasLaterMessage else {
+                XCTAssertEqual(reply["status_text"]?.stringValue, AgentRunMCPToolService.cancelLeftSharedRun)
+                XCTAssertEqual(session.runState, .running)
+                XCTAssertEqual(session.codexFallbackQueue.map(\.draftText), ["later"])
+                return
+            }
             XCTAssertEqual(session.runState, .cancelled, "\(reply)")
-            XCTAssertNotEqual(reply.objectValue?["status_text"]?.stringValue, AgentRunMCPToolService.cancelLeftLaterWork)
+            XCTAssertNotEqual(reply["status_text"]?.stringValue, AgentRunMCPToolService.cancelLeftLaterWork)
         }
 
-        /// Starts a turn that Codex can't steer and queues a follow-up behind it.
-        private func queueFollowUp(behindTurn turnID: String, on fixture: Fixture, image: AgentImageAttachment? = nil) async throws {
+        /// An agent cancels its follow-up to a finished turn before the follow-up begins. The chat still shows the
+        /// finished turn's result then, and keeps it. Codex never gets the message, and the next one goes through.
+        func testAgentCancelStopsAFollowUpThatWaitsToBeginAfterAFinishedTurn() async throws {
+            let fixture = makeFixture()
+            let session = fixture.session
+            let service = try await makeAgentRunService(on: fixture)
+            try await fixture.activateMCPControl(startPending: false)
+            try await completeAnsweredTurn(on: fixture)
+            let epoch = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(epoch)
+            session.mcpEpochPreparation = Task { await epoch.wait() }
+
+            let steer = StartupTestAgentRunCall("steer", sessionID: fixture.sessionID, message: "second", through: service)
+            try await eventually { session.test_mcpEpochPreparationWaiterCount == 2 }
+            let ticket = try XCTUnwrap(session.unresolvedStartupTicket)
+            fixture.cleanup.tickets.append(ticket)
+            let reply = await StartupTestAgentRunCall("cancel", sessionID: fixture.sessionID, through: service).value()
+            XCTAssertEqual(reply?["status"]?.stringValue, "cancelled")
+            XCTAssertNil(reply?["assistant_text"], "The reply shows the answer of the finished turn")
+            epoch.release()
+            try await startupTestJoin(ticket.task)
+            let steered = await steer.value()
+            XCTAssertEqual(steered?["status"]?.stringValue, "cancelled", "The sender reads the finished turn as its answer")
+            XCTAssertNil(steered?["assistant_text"])
+
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"])
+            XCTAssertFalse(session.mcpFollowUpRunPending)
+            for op in ["poll", "wait"] {
+                let seen = await StartupTestAgentRunCall(op, sessionID: fixture.sessionID, through: service).value()
+                XCTAssertEqual(seen?["status"]?.stringValue, "completed", op)
+            }
+            _ = await StartupTestAgentRunCall("steer", sessionID: fixture.sessionID, message: "third", through: service).value()
+            try await eventually { fixture.controller.startUserTurnTexts == ["first", "third"] }
+        }
+
+        /// A caller that waits for the first message of a chat learns that the message was cancelled before it began.
+        func testWaitEndsWhenTheFirstMessageIsCancelledBeforeItBegins() async throws {
+            let fixture = makeFixture()
+            var service = try await makeAgentRunService(on: fixture)
+            let waitBegan = StartupTestCompletionFlag()
+            service.beginAgentRunWait = { _, _, _ in
+                await MainActor.run { waitBegan.value = true }
+                return nil
+            }
+            try await fixture.activateMCPControl()
+            let epoch = StartupTestHeldGate()
+            fixture.cleanup.heldGates.append(epoch)
+            fixture.session.mcpEpochPreparation = Task { await epoch.wait() }
+            _ = try fixture.submit("first")
+            try await eventually { fixture.session.test_mcpEpochPreparationWaiterCount == 1 }
+            let wait = StartupTestAgentRunCall("wait", sessionID: fixture.sessionID, through: service)
+            try await eventually { waitBegan.value }
+
+            let reply = await StartupTestAgentRunCall("cancel", sessionID: fixture.sessionID, through: service).value()
+            XCTAssertEqual(reply?["status"]?.stringValue, "cancelled")
+            let result = await wait.value()
+            XCTAssertEqual(result?["status"]?.stringValue, "cancelled")
+            epoch.release()
+            XCTAssertEqual(fixture.controller.startUserTurnTexts, [])
+        }
+
+        private enum CancelTestError: Error {
+            case codexFailed
+        }
+
+        /// Runs a turn to its end, so the session store has its result.
+        private func completeAnsweredTurn(on fixture: Fixture) async throws {
+            try await startupTestJoin(fixture.submit("first").task)
+            fixture.session.appendItem(.assistant("first answer", sequenceIndex: fixture.session.nextSequenceIndex))
+            try await fixture.completeActiveTurn(turnID: "turn-1")
+            try await fixture.awaitCompletedTurn()
+            let registration = try XCTUnwrap(fixture.viewModel.mcpRegistration(sessionID: fixture.sessionID))
+            let finished = try await storeSnapshot(for: registration) { $0?.status.isTerminal == true }
+            XCTAssertEqual(finished?.status, .completed)
+        }
+
+        /// A cancel stops a `/compact` that waits for Codex, one that Codex runs, and one that Codex gets while the cancel
+        /// waits. The earlier turn's answer isn't part of the reply but stays readable, and the chat takes a message
+        /// afterwards. If Codex then fails to start for a cancelled command, the chat doesn't show that.
+        func testAgentCancelStopsACompaction() async throws {
+            enum Stage: CaseIterable {
+                case waiting, waitingForACodexThatFails, sentDuringTheCancel, running
+            }
+            for stage in Stage.allCases {
+                let fixture = makeFixture()
+                let session = fixture.session
+                let caller = StartupTestHeldGate()
+                let codexStart = StartupTestHeldGate()
+                let request = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(contentsOf: [caller, codexStart, request])
+                if stage == .running {
+                    codexStart.release()
+                }
+                try await fixture.activateMCPControl(startPending: false)
+                try await completeAnsweredTurn(on: fixture)
+                var codexFails = stage == .waitingForACodexThatFails
+                fixture.controller.startupHook = { _ in
+                    await codexStart.wait()
+                    if codexFails {
+                        codexFails = false
+                        throw CancelTestError.codexFailed
+                    }
+                }
+                fixture.controller.compactHold = request
+                session.codexNeedsReconnect = true
+                let service = try await makeAgentRunService(on: fixture, callerHeldAt: stage == .sentDuringTheCancel ? caller : nil)
+                XCTAssertEqual(
+                    fixture.viewModel.submitUserTurn(text: "/compact", tabID: fixture.tabID),
+                    .submittedControlPlaneCommand
+                )
+                try await eventually { stage == .running ? request.isWaiting : codexStart.isWaiting }
+
+                let cancel = StartupTestAgentRunCall("cancel", sessionID: fixture.sessionID, through: service)
+                if stage == .sentDuringTheCancel {
+                    try await eventually { caller.isWaiting }
+                    codexStart.release()
+                    try await eventually { request.isWaiting }
+                    caller.release()
+                }
+                let reply = await cancel.value()
+                let isWithdrawn = stage == .waiting || stage == .waitingForACodexThatFails
+                if isWithdrawn {
+                    XCTAssertEqual(reply?["status_text"]?.stringValue, AgentRunMCPToolService.cancelWithdrewCompaction)
+                } else {
+                    XCTAssertEqual(reply?["status"]?.stringValue, "cancelled", "\(stage)")
+                }
+                XCTAssertNil(reply?["assistant_text"], "\(stage)")
+                XCTAssertFalse(session.isCodexCompactionInFlight, "\(stage)")
+                let seen = await StartupTestAgentRunCall("wait", sessionID: fixture.sessionID, through: service).value()
+                XCTAssertEqual(seen?["status"]?.stringValue, "completed", "\(stage)")
+                XCTAssertEqual(seen?["assistant_text"]?.stringValue, "first answer", "\(stage)")
+                codexStart.release()
+                request.release()
+                try await eventually { !codexFails }
+
+                _ = try fixture.submit("after the cancel")
+                try await eventually { fixture.controller.startUserTurnTexts == ["first", "after the cancel"] }
+                XCTAssertEqual(fixture.controller.compactCallCount, isWithdrawn ? 0 : 1, "\(stage)")
+                XCTAssertEqual(fixture.errorTexts, [], "\(stage)")
+            }
+        }
+
+        /// Follow-ups queued behind a finished turn come back when an agent cancels them while the turn's result is
+        /// published, also after the pending flag went. The cancel doesn't wait for the publication. It withdraws a start that
+        /// waits beside them, too, and leaves one that came later its flag. A typed message is in the message box once, above
+        /// newer typing. One from an agent stays in the chat, marked as not sent.
+        func testAgentCancelReturnsTheQueuedFollowUpWhileTheTurnPublishes() async throws {
+            enum FollowUp: CaseIterable {
+                case typed, typedAndNoLongerPending, typedBesideAStart, typedBeforeAnotherStart, sentByAnAgent
+            }
+            let queuedImage = AgentImageAttachment(source: .url("https://example.invalid/queued.png"))
+            let stagedImage = AgentImageAttachment(source: .url("https://example.invalid/staged.png"))
+            for followUp in FollowUp.allCases {
+                let fixture = makeFixture()
+                let session = fixture.session
+                let viewModel = fixture.viewModel
+                showTab(of: fixture)
+                let caller = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(caller)
+                let service = try await makeAgentRunService(
+                    on: fixture,
+                    callerHeldAt: followUp == .typedBeforeAnotherStart ? caller : nil
+                )
+                let publication = try await holdPublicationWithQueuedFollowUp(
+                    on: fixture,
+                    image: followUp == .sentByAnAgent ? nil : queuedImage,
+                    sentBy: followUp != .sentByAnAgent ? nil : {
+                        _ = await StartupTestAgentRunCall(
+                            "steer", sessionID: fixture.sessionID, message: "queued follow-up", through: service
+                        ).value()
+                    }
+                )
+                let epoch = session.mcpControlContext?.currentEpoch
+                viewModel.storeDraftText(for: fixture.tabID, "typed since")
+                session.pendingImageAttachments = [stagedImage]
+                if followUp != .typed, followUp != .sentByAnAgent {
+                    session.mcpFollowUpRunPending = false
+                }
+                if followUp == .typedBesideAStart {
+                    viewModel.mcpBeginOwnedPendingStart(sessionID: fixture.sessionID, owner: UUID())
+                }
+
+                let cancel = StartupTestAgentRunCall("cancel", sessionID: fixture.sessionID, through: service)
+                var note = AgentRunMCPToolService.cancelWithdrewFollowUps
+                let nextOwner = UUID()
+                if followUp == .typedBeforeAnotherStart {
+                    try await eventually { caller.isWaiting }
+                    viewModel.mcpBeginOwnedPendingStart(sessionID: fixture.sessionID, owner: nextOwner)
+                    caller.release()
+                    note += AgentRunMCPToolService.cancelKeptLaterWorkSuffix
+                }
+                let reply = await cancel.value()
+                XCTAssertTrue(publication.isWaiting, "\(followUp)")
+                XCTAssertEqual(reply?["status_text"]?.stringValue, note, "\(followUp)")
+                XCTAssertNil(reply?["assistant_text"], "\(followUp)")
+                XCTAssertTrue(session.codexFallbackQueue.isEmpty, "\(followUp)")
+                if followUp == .typedBeforeAnotherStart {
+                    XCTAssertEqual(session.mcpPendingStartOwner, nextOwner)
+                    viewModel.setMCPFollowUpRunPending(sessionID: fixture.sessionID, false)
+                }
+                XCTAssertFalse(session.mcpFollowUpRunPending, "\(followUp)")
+                if followUp == .sentByAnAgent {
+                    XCTAssertEqual(viewModel.retrieveDraftText(for: fixture.tabID), "typed since")
+                    XCTAssertTrue(fixture.errorTexts.contains { $0.hasSuffix("This message wasn't sent:\nqueued follow-up") })
+                } else {
+                    XCTAssertEqual(
+                        viewModel.retrieveDraftText(for: fixture.tabID), "queued follow-up\ntyped since", "\(followUp)"
+                    )
+                    XCTAssertEqual(session.pendingImageAttachments, [queuedImage, stagedImage], "\(followUp)")
+                }
+
+                publication.release()
+                try await eventually { !session.terminalCommitInProgress }
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"], "\(followUp)")
+                XCTAssertFalse(session.runState.isActive, "\(followUp)")
+                XCTAssertEqual(session.mcpControlContext?.currentEpoch, epoch, "\(followUp)")
+                for op in ["poll", "wait"] {
+                    let seen = await StartupTestAgentRunCall(op, sessionID: fixture.sessionID, through: service).value()
+                    XCTAssertEqual(seen?["status"]?.stringValue, "completed", "\(followUp), \(op)")
+                }
+                session.pendingImageAttachments = []
+                _ = try fixture.submit("later")
+                try await eventually { fixture.controller.startUserTurnTexts == ["first", "later"] }
+            }
+        }
+
+        /// The store can give a queued follow-up its turn just before the follow-up is withdrawn. That turn then ends as
+        /// cancelled, without the finished turn's answer, so a caller that already waits for it gets a result.
+        func testWithdrawnFollowUpEndsTheTurnThatTheStoreAlreadyGaveIt() async throws {
+            enum Withdrawal: CaseIterable {
+                case agentCancel, workspaceSwitch
+            }
+            for withdrawal in Withdrawal.allCases {
+                let fixture = makeFixture()
+                let session = fixture.session
+                let viewModel = fixture.viewModel
+                let service = try await makeAgentRunService(on: fixture)
+                try await queueFollowUp(behindTurn: "turn-1", on: fixture)
+                session.appendItem(.assistant("first answer", sequenceIndex: session.nextSequenceIndex))
+                let cursor = try XCTUnwrap(viewModel.mcpWaitCursor(sessionID: fixture.sessionID))
+                let stored = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(stored)
+                viewModel.test_afterTerminalPublicationStored = { [weak viewModel] in
+                    viewModel?.test_afterTerminalPublicationStored = nil
+                    await stored.wait()
+                }
+                let completion = Task { @MainActor in
+                    await viewModel.test_codexCoordinator.test_handleCodexNativeEvent(
+                        .turnCompleted(turnID: "turn-1", status: .completed),
+                        session: session,
+                        sourceController: fixture.controller
+                    )
+                }
+                fixture.cleanup.join(completion)
+                try await eventually { stored.isWaiting }
+                let followUpEpoch = await AgentRunSessionStore.currentEpoch(for: cursor.registration)
+                XCTAssertNotEqual(followUpEpoch, cursor.epoch, "\(withdrawal)")
+                let outcome = StoreWaitOutcome()
+                let waiter = Task { @MainActor in
+                    outcome.snapshot = await Self.waitForActionableSnapshot(from: cursor)
+                    outcome.finished = true
+                }
+                fixture.cleanup.releases.append { waiter.cancel() }
+
+                switch withdrawal {
+                case .agentCancel:
+                    let reply = await StartupTestAgentRunCall("cancel", sessionID: fixture.sessionID, through: service).value()
+                    XCTAssertEqual(reply?["status_text"]?.stringValue, AgentRunMCPToolService.cancelWithdrewFollowUps)
+                case .workspaceSwitch:
+                    let provider = AgentModeWorkspaceSwitchSessionProvider(agentModeViewModel: viewModel)
+                    let cancelled = Task { await provider.cancelSwitchSessions() }
+                    fixture.cleanup.join(cancelled)
+                    try await eventually { session.codexFallbackQueue.isEmpty }
+                }
+                stored.release()
+                try await eventually { !session.terminalCommitInProgress }
+
+                _ = await startupTestWaitBounded(until: { outcome.finished })
+                XCTAssertEqual(outcome.snapshot?.status, .cancelled, "\(withdrawal): the caller that waits gets no result")
+                XCTAssertNil(outcome.snapshot?.latestAssistantPreview, "\(withdrawal)")
+                let seen = await StartupTestAgentRunCall("poll", sessionID: fixture.sessionID, through: service).value()
+                XCTAssertEqual(seen?["status"]?.stringValue, "cancelled", "\(withdrawal)")
+                XCTAssertNil(seen?["assistant_text"], "\(withdrawal)")
+                let currentEpoch = await AgentRunSessionStore.currentEpoch(for: cursor.registration)
+                XCTAssertEqual(currentEpoch, followUpEpoch, "\(withdrawal)")
+                XCTAssertEqual(fixture.controller.startUserTurnTexts, ["first"], "\(withdrawal)")
+                _ = try fixture.submit("later")
+                try await eventually { fixture.controller.startUserTurnTexts == ["first", "later"] }
+            }
+        }
+
+        /// `agent_run` on the fixture's chat. With `caller`, a call waits there after it arrived and before it reads the
+        /// chat's state again.
+        private func makeAgentRunService(
+            on fixture: Fixture,
+            callerHeldAt caller: StartupTestHeldGate? = nil
+        ) async throws -> AgentRunMCPToolService {
+            let context = try await AgentRunMCPControlledSessionContext.make(
+                workspaceNamePrefix: "Agent Run",
+                workspaceSwitchReason: "agentRunStartupSnapshotTests",
+                clientName: "agent-run-startup-snapshot-tests",
+                unusedStartRunMessage: "These tests start no new session"
+            )
+            addTeardownBlock { await context.cleanup() }
+            let window = context.window
+            var service = AgentRunMCPToolService(
+                toolName: MCPWindowToolName.agentRun,
+                captureRequestMetadata: {
+                    await caller?.wait()
+                    return .init(connectionID: nil, clientName: nil, windowID: window.windowID)
+                },
+                requireTargetWindow: { window },
+                resolveRequestedTabID: { _ in nil },
+                resolveSpawnParentSourceTabID: { _ in nil },
+                callingAgent: { _ in nil },
+                withHeartbeat: { _, _, _, _, operation in try await operation() },
+                startRun: { _, _, _, _, _, _, _, _, _, _, _ in
+                    throw MCPError.internalError("These tests start no new session")
+                }
+            )
+            service.testAgentModeViewModel = fixture.viewModel
+            return service
+        }
+
+        /// Starts a turn that Codex can't steer and queues a follow-up behind it, typed unless `steer` sends it.
+        private func queueFollowUp(
+            behindTurn turnID: String,
+            on fixture: Fixture,
+            image: AgentImageAttachment? = nil,
+            sentBy steer: (() async -> Void)? = nil
+        ) async throws {
             let session = fixture.session
             try await fixture.activateMCPControl(startPending: false)
             let first = try fixture.submit("first")
@@ -2358,7 +2682,11 @@ import XCTest
             if let image {
                 session.pendingImageAttachments = [image]
             }
-            XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued follow-up", tabID: fixture.tabID), .submitted)
+            if let steer {
+                await steer()
+            } else {
+                XCTAssertEqual(fixture.viewModel.submitUserTurn(text: "queued follow-up", tabID: fixture.tabID), .submitted)
+            }
             try await eventually { session.codexFallbackQueue.contains { $0.draftText == "queued follow-up" } }
             // The submission clears the pending flag when it returns, a moment after its message joined the queue.
             try await eventually { !session.codexDispatchSerialGate.hasOutstandingTicket }

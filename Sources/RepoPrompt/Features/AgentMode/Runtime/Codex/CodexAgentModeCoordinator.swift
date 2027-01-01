@@ -2791,17 +2791,20 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         session: AgentTabSession,
         compactionID: UUID?
     ) async -> NativeSlashCommandExecutionResult? {
+        guard !session.wasCodexCompactionWithdrawn(compactionID) else { return nil }
         if let message = nativeSlashCommandAvailabilityMessage(.compact, session: session) {
             return .failed(message)
         }
         if session.codexController == nil, hasKnownCodexThread(session) {
             session.codexNeedsReconnect = true
         }
-        let controller: any CodexSessionControlling
-        switch await ensureCodexNativeSession(
+        let readiness = await ensureCodexNativeSession(
             session: session,
             allowMissingRolloutFallback: false
-        ) {
+        )
+        guard !session.wasCodexCompactionWithdrawn(compactionID) else { return nil }
+        let controller: any CodexSessionControlling
+        switch readiness {
         case let .ready(ready):
             controller = ready.controller
         case let .failed(failure):
@@ -3088,7 +3091,10 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     /// Returns the attempt the compaction runs under.
     private func beginCodexCompaction(_ session: AgentTabSession) -> AgentRunOwnership {
         viewModel?.ensureRunServiceMaterializedForRunStart()
-        let ownership = session.activeRunOwnership ?? session.beginRunAttempt(source: "codex.compaction")
+        let ownership = session.activeRunOwnership ?? session.beginRunAttempt(
+            source: "codex.compaction",
+            takesCurrentEpoch: false
+        )
         session.attachCodexCompaction(to: ownership)
         session.codexPendingTurnKind = .compact
         session.runState = .running
@@ -3620,7 +3626,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
     ) {
         guard session.codexFallbackPumpTask == nil else { return }
         session.codexFallbackPumpTask = Task { @MainActor [weak self, weak session] in
-            defer { session?.codexFallbackPumpTask = nil }
+            // Whoever cancels this task clears the slot, and another task can be in it by now.
+            defer {
+                if !Task.isCancelled {
+                    session?.codexFallbackPumpTask = nil
+                }
+            }
             guard let self, let session else { return }
             await pumpCodexFallbackIfAuthoritativelyIdle(session: session, queueID: queueID)
         }
@@ -3889,16 +3900,33 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
         case discardInput
     }
 
+    /// Withdraws `batch` before its first follow-up is sent, without waiting for the publication that
+    /// it waits for. Returns false and changes nothing if the queue holds anything else.
+    func withdrawFollowUps(_ batch: AgentTabSession.CodexFollowUpBatch, from session: AgentTabSession) -> Bool {
+        guard session.codexFollowUpsAwaitingPublication == batch else { return false }
+        abandonCodexFallbackQueue(
+            session: session,
+            reason: "Codex queued follow-up was cancelled before it was sent.",
+            // A start admitted since needs the flag for itself.
+            lowersPendingFlag: !session.hasPendingStartup
+        )
+        return true
+    }
+
     private func abandonCodexFallbackQueue(
         session: AgentTabSession,
         reason: String,
-        mode: CodexFallbackAbandonmentMode = .restoreInput
+        mode: CodexFallbackAbandonmentMode = .restoreInput,
+        lowersPendingFlag: Bool = true
     ) {
         session.codexFallbackPumpTask?.cancel()
         session.codexFallbackPumpTask = nil
         session.codexFallbackSuccessorRetryTask?.cancel()
         session.codexFallbackSuccessorRetryTask = nil
-        session.mcpFollowUpRunPending = false
+        // A start that owns the flag loses its message when the flag drops.
+        if lowersPendingFlag, session.mcpPendingStartOwner == nil {
+            session.mcpFollowUpRunPending = false
+        }
         session.codexFallbackHookGateOwnerBlocker = nil
         var entries = session.codexFallbackQueue
         session.codexFallbackQueue.removeAll()
@@ -4329,7 +4357,6 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
                     viewModel?.publishMCPStateChange(for: session)
                     return false
                 case .stale:
-                    session.mcpFollowUpRunPending = false
                     abandonCodexFallbackQueue(
                         session: session,
                         reason: "Codex queued follow-up was cancelled because terminal publication became stale."
@@ -4381,7 +4408,12 @@ final class CodexAgentModeCoordinator: AgentModeRunInteractionStateObserving {
               case .eligibleForSuccessor = head.state
         else { return }
         session.codexFallbackSuccessorRetryTask = Task { @MainActor [weak self, weak session] in
-            defer { session?.codexFallbackSuccessorRetryTask = nil }
+            // Whoever cancels this task clears the slot, and another task can be in it by now.
+            defer {
+                if !Task.isCancelled {
+                    session?.codexFallbackSuccessorRetryTask = nil
+                }
+            }
             var retryDelayNanos: UInt64 = 10_000_000
             while !Task.isCancelled {
                 guard let self, let session,

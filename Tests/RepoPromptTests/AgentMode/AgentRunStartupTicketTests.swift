@@ -1037,6 +1037,50 @@ import XCTest
             XCTAssertEqual(claude.runtimesCreated, 1)
         }
 
+        /// A stop while a turn's result is published withdraws the follow-up that was queued behind the turn. The turn keeps
+        /// its result, and no later turn stays open in the store, whether the store already gave the follow-up one or not.
+        func testStoppingAQueuedFollowUpDuringPublicationKeepsTheResultAndLeavesNoOpenTurn() async throws {
+            for storeIsAhead in [false, true] {
+                let claude = StartupTestClaudeRecorder()
+                let fixture = makeFixture(claude: claude)
+                fixture.session.selectedAgent = .claudeCode
+                let registration = try await activateMCPControl(fixture: fixture, sessionID: fixture.sessionID)
+                try await startupTestJoin(fixture.submit("head").task)
+                try await eventually { claude.sentMessages.count == 1 }
+                let headEpoch = try XCTUnwrap(fixture.session.activeRunOwnership?.turnEpoch)
+                try await MCPRoutingWaiter.notifyRouted(runID: XCTUnwrap(fixture.session.runID))
+                fixture.session.startupTestQueueFollowUp("queued")
+                let publication = StartupTestHeldGate()
+                fixture.cleanup.heldGates.append(publication)
+                if storeIsAhead {
+                    fixture.viewModel.test_afterTerminalPublicationStored = { await publication.wait() }
+                } else {
+                    fixture.viewModel.test_beforeTerminalPublication = { await publication.wait() }
+                }
+                try await claude.runtimes.last?.emit(.turnCompleted(turnID: XCTUnwrap(claude.sentTurnIDs.first), status: .completed))
+                try await eventually(seconds: 15) { publication.isWaiting }
+                let followUp = try XCTUnwrap(fixture.session.unresolvedStartupTicket)
+
+                let stop = Task { await fixture.viewModel.cancelAgentRun(tabID: fixture.tabID) }
+                fixture.cleanup.join(stop)
+                try await eventually { followUp.phase == .cancelled }
+                publication.release()
+                try await startupTestJoin(stop)
+                try await eventually { !fixture.session.terminalCommitInProgress }
+
+                let deadline = Date().addingTimeInterval(5)
+                while Date() < deadline, await AgentRunSessionStore.snapshot(for: registration)?.status.isTerminal != true {
+                    try await Task.sleep(nanoseconds: 2_000_000)
+                }
+                let headResult = await AgentRunSessionStore.snapshot(for: .init(registration: registration, epoch: headEpoch))
+                XCTAssertEqual(headResult?.status, .completed, "store ahead: \(storeIsAhead)")
+                let latest = await AgentRunSessionStore.snapshot(for: registration)
+                XCTAssertEqual(latest?.status, storeIsAhead ? .cancelled : .completed, "store ahead: \(storeIsAhead)")
+                XCTAssertEqual(claude.sentMessages.count, 1, "store ahead: \(storeIsAhead)")
+                XCTAssertFalse(fixture.session.mcpFollowUpRunPending, "store ahead: \(storeIsAhead)")
+            }
+        }
+
         func testQueuedFollowUpIsAdmittedBeforeItsRunsResultPublishes() async throws {
             let claude = StartupTestClaudeRecorder()
             let fixture = makeFixture(claude: claude)

@@ -230,6 +230,11 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
+    /// Whether the start of `owner` still holds the pending-start flag. It doesn't once it has a ticket.
+    func holdsMCPPendingStart(owner: UUID) -> Bool {
+        mcpFollowUpRunPending && mcpPendingStartOwner == owner
+    }
+
     /// The chat of an Explore agent whose control ended because another window took the chat. The agent
     /// that started it can still ask for its result.
     var releasedExploreSessionID: UUID?
@@ -727,46 +732,74 @@ final class AgentTabSession: ObservableObject {
 
     /// The `/compact` this session accepted last: pending until `beginCodexCompaction` attaches the
     /// attempt it runs under.
-    private enum CodexCompaction {
-        case pending(id: UUID, binding: AgentPersistentSessionBindingIdentity?)
-        case running(AgentRunOwnership)
+    private struct CodexCompaction {
+        let id: UUID
+        /// The `agent_run` start that sent the command, if one did.
+        let owner: UUID?
+        let binding: AgentPersistentSessionBindingIdentity?
+        var ownership: AgentRunOwnership?
     }
 
     private var codexCompaction: CodexCompaction?
 
-    /// Whether a `/compact` owns this session, from its acceptance until its run attempt ends. A
-    /// running compaction reads the attempt and not the tracked turn kinds, because a replaced
-    /// controller clears those while the attempt stays active. A pending one compares the binding,
-    /// because another chat can be put on this session object while the command waits, and that
-    /// chat has no compaction of its own. The provider is read too, because a chat that isn't
-    /// loaded yet hasn't locked it.
+    /// Whether a `/compact` owns this session.
     var isCodexCompactionInFlight: Bool {
-        guard selectedAgent == .codexExec else { return false }
-        return switch codexCompaction {
-        case nil:
-            false
-        case let .pending(_, binding):
-            binding == persistentSessionBindingIdentity
-        case let .running(ownership):
+        codexCompactionInFlight != nil
+    }
+
+    /// The `/compact` that owns this session, from its acceptance until its run attempt ends. Its
+    /// `attemptID` is nil while the command waits.
+    ///
+    /// A running compaction reads the attempt and not the tracked turn kinds, because a replaced
+    /// controller clears those while the attempt stays active. A pending one compares the binding,
+    /// because another chat can be put on this session object while the command waits, and that chat
+    /// has no compaction of its own. The provider is read too, because a chat that isn't loaded yet
+    /// hasn't locked it.
+    var codexCompactionInFlight: (id: UUID, owner: UUID?, attemptID: UUID?)? {
+        guard selectedAgent == .codexExec, let codexCompaction else { return nil }
+        let ownsSession = if let ownership = codexCompaction.ownership {
             ownership == activeRunOwnership
+        } else {
+            codexCompaction.binding == persistentSessionBindingIdentity
         }
+        guard ownsSession else { return nil }
+        return (codexCompaction.id, codexCompaction.owner, codexCompaction.ownership?.attemptID)
     }
 
     func acceptCodexCompaction() -> UUID {
         let id = UUID()
-        codexCompaction = .pending(id: id, binding: persistentSessionBindingIdentity)
+        codexCompaction = CodexCompaction(id: id, owner: mcpPendingStartOwner, binding: persistentSessionBindingIdentity)
         return id
+    }
+
+    /// Whether the accepted `/compact` with this ID still waits. One that was withdrawn doesn't.
+    private func isCodexCompactionWaiting(_ id: UUID) -> Bool {
+        guard let codexCompaction else { return false }
+        return codexCompaction.id == id && codexCompaction.ownership == nil
+    }
+
+    /// Whether the `/compact` with this ID was withdrawn, asked before it begins. It then sends nothing
+    /// and reports nothing, also when Codex fails to start. Without an ID, nothing was withdrawn.
+    func wasCodexCompactionWithdrawn(_ id: UUID?) -> Bool {
+        id.map { !isCodexCompactionWaiting($0) } ?? false
+    }
+
+    /// Withdraws the `/compact` with this ID before it begins. Returns whether it did.
+    func withdrawWaitingCodexCompaction(_ id: UUID) -> Bool {
+        guard isCodexCompactionWaiting(id), codexCompactionInFlight?.id == id else { return false }
+        codexCompaction = nil
+        return true
     }
 
     /// Whether the accepted `/compact` with this ID may begin its compaction: its record is still
     /// pending, and the chat that accepted it is still on this session with no rebind under way.
     func canBeginCodexCompaction(_ id: UUID) -> Bool {
-        guard case let .pending(pendingID, binding) = codexCompaction else { return false }
-        return pendingID == id && binding == persistentSessionBindingIdentity && !bindingTransitionInProgress
+        isCodexCompactionWaiting(id) && codexCompaction?.binding == persistentSessionBindingIdentity
+            && !bindingTransitionInProgress
     }
 
     func attachCodexCompaction(to ownership: AgentRunOwnership) {
-        codexCompaction = .running(ownership)
+        codexCompaction?.ownership = ownership
     }
 
     /// Whether a message is on its way to Codex: a start that isn't dispatched yet, or a message
@@ -783,9 +816,36 @@ final class AgentTabSession: ObservableObject {
         }
     }
 
+    /// Drops the record of a `/compact` that ended before it began, also when the chat has another
+    /// binding by now.
     func releaseUnstartedCodexCompaction(_ id: UUID) {
-        guard case let .pending(pendingID, _) = codexCompaction, pendingID == id else { return }
-        codexCompaction = nil
+        if isCodexCompactionWaiting(id) {
+            codexCompaction = nil
+        }
+    }
+
+    /// The follow-ups queued behind a finished Codex turn, while that turn's result is published. No
+    /// message can join them before the first one's run begins, so a batch that differs holds other
+    /// work.
+    struct CodexFollowUpBatch: Equatable {
+        let queueIDs: [UUID]
+        let headState: CodexFallbackQueueState
+    }
+
+    /// The batch that waits now, or nil if the first follow-up can't begin its run or has begun it.
+    var codexFollowUpsAwaitingPublication: CodexFollowUpBatch? {
+        guard selectedAgent == .codexExec, !runState.isActive, activeRunOwnership == nil,
+              codexFallbackDispatchInFlight == nil,
+              let head = codexFallbackQueue.first,
+              case let .eligibleForSuccessor(completedTurnID) = head.state,
+              head.blockingTurn?.turnID == completedTurnID,
+              codexFallbackQueue.allSatisfy({ $0.delivery.state == .queued && $0.delivery.matches(self) }),
+              codexController.map(ObjectIdentifier.init) == head.originControllerInstanceID,
+              codexControllerGeneration == head.originControllerGeneration,
+              codexConversationID == head.originThreadID,
+              runID == head.originRunID
+        else { return nil }
+        return CodexFollowUpBatch(queueIDs: codexFallbackQueue.map(\.id), headState: head.state)
     }
 
     var codexPendingTurnKind: CodexTurnKind?
@@ -1597,7 +1657,7 @@ final class AgentTabSession: ObservableObject {
     /// cancelled or rejected, under the start's own run identity rather than the previous run's.
     func beginRunAttemptForUnclaimedStartup(_ ticket: AgentRunStartupTicket, source: String) -> AgentRunOwnership {
         let runID = claimStartupRunID(for: ticket)
-        let ownership = beginRunAttempt(source: source)
+        let ownership = beginRunAttempt(source: source, takesCurrentEpoch: false)
         ticket.bindOwnership(ownership, runID: runID)
         return ownership
     }
@@ -1790,8 +1850,15 @@ final class AgentTabSession: ObservableObject {
         runLifecycle.claimTerminalTeardown(ownership: ownership, terminalState: terminalState)
     }
 
+    /// - Parameter takesCurrentEpoch: whether the attempt runs under the current epoch when none was
+    ///   prepared for it. An attempt without a turn of its own, such as a cancelled start or a
+    ///   `/compact`, passes false, or it would end an epoch that already has its run's result.
     @discardableResult
-    func beginRunAttempt(source: String, attemptID: UUID = UUID()) -> AgentRunOwnership {
+    func beginRunAttempt(
+        source: String,
+        attemptID: UUID = UUID(),
+        takesCurrentEpoch: Bool = true
+    ) -> AgentRunOwnership {
         claudeProviderOutputBoundary = nil
         claudeLiveSuccessorTurnIDs.removeAll()
         claudeSupersedingHostTurnIDs.removeAll()
@@ -1804,14 +1871,15 @@ final class AgentTabSession: ObservableObject {
         codexRoutingObservedTurnID = nil
         codexPendingSteerLifecycleReconciliation = nil
         var turnEpoch: AgentRunTurnEpoch?
+        let latestEpoch = mcpControlContext?.preparedEpoch ?? mcpControlContext?.currentEpoch
         if var context = mcpControlContext {
-            turnEpoch = context.preparedEpoch ?? context.currentEpoch
+            turnEpoch = context.preparedEpoch ?? (takesCurrentEpoch ? context.currentEpoch : nil)
             if context.preparedEpoch != nil {
                 context.preparedEpoch = nil
                 mcpControlContext = context
             }
         }
-        clearUndeliveredAgentRunNotes(unlessContinuedBy: turnEpoch)
+        clearUndeliveredAgentRunNotes(unlessContinuedBy: latestEpoch)
         let ownership = runLifecycle.beginAttempt(
             context: .init(
                 tabID: tabID,

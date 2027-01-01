@@ -861,6 +861,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         var test_beforeStartRejectedSettlement: (@MainActor () async -> Void)?
         /// Runs as a terminal commit is about to publish its result to the session store.
         var test_beforeTerminalPublication: (@MainActor () async -> Void)?
+        /// Runs once the session store has a terminal result, before the session learns of the turn
+        /// that the store may have given to a follow-up.
+        var test_afterTerminalPublicationStored: (@MainActor () async -> Void)?
         /// Runs once an admitted Claude provider-turn adoption has prepared its epoch, so a test can
         /// hold the adoption while it owns its startup ticket.
         var test_afterClaudeProviderEpochPreparation: (@MainActor () async -> Void)?
@@ -6973,6 +6976,13 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         if session.runState.isTerminalForCommit {
             return
         }
+        // A start that was cancelled before it had a turn leaves the earlier turn's result in place. In
+        // a chat without an earlier turn this is the only signal for a caller that already waits.
+        if session.runState == .idle, session.startupTicket?.phase == .cancelled,
+           session.mcpControlContext?.currentEpoch != nil
+        {
+            return
+        }
         guard let snapshot = mcpSnapshot(for: session),
               let context = session.mcpControlContext
         else {
@@ -7070,12 +7080,17 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         #if DEBUG
             await test_beforeTerminalPublication?()
         #endif
+        // A follow-up that was withdrawn since the commit gets no turn in the store.
+        let successorKind = successorWasWithdrawn(revision, session: session) ? nil : successorKind
         var result = await AgentRunSessionStore.publishTerminal(
             envelope,
             registration: context.registration,
             commitID: revision.commitID,
             successorKind: successorKind
         )
+        #if DEBUG
+            await test_afterTerminalPublicationStored?()
+        #endif
         if successorKind != nil,
            case .accepted(successorEpoch: nil) = result
         {
@@ -7086,14 +7101,34 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
            liveContext.activationID == context.activationID,
            liveContext.registration == context.registration
         {
+            // One that was withdrawn while the store published has a turn that no run will take. It
+            // ends here, or a caller that already waits for it would wait forever.
+            let isWithdrawn = liveContext.currentEpoch == envelope.epoch
+                && successorWasWithdrawn(revision, session: session)
             liveContext.currentEpoch = successorEpoch
-            liveContext.preparedEpoch = successorEpoch
+            liveContext.preparedEpoch = isWithdrawn ? nil : successorEpoch
             session.mcpControlContext = liveContext
+            if isWithdrawn {
+                await publishCancellation(ofUnusedEpoch: successorEpoch, registration: context.registration, session: session)
+            }
         }
         if result.isResolved, session.mcpControlCleanupTask == nil {
             session.mcpControlCleanupTask = Task {}
         }
         return result
+    }
+
+    /// Whether the follow-up that `revision` commits the next turn to has left its queue. Its run
+    /// begins only after the publication, so until then only a withdrawal takes it out.
+    private func successorWasWithdrawn(
+        _ revision: AgentRunTerminalCommitRevision,
+        session: TabSession
+    ) -> Bool {
+        guard revision.successorKind != nil else { return false }
+        if let queuedMessageID = revision.providerSuccessorID {
+            return session.codexFallbackQueue.first?.id != queuedMessageID
+        }
+        return session.pendingInstructions.isEmpty
     }
 
     private func signalMCPInstructionDelivered(for session: TabSession) async {
@@ -7297,6 +7332,41 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    static let mcpWithdrawnStartMessage = "This message wasn't sent, because a cancel or newer work came before it. Send it again if it's still needed."
+
+    /// Withdraws the start that `owner` has pending, before its message is sent. Returns false and
+    /// changes nothing once that start was submitted, or if another one owns the flag.
+    func mcpWithdrawPendingStart(_ session: TabSession, owner: UUID) -> Bool {
+        guard session.holdsMCPPendingStart(owner: owner) else { return false }
+        session.mcpFollowUpRunPending = false
+        handleObservedMCPStateChange(for: session)
+        return true
+    }
+
+    /// Throws unless the start that `owner` raised the pending-start flag for is still pending.
+    func mcpRequirePendingStart(_ session: TabSession, owner: UUID) throws {
+        guard session.holdsMCPPendingStart(owner: owner) else {
+            throw MCPError.invalidParams(Self.mcpWithdrawnStartMessage)
+        }
+    }
+
+    /// Whether the control, and a tab made for it, stay after the start of `owner` that activated it
+    /// failed: another start uses that control, or took the chat over with control of its own. So does a
+    /// finished run's control, because its result is read through it. A chat that has no control by now
+    /// counts as taken over, and there is nothing left to give up.
+    func mcpKeepsControl(of session: TabSession, afterFailedStartOf owner: UUID, activationID: UUID) -> Bool {
+        guard session.mcpControlContext?.activationID == activationID else { return true }
+        if let pendingOwner = session.mcpPendingStartOwner, pendingOwner != owner {
+            return true
+        }
+        if let ticket = session.startupTicket, ticket.capture.mcpActivationID == activationID,
+           ticket.pendingStartOwner != owner
+        {
+            return true
+        }
+        return session.codexCompactionInFlight.map { $0.owner != owner } ?? false
+    }
+
     /// Ends a start's ownership of the pending-start flag once it has submitted or failed; from
     /// then on the flag can expire like any other stale mask.
     func mcpReleasePendingStartOwnership(tabID: UUID, owner: UUID) {
@@ -7354,9 +7424,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     /// - Parameter startupTicket: the accepted start this epoch is prepared for. An epoch the
     ///   store accepts after that start was cancelled or superseded is settled rather than handed
     ///   to a run.
+    /// - Parameter pendingStartOwner: the owner of a start that has no ticket yet. A `startupTicket`
+    ///   comes before it: the owner is read only without one.
     func prepareMCPWaitTrackingForRunStart(
         session: TabSession,
-        startupTicket: AgentRunStartupTicket? = nil
+        startupTicket: AgentRunStartupTicket? = nil,
+        pendingStartOwner: UUID? = nil
     ) async {
         // The store advances its epoch before the context learns of it, so a second preparation
         // started meanwhile would find the store ahead and bind its run to an outdated epoch.
@@ -7375,7 +7448,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let preparation = Task<Void, Never> { @MainActor [weak self] in
             await self?.performMCPWaitTrackingPreparation(
                 session: session,
-                startupTicket: startupTicket
+                startupTicket: startupTicket,
+                pendingStartOwner: pendingStartOwner
             )
         }
         session.mcpEpochPreparation = preparation
@@ -7385,14 +7459,21 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
 
     private func performMCPWaitTrackingPreparation(
         session: TabSession,
-        startupTicket: AgentRunStartupTicket?
+        startupTicket: AgentRunStartupTicket?,
+        pendingStartOwner: UUID?
     ) async {
-        guard !session.runState.isActive,
-              let originalContext = session.mcpControlContext
-        else { return }
-        if let startupTicket, !startupTicketOwnsSession(startupTicket, session: session) {
-            return
+        func startOwnsSession() -> Bool {
+            if let startupTicket {
+                return startupTicketOwnsSession(startupTicket, session: session)
+            }
+            guard let pendingStartOwner else { return true }
+            return session.mcpPendingStartOwner == pendingStartOwner
+                || session.unresolvedStartupTicket?.pendingStartOwner == pendingStartOwner
         }
+        guard !session.runState.isActive,
+              let originalContext = session.mcpControlContext,
+              startOwnsSession()
+        else { return }
         if originalContext.preparedEpoch != nil {
             return
         }
@@ -7439,7 +7520,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
                   let context = session.mcpControlContext,
                   context.activationID == originalContext.activationID,
                   context.registration == originalContext.registration,
-                  context.currentEpoch == originalContext.currentEpoch
+                  context.currentEpoch == originalContext.currentEpoch,
+                  startOwnsSession()
             else {
                 await AgentRunSessionStore.cleanup(registration: recoveredRegistration)
                 return
@@ -7467,9 +7549,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             }
             return
         }
-        let startupStillOwnsSession = (startupTicket.map {
-            startupTicketOwnsSession($0, session: session)
-        } ?? true)
+        let startupStillOwnsSession = startOwnsSession()
         // Preparations are serialized, so a successor start has not prepared yet and follows the
         // store from here. Only a run that began without preparing may hold an attempt bound to
         // the context's epoch; the stale epoch must not be installed underneath it.
@@ -7494,7 +7574,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         session.mcpControlContext = context
         session.clearUndeliveredAgentRunNotes(unlessContinuedBy: epoch)
         guard startupStillOwnsSession else {
-            await settleEpochAcceptedAfterStartupEnded(epoch, registration: registration, session: session)
+            // A start with a ticket leaves the session cancelled when it is. One without a ticket leaves no trace.
+            if startupTicket == nil || session.runState == .cancelled {
+                await publishCancellation(ofUnusedEpoch: epoch, registration: registration, session: session)
+            }
             return
         }
         if !session.mcpFollowUpRunPending {
@@ -7503,18 +7586,20 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
-    /// An epoch accepted for a start that was cancelled in the meantime would otherwise stay
-    /// open with no run behind it, so MCP waiters on it would see a run that never comes. It
-    /// takes the session's cancellation as its terminal result. A start superseded by a session
-    /// change publishes nothing here; its epoch is consumed by the next run.
-    private func settleEpochAcceptedAfterStartupEnded(
-        _ epoch: AgentRunTurnEpoch,
+    /// An epoch accepted for work that was cancelled in the meantime would otherwise stay open
+    /// with no run behind it, so MCP waiters on it would see a run that never comes. It ends as
+    /// cancelled, without the earlier turn's answer. A start superseded by a session change
+    /// publishes nothing here; its epoch is consumed by the next run.
+    private func publishCancellation(
+        ofUnusedEpoch epoch: AgentRunTurnEpoch,
         registration: AgentRunSessionStore.Registration,
         session: TabSession
     ) async {
-        guard session.runState == .cancelled,
-              let snapshot = mcpSnapshot(for: session, canonicalTerminalState: .cancelled)
-        else { return }
+        guard let snapshot = mcpSnapshot(
+            for: session,
+            canonicalTerminalState: .cancelled,
+            includesAssistantPreview: false
+        ) else { return }
         _ = await AgentRunSessionStore.publishTerminal(
             AgentRunTerminalPublicationEnvelope(epoch: epoch, snapshot: snapshot),
             registration: registration,
@@ -7530,6 +7615,15 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     func mcpSnapshot(sessionID: UUID) -> AgentRunMCPSnapshot? {
         guard let session = mcpControlledSession(sessionID: sessionID) else { return nil }
         return mcpSnapshot(for: session)
+    }
+
+    /// The live state of a cancelled session, without the answer's text. Nil unless it is cancelled. The
+    /// store can still have an earlier turn's result then.
+    func mcpLiveCancelledSnapshotWithoutAssistantPreview(_ session: TabSession) -> AgentRunMCPSnapshot? {
+        guard let snapshot = mcpSnapshot(for: session, includesAssistantPreview: false),
+              snapshot.status == .cancelled
+        else { return nil }
+        return snapshot
     }
 
     func mcpSnapshot(registration: AgentRunSessionStore.Registration) -> AgentRunMCPSnapshot? {
@@ -7567,7 +7661,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         for session: TabSession,
         canonicalTerminalState: AgentSessionRunState? = nil,
         canonicalProviderRunID: UUID? = nil,
-        canonicalFailureReason: AgentRunMCPSnapshot.FailureReason? = nil
+        canonicalFailureReason: AgentRunMCPSnapshot.FailureReason? = nil,
+        includesAssistantPreview: Bool = true
     ) -> AgentRunMCPSnapshot? {
         guard let context = session.mcpControlContext else { return nil }
         let interaction = canonicalTerminalState == nil ? mcpPendingInteraction(for: session) : nil
@@ -7679,7 +7774,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             },
             status: status,
             statusText: resolvedStatusText,
-            latestAssistantPreview: mcpResolvedAssistantPreview(session: session, status: status),
+            latestAssistantPreview: includesAssistantPreview
+                ? mcpResolvedAssistantPreview(session: session, status: status)
+                : nil,
             interaction: interaction,
             hookGate: session.codexHookGateAudit.map { AgentRunMCPSnapshot.HookGate(audit: $0) },
             transcriptItemCount: transcriptItemCount,
@@ -7791,6 +7888,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         switch session.runState {
         case .completed, .failed, .cancelled:
             session.runState.mcpTerminalSnapshotStatus.map { MCPStatusResolution(status: $0) }
+        case .idle where session.startupTicket?.phase == .cancelled:
+            // The session stays idle until the cancellation commits.
+            MCPStatusResolution(status: .cancelled)
         case .idle:
             mcpLatestSubmissionTerminalStatus(for: session).map { MCPStatusResolution(status: $0) }
                 ?? MCPStatusResolution(status: .failed, evidence: .unrecordedTerminal)
@@ -10601,6 +10701,10 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         let followUpRunPendingBeforeActivation = session.mcpFollowUpRunPending
         let pendingStartOwnerBeforeActivation = session.mcpPendingStartOwner
         let restorePendingStartBeforeActivation = {
+            // A start that was withdrawn during the setup stays withdrawn.
+            guard session.mcpFollowUpRunPending == startPending,
+                  session.mcpPendingStartOwner == (startPending ? pendingStartOwner : nil)
+            else { return }
             session.mcpFollowUpRunPending = followUpRunPendingBeforeActivation
             session.mcpPendingStartOwner = pendingStartOwnerBeforeActivation
         }
@@ -11978,6 +12082,8 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
     }
 
+    /// - Parameter pendingStartOwner: the start that holds the pending-start flag for this message.
+    ///   The message is refused once that start was withdrawn.
     func mcpDispatchInstruction(
         sessionID: UUID,
         text: String,
@@ -11988,6 +12094,9 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
     ) async throws -> MCPInstructionDispatch {
         guard let session = mcpControlledSession(sessionID: sessionID) else {
             throw MCPError.invalidParams("The requested agent run is no longer active.")
+        }
+        if let pendingStartOwner {
+            try mcpRequirePendingStart(session, owner: pendingStartOwner)
         }
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedText.isEmpty else {
@@ -19305,12 +19414,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         func isAcceptingChat() -> Bool {
             sessions[tabID] === session && session.persistentSessionBindingIdentity == binding
         }
-        guard isAcceptingChat() else { return nil }
+        guard isAcceptingChat(), !session.wasCodexCompactionWithdrawn(compactionID) else { return nil }
         let semanticRunState = progressRestoreState?.previousRunState ?? session.runState
         if !semanticRunState.isActive || (session.activeAgentSessionID != nil && !session.hasLoadedPersistedState) {
             await prepareSessionForRunStart(tabID: tabID, session: session)
         }
-        guard isAcceptingChat() else { return nil }
+        guard isAcceptingChat(), !session.wasCodexCompactionWithdrawn(compactionID) else { return nil }
         // The load above may have ended without the saved chat. The command would run without its
         // history, and a row it adds could never be saved.
         if let message = session.savedChatNotLoadedMessage {
@@ -20362,7 +20471,7 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
             else { return }
             if let startupTicket {
                 guard session.startupTicket === startupTicket, startupTicket.isUnresolved else { return }
-            } else if session.unresolvedStartupTicket != nil {
+            } else if session.unresolvedStartupTicket != nil || session.mcpPendingStartOwner != nil {
                 return
             }
             session.mcpFollowUpRunPending = false
@@ -21441,6 +21550,12 @@ final class AgentModeViewModel: ObservableObject, CodexManagedSessionShutdownPar
         }
         await stopRun(session, completion: completion)
         return true
+    }
+
+    /// Withdraws the Codex follow-ups that wait for a finished turn's result to be published. Returns
+    /// false if the chat has anything else queued by now.
+    func withdrawCodexFollowUps(_ batch: TabSession.CodexFollowUpBatch, from session: TabSession) -> Bool {
+        codexCoordinator.withdrawFollowUps(batch, from: session)
     }
 
     private func cancelTargetRejectionReason(_ target: AgentRunCancelTarget, session: TabSession) -> String? {

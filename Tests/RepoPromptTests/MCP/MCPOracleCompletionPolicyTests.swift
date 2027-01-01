@@ -4589,7 +4589,8 @@ import XCTest
                 case start, ownedStart, queuedMessage, followUp, run, runWithAQueuedMessage, nothing
             }
             enum Change {
-                case none, itsRun, itsRunAndAnotherOne, anotherRun, queuedStart, raisedAgain, activatedAgain, boundAgain, ended
+                case none, itsRun, itsRunAndAnotherOne, anotherRun, queuedStart, raisedAgain, anotherOwner, newProcess
+                case activatedAgain, boundAgain, ended
             }
             let left = AgentRunMCPToolService.cancelLeftLaterWork
             let nothing = AgentRunMCPToolService.cancelStoppedNothing
@@ -4597,6 +4598,8 @@ import XCTest
             let cases: [(found: Found, change: Change, wait: CancelWait, note: String?)] = [
                 (.start, .itsRun, .snapshot, nil), (.start, .itsRunAndAnotherOne, .snapshot, left), (.start, .boundAgain, .snapshot, left),
                 (.ownedStart, .itsRun, .snapshot, nil), (.ownedStart, .itsRunAndAnotherOne, .snapshot, left),
+                (.ownedStart, .none, .snapshot, nil), (.ownedStart, .anotherOwner, .snapshot, left),
+                (.run, .newProcess, .heartbeat, nil),
                 (.queuedMessage, .itsRun, .snapshot, nil), (.queuedMessage, .anotherRun, .snapshot, left),
                 (.followUp, .none, .snapshot, nil), (.followUp, .anotherRun, .snapshot, left), (.followUp, .raisedAgain, .snapshot, left),
                 (.run, .activatedAgain, .snapshot, left), (.run, .activatedAgain, .heartbeat, left), (.run, .ended, .snapshot, nothing),
@@ -4674,6 +4677,10 @@ import XCTest
                 case .raisedAgain:
                     session.mcpFollowUpRunPending = false
                     session.mcpFollowUpRunPending = true
+                case .anotherOwner:
+                    session.mcpPendingStartOwner = UUID()
+                case .newProcess:
+                    session.installRunID(UUID())
                 case .activatedAgain:
                     try await activate(startPending: false)
                 case .boundAgain:
