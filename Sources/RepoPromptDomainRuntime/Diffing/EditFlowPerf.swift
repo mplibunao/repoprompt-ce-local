@@ -104,12 +104,9 @@ package enum EditFlowPerf {
         var bashMetadataCacheHitCount: Int?
         var bashMetadataCacheMissCount: Int?
         var regexCaptureCallCount: Int?
-        var inputBytes: Int?
         var contentItemCount: Int?
         var changeCount: Int?
         var scopeCount: Int?
-        var warningCount: Int?
-        var fileAction: String?
         var rootCount: Int?
         var folderCount: Int?
         var pendingRootCount: Int?
@@ -200,12 +197,9 @@ package enum EditFlowPerf {
             bashMetadataCacheHitCount: Int? = nil,
             bashMetadataCacheMissCount: Int? = nil,
             regexCaptureCallCount: Int? = nil,
-            inputBytes: Int? = nil,
             contentItemCount: Int? = nil,
             changeCount: Int? = nil,
             scopeCount: Int? = nil,
-            warningCount: Int? = nil,
-            fileAction: String? = nil,
             rootCount: Int? = nil,
             folderCount: Int? = nil,
             pendingRootCount: Int? = nil,
@@ -295,12 +289,9 @@ package enum EditFlowPerf {
             self.bashMetadataCacheHitCount = Self.nonNegative(bashMetadataCacheHitCount)
             self.bashMetadataCacheMissCount = Self.nonNegative(bashMetadataCacheMissCount)
             self.regexCaptureCallCount = Self.nonNegative(regexCaptureCallCount)
-            self.inputBytes = Self.nonNegative(inputBytes)
             self.contentItemCount = Self.nonNegative(contentItemCount)
             self.changeCount = Self.nonNegative(changeCount)
             self.scopeCount = Self.nonNegative(scopeCount)
-            self.warningCount = Self.nonNegative(warningCount)
-            self.fileAction = Self.sanitizedLabel(fileAction)
             self.rootCount = Self.nonNegative(rootCount)
             self.folderCount = Self.nonNegative(folderCount)
             self.pendingRootCount = Self.nonNegative(pendingRootCount)
@@ -393,12 +384,9 @@ package enum EditFlowPerf {
             append("bashMetadataCacheHitCount", bashMetadataCacheHitCount, to: &parts)
             append("bashMetadataCacheMissCount", bashMetadataCacheMissCount, to: &parts)
             append("regexCaptureCallCount", regexCaptureCallCount, to: &parts)
-            append("inputBytes", inputBytes, to: &parts)
             append("contentItemCount", contentItemCount, to: &parts)
             append("changeCount", changeCount, to: &parts)
             append("scopeCount", scopeCount, to: &parts)
-            append("warningCount", warningCount, to: &parts)
-            append("fileAction", fileAction, to: &parts)
             append("rootCount", rootCount, to: &parts)
             append("folderCount", folderCount, to: &parts)
             append("pendingRootCount", pendingRootCount, to: &parts)
@@ -683,8 +671,6 @@ package enum EditFlowPerf {
 
         package enum Parser {
             package static let chatContentParse: StaticString = "EditFlow.Parser.ChatContentParse"
-            package static let diffParseChanges: StaticString = "EditFlow.Parser.DiffParseChanges"
-            package static let diffRegexCacheLookup: StaticString = "EditFlow.Parser.DiffRegexCacheLookup"
         }
 
         package enum Finalization {

@@ -591,7 +591,7 @@ struct ContextBuilderPromptEditor: View {
     }
 }
 
-// MARK: - Compact Button for ContextBuilderView
+// MARK: - Compact Button
 
 /// A compact button that shows the prompts overlay and selected count.
 struct ContextBuilderPromptsButton: View {

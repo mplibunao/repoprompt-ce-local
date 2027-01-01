@@ -33,7 +33,7 @@ Sources/
       AI/                        # AI provider/model/prompt/query substrate
         Prompts/Workflows/       # provider-neutral RepoPrompt workflow prompt catalog and renderers
       Concurrency/               # cross-cutting async primitives
-      Diffing/                   # diff parsing/application/generation substrate
+      Diffing/                   # re-export of RepoPromptDomainRuntime, which owns diff application and generation
       FileSystem/                # filesystem seams/services
       MCP/                       # app-side MCP infrastructure, app-local MCP helpers, and MCP view model adapters
       Networking/                # HTTP and decoding substrate
