@@ -10,7 +10,7 @@ Base: `main` at `bac1fc876`, build 92. The run started on `0958d53ca`, the port 
 | --- | --- | --- | --- |
 | 1. Use the checkout on disk (#723) | done | pair · Orchestrate 1/3: 723 use the checkout on disk; engineer · Refactor: 723 use the checkout on disk | `fix(git): use the checkout that is at a folder now` |
 | 2. Refresh the Git picker (#726) | done | pair · Orchestrate 2/3: 726 refresh the Git picker; engineer · Refactor: 726 refresh the Git picker | `fix(git): update the Git picker when a checkout appears or goes away` |
-| 3. Stop a closed window's Git status work (#724) | pending | | |
+| 3. Stop a closed window's Git status work (#724) | done | pair · Orchestrate 3/3: 724 stop a closed window's Git checks; engineer · Refactor: 724 stop a closed window's Git checks | `fix(git): stop a closed window's Git status checks` |
 
 ## 1. Use the checkout on disk (#723)
 
@@ -62,3 +62,36 @@ Base: `main` at `bac1fc876`, build 92. The run started on `0958d53ca`, the port 
 
 - Evidence: in each of 23 runs with one part of the change switched off, at least one check failed. Two of the runs also switched off the part that would have hidden the fault. The tests in this commit cover fourteen of the runs. Temporary checks, deleted afterwards, covered the other nine.
 - Not checked in this run: the change in the debug app. `jj` isn't installed on this Mac, so a repository that only `jj` finds was checked by reading the code.
+
+## 3. Stop a closed window's Git status work (#724)
+
+Ported by hand from upstream PR 1214 (`7a6149b83..9826804f0`).
+
+- Decision: closing a window ends its `GitStatusActor` permanently. The close first cancels the poll and the running fetches. Then it waits until the poll and every status refresh that had begun have ended. Each caller waits, even one that's cancelled itself. Source: approved plan.
+- Decision: work that still runs after the close is treated like cancelled work. A status refresh or folder check starts no further step, and its result is neither stored nor published. One property of the actor covers both cases. Source: approved plan, orchestrator judgment.
+- Decision: `WindowState` and the saving of workspaces stay as they are. They already close Git before the agent sessions. Source: approved plan.
+- Known effect: the cleanup after a window closes waits for the local Git reads of its running status refreshes. Their fetches are cancelled. It doesn't wait for a diff that Git is already making or for a context read after a branch switch, and both can end a little later. Source: approved plan.
+- Differences from upstream:
+  - The app here still fetches when the Git popover opens, which upstream has dropped since. The close cancels such a fetch. In upstream's change, it waits for the network.
+  - The checks for a closed window are in the functions that the picker change (#726) added to the actor: the numbered folder check and the check before a status is published. Upstream repeats them along the refresh.
+  - `GitViewModel` also ignores a status, a worktree context or a file list that arrives after the close began. Upstream checks only in the actor.
+  - A diff that waited for its status or for a fetch stops when the window closes. After a branch switch, the actor no longer reads the worktree context. The switch itself keeps its result.
+  - The tests pause a real Git command, because this repository doesn't have upstream's scripted `jj` runner. One test reads the poll's task, where upstream reads a flag.
+  - Upstream's size limits for source files aren't ported, because this repository has its own checks.
+- Decision: the refactor pass made a branch switch return right after Git has switched if the window is closed by then. The fetch sets its time once and no longer returns a result that nobody read. Source: refactor review.
+- Declined from the refactor review: the second check for a closed window before the poll starts stays, because upstream has it too. The actor's `deinit` stays, as the plan says. `GitViewModel` keeps its checks in six functions, because different callers reach them. `fetchUnstagedFiles(showLoading:)` has no such check and no caller. Source: orchestrator judgment.
+- Evidence: 55 tests in 9 suites pass on the final code, and the app builds. This item adds a test for closing a window and one for a refresh that runs at that moment.
+- Evidence: measured with this change, and with the part in the last column switched off:
+
+  | Measured | This change | Part off | Part |
+  | --- | --- | --- | --- |
+  | Git commands of a closed window in 11 seconds, with the real 5-second poll | 0 | 14 | the call from `GitViewModel` to the actor |
+  | Git commands per poll in two windows, after the first one closed | 0 and 7 | 7 and 7 | the same call |
+  | Git processes still running when the close returns, for two callers | 0 and 0 | 8 and 8 | the wait for refreshes |
+  | Status from a refresh that ends after the close began | none | published | the check before publishing |
+  | Time to close while a fetch hangs | under 1 millisecond | 6.2 seconds | the cancellation of fetches |
+
+- Evidence: 22 runs each had one part of the change switched off, and in each of them the checks for that part failed. The committed tests cover ten of the runs. Temporary checks, deleted afterwards, covered the others. The entry checks for a late selection and for a late restart of the poll have no run of their own, because later checks also stop those events.
+- Known limit: the app gives `jj` commands no time limit, and neither does upstream. If a `jj` command hangs during a status refresh, the cleanup after its window closes waits for it.
+- Open suggestion: a committed test for the cancelled fetch. The plan keeps this check out of the suites. Upstream has no such cancellation, and a later port could drop it unnoticed.
+- Not checked in this run: the change in the debug app.
