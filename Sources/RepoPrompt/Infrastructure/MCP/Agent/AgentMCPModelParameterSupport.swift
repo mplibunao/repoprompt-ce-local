@@ -113,6 +113,28 @@ enum AgentMCPModelParameterSupport {
         }
     }
 
+    /// A `model_parameters` argument after every check that doesn't need the checkout the agent runs in.
+    enum Prepared {
+        case resolved([ACPModelParameterSelection])
+        /// OpenCode's choices can depend on the configuration in that checkout.
+        case needsOpenCodeObservation(requests: [Request], modelRaw: String)
+    }
+
+    static func prepare(value: Value?, agent: AgentProviderKind?, modelRaw: String?) throws -> Prepared {
+        guard let value else { return .resolved([]) }
+        let requests = try parseRequests(value)
+        guard !requests.isEmpty else { return .resolved([]) }
+        switch agent?.acpProviderID {
+        case .cursor:
+            return try .resolved(resolve(requests: requests, providerID: .cursor, modelRaw: modelRaw))
+        case .openCode:
+            guard let modelRaw else { throw metadataUnavailable }
+            return .needsOpenCodeObservation(requests: requests, modelRaw: modelRaw)
+        default:
+            throw MCPError.invalidParams("model_parameters are supported only for ACP models.")
+        }
+    }
+
     /// Synchronously resolve explicit parameter selections against the static Cursor catalogue.
     /// OpenCode requests must use the throwing async overload, which forces a fresh targeted
     /// observation before validating the raw value.
@@ -121,29 +143,12 @@ enum AgentMCPModelParameterSupport {
         agent: AgentProviderKind?,
         modelRaw: String?
     ) throws -> [ACPModelParameterSelection] {
-        guard let value else { return [] }
-        let requests = try parseRequests(value)
-        guard !requests.isEmpty else { return [] }
-        guard let agent,
-              agent.acpProviderID != nil
-        else {
-            throw MCPError.invalidParams("model_parameters are supported only for ACP models.")
+        guard case let .resolved(selections) = try prepare(value: value, agent: agent, modelRaw: modelRaw) else {
+            throw metadataUnavailable
         }
-        guard agent == .cursor else {
-            throw MCPError.invalidParams(
-                "Model parameter metadata is unavailable for the selected model."
-            )
-        }
-        return try resolve(requests: requests, providerID: .cursor, modelRaw: modelRaw)
+        return selections
     }
 
-    /// Asynchronous resolver that accepts an explicit OpenCode parameter request only after a
-    /// fresh targeted observation validates the raw value. The explicit-request resolver owns
-    /// the freshness policy: an explicit new request is validated against a forced one-shot
-    /// observation, which bypasses a retained completed observation but joins an existing
-    /// identical acquisition (callers do not pass a freshness flag). Missing metadata, discovery
-    /// failure, or an unsupported value surface as the existing argument errors — never an empty
-    /// successful list. Cancellation propagates.
     static func resolve(
         value: Value?,
         agent: AgentProviderKind?,
@@ -151,23 +156,25 @@ enum AgentMCPModelParameterSupport {
         workspacePath: String?,
         oneShot provider: OneShotObservationProvider = liveOneShotObservationProvider
     ) async throws -> [ACPModelParameterSelection] {
-        guard let value else { return [] }
-        let requests = try parseRequests(value)
-        guard !requests.isEmpty else { return [] }
-        guard let agent,
-              let providerID = agent.acpProviderID
-        else {
-            throw MCPError.invalidParams("model_parameters are supported only for ACP models.")
-        }
-        switch providerID {
-        case .cursor:
-            return try resolve(requests: requests, providerID: .cursor, modelRaw: modelRaw)
-        case .openCode:
-            guard let modelRaw else {
-                throw MCPError.invalidParams(
-                    "Model parameter metadata is unavailable for the selected model."
-                )
-            }
+        let prepared = try prepare(value: value, agent: agent, modelRaw: modelRaw)
+        return try await complete(prepared, workspacePath: workspacePath, oneShot: provider)
+    }
+
+    /// Accepts a prepared OpenCode request only after a fresh targeted observation validates the
+    /// raw value. This step owns the freshness policy: an explicit new request is validated
+    /// against a forced one-shot observation, which bypasses a retained completed observation but
+    /// joins an existing identical acquisition (callers do not pass a freshness flag). Missing
+    /// metadata, discovery failure, or an unsupported value surface as the existing argument
+    /// errors — never an empty successful list. Cancellation propagates.
+    static func complete(
+        _ prepared: Prepared,
+        workspacePath: String?,
+        oneShot provider: OneShotObservationProvider = liveOneShotObservationProvider
+    ) async throws -> [ACPModelParameterSelection] {
+        switch prepared {
+        case let .resolved(selections):
+            return selections
+        case let .needsOpenCodeObservation(requests, modelRaw):
             let parameterSet: ACPModelParameterSet
             do {
                 guard let resolved = try await openCodeParameterSet(
@@ -177,9 +184,7 @@ enum AgentMCPModelParameterSupport {
                     forceRefresh: true,
                     oneShot: provider
                 ) else {
-                    throw MCPError.invalidParams(
-                        "Model parameter metadata is unavailable for the selected model."
-                    )
+                    throw metadataUnavailable
                 }
                 parameterSet = resolved
             } catch let error as MCPError {
@@ -191,17 +196,17 @@ enum AgentMCPModelParameterSupport {
                 }
                 // A discovery transport failure is reported as the existing "metadata
                 // unavailable" argument error — never an empty successful list.
-                throw MCPError.invalidParams(
-                    "Model parameter metadata is unavailable for the selected model."
-                )
+                throw metadataUnavailable
             }
             return try requests.map { request in
                 try selection(request: request, parameterSet: parameterSet, providerID: .openCode, modelRaw: modelRaw)
             }
-        default:
-            throw MCPError.invalidParams("model_parameters are supported only for ACP models.")
         }
     }
+
+    private static let metadataUnavailable = MCPError.invalidParams(
+        "Model parameter metadata is unavailable for the selected model."
+    )
 
     private static func resolve(
         requests: [Request],
@@ -214,9 +219,7 @@ enum AgentMCPModelParameterSupport {
                   selectedModelRaw: modelRaw
               )
         else {
-            throw MCPError.invalidParams(
-                "Model parameter metadata is unavailable for the selected model."
-            )
+            throw metadataUnavailable
         }
 
         return try requests.map { request in

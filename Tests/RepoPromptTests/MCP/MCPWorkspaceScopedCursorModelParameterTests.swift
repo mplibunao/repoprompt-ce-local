@@ -60,24 +60,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         ]
 
         // Seed the catalog with the OpenCode model so validation/serialization see it.
-        AgentACPModelRegistry.shared.test_reset(providerID: .openCode)
-        defer { AgentACPModelRegistry.shared.test_reset(providerID: .openCode) }
-        _ = AgentACPModelRegistry.shared.updateDiscoveredModels(
-            ACPDiscoveredSessionModels(
-                options: [
-                    .init(
-                        rawValue: "ollama-cloud/kimi-k3",
-                        displayName: "Kimi K3",
-                        description: nil,
-                        isPlaceholderDefault: false,
-                        isProviderDefault: true
-                    )
-                ],
-                currentModelRaw: "ollama-cloud/kimi-k3",
-                modelParameterSets: []
-            ),
-            for: .openCode
-        )
+        registerOpenCodeModel()
 
         // The injected provider captures the workspace path it was invoked with.
         actor WorkspaceCapture {
@@ -252,24 +235,7 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         window.apiSettingsViewModel.isOpenCodeConnected = true
         // Seed the OpenCode catalog so `model_id` validation resolves an OpenCode model rather
         // than rejecting it before the target is allocated.
-        AgentACPModelRegistry.shared.test_reset(providerID: .openCode)
-        defer { AgentACPModelRegistry.shared.test_reset(providerID: .openCode) }
-        _ = AgentACPModelRegistry.shared.updateDiscoveredModels(
-            ACPDiscoveredSessionModels(
-                options: [
-                    .init(
-                        rawValue: "ollama-cloud/kimi-k3",
-                        displayName: "Kimi K3",
-                        description: nil,
-                        isPlaceholderDefault: false,
-                        isProviderDefault: true
-                    )
-                ],
-                currentModelRaw: "ollama-cloud/kimi-k3",
-                modelParameterSets: []
-            ),
-            for: .openCode
-        )
+        registerOpenCodeModel()
         actor AcquisitionProbe {
             var providerRuns = 0
             var allocations = 0
@@ -835,6 +801,135 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
         XCTAssertTrue(listedParameterConfigIDs(listed, agent: .openCode, modelRaw: staleModel).isEmpty)
     }
 
+    /// OpenCode's choices can differ between checkouts, so a start can be refused after it created a worktree. The
+    /// refusal then names what was kept, and suggests `worktree_id` only in a workspace where a start can use it. A
+    /// worktree that existed before isn't named.
+    func testOpenCodeRefusalNamesOnlyTheWorktreeThatTheStartCreated() async throws {
+        for folder in [nil, "app"] {
+            let fixture = try await makeOpenCodeWorktreeFixture(workspaceFolder: folder)
+            var dispatched: [[String]] = []
+            var service = makeRunService(window: fixture.window, successfulStart: true, observeSuccessfulStart: {
+                dispatched.append($0.map(\.valueRaw))
+            })
+            service.openCodeOneShotObservationProvider = { path, model, _ in
+                Self.openCodeSnapshot(offersHigh: path.map(Self.resolved) == fixture.agentFolder, path: path, model: model)
+            }
+            let reason = "Unknown value 'low' for model parameter 'effort'. Allowed values: high."
+
+            let message = try await refusal(by: service, fixture.start(effort: "low", fixture.newWorktree))
+            let worktrees = try await VCSService.shared.listGitWorktrees(at: fixture.repository)
+            let created = try XCTUnwrap(worktrees.first { Self.resolved($0.path) == fixture.checkout.path })
+            let branch = try fixture.git.runGit(["branch", "--show-current"], at: fixture.checkout)
+            XCTAssertTrue(message.hasPrefix("\(reason)\n"), message)
+            for line in ["path: \(created.path)\n", "branch: \(branch)", "worktree_id: \(created.worktreeID)\n"] {
+                XCTAssertTrue(message.contains("\n\(line)"), message)
+            }
+            XCTAssertEqual(message.contains("pass worktree_id instead of worktree_create"), folder == nil, message)
+            XCTAssertFalse(message.contains("The tab of this start may still use them"), message)
+            XCTAssertEqual(fixture.window.agentModeViewModel.test_outstandingProvisionalMCPSessionTargetCount, 0)
+
+            let existing: [String: Value] = ["worktree_id": .string(created.worktreeID)]
+            let secondRefusal = try await refusal(by: service, fixture.start(effort: "low", existing))
+            XCTAssertTrue(dispatched.isEmpty)
+            guard folder == nil else {
+                XCTAssertTrue(secondRefusal.hasPrefix("worktree path must be inside a loaded root"), secondRefusal)
+                XCTAssertTrue(message.contains("\nA start can't reuse them by worktree_id: \(secondRefusal)\n"), message)
+                continue
+            }
+            XCTAssertEqual(secondRefusal, reason)
+            _ = try await service.execute(args: fixture.start(effort: "high", existing))
+            XCTAssertEqual(dispatched, [["high"]])
+        }
+    }
+
+    /// The choices that OpenCode offers in one folder say nothing about another one, or about a tab that is gone.
+    func testStartIsRefusedIfItsTargetChangesWhileOpenCodeIsAsked() async throws {
+        let changes: [(reason: String, change: @MainActor (WindowState, UUID) -> Void)] = [
+            ("The new agent's working folder changed", { $0.agentModeViewModel.session(for: $1).worktreeBindings = [] }),
+            ("The Agent session target is no longer owned", { window, tabID in
+                for index in window.workspaceManager.workspaces.indices {
+                    window.workspaceManager.workspaces[index].composeTabs.removeAll { $0.id == tabID }
+                }
+            })
+        ]
+        for (reason, change) in changes {
+            let fixture = try await makeOpenCodeWorktreeFixture()
+            var service = makeRunService(window: fixture.window, successfulStart: true, observeSuccessfulStart: { _ in
+                XCTFail("\(reason): the start was sent")
+            })
+            var tabID: UUID?
+            service.testAfterTargetResolution = { tabID = $0.tabID }
+            service.openCodeOneShotObservationProvider = { path, model, _ in
+                try await change(fixture.window, XCTUnwrap(tabID))
+                return Self.openCodeSnapshot(offersHigh: true, path: path, model: model)
+            }
+
+            let message = try await refusal(by: service, fixture.start(effort: "high", fixture.newWorktree))
+            XCTAssertTrue(message.hasPrefix(reason), message)
+            XCTAssertTrue(message.contains("/new checkout\n"), message)
+        }
+    }
+
+    /// An observation also ends with a cancellation when OpenCode's polling service shuts down. A refused start can be
+    /// cancelled too, while it checks whether another start can reuse the worktree.
+    func testCancelledStartStaysACancellationAfterItCreatedAWorktree() async throws {
+        for endsInObservation in [true, false] {
+            let fixture = try await makeOpenCodeWorktreeFixture()
+            var service = makeRunService(window: fixture.window, successfulStart: true)
+            service.openCodeOneShotObservationProvider = { path, model, _ in
+                if endsInObservation {
+                    throw CancellationError()
+                }
+                return Self.openCodeSnapshot(offersHigh: true, path: path, model: model)
+            }
+            let checksForReuse = endsInObservation ? nil : expectation(description: "The refused start checks for reuse")
+            if let checksForReuse {
+                service.gitTargetResolver = GitRepoTargetResolver(dependencies: .init(
+                    resolveRepo: GitRepoTargetResolver.Dependencies.live.resolveRepo,
+                    listWorktrees: { _ in
+                        checksForReuse.fulfill()
+                        try await Task.sleep(for: .seconds(60))
+                        return []
+                    }
+                ))
+            }
+            let worktree = fixture.newWorktree.merging(["worktree_branch": "feature/kept"]) { $1 }
+            let start = Task { [service] in
+                try await service.execute(args: fixture.start(effort: "low", worktree))
+            }
+            if let checksForReuse {
+                await fulfillment(of: [checksForReuse], timeout: 20)
+                start.cancel()
+            }
+
+            guard case let .failure(error) = await start.result else { return XCTFail("The start was accepted") }
+            XCTAssertTrue(error is CancellationError, "Ends in the observation: \(endsInObservation), \(error)")
+            XCTAssertEqual(fixture.window.agentModeViewModel.test_outstandingProvisionalMCPSessionTargetCount, 0)
+            XCTAssertEqual(try fixture.git.runGit(["branch", "--show-current"], at: fixture.checkout), "feature/kept\n")
+        }
+    }
+
+    /// A tab that existed before the start stays open with the new worktree, which its session would lose if the caller
+    /// followed the advice to remove it.
+    func testRefusalSaysThatAnExistingTabUsesTheNewWorktree() async throws {
+        let fixture = try await makeOpenCodeWorktreeFixture()
+        let viewModel = fixture.window.agentModeViewModel
+        let tabID = try XCTUnwrap(fixture.window.workspaceManager.activeWorkspace?.activeComposeTabID)
+        let existing = try await viewModel.mcpResolveOrCreateSessionTarget(
+            tabID: tabID, sessionID: nil, createIfNeeded: true, sessionName: nil
+        )
+        viewModel.mcpAcceptSessionTarget(existing)
+        var service = makeRunService(window: fixture.window, targetTabID: tabID)
+        service.openCodeOneShotObservationProvider = { path, model, _ in
+            Self.openCodeSnapshot(offersHigh: true, path: path, model: model)
+        }
+
+        let message = try await refusal(by: service, fixture.start(effort: "low", fixture.newWorktree))
+        let folder = try viewModel.effectiveWorkspacePath(for: viewModel.session(for: tabID))
+        XCTAssertEqual(folder.map(Self.resolved), fixture.agentFolder)
+        XCTAssertTrue(message.contains("The tab of this start may still use them"), message)
+    }
+
     func testAgentRunStartRejectsUnknownReleaseCatalogParameter() async throws {
         let fixture = try makeFixture()
         let window = try await makeWindow(name: "Cursor MCP Run", root: fixture.root)
@@ -1260,6 +1355,96 @@ final class MCPWorkspaceScopedCursorModelParameterTests: XCTestCase {
             agentModeVM.session(for: tabID).acpModelParameterSelections.first?.valueRaw,
             newerValue
         )
+    }
+
+    private func registerOpenCodeModel() {
+        AgentACPModelRegistry.shared.test_reset(providerID: .openCode)
+        addTeardownBlock { @MainActor in AgentACPModelRegistry.shared.test_reset(providerID: .openCode) }
+        _ = AgentACPModelRegistry.shared.updateDiscoveredModels(
+            ACPDiscoveredSessionModels(
+                options: [
+                    .init(
+                        rawValue: "ollama-cloud/kimi-k3",
+                        displayName: "Kimi K3",
+                        description: nil,
+                        isPlaceholderDefault: false,
+                        isProviderDefault: true
+                    )
+                ],
+                currentModelRaw: "ollama-cloud/kimi-k3",
+                modelParameterSets: []
+            ),
+            for: .openCode
+        )
+    }
+
+    /// A workspace whose only root is a repository or a folder inside it, and a place for a new worktree with a space in
+    /// its path.
+    private struct OpenCodeWorktreeFixture {
+        let window: WindowState
+        let git: ReviewGitRepositoryFixture
+        let repository: URL
+        let workspaceFolder: String?
+
+        var checkout: URL {
+            repository.deletingLastPathComponent().appendingPathComponent("new checkout")
+        }
+
+        var agentFolder: String {
+            (workspaceFolder.map { checkout.appendingPathComponent($0) } ?? checkout).path
+        }
+
+        var newWorktree: [String: Value] {
+            ["worktree_create": true, "worktree_path": .string(checkout.path), "allow_external_worktree_path": true]
+        }
+
+        func start(effort: String, _ worktree: [String: Value]) -> [String: Value] {
+            worktree.merging([
+                "op": "start",
+                "message": "Check the worktree.",
+                "detach": true,
+                "model_id": "openCode:ollama-cloud/kimi-k3",
+                "model_parameters": [["config_id": "effort", "value": .string(effort)]]
+            ]) { $1 }
+        }
+    }
+
+    private func makeOpenCodeWorktreeFixture(workspaceFolder: String? = nil) async throws -> OpenCodeWorktreeFixture {
+        let git = try ReviewGitRepositoryFixture()
+        addTeardownBlock { git.cleanup() }
+        let repository = try git.makeRepository(named: "project", files: ["app/main.swift": "app"]).resolvingSymlinksInPath()
+        let window = try await makeWindow(
+            name: "OpenCode worktree start",
+            root: workspaceFolder.map { repository.appendingPathComponent($0) } ?? repository,
+            isolatesProviderCatalogs: true
+        )
+        window.apiSettingsViewModel.isOpenCodeConnected = true
+        registerOpenCodeModel()
+        return OpenCodeWorktreeFixture(window: window, git: git, repository: repository, workspaceFolder: workspaceFolder)
+    }
+
+    private nonisolated static func openCodeSnapshot(
+        offersHigh: Bool, path: String?, model: String
+    ) -> OpenCodeACPModelParameterSnapshot {
+        let effort = ACPModelParameterTestSupport.definition(kind: .thinking, configID: "effort", values: ["high"])
+        return OpenCodeACPModelParameterSnapshot(
+            key: .init(workspacePath: path, modelRaw: model),
+            state: offersHigh ? .available(.init(baseModelRaw: model, parameters: [effort])) : .noUsableParameters,
+            updatedAt: Date()
+        )
+    }
+
+    private nonisolated static func resolved(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+    }
+
+    private func refusal(by service: AgentRunMCPToolService, _ arguments: [String: Value]) async throws -> String {
+        do {
+            let reply = try await service.execute(args: arguments)
+            throw MCPError.internalError("The start was accepted: \(reply)")
+        } catch let MCPError.invalidParams(message?) {
+            return message
+        }
     }
 
     private var cursorModelID: String {
