@@ -574,7 +574,7 @@ private struct AgentNavigationHUDStatusPlate: View {
                     .stroke(Color.green.opacity(selected ? 0.9 : 0.55), lineWidth: 1.5)
             }
             if item.runState == .running {
-                AgentNavigationHUDActivityArc(tint: runningAccentColor)
+                AgentActivityWheel(tint: runningAccentColor)
             }
             glyph
         }
@@ -674,22 +674,6 @@ private struct AgentNavigationHUDWorktreeMarker: View {
                 .fill(selected ? Color.white.opacity(0.92) : worktree.color)
                 .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5))
         }
-    }
-}
-
-private struct AgentNavigationHUDActivityArc: View {
-    var tint: Color = .accentColor
-
-    var body: some View {
-        Circle()
-            .trim(from: 0.0, to: 0.7)
-            .stroke(
-                tint.opacity(0.75),
-                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
-            )
-            .frame(width: 15, height: 15)
-            .rotationEffect(.degrees(35))
-            .accessibilityLabel("Running")
     }
 }
 
