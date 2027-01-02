@@ -8,6 +8,7 @@ A script that asks the same review question in several forms and measures what e
 |------|---------|---------------|---------|
 | 1. The script with two cases | done | pair · Orchestrate 1/2: comparison harness with two cases; engineer · Refactor: comparison harness | `feat(scripts): compare how an Oracle is asked` |
 | 2. Ten more cases | partial | pair · Orchestrate 2/2: ten more cases for the harness | `feat(scripts): add six cases to the Oracle comparison` |
+| 3. A case whose recorded state isn't in the checkout | done | engineer · Harness: skip a case whose state isn't here (#863) | `fix(scripts): skip a comparison case whose state isn't here` |
 
 ## 1. The script with two cases
 
@@ -51,3 +52,13 @@ A script that asks the same review question in several forms and measures what e
 - Limit: in the case from #119, the fix changes only a comment in its one file outside the change. The fault is in that file, so picking it still counts for question D.
 - Limit: no model has read the cases, so how well a grader can judge from the fault texts isn't known.
 - Deferred: more cases. A new one is an object in `Scripts/Fixtures/oracle-eval/cases.json`.
+
+## 3. A case whose recorded state isn't in the checkout
+
+- Decision: one case, #716, was recorded as a local Git ref to a snapshot of unfinished work. In any other checkout, both `run` commands stopped there with Git's error. The ref isn't published in any form, because such a snapshot can hold files that were never meant to be public. Source: pull request review for the fault, user for the rest.
+- Decision: `run` checks the recorded state of each chosen case before it starts or creates anything. It names a case whose state is missing, says why, and skips it, with and without `--go`. If no case is left, it says so and ends with exit code 3. `grade` and `table` don't check, because they read saved results. Source: user for the skip, orchestrator judgment for the rest.
+- Decision: a missing commit of the published history, as in a shallow clone, gets its own text. If Git itself fails, the script still stops with Git's message. Source: orchestrator judgment for the first part, review finding for the second.
+- Decision: the script's help says where the cases were recorded and how to record a new one. Source: user.
+- Evidence: in a fresh clone from GitHub, question A names the missing case and plans 28 model runs, and question D plans 18. With only that case chosen, the script ends with exit code 3 and creates nothing, with and without `--go`. Before the change, the same clone stopped with Git's error. In the checkout that has the ref, A still plans 32 and D 18.
+- Evidence: on stand-ins with `--go`, a run with one missing and one present case skipped the first and finished the four runs of the second.
+- Evidence: the review had two rounds. The last one left a point about the help's wording and a comment, and both are corrected.

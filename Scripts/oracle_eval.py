@@ -16,6 +16,16 @@ only what is missing. Anything unexpected stops the script with an error. An age
 or gives no answer is a result: delete its folder to repeat it. Another model or effort needs another --out. For
 `grade`, the flags name the grader, which has to be another model than the one that gave the answers. The app asks to
 approve each workspace a builder run creates or deletes, unless those actions are always allowed.
+
+A case is an object in cases.json, and its `change` is the state under review. To record a new case, use a commit of the
+published history wherever there is one. For a state that was never committed there, make a local commit of all its
+files that descends from the case's `base` and is on no branch, and keep it with
+`git update-ref refs/oracle-eval/reviewed/<issue>/<time> <commit>`, where the time is the review's time of day, such as
+1943. That ref is the `change`. Don't push the ref or the commit: a snapshot of unfinished work can hold files that were
+never meant to be public. Such a case runs only in the checkout that has the ref, which for the cases here is the
+maintainer's. `run` names and skips each case whose state isn't in this checkout.
+
+Exit codes: 1 is an error, 2 a wrong command line, and 3 means that `run` skipped every chosen case.
 """
 
 import argparse
@@ -97,6 +107,21 @@ def changed(old, new):
     """The source files that differ between two commits."""
     paths = git("diff", "--name-only", old, new, cwd=REPO).splitlines()
     return {path for path in paths if path.startswith(("Sources/", "Packages/")) and "/Tests/" not in path}
+
+
+def missing_state(case):
+    """Why the case can't run in this checkout, or None if its recorded state is here."""
+    change = case["change"]
+    result = subprocess.run(["git", "rev-parse", "-q", "--verify", f"{change}^{{commit}}"], cwd=REPO,
+                            capture_output=True, text=True)
+    if result.returncode == 0:
+        return None
+    # With -q, 1 means that the name leads to no commit here. Any other code is a failure of Git itself.
+    if result.returncode != 1:
+        raise RunFailed(f"{case['id']}: git couldn't look up {change}: {result.stderr.strip()}")
+    if change.startswith("refs/"):
+        return f"its state {change} was recorded in the maintainer's checkout and isn't published"
+    return f"its commit {change} isn't in this checkout; it needs the full history"
 
 
 def fix_files(case):
@@ -590,7 +615,18 @@ def main():
         if signal.getsignal(stop) != signal.SIG_IGN:
             signal.signal(stop, lambda number, _: sys.exit(f"oracle_eval.py stopped by {signal.Signals(number).name}"))
     chosen, planned = [case for case in cases if not args.case or case["id"] in args.case], []
+    skipped = {}
     try:
+        # `grade` works on saved answers, so it needs no recorded state.
+        if args.command == "run":
+            skipped = {case["id"]: reason for case in chosen if (reason := missing_state(case))}
+            for case_id, reason in skipped.items():
+                print(f"{case_id}  skipped: {reason}", flush=True)
+            chosen = [case for case in chosen if case["id"] not in skipped]
+            if not chosen:
+                print("No case can run: this checkout has none of the chosen cases' recorded states. Nothing started.",
+                      file=sys.stderr)
+                sys.exit(3)
         for case in chosen:
             (grade if args.command == "grade" else run_case)(args, case, planned)
     except (RunFailed, OSError) as error:
@@ -602,7 +638,8 @@ def main():
     names = ["Context Builder" if argv[0] == CLI else argv[0] for _, argv in planned]
     counts = ", ".join(f"{names.count(name)} {name}" for name in dict.fromkeys(names)) or "none"
     print(f"\n{len(planned)} model runs {'done' if args.go else 'planned'} ({counts}).",
-          "`table` shows the rows." if args.go else "Nothing started; add --go to start them.")
+          "`table` shows the rows." if args.go else "Nothing started; add --go to start them.",
+          *([f"Cases skipped: {len(skipped)}."] if skipped else []))
 
 
 if __name__ == "__main__":
