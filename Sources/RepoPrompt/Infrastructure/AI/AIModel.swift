@@ -232,6 +232,7 @@ public enum AIModel: Equatable, Hashable {
     case openCodeCustom(name: String)
     case cursorCustom(name: String)
     case grokBuildCustom(name: String)
+    case antigravityCustom(name: String)
 
     // Custom Provider Models
     case customProvider(name: String, provider: String, model: String)
@@ -290,6 +291,7 @@ public enum AIModel: Equatable, Hashable {
         static let openCode = 12
         static let cursor = 13
         static let grokBuild = 14
+        static let antigravity = 15
         static let special = -1
     }
 
@@ -556,7 +558,7 @@ public enum AIModel: Equatable, Hashable {
     }()
 
     private static let modelGroups: [Set<AIModel>] = {
-        var groups: [Set<AIModel>] = Array(repeating: [], count: 15) // Includes CLI provider groups through Grok Build
+        var groups: [Set<AIModel>] = Array(repeating: [], count: 16) // Includes CLI provider groups through Antigravity
         for info in modelDefinitions where info.provider >= 0 {
             groups[info.provider].insert(info.model)
         }
@@ -648,6 +650,8 @@ public enum AIModel: Equatable, Hashable {
             return "cursor_custom_\(n)"
         case let .grokBuildCustom(n):
             return "grokbuild_custom_\(n)"
+        case let .antigravityCustom(n):
+            return "antigravity_custom_\(n)"
         case let .customProvider(_, _, model):
             return "custom_provider_\(model)"
         case let .customProviderUser(name):
@@ -742,6 +746,9 @@ public enum AIModel: Equatable, Hashable {
         if case let .grokBuildCustom(n) = self {
             return ACPAIModelCatalog.grokBuildModelOption(for: n)?.displayName ?? n
         }
+        if case let .antigravityCustom(n) = self {
+            return ACPAIModelCatalog.antigravityModelOption(for: n)?.displayName ?? n
+        }
         if case let .customProviderUser(name) = self {
             return "Custom/\(name)"
         }
@@ -773,6 +780,7 @@ public enum AIModel: Equatable, Hashable {
         case .openCode: OpenCodeCLIProvider.self
         case .cursor: CursorCLIProvider.self
         case .grokBuild: GrokBuildCLIProvider.self
+        case .antigravity: AntigravityOracleProvider.self
         }
     }
 
@@ -802,6 +810,7 @@ public enum AIModel: Equatable, Hashable {
         case .openCodeCustom: return .openCode
         case .cursorCustom: return .cursor
         case .grokBuildCustom: return .grokBuild
+        case .antigravityCustom: return .antigravity
         case .customProviderUser: return .customProvider
         // or, if you prefer the old modelGroups approach:
         default:
@@ -847,6 +856,9 @@ public enum AIModel: Equatable, Hashable {
             if Self.modelGroups[ProviderIndex.grokBuild].contains(self) {
                 return .grokBuild
             }
+            if Self.modelGroups[ProviderIndex.antigravity].contains(self) {
+                return .antigravity
+            }
             // fallback
             return .azure
         }
@@ -885,7 +897,8 @@ public enum AIModel: Equatable, Hashable {
              let .codexCustom(n),
              let .openCodeCustom(n),
              let .cursorCustom(n),
-             let .grokBuildCustom(n):
+             let .grokBuildCustom(n),
+             let .antigravityCustom(n):
             return n
         case let .customProviderUser(name):
             return name
@@ -1229,8 +1242,10 @@ public enum AIModel: Equatable, Hashable {
     private static let restrictedAutomaticSelectionModelIDs: Set<String> = ["claude-mythos-5-1"]
 
     /// Whether automatic selection (priority picks, fallbacks, and provider-removal resets) may
-    /// choose this model. Explicit selection, raw decoding, and saved pins do not consult it.
+    /// choose this model. Restricted models and every Antigravity model need an explicit choice.
+    /// Explicit selection, raw decoding, and saved pins do not consult it.
     var isEligibleForAutomaticSelection: Bool {
+        guard providerType != .antigravity else { return false }
         guard let modelID = restrictedIdentityCandidateModelID else { return true }
         return !Self.restrictedAutomaticSelectionModelIDs.contains(modelID)
     }
@@ -1463,7 +1478,7 @@ public enum AIModel: Equatable, Hashable {
             return SwiftOpenAI.Model.custom(modelName)
         case .anthropic:
             return SwiftAnthropic.Model.other(modelName)
-        case .azure, .openRouter, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild:
+        case .azure, .openRouter, .customProvider, .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity:
             // For these providers, use the actual model name when available
             if let modelInfo = Self.modelDefinitions.first(where: { $0.model == self }),
                let actualName = modelInfo.actualName
@@ -1557,6 +1572,9 @@ public enum AIModel: Equatable, Hashable {
         }
         if normalizedRawValue.hasPrefix("grokbuild_custom_") {
             return .grokBuildCustom(name: String(normalizedRawValue.dropFirst("grokbuild_custom_".count)))
+        }
+        if normalizedRawValue.hasPrefix("antigravity_custom_") {
+            return .antigravityCustom(name: String(normalizedRawValue.dropFirst("antigravity_custom_".count)))
         }
 
         if normalizedRawValue.hasPrefix("openai_custom_reasoning_") {
@@ -1674,6 +1692,8 @@ public enum AIModel: Equatable, Hashable {
             models = ACPAIModelCatalog.cursorModelsFromStore()
         case .grokBuild:
             models = ACPAIModelCatalog.grokBuildModelsFromStore()
+        case .antigravity:
+            models = ACPAIModelCatalog.antigravityModelsFromStore()
         }
 
         // Filter out models that are not yet available based on their release date
@@ -2301,6 +2321,8 @@ public enum AIModel: Equatable, Hashable {
                 models.append(contentsOf: ACPAIModelCatalog.cursorModelsFromStore())
             } else if providerIndex == ProviderIndex.grokBuild {
                 models.append(contentsOf: ACPAIModelCatalog.grokBuildModelsFromStore())
+            } else if providerIndex == ProviderIndex.antigravity {
+                models.append(contentsOf: ACPAIModelCatalog.antigravityModelsFromStore())
             } else {
                 models.append(contentsOf: group)
             }
@@ -2328,6 +2350,7 @@ public enum AIModel: Equatable, Hashable {
         case openCodeCustom(name: String)
         case cursorCustom(name: String)
         case grokBuildCustom(name: String)
+        case antigravityCustom(name: String)
         case customProvider(name: String, provider: String, model: String)
         case customProviderUser(name: String)
         case claudeCodeModel(normalizedSpecifier: String)
@@ -2530,6 +2553,8 @@ public enum AIModel: Equatable, Hashable {
             .cursorCustom(name: name)
         case let .grokBuildCustom(name):
             .grokBuildCustom(name: name)
+        case let .antigravityCustom(name):
+            .antigravityCustom(name: name)
         case let .customProvider(name, provider, model):
             .customProvider(name: name, provider: provider, model: model)
         case let .customProviderUser(name):

@@ -3163,6 +3163,10 @@ import XCTest
             try await turns.answer(ids[0], "Complete")
             let result = try await oracle.settleOracleGroup(call.value)
             XCTAssertEqual(result.oracleResults.map(\.status), [.completed, .cancelled, .failed, .failed])
+            XCTAssertEqual(
+                result.oracleResults[1].error,
+                OracleLaneError(code: .cancelled, message: "Oracle lane was cancelled.", partialResponse: "Stopped")
+            )
             XCTAssertEqual(result.primary.response, "Complete")
             XCTAssertEqual(result.oracleResults[2].error?.partialResponse, "Unfinished")
             XCTAssertEqual(result.oracleResults[3].error?.code, .emptyResponse)

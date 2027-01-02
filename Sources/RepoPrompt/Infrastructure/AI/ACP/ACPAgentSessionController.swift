@@ -5,10 +5,17 @@ actor ACPAgentSessionController {
     struct RequestTimeouts {
         let bootstrapSeconds: TimeInterval
         let operationalSeconds: TimeInterval
+        /// Ends a prompt when the agent has sent nothing at all for this long. Nil lets it wait without a limit.
+        let promptSilenceSeconds: TimeInterval?
 
-        init(bootstrapSeconds: TimeInterval, operationalSeconds: TimeInterval = 30) {
+        init(
+            bootstrapSeconds: TimeInterval,
+            operationalSeconds: TimeInterval = 30,
+            promptSilenceSeconds: TimeInterval? = nil
+        ) {
             self.bootstrapSeconds = bootstrapSeconds
             self.operationalSeconds = operationalSeconds
+            self.promptSilenceSeconds = promptSilenceSeconds
         }
 
         static let `default` = RequestTimeouts(
@@ -109,6 +116,18 @@ actor ACPAgentSessionController {
             }
             return String(format: "%.1fs", seconds)
         }
+    }
+
+    /// The code of the JSON-RPC error that the agent answered a request with, or nil for any other error.
+    static func jsonRPCErrorCode(_ error: Error) -> Int? {
+        guard case let ControllerError.requestFailed(_, code) = error else { return nil }
+        return code
+    }
+
+    /// How long the agent had sent nothing when its prompt was ended for that, or nil for any other error.
+    static func promptSilenceSeconds(_ error: Error) -> TimeInterval? {
+        guard case let ControllerError.requestTimedOut("session/prompt", seconds, _, _) = error else { return nil }
+        return seconds
     }
 
     private enum JSONRPCID: Hashable {
@@ -268,6 +287,8 @@ actor ACPAgentSessionController {
     private var stderrFramer = LineFramer()
     private var launchDescription: String?
     private var stdoutByteCount = 0
+    /// When the agent last sent anything, or when the prompt was sent. The clock stands still while the Mac sleeps.
+    private var lastPromptActivity = SuspendingClock.now
     private var stdoutLineCount = 0
     private var invalidACPLineCount = 0
     private var stderrLineCount = 0
@@ -297,6 +318,8 @@ actor ACPAgentSessionController {
     private var loadSessionSupported = false
     private var discoveredSessionModels: ACPDiscoveredSessionModels?
     private var sessionModelConfigOptionID: String?
+    /// The models `agy` listed when the session opened. Its later answers don't repeat the list.
+    private var antigravityAdvertisedModels: [AgentModelOption] = []
     /// The advertised ID that the last `setSessionModel` resolved its model to.
     private var lastSetModelID: String?
     /// True when the provider conforms to `ACPDirectSessionModelProvider` and the session
@@ -380,12 +403,12 @@ actor ACPAgentSessionController {
         self.sessionConfiguration = sessionConfiguration
         launchConfiguration = try provider.makeLaunchConfiguration(for: runRequest)
         autoApproveAllToolPermissions = runRequest.autoApproveAllToolPermissions
-        mcpClientNameHint = runRequest.agentKind.mcpClientNameHint
+        mcpClientNameHint = runRequest.agentKind?.mcpClientNameHint
         logPrefix = "[ACP][\(provider.providerID.rawValue)]"
         self.diagnosticSink = diagnosticSink
         self.requestTimeouts = requestTimeouts
         #if DEBUG
-            rawACPCaptureURL = Self.resolveRawACPCaptureURL(for: provider.providerID)
+            rawACPCaptureURL = Self.resolveRawACPCaptureURL(for: provider)
         #endif
 
         let stream = Self.makeEventsStream()
@@ -415,7 +438,7 @@ actor ACPAgentSessionController {
     }
 
     func isCompatibleWith(request: ACPRunRequest) -> Bool {
-        guard let providerID = request.agentKind.acpProviderID,
+        guard let providerID = request.agentKind?.acpProviderID,
               provider.providerID == providerID,
               normalizedWorkspacePath(runRequest.workspacePath) == normalizedWorkspacePath(request.workspacePath)
         else {
@@ -615,11 +638,13 @@ actor ACPAgentSessionController {
         providerSessionIdentity
     }
 
-    /// Sends one prompt. With `requiresSetModel`, nothing is sent if the session has left the model set last.
+    /// Sends one prompt. With `requiresSetModel`, nothing is sent if the session has left the model set last. With
+    /// `requiredModeID`, nothing is sent unless the agent has confirmed that mode.
     func prompt(
         _ message: AgentMessage,
         request overrideRunRequest: ACPRunRequest? = nil,
-        requiresSetModel: Bool = false
+        requiresSetModel: Bool = false,
+        requiredModeID: String? = nil
     ) async throws {
         promptWasWritten = false
         guard state == .sessionOpen || state == .promptRunning, let sessionID else {
@@ -657,6 +682,9 @@ actor ACPAgentSessionController {
             try validatePromptModelParameterSelections(promptRequest)
             if requiresSetModel {
                 try confirmLastSetModel()
+            }
+            if let requiredModeID {
+                try confirmMode(requiredModeID)
             }
             response = try await sendRequest(
                 method: "session/prompt",
@@ -697,12 +725,7 @@ actor ACPAgentSessionController {
                 throw error
             }
             let message = displayText(for: provider.normalizeError(error))
-            if case ControllerError.requestTimedOut = error {
-                emit(.stream(AIStreamResult(type: "error", text: message)))
-                log("ACP prompt request timed out; cancelling prompt")
-            } else {
-                log("ACP prompt request failed; cancelling prompt: \(message)")
-            }
+            log("ACP prompt request failed; cancelling prompt: \(message)")
             emitTerminal(state: .failed, errorText: message)
             if state != .closing, state != .closed {
                 state = .failed
@@ -767,7 +790,7 @@ actor ACPAgentSessionController {
         }
 
         switch provider.providerID {
-        case .openCode, .cursor, .grokBuild:
+        case .openCode, .cursor, .grokBuild, .antigravity:
             if let sessionModelFailureReason {
                 throw ControllerError.protocolViolation("malformed modern model config option: \(sessionModelFailureReason)")
             }
@@ -1057,6 +1080,15 @@ actor ACPAgentSessionController {
         if let lastSetModelID, current != lastSetModelID {
             throw ControllerError.requestFailed(
                 "The agent changed the model from '\(lastSetModelID)' to '\(current ?? "unknown")', so nothing was sent. Choose another model and try again."
+            )
+        }
+    }
+
+    /// Fails for an agent that reports no modes too, because `setSessionMode` can do nothing there without an error.
+    private func confirmMode(_ modeID: String) throws {
+        guard sessionModeSnapshot?.currentValue == modeID else {
+            throw AIProviderError.invalidConfiguration(
+                detail: "\(provider.providerID.displayName) did not confirm its permission mode '\(modeID)', so nothing was sent."
             )
         }
     }
@@ -1552,6 +1584,7 @@ actor ACPAgentSessionController {
 
     private func handleStdoutChunk(_ data: Data) {
         stdoutByteCount += data.count
+        lastPromptActivity = .now
         stdoutFramer.feed(data) { lineData in
             handleJSONLine(lineData)
         }
@@ -1566,11 +1599,13 @@ actor ACPAgentSessionController {
             else { return }
             let text = Self.strippingANSIEscapeSequences(from: rawText)
             guard !text.isEmpty else { return }
+            let disposition = provider.stderrLineDisposition(text)
+            guard disposition != .discard else { return }
             stderrLineCount += 1
             lastStderrPreview = Self.truncatedDiagnosticPreview(text)
             recordActivePromptStderrLine(text)
             diagnose(.stderrLine(text))
-            guard provider.shouldEmitStderrLine(text) else { return }
+            guard disposition == .emit else { return }
             emit(.stream(AIStreamResult(type: "system", text: text)))
         }
     }
@@ -1602,11 +1637,18 @@ actor ACPAgentSessionController {
         guard let trimmed = trimmedASCIIWhitespace(lineData), !trimmed.isEmpty else { return }
         let rawLine = String(data: trimmed, encoding: .utf8) ?? "<non-utf8>"
         stdoutLineCount += 1
-        lastStdoutPreview = Self.truncatedDiagnosticPreview(rawLine)
+        if provider.allowsRawMessageRetention {
+            lastStdoutPreview = Self.truncatedDiagnosticPreview(rawLine)
+        }
         diagnose(.inboundJSON(rawLine))
         guard let json = try? JSONSerialization.jsonObject(with: trimmed) as? [String: Any] else {
-            let preview = String(data: trimmed.prefix(300), encoding: .utf8) ?? "<non-utf8>"
             invalidACPLineCount += 1
+            guard provider.allowsRawMessageRetention else {
+                diagnose(.invalidJSON("<content withheld>"))
+                handleProtocolViolation("Invalid ACP JSON line.")
+                return
+            }
+            let preview = String(data: trimmed.prefix(300), encoding: .utf8) ?? "<non-utf8>"
             lastInvalidACPLinePreview = Self.truncatedDiagnosticPreview(preview)
             diagnose(.invalidJSON(preview))
             handleProtocolViolation("Invalid ACP JSON line: \(preview)")
@@ -2071,6 +2113,9 @@ actor ACPAgentSessionController {
         for requestID: JSONRPCID,
         method: String
     ) -> Task<Void, Never>? {
+        if method == "session/prompt" {
+            return requestTimeouts.promptSilenceSeconds.map { makePromptSilenceTask(for: requestID, limit: $0) }
+        }
         guard let timeoutSeconds = requestTimeoutInterval(for: method), timeoutSeconds > 0 else {
             return nil
         }
@@ -2087,6 +2132,27 @@ actor ACPAgentSessionController {
                 timeoutSeconds: timeoutSeconds
             )
         }
+    }
+
+    private func makePromptSilenceTask(for requestID: JSONRPCID, limit: TimeInterval) -> Task<Void, Never> {
+        lastPromptActivity = .now
+        return Task { [weak self] in
+            while let remaining = await self?.endPromptIfSilent(requestID, limit: limit) {
+                do {
+                    try await Task.sleep(for: remaining, clock: .suspending)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    /// Ends the prompt if the agent has been silent for `limit`. Otherwise returns how much of it remains.
+    private func endPromptIfSilent(_ requestID: JSONRPCID, limit: TimeInterval) -> Duration? {
+        let remaining = .seconds(limit) - lastPromptActivity.duration(to: .now)
+        guard remaining <= .zero else { return remaining }
+        handleRequestTimeout(requestID: requestID, method: "session/prompt", timeoutSeconds: limit)
+        return nil
     }
 
     private func handleRequestTimeout(
@@ -2478,6 +2544,7 @@ actor ACPAgentSessionController {
 
     private func beginOpeningSessionConfiguration() {
         lastSetModelID = nil
+        antigravityAdvertisedModels = []
         discoveredSessionModels = nil
         sessionModelConfigOptionID = nil
         sessionModelDirectSelectionSupported = false
@@ -2861,6 +2928,11 @@ actor ACPAgentSessionController {
     }
 
     private func applyDiscoveredSessionModels(from response: [String: Any]) {
+        if provider.providerID == .antigravity,
+           let advertised = (response["models"] as? [String: Any])?["availableModels"] as? [[String: Any]]
+        {
+            antigravityAdvertisedModels = mergeModelOptions(advertised.compactMap(parseDiscoveredConfigModelOption))
+        }
         // A configOptions-only update carries no replacement for a live direct-model snapshot.
         // Preserve both its session authority and the provider-owned effort wire state instead
         // of routing the incomplete response through the direct parser as `.absent`.
@@ -2957,6 +3029,12 @@ actor ACPAgentSessionController {
             guard let currentModelRaw = canonicalAdvertisedValue(option.currentValue, in: availableValues) else {
                 return .malformed("model selector '\(option.id)' currentValue is not one of its advertised values")
             }
+            if provider.providerID == .antigravity {
+                return .valid(
+                    configID: option.id,
+                    models: antigravityModelSnapshot(baseModelRaw: currentModelRaw, configOptions: configOptions)
+                )
+            }
             return .valid(
                 configID: option.id,
                 models: ACPDiscoveredSessionModels(
@@ -2969,6 +3047,24 @@ actor ACPAgentSessionController {
                 )
             )
         }
+    }
+
+    /// `agy` lists and accepts a model together with its thinking level, as one ID, but reports the two as
+    /// separate options. If it didn't list the reported pair, the current model is unknown. If it listed no
+    /// models, none can be selected.
+    private func antigravityModelSnapshot(
+        baseModelRaw: String,
+        configOptions: [[String: Any]]
+    ) -> ACPDiscoveredSessionModels {
+        let levelOption = configOptions.first { $0["id"] as? String == "thought_level" }
+        let level = normalizedConfigValue(levelOption?["currentValue"] as? String)
+        return ACPDiscoveredSessionModels(
+            options: antigravityAdvertisedModels,
+            currentModelRaw: canonicalAdvertisedValue(
+                level.map { "\(baseModelRaw)-\($0)" } ?? baseModelRaw,
+                in: antigravityAdvertisedModels.map(\.rawValue)
+            )
+        )
     }
 
     private func parseModelParameterSets(
@@ -3405,7 +3501,7 @@ actor ACPAgentSessionController {
 
     private func preferredAllowOptionID(for options: [PermissionOption], sessionScoped: Bool) -> String {
         let preferences: [PermissionOptionPreference] = switch provider.providerID {
-        case .openCode, .cursor:
+        case .openCode, .cursor, .antigravity:
             genericAllowOptionPreferences(sessionScoped: sessionScoped)
         case .grokBuild:
             grokBuildAllowOptionPreferences(sessionScoped: sessionScoped)
@@ -3456,6 +3552,8 @@ actor ACPAgentSessionController {
         switch provider.providerID {
         case .cursor:
             return optionID(for: options, preferences: genericAllowOptionPreferences(sessionScoped: true))
+        case .antigravity:
+            return safePermissionOptionsForAutoSelection(options).first?.optionID
         case .openCode, .grokBuild:
             // Grok full access is provider-native (`grok agent --always-approve stdio`); the
             // controller never auto-selects permission options for it.
@@ -3510,9 +3608,9 @@ actor ACPAgentSessionController {
                 .optionID("allow_once"),
                 .kind("allow_once")
             ]
-        case .grokBuild:
-            // Strict RepoPrompt MCP auto-approval is per-request: never select Grok's
-            // session-scoped `allow-edits-session` here.
+        case .grokBuild, .antigravity:
+            // Strict RepoPrompt MCP auto-approval is per-request: never select an option that lasts
+            // longer, such as Grok's session-scoped `allow-edits-session`.
             [
                 .optionID("allow-once"),
                 .optionID("once"),
@@ -3525,12 +3623,14 @@ actor ACPAgentSessionController {
         return AutoApprovalSelection(optionID: optionID, match: match)
     }
 
-    /// Options that must never be picked by an automatic or fallback selection path.
-    /// Grok's `enable-always-approve` is typed AllowOnce for backward compatibility, so a
-    /// bare kind match would select it — it is excluded by explicit ID before any matching.
+    /// The options that an automatic or fallback selection path may pick from.
     private func safePermissionOptionsForAutoSelection(_ options: [PermissionOption]) -> [PermissionOption] {
         options.filter { option in
-            ACPPermissionOptionPolicy.isAutoSelectable(optionID: option.optionID, for: provider.providerID)
+            ACPPermissionOptionPolicy.isAutoSelectable(
+                optionID: option.optionID,
+                kind: option.kind,
+                for: provider.providerID
+            )
         }
     }
 
@@ -3652,7 +3752,7 @@ actor ACPAgentSessionController {
     private func terminalErrorText(for stopReason: String?) -> String? {
         switch stopReason?.lowercased() {
         case "refusal":
-            "\(runRequest.agentKind.displayName) ACP refused to continue this turn."
+            "\(provider.providerID.displayName) ACP refused to continue this turn."
         default:
             nil
         }
@@ -3704,15 +3804,18 @@ actor ACPAgentSessionController {
     }
 
     #if DEBUG
-        private static func resolveRawACPCaptureURL(for providerID: ACPProviderID) -> URL? {
+        private static func resolveRawACPCaptureURL(for provider: any ACPAgentProvider) -> URL? {
+            guard provider.allowsRawMessageRetention else { return nil }
             let env = ProcessInfo.processInfo.environment
-            let providerSpecificKey: String? = switch providerID {
+            let providerSpecificKey: String? = switch provider.providerID {
             case .cursor:
                 "RP_CURSOR_RAW_CAPTURE_PATH"
             case .openCode:
                 "RP_OPENCODE_ACP_RAW_CAPTURE_PATH"
             case .grokBuild:
                 "RP_GROK_BUILD_ACP_RAW_CAPTURE_PATH"
+            case .antigravity:
+                nil
             }
             let customPath = providerSpecificKey.flatMap { key in
                 env[key]?.trimmingCharacters(in: .whitespacesAndNewlines)

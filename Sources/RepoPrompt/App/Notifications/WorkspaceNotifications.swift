@@ -36,4 +36,7 @@ extension Notification.Name {
     /// Posted when Grok Build CLI connection status changes
     /// userInfo mirrors `claudeCodeConnectionChanged`
     static let grokBuildConnectionChanged = Notification.Name("grokBuildConnectionChanged")
+    /// Posted when Antigravity connects, refreshes its models, or disconnects
+    /// object: the `APISettingsViewModel` that posted it
+    static let antigravityConnectionChanged = Notification.Name("antigravityConnectionChanged")
 }

@@ -480,7 +480,10 @@ public class AIQueriesService {
                     let provider = try await self.makeProvider(for: model)
 
                     do {
-                        let providerStream = try await provider.streamMessage(aiMessage, model: model)
+                        let providerStream = try await provider.streamMessage(
+                            aiMessage.forOracle(at: OracleAccessLevel.level(for: model)),
+                            model: model
+                        )
 
                         var wasCancelled = false
                         var sawMessageStop = false
@@ -531,8 +534,8 @@ public class AIQueriesService {
                                     cost: result.cost
                                 )
                                 shouldYield = shouldYield || yieldReasoning
-                                // Claude Code's answer arrives whole, so thinking held back here would stay hidden until then.
-                                if model.providerType == .claudeCode ||
+                                // The answer of these providers arrives whole, so reasoning held back here would stay hidden until then.
+                                if model.providerType == .claudeCode || model.providerType == .antigravity ||
                                     (shouldEagerlyFlushReasoning && Self.isLikelyReasoningSummaryChunk(reasoning))
                                 {
                                     shouldYield = true

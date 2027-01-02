@@ -119,7 +119,7 @@ actor GrokBuildACPModelPollingService {
 
     private var pollingTask: Task<Void, Never>?
     private var inFlightRefresh: Task<Bool, Never>?
-    private let checks = ACPModelCheckRunner()
+    private let checks = ACPTaskRunner()
     private var continuations: [UUID: AsyncStream<Snapshot>.Continuation] = [:]
     #if DEBUG
         private var testRefreshNowInFlightJoinObservers: [UUID: AsyncStream<Void>.Continuation] = [:]

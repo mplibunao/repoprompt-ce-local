@@ -1,6 +1,6 @@
 import Foundation
 import MCP
-@testable import RepoPromptApp
+@_spi(TestSupport) @testable import RepoPromptApp
 import XCTest
 
 @MainActor
@@ -861,6 +861,38 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
                 store.globalAgentModelsProfile().contextBuilderModelsByAgent?[cursorRaw],
                 "gpt-6.3-astra-persistent"
             )
+        }
+    }
+
+    func testOracleModelOptionsListAntigravityOnlyWhileItIsConnected() async throws {
+        let registry = AgentACPModelRegistry.shared
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let saved = AgentModelOption(
+            rawValue: "gemini-saved-high",
+            displayName: "Gemini Saved",
+            description: nil,
+            isPlaceholderDefault: false,
+            isProviderDefault: false
+        )
+        registry.updateDiscoveredModels(
+            ACPDiscoveredSessionModels(options: [saved], currentModelRaw: nil),
+            for: .antigravity
+        )
+        // After a relaunch the list is only in the store.
+        registry.test_clearMemoryPreservingStore(providerID: .antigravity)
+
+        try await withContextBuilderSettings { _, service, _, _ in
+            for (connected, expected) in [(true, ["antigravity_custom_gemini-saved-high"]), (false, [])] {
+                setAntigravityConnected(connected)
+                let result = try await service.handleForTesting([
+                    "op": .string("options"), "key": .string("models.planning_model"), "limit": .int(200)
+                ])
+                let options = try XCTUnwrap(result.objectValue?["options"]?.arrayValue)
+                let values = options.compactMap { $0.objectValue?["value"]?.stringValue }
+                XCTAssertEqual(values.filter { $0.hasPrefix("antigravity_") }, expected, "connected: \(connected)")
+                XCTAssertTrue(values.contains { !$0.hasPrefix("antigravity_") }, "connected: \(connected)")
+            }
         }
     }
 

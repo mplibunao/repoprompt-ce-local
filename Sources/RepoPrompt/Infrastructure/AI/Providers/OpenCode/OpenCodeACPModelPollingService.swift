@@ -259,7 +259,7 @@ actor OpenCodeACPModelPollingService {
     private var jobsByKey: [JobKey: JobEntry] = [:]
     private var activeKey: JobKey?
     private var activeTask: Task<Void, Never>?
-    private let checks = ACPModelCheckRunner()
+    private let checks = ACPTaskRunner()
 
     /// Periodic refresh: ticks at `intervalNanos` while any catalog subscriber exists (the
     /// sole periodic-refresh driver) and coalesces due catalog refreshes through the shared

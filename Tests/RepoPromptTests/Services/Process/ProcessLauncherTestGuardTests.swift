@@ -11,6 +11,7 @@ final class ProcessLauncherTestGuardTests: XCTestCase {
             ("/missing/share/claude/versions/2.1", EPERM),
             ("/missing/.grok/downloads/grok-macos-aarch64", EPERM),
             ("/missing/node_modules/opencode-ai/bin/opencode.exe", EPERM),
+            ("/missing/antigravity-cli/.homebrew-command-wrappers/agy", EPERM),
             ("/missing/.codex/worktrees/app/bin/git", ENOENT)
         ] {
             XCTAssertThrowsError(try spawn(command), command) { error in

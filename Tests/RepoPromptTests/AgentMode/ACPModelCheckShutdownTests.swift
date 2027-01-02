@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import RepoPromptApp
 import XCTest
 
@@ -63,7 +64,7 @@ final class ACPModelCheckShutdownTests: XCTestCase {
     }
 
     func testShutdownGoesOnWithoutAStuckCheckAtItsLimit() async {
-        let checks = ACPModelCheckRunner()
+        let checks = ACPTaskRunner()
         let started = expectation(description: "check started")
         let (held, hold) = AsyncStream.makeStream(of: Void.self)
         let check = Task {
@@ -84,6 +85,45 @@ final class ACPModelCheckShutdownTests: XCTestCase {
 
         hold.finish()
         _ = await check.result
+    }
+
+    func testUnboundedShutdownWaitsEvenWhenItsCallerIsCancelled() async {
+        let runner = ACPTaskRunner()
+        let started = expectation(description: "both tasks started")
+        started.expectedFulfillmentCount = 2
+        let cancelled = expectation(description: "both tasks were cancelled while neither could end")
+        cancelled.expectedFulfillmentCount = 2
+        let ended = OSAllocatedUnfairLock(initialState: 0)
+        let gates = (1 ... 2).map { _ in AsyncStream.makeStream(of: Void.self) }
+        let tasks = gates.map { gate in
+            Task {
+                try await runner.run {
+                    await withTaskCancellationHandler {
+                        started.fulfill()
+                        // The cancellation doesn't reach a detached task.
+                        await Task.detached { for await _ in gate.stream {} }.value
+                    } onCancel: {
+                        cancelled.fulfill()
+                    }
+                    ended.withLock { $0 += 1 }
+                }
+            }
+        }
+        await fulfillment(of: [started], timeout: 10)
+
+        let shutdown = Task {
+            await runner.shutdown(limit: nil)
+            return ended.withLock { $0 }
+        }
+        shutdown.cancel()
+        await fulfillment(of: [cancelled], timeout: 10)
+        for (gate, task) in zip(gates, tasks) {
+            gate.continuation.finish()
+            _ = await task.result
+        }
+
+        let endedAtReturn = await shutdown.value
+        XCTAssertEqual(endedAtReturn, 2)
     }
 
     private func assertProcess(

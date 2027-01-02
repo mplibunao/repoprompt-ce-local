@@ -291,14 +291,6 @@ final class GrokBuildOneShotHeadlessAgentProvider: HeadlessAgentProvider {
         return (decomposed.base.rawValue, decomposed.explicitEffort?.rawValue)
     }
 
-    private static let successfulTerminalStopReasons: Set<String> = [
-        "end_turn",
-        "stop",
-        "stop_sequence",
-        "completed",
-        "complete"
-    ]
-
     private static func parseCompletion(_ data: Data) throws -> GrokBuildOneShotCompletion {
         let payload = try JSONDecoder().decode(GrokBuildOneShotJSON.self, from: data)
         guard let stopReason = payload.stopReason?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -307,7 +299,7 @@ final class GrokBuildOneShotHeadlessAgentProvider: HeadlessAgentProvider {
             throw AIProviderError.invalidResponse(detail: "Grok Build CLI JSON omitted stopReason")
         }
         let text = payload.text ?? ""
-        if successfulTerminalStopReasons.contains(stopReason.lowercased()),
+        if AIStreamResult.isSuccessfulStopReason(stopReason),
            text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {
             throw AIProviderError.invalidResponse(detail: "Grok Build returned no completion")

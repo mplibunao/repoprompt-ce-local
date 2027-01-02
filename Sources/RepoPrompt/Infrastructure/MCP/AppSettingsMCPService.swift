@@ -272,6 +272,8 @@ final class AppSettingsMCPService: Service {
             availability: .current
         )
 
+        // After a relaunch no window may have loaded the saved model lists yet.
+        await AgentACPModelRegistry.shared.warmStandardStoreIfNeeded()
         let result = try await MainActor.run { () throws -> AppSettingCandidatesResult in
             try candidateProvider(request)
         }
@@ -1490,6 +1492,7 @@ private enum AppSettingsMCPRegistry {
         case .openCode: "openCode"
         case .cursor: "cursor"
         case .grokBuild: "grokBuild"
+        case .antigravity: "antigravity"
         }
     }
 
@@ -1528,8 +1531,10 @@ private enum AppSettingsMCPRegistry {
         request: AppSettingCandidateRequest
     ) throws -> AppSettingCandidatesResult {
         let filteredProvider = request.agentFilter.flatMap(aiProviderType(for:))
+        let isAntigravityConnected = UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey)
         let models = AIModel.allModels()
             .filter(\.isAvailable)
+            .filter { $0.providerType != .antigravity || isAntigravityConnected }
             .filter { model in
                 guard let filteredProvider else { return true }
                 return model.providerType == filteredProvider

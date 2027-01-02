@@ -78,11 +78,11 @@ enum AgentProviderKind: String, CaseIterable, Hashable {
         case .codexExec:
             "Codex CLI"
         case .openCode:
-            "OpenCode"
+            ACPProviderID.openCode.displayName
         case .cursor:
-            "Cursor CLI"
+            ACPProviderID.cursor.displayName
         case .grokBuild:
-            "Grok Build"
+            ACPProviderID.grokBuild.displayName
         case .claudeCodeGLM:
             ClaudeCodeCompatibleBackendStore.shared.config(for: .glmZAI).normalizedDisplayName
         case .kimiCode:

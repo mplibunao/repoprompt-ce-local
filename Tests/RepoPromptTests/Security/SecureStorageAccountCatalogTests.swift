@@ -22,6 +22,7 @@ final class SecureStorageAccountCatalogTests: XCTestCase {
                 "CodexCLIAPI",
                 "OpenCodeCLIAPI",
                 "CursorCLIAPI",
+                "AntigravityCLIAPI",
                 "ZAIAPI",
                 "ClaudeCompatibleBackend.kimi.apiKey",
                 "ClaudeCompatibleBackend.custom.apiKey",
@@ -33,7 +34,7 @@ final class SecureStorageAccountCatalogTests: XCTestCase {
                 "rp.agent.permissions.grokBuild.v1"
             ]
         )
-        XCTAssertEqual(Set(SecureStorageAccountCatalog.allAccounts.map(\.identifier)).count, 24)
+        XCTAssertEqual(Set(SecureStorageAccountCatalog.allAccounts.map(\.identifier)).count, 25)
     }
 
     func testIdentityMigrationV2CatalogRemainsFrozen() {
@@ -85,6 +86,7 @@ final class SecureStorageAccountCatalogTests: XCTestCase {
             (.codex, .codexCLIAPI),
             (.openCode, .openCodeCLIAPI),
             (.cursor, .cursorCLIAPI),
+            (.antigravity, .antigravityCLIAPI),
             (.zAI, .zAIAPI)
         ]
 

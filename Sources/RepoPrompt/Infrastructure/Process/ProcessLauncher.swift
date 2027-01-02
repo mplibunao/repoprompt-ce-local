@@ -82,7 +82,7 @@ enum ProcessLauncher {
         private static let providerCommands = Set(
             [
                 CLILaunchProfiles.claudeCode, CLILaunchProfiles.codex, CLILaunchProfiles.openCode,
-                CLILaunchProfiles.cursor, CLILaunchProfiles.grokBuild
+                CLILaunchProfiles.cursor, CLILaunchProfiles.grokBuild, CLILaunchProfiles.antigravity
             ].map(\.commandName)
         )
 

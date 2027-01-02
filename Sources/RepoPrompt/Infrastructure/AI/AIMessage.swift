@@ -43,6 +43,10 @@ struct AIMessage {
     /// Duplicate the user‑instruction block at the very top of the prompt
     let duplicateUserInstructionsAtTop: Bool
 
+    /// Nil when no folder is open, for messages that weren't packed from a workspace, and for an Oracle that answers
+    /// from the packed context alone.
+    private(set) var projectAccess: OracleProjectAccess?
+
     // MARK: - XML Getter Properties
 
     /// System prompt in XML
@@ -121,7 +125,8 @@ struct AIMessage {
         temperature: Double?,
         promptSectionsOrder: [PromptSection],
         disabledPromptSections: Set<PromptSection>,
-        duplicateUserInstructionsAtTop: Bool = false
+        duplicateUserInstructionsAtTop: Bool = false,
+        projectAccess: OracleProjectAccess? = nil
     ) {
         self.systemPrompt = systemPrompt
         self.metaPrompts = metaPrompts
@@ -133,6 +138,7 @@ struct AIMessage {
         self.promptSectionsOrder = promptSectionsOrder
         self.disabledPromptSections = disabledPromptSections
         self.duplicateUserInstructionsAtTop = duplicateUserInstructionsAtTop
+        self.projectAccess = projectAccess
     }
 
     /// Simpler initializer for "system prompt + user message" usage
@@ -152,6 +158,7 @@ struct AIMessage {
         promptSectionsOrder = PromptAssemblyBuilder.defaultSectionOrder
         disabledPromptSections = []
         duplicateUserInstructionsAtTop = false
+        projectAccess = nil
     }
 
     /// Builds the text block that must be *prepended* to the **final** user
@@ -160,8 +167,9 @@ struct AIMessage {
     /// - Parameters:
     ///   - embedSystemPrompt:  If `true` the `systemPrompt` is appended to the
     ///     tail instead of being sent as an independent `.system` role.
+    ///   - replacements: The text that stands in a section's place. An empty text leaves the section out.
     /// - Returns: A single string, without leading / trailing blank lines.
-    func buildTail(embedSystemPrompt: Bool) -> String {
+    func buildTail(embedSystemPrompt: Bool, replacingSections replacements: [PromptSection: String] = [:]) -> String {
         var parts: [String] = []
 
         // ───── 1)  Optional *top* copy of the user instructions  ─────
@@ -174,6 +182,12 @@ struct AIMessage {
 
         // ───── 2)  Auto‑generated sections in caller‑defined order  ─────
         for section in promptSectionsOrder where !disabledPromptSections.contains(section) {
+            if let replacement = replacements[section] {
+                if !replacement.isEmpty {
+                    parts.append(replacement)
+                }
+                continue
+            }
             switch section {
             case .fileMap:
                 if !fileTree.isEmpty {
@@ -207,6 +221,39 @@ struct AIMessage {
         }
 
         return parts.joined(separator: "\n\n")
+    }
+
+    /// The message that an Oracle at this level receives.
+    func forOracle(at level: OracleAccessLevel) -> AIMessage {
+        switch level {
+        case .packedContext:
+            var message = self
+            message.projectAccess = nil
+            return message
+        case .fullAgent:
+            return self
+        }
+    }
+
+    /// The conversation as one text for a program that takes a single prompt, with `tail` before the last user message.
+    func conversationTranscript(tail: String) -> String {
+        var conversation = ""
+        let lastUserIndex = conversationMessages.lastIndex { $0.role == .user }
+        for (index, message) in conversationMessages.enumerated() {
+            var text = message.content
+            if message.role == .user, index == lastUserIndex, !tail.isEmpty {
+                text = tail + "\n\n" + text
+            }
+            let prefix = message.role == .user ? "User" : "Assistant"
+            if !conversation.isEmpty {
+                conversation += "\n\n"
+            }
+            conversation += "\(prefix): \(text)"
+        }
+        if conversationMessages.isEmpty, !tail.isEmpty {
+            conversation = "User: \(tail)"
+        }
+        return conversation
     }
 
     /// Generates the full array of `ChatCompletionParameters.Message` objects

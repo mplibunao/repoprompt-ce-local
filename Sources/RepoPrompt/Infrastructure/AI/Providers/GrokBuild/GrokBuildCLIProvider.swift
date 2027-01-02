@@ -14,10 +14,6 @@ final class GrokBuildCLIProvider: AIProvider {
             GrokBuildCLIProvider().makeAgentMessage(from: aiMessage)
         }
 
-        static func test_normalizedTerminalResult(_ result: AIStreamResult) -> AIStreamResult {
-            normalizedTerminalResult(result)
-        }
-
         static func test_resolvedCompletionText(
             streamedParts: [String],
             finalContent: String?
@@ -49,7 +45,7 @@ final class GrokBuildCLIProvider: AIProvider {
             let bridgeTask = Task {
                 do {
                     for try await result in upstream {
-                        continuation.yield(Self.normalizedTerminalResult(result))
+                        continuation.yield(result.normalizedTerminalResult)
                     }
                     continuation.finish()
                 } catch {
@@ -164,28 +160,6 @@ final class GrokBuildCLIProvider: AIProvider {
         }
     }
 
-    private static let successfulTerminalStopReasons: Set<String> = [
-        "end_turn",
-        "stop",
-        "stop_sequence",
-        "completed",
-        "complete"
-    ]
-
-    private static func normalizedTerminalResult(_ result: AIStreamResult) -> AIStreamResult {
-        guard result.type == "message_stop",
-              let stopReason = result.stopReason?
-                  .trimmingCharacters(in: .whitespacesAndNewlines)
-                  .lowercased(),
-              !stopReason.isEmpty,
-              !successfulTerminalStopReasons.contains(stopReason)
-        else {
-            return result
-        }
-
-        return result.replacingType(AIStreamResult.incompleteType)
-    }
-
     private static func resolvedCompletionText(
         streamedParts: [String],
         finalContent: String?
@@ -244,32 +218,6 @@ final class GrokBuildCLIProvider: AIProvider {
         guard model.providerType == .grokBuild else { return nil }
         let trimmed = model.modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
-    }
-}
-
-private extension AIStreamResult {
-    func replacingType(_ type: String) -> AIStreamResult {
-        AIStreamResult(
-            type: type,
-            text: text,
-            reasoning: reasoning,
-            promptTokens: promptTokens,
-            completionTokens: completionTokens,
-            cost: cost,
-            toolName: toolName,
-            toolArgs: toolArgs,
-            toolOutput: toolOutput,
-            toolInvocationID: toolInvocationID,
-            toolResultJSON: toolResultJSON,
-            toolArgsJSON: toolArgsJSON,
-            toolIsError: toolIsError,
-            providerSessionID: providerSessionID,
-            stopReason: stopReason,
-            modelContextWindow: modelContextWindow,
-            contextUsedTokens: contextUsedTokens,
-            contentMessageID: contentMessageID,
-            cleanupHandle: cleanupHandle
-        )
     }
 }
 

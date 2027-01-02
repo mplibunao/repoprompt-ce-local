@@ -399,9 +399,10 @@ extension OracleViewModel {
         } catch OracleContextBuilderCompletionError.toolRequestOnly {
             // The request is no part of an answer, so the lane reports no partial response.
             throw OracleContextBuilderCompletionError.toolRequestOnly
+        } catch is CancellationError {
+            throw OracleGroupCoordinator.cancelled(partialResponse: partial)
         } catch {
-            let code: OracleLaneErrorCode = error is CancellationError ? .cancelled : .providerFailed
-            throw OracleLaneFailure(code: code, message: error.localizedDescription, partialResponse: partial)
+            throw OracleLaneFailure(code: .providerFailed, message: error.localizedDescription, partialResponse: partial)
         }
     }
 

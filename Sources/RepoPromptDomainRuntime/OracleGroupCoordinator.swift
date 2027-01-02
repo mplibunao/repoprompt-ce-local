@@ -57,7 +57,7 @@ package enum OracleGroupCoordinator {
         )
     }
 
-    private static func cancelled(partialResponse: String? = nil) -> OracleLaneError {
+    package static func cancelled(partialResponse: String? = nil) -> OracleLaneError {
         OracleLaneError(code: .cancelled, message: "Oracle lane was cancelled.", partialResponse: partialResponse)
     }
 }

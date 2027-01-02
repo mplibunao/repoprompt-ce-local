@@ -1,4 +1,5 @@
-@testable import RepoPromptApp
+@_spi(TestSupport) @testable import RepoPromptApp
+import RepoPromptDomainRuntime
 import XCTest
 
 /// A successful API-key validation seeds the chat (compose) model only while none is saved, so a
@@ -57,5 +58,32 @@ final class APISettingsModelSeedTests: XCTestCase {
         }
         XCTAssertNil(storageFailure.store.preferredComposeModelRaw())
         XCTAssertFalse(storageFailure.apiSettings.isOpenRouterKeyValid)
+    }
+
+    func testConnectedAntigravityRestoresSavedModelsBeforeProviderValidation() async throws {
+        let registry = AgentACPModelRegistry.shared
+        registry.test_reset(providerID: .antigravity)
+        defer { registry.test_reset(providerID: .antigravity) }
+        let saved = AgentModelOption(
+            rawValue: "gemini-saved-high",
+            displayName: "Gemini Saved",
+            description: nil,
+            isPlaceholderDefault: false,
+            isProviderDefault: false
+        )
+        registry.updateDiscoveredModels(
+            ACPDiscoveredSessionModels(options: [saved], currentModelRaw: nil),
+            for: .antigravity
+        )
+        registry.test_clearMemoryPreservingStore(providerID: .antigravity)
+        setAntigravityConnected(true)
+        let settings = try makeIsolatedAPISettingsFixture().apiSettings
+
+        await settings.updateAvailableModels()
+
+        XCTAssertEqual(
+            settings.availableModels.filter { $0.providerType == .antigravity },
+            [.antigravityCustom(name: saved.rawValue)]
+        )
     }
 }

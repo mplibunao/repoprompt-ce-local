@@ -6340,32 +6340,32 @@ class PromptViewModel: ObservableObject {
                 lookupContext: lookupContext,
                 reviewGitContext: frozenReviewGitContext
             ) { preAssembly in
-                let (_, codeEntries) = PromptPackagingService.partitionPromptEntriesForGitDiff(
-                    preAssembly.entries
-                )
-                let partitionedBlocks = PromptPackagingService.generatePartitionedFileBlocks(
-                    codeEntries,
+                let fileContext = PromptPackagingService.packageFileContext(
+                    files: preAssembly.entries,
+                    fileTreeContent: preAssembly.fileTreeContent,
                     filePathDisplay: filePathDisplay,
                     codemapPresentation: preAssembly.codemapPresentation,
                     displayPathResolver: { entry in
                         preAssembly.displayPath(for: entry)
                     }
                 )
-                let fileTreeString = PromptPackagingService.combinedFileMapContent(
-                    fileTreeContent: preAssembly.fileTreeContent,
-                    codemapBlocks: partitionedBlocks.codemapBlocks
-                ) ?? ""
+                let projectAccess = await OracleProjectAccess.make(
+                    tabLookupContext: lookupContextOverride,
+                    store: self.workspaceFileContextStore,
+                    contentRecords: fileContext.contentRecords
+                )
                 let message = PromptPackagingService.buildAIMessage(
                     systemPrompt: systemPrompt,
                     metaInstructions: metaForThisChat,
-                    fileTree: fileTreeString,
-                    fileContents: partitionedBlocks.contentBlocks,
+                    fileTree: fileContext.fileTree,
+                    fileContents: fileContext.contentBlocks,
                     gitDiff: preAssembly.gitDiff,
                     conversation: conversation,
                     temperature: temperature,
                     promptSectionsOrder: self.promptSectionsOrder,
                     disabledPromptSections: self.disabledPromptSections,
-                    duplicateUserInstructionsAtTop: self.duplicateUserInstructionsAtTop
+                    duplicateUserInstructionsAtTop: self.duplicateUserInstructionsAtTop,
+                    projectAccess: projectAccess
                 )
                 return (message, preAssembly)
             }
@@ -6489,6 +6489,8 @@ class PromptViewModel: ObservableObject {
             return api.isCursorConnected
         case .grokBuild:
             return api.isGrokBuildConnected
+        case .antigravity:
+            return api.isAntigravityConnected
         }
     }
 
@@ -6512,7 +6514,7 @@ class PromptViewModel: ObservableObject {
                 return true
             }
             switch model.providerType {
-            case .claudeCode, .codex, .openCode, .cursor, .grokBuild:
+            case .claudeCode, .codex, .openCode, .cursor, .grokBuild, .antigravity:
                 return true
             default:
                 // Check if the model's provider has an API key configured

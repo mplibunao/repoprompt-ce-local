@@ -18,7 +18,9 @@ class AIProviderFactory {
         }
 
         // CLI providers don't need API keys - they leverage existing authentication
-        if providerType == .claudeCode || providerType == .codex || providerType == .openCode || providerType == .cursor || providerType == .grokBuild {
+        if providerType == .claudeCode || providerType == .codex || providerType == .openCode || providerType == .cursor || providerType == .grokBuild
+            || providerType == .antigravity
+        {
             return try await createProvider(
                 for: providerType,
                 key: "",
@@ -89,6 +91,8 @@ class AIProviderFactory {
             return CursorCLIProvider()
         case .grokBuild:
             return GrokBuildCLIProvider()
+        case .antigravity:
+            return AntigravityOracleProvider()
         case .customProvider:
             let config = try CustomProviderConfiguration.load()
 
@@ -181,6 +185,7 @@ enum AIProviderType: Codable, Equatable {
     case openCode // OpenCode CLI provider case
     case cursor // Cursor CLI provider case
     case grokBuild // Grok Build CLI provider case
+    case antigravity
 }
 
 extension AIProviderType {
@@ -203,6 +208,7 @@ extension AIProviderType {
         case .openCode: "OpenCode"
         case .cursor: "Cursor CLI"
         case .grokBuild: "Grok Build"
+        case .antigravity: "Antigravity"
         }
     }
 
@@ -435,6 +441,57 @@ struct AIStreamResult {
         self.contextUsedTokens = contextUsedTokens
         self.contentMessageID = contentMessageID
         self.cleanupHandle = cleanupHandle
+    }
+}
+
+extension AIStreamResult {
+    private static let successfulStopReasons: Set<String> = [
+        "end_turn",
+        "stop",
+        "stop_sequence",
+        "completed",
+        "complete"
+    ]
+
+    static func isSuccessfulStopReason(_ stopReason: String) -> Bool {
+        successfulStopReasons.contains(stopReason.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// A stop whose reason isn't a success becomes an incomplete result. A stop without a reason stays a
+    /// completed one.
+    var normalizedTerminalResult: AIStreamResult {
+        guard type == "message_stop",
+              let stopReason = stopReason?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !stopReason.isEmpty,
+              !Self.isSuccessfulStopReason(stopReason)
+        else {
+            return self
+        }
+        return replacingType(AIStreamResult.incompleteType)
+    }
+
+    private func replacingType(_ type: String) -> AIStreamResult {
+        AIStreamResult(
+            type: type,
+            text: text,
+            reasoning: reasoning,
+            promptTokens: promptTokens,
+            completionTokens: completionTokens,
+            cost: cost,
+            toolName: toolName,
+            toolArgs: toolArgs,
+            toolOutput: toolOutput,
+            toolInvocationID: toolInvocationID,
+            toolResultJSON: toolResultJSON,
+            toolArgsJSON: toolArgsJSON,
+            toolIsError: toolIsError,
+            providerSessionID: providerSessionID,
+            stopReason: stopReason,
+            modelContextWindow: modelContextWindow,
+            contextUsedTokens: contextUsedTokens,
+            contentMessageID: contentMessageID,
+            cleanupHandle: cleanupHandle
+        )
     }
 }
 

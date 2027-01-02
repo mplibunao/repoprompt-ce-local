@@ -896,6 +896,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
                 XCTAssertFalse(oracle.isSessionStreaming(id))
                 let saved = try await oracle.chatData.loadChatSession(id: id, for: workspace)
                 XCTAssertEqual(saved.messages.last?.rawText, saved.oracleGroup?.members.first { $0.chatID == id }?.modelRaw)
+                XCTAssertEqual(saved.oracleLaneOutcome?.message, "Oracle lane was cancelled.")
             }
         }
 

@@ -27,6 +27,7 @@ final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
     private let makeController: ControllerFactory
     private let beforePrompt: BeforePrompt
     private let requiresSetModel: Bool
+    private let requiredModeID: String?
     private let approvalPolicy: ApprovalPolicy
     private let lifecycle = ACPHeadlessProviderLifecycle()
 
@@ -37,6 +38,7 @@ final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
         makeController: @escaping ControllerFactory,
         beforePrompt: @escaping BeforePrompt = { _, _ in },
         requiresSetModel: Bool = false,
+        requiredModeID: String? = nil,
         approvalPolicy: ApprovalPolicy
     ) {
         self.providerName = providerName
@@ -45,6 +47,7 @@ final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
         self.makeController = makeController
         self.beforePrompt = beforePrompt
         self.requiresSetModel = requiresSetModel
+        self.requiredModeID = requiredModeID
         self.approvalPolicy = approvalPolicy
     }
 
@@ -138,7 +141,12 @@ final class ACPHeadlessAgentProviderBridge: HeadlessAgentProvider {
             do {
                 _ = try await controller.bootstrap()
                 try await beforePrompt(controller, request)
-                try await controller.prompt(message, request: request, requiresSetModel: requiresSetModel)
+                try await controller.prompt(
+                    message,
+                    request: request,
+                    requiresSetModel: requiresSetModel,
+                    requiredModeID: requiredModeID
+                )
                 await controller.shutdown()
                 await forwardTask.value
             } catch {

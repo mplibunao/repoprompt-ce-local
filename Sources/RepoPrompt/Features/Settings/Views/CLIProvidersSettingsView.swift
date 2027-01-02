@@ -66,6 +66,7 @@ struct CLIProvidersSettingsView: View {
     @State private var isOpenCodeExpanded: Bool = false
     @State private var isCursorExpanded: Bool = false
     @State private var isGrokBuildExpanded: Bool = false
+    @State private var isAntigravityExpanded: Bool = false
 
     // Per-backend secret text entry buffers (GLM uses viewModel.zaiApiKey directly).
     // SEARCH-HELPER: Claude-Compatible Backends settings, Kimi API key entry, Custom backend key entry
@@ -145,6 +146,7 @@ struct CLIProvidersSettingsView: View {
                 openCodeCard
                 cursorCard
                 grokBuildCard
+                antigravityCard
             }
             .padding(16)
         }
@@ -230,7 +232,7 @@ struct CLIProvidersSettingsView: View {
 
     private func providerCard(
         title: String,
-        subtitle: String,
+        subtitle: LocalizedStringKey,
         infoURL: String,
         isConnected: Bool,
         connectedLabel: String = "Connected",
@@ -653,7 +655,7 @@ struct CLIProvidersSettingsView: View {
     private func claudeCompatibleBackendSubtitle(
         for backendID: ClaudeCodeCompatibleBackendID,
         config: ClaudeCodeCompatibleBackendConfig
-    ) -> String {
+    ) -> LocalizedStringKey {
         switch backendID {
         case .glmZAI:
             if case let .claudeSlotMapping(mapping) = config.modelBehavior {
@@ -1910,6 +1912,72 @@ struct CLIProvidersSettingsView: View {
             return "Using Grok's configured default model; dynamic model discovery will refresh in the background."
         }
         return count == 1 ? "1 model available." : "\(count) models available (including Default)."
+    }
+
+    // MARK: - Antigravity CLI / ACP card
+
+    private var antigravityCard: some View {
+        providerCard(
+            title: "Antigravity",
+            subtitle: "Asks Google Antigravity's models through the installed `agy` program, as an Oracle. It works in the project's folder as an agent with its own tools.",
+            infoURL: "https://antigravity.google/docs/ide/extensions/acp",
+            isConnected: viewModel.isAntigravityConnected,
+            isExpanded: $isAntigravityExpanded
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Button(action: { Task { await viewModel.connectAntigravity() } }) {
+                        if viewModel.isAntigravityConnecting {
+                            ProgressView()
+                                .scaleEffect(0.6)
+                                .frame(height: 16)
+                        } else if viewModel.isAntigravityConnected {
+                            Label("Refresh models", systemImage: "arrow.clockwise")
+                        } else {
+                            Label("Connect", systemImage: "link")
+                        }
+                    }
+                    .disabled(viewModel.isAntigravityConnecting)
+                    .buttonStyle(CustomButtonStyle())
+
+                    Spacer()
+
+                    if viewModel.isAntigravityConnected {
+                        Button(action: { viewModel.disconnectAntigravity() }) {
+                            Text("Disconnect")
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(CustomButtonStyle())
+                    }
+                }
+
+                if let error = viewModel.antigravityError, !error.isEmpty {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if viewModel.isAntigravityConnected {
+                    Text(antigravityModelSummary)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+
+                Text("Uses the sign-in of the `agy` program on this Mac. RepoPrompt approves every request that `agy` makes.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("Don't use this Oracle on a branch you don't trust: it runs commands there without asking, and `agy` runs the hooks that a project defines. It also has the MCP servers of your own `agy` setup, and their requests are approved like all others.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var antigravityModelSummary: String {
+        let count = viewModel.availableModels.count { $0.providerType == .antigravity }
+        return count == 1 ? "1 model available." : "\(count) models available."
     }
 
     // MARK: - Cursor CLI / ACP card
