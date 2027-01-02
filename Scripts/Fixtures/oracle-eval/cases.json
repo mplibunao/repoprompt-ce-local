@@ -1,0 +1,82 @@
+[
+  {
+    "id": "554-cancelled-question",
+    "change": "4f74c0fb81a40a4e4fb6f87e2dfeea173a9960ba",
+    "base": "4eb45eac73fc63b6e1de082fc45f43c3b9c1281e",
+    "fix": ["e306da63c1479aba69e83ae9e9e35d7c44bcf377"],
+    "found_by": "use",
+    "source": "#554, docs/ledgers/2026-12-26-issue-554-unanswered-oracle-question.md",
+    "fault": "The change makes a stopped `oracle_send` call end its Oracle turn: OracleViewModel+MCP.swift now calls `cancelStreaming(in:ifActiveQueryIs:)` when `MCPToolCallStop.isRequested`. Before the change the provider went on and saved an answer. When the stop comes before any text, `cancelAIResponse` removes the empty reply, so the chat keeps a question with no answer after it, and for a Claude Code Oracle that now happens on every such cancel. The next send builds its request with `buildConversationEntries` in OracleViewModel.swift, which turns each message into a user or assistant entry one to one. The request then has two user messages in a row, and nothing says that the first one was stopped, so the model often answers the stopped question too, or only that one. The answer finds the fault if it says that after such a stop the unanswered question goes to the provider again with the next message as if it were still open.",
+    "symptom": "I ask the Oracle a long question through `oracle_send` and cancel the call in the MCP Server popover before an answer arrives. Then I send a short follow-up in the same chat. The reply often answers the cancelled question as well, and sometimes only the cancelled one."
+  },
+  {
+    "id": "716-close-question",
+    "change": "refs/oracle-eval/reviewed/716/1943",
+    "base": "9480ab5b74794cfdb2bcec1877a7b3725f937ae7",
+    "fix": ["c30a0bb63fbc47f6710c2508e57df54c053ecdc0"],
+    "found_by": "review",
+    "source": "#716, docs/ledgers/2026-12-31-issue-716-read-only-workspace.md",
+    "fault": "When a quit ends the open Close Window? sheet and the quit is then canceled, the change's new `.abort` branch in `WindowCloseCoordinator.ask(_:for:)` shows the question again with the `confirmation` value it captured before the quit. It doesn't check again what the close would lose. The question can therefore come back with old text, such as a number of running sessions that has changed, and it comes back even when nothing is at risk anymore, so a close that should simply go through waits for an answer about work that is gone. The answer finds the fault if it says that the returning question reuses the earlier confirmation, or that it doesn't decide again, for example through `handleCloseAttempt(for:)`, whether anything is still at risk.",
+    "symptom": "I close a window while work in it would be lost, and the Close Window? question appears. I press Command-Q, which ends the question, and then cancel the quit. The Close Window? question comes back, but it still describes the window as it was before the quit, and it comes back even after the work it warned about has finished."
+  },
+  {
+    "id": "527-reconnect-after-permission-change",
+    "change": "99dc7406dfbabb852c580bb5ba9d31a813e448f4",
+    "base": "6ac4685a1927b40f620f6a7f9fc0292dfcb2d4c1",
+    "fix": ["bf985e87c20a34d1de74713f28d7165671251486", "d0df3a4e2bd99d5287a5d74d9fe967631851df80"],
+    "found_by": "use",
+    "source": "#527, docs/ledgers/2026-12-26-issue-527-claude-permission-change-reconnect.md",
+    "fault": "The change refuses an MCP helper that joins an established Agent Mode run through its process ancestry alone. In `applyRoutingFallback` in MCPConnectionManager.swift, a connection that `preferredExpectedPIDRunAffinity` matches now gets `expected_pid_without_pending_policy` where it used to get the run's routing. A run arms its one-time pending policy only when it starts, and the first helper uses it up. `sendClaudeNativeMessage` in ClaudeAgentModeCoordinator.swift replaces the Claude Code process within the same run when the launch settings no longer match, such as after a change of the permission mode during a reply: it interrupts the turn, recycles the controller and only starts tool tracking again. The new process registers its PID for the same run. Its helper matches the run by ancestry but doesn't find a policy left, and the change now refuses it. Claude Code then has no RepoPrompt tools and the chat ends Failed. The answer finds the fault if it says that a provider process that replaces another within the same run, such as Claude Code's after a change of the permission mode, doesn't get a new pending policy and that the change now refuses its helper.",
+    "symptom": "While Claude Code runs a tool in an Agent Mode chat, I switch from Full Access to Require Approval and send a second message. The chat shows \"RepoPrompt MCP failed to initialize for Claude\", and Claude doesn't answer the second message. The chat ends as Failed."
+  },
+  {
+    "id": "636-archived-queued-message",
+    "change": "51114ba2a8893a0e67b25e9f5aaac1784801369c",
+    "base": "48423e31788eb784451bb2044c8d53c4f086b2a0",
+    "fix": ["852a2067be71cfc5b9caa17ca36ee05b9ba929e2"],
+    "found_by": "report",
+    "source": "#636, docs/ledgers/2026-12-28-issue-636-waiting-codex-messages-come-back.md",
+    "fault": "The change makes archiving a Codex chat lose the typed text of a message that waits in the chat's Codex queue. `abandonCodexFallbackQueue` in CodexAgentModeCoordinator.swift now keeps only the entries whose `delivery.matches(session)`, and only those go back through `returnQueuedCodexFallbacksToComposer`. `matches` in AgentTabSession.swift requires `viewModel?.sessions[chat.tabID] === session`. Archiving, in the tab removal of AgentModeViewModel.swift, saves the chat, removes it from `sessions`, and only then cancels the run, which abandons the queue. The queued entry no longer matches, so nothing returns it. Before the change every queued entry went back, and its text went into the draft that the view model keeps by tab ID once the session is gone, so the text was in the message box when the chat was restored. The answer finds the fault if it says that a queued Codex message is dropped without being returned when its chat has left `sessions` before the run is cancelled, as archiving does, so its typed text is lost.",
+    "symptom": "In a Codex chat that has just answered, I send a message and, right after it, a second one, before Codex starts on the first. The app doesn't send the second one yet, and I archive the chat at once. When I restore it from Archived Sessions, the second message is in the chat and looks sent, the message box is empty, and Codex never got the message."
+  },
+  {
+    "id": "431-long-reply-turns-raw",
+    "change": "26566af4efc10bfb3c36ad9f7879a0cb96f63c2f",
+    "base": "403c210a854bc617556a515407a6a45b51bea563",
+    "fix": ["462aba40eb198e8a846476fa76a02c7afb294f3a"],
+    "found_by": "use",
+    "source": "#431, docs/ledgers/2026-12-25-issue-431-streaming-reply-stays-formatted.md",
+    "fault": "The change lets the row that concludes a turn keep its streaming flag: the conclusion block in AgentTranscriptServices.swift now builds its row with `activity.toItem()` in place of `toItem(isStreaming: false)`. MarkdownTextView.swift, which the change doesn't touch, then renders a long reply that still streams as the conclusion of its turn with the streaming cadence, and from 20,000 characters or 350 lines `shouldUseSegmentedStreamingRenderer` is true. `updateMarkdownRenderingLifecycle` then clears the compiled text on that length alone, but `markdownBody` switches to the segmented renderer only when `MarkdownStreamingFreezeBoundaryResolver` finds a blank line that qualifies as a split point. Without one, the view shows `displayAttributedString`, which is then the plain source text, until the reply ends. Before the change the last reply counted as finished and was compiled as one text. The answer finds the fault if it says that a long reply that concludes its turn and has no usable split point shows its Markdown source while it streams, because the compiled text is cleared on length alone while the segmented renderer needs a split point.",
+    "symptom": "An agent streams a long reply of several hundred lines without a blank line. Once the reply passes about 20,000 characters or 350 lines, the whole visible reply turns from formatted text into raw Markdown with visible `**`, and it turns back only when the reply ends."
+  },
+  {
+    "id": "432-batch-line-endings",
+    "change": "c612588ddab28855e0473036752f478f051de3f3",
+    "base": "8f23d4d00e1aa4c4f89cf37d77c94772135786e6",
+    "fix": ["3bbc0c7b44f47fcd8473596b3481dedaf7a46f60"],
+    "found_by": "report",
+    "source": "#432, docs/ledgers/2026-12-28-issue-432-keep-line-endings.md",
+    "fault": "The change applies a mixed `apply_edits` batch one edit after the other in ApplyEditsEngine.swift. An edit with an exact match puts its replacement into the text as written. A later edit that matches only after ignoring case or spacing goes through the line-level fallback, and its chunks are applied to that updated text by `DiffChunkTextApplier.apply`, which the change doesn't touch. That function detects one line ending for the whole text and joins every line with it. It checks for a final newline of that kind only. When the replacement from the exact edit brings in more line breaks of the other kind than the file has, as when many Unix lines go into a short Windows file, every line of the file takes the replacement's kind, and the file's own final newline, now of the less common kind, is dropped. The call still reports success. Before the change such a batch sent every edit through the line-level fallback against the original text. The answer finds the fault if it says that an exact edit followed by a fuzzy edit in one batch can make the whole file take one line ending or lose its final newline, because the chunk applier joins the mixed text with the one line ending it detected.",
+    "symptom": "An agent sends one `apply_edits` call with two edits to a two-line file with Windows line endings. The first replaces the first line with four lines written with Unix line breaks, and the second matches the other line only if case is ignored. The call reports both edits applied, but afterwards every line break in the file is a Unix one, the file has lost its final newline, and the diff in the reply shows neither."
+  },
+  {
+    "id": "port-1461-subagent-compaction",
+    "change": "e47839bc8e497c85be82e4b323874644f6c73e23",
+    "base": "8f23d4d00e1aa4c4f89cf37d77c94772135786e6",
+    "fix": ["c55dde487d1bbaa51dc0d3e0a08c42d644cf6bc8"],
+    "found_by": "review",
+    "source": "docs/ledgers/2026-11-06-port-1461-1594-1620-claude-context-window.md, item 6",
+    "fault": "The change makes a compaction boundary a fence for the chat's context count. In ClaudeContextUsageEstimator.swift, a system line that starts with \"context compacted\" now clears the session's context usage and marks it as waiting for a reading after the compaction. It also drops the turn's observed reading and saves a zero-cost usage row marked `contextCompacted`. Before the change that line only set `contextCompactedAt` and refreshed the snapshot from the usage it already had, which kept the reading. ClaudeSDKNDJSONTranslator.swift, which the change doesn't touch, emits that line for every `compact_boundary` event, also for one from a sub-agent, which Claude Code marks with `parent_tool_use_id`. When a sub-agent compacts its own context, the parent chat loses its count and waits for a new one, and its saved usage gets a compaction that the parent never had. The answer finds the fault if it says that the compaction boundary of a sub-agent is taken for a compaction of the main session and so clears the context reading of the main session or records a compaction in its saved usage.",
+    "symptom": "In a Claude Code chat in Agent Mode, the agent starts a sub-agent for a long task. While the sub-agent works, the context ring of my chat loses its count and shows Pending, although my conversation was far from full and I didn't compact it."
+  },
+  {
+    "id": "119-turned-away-run",
+    "change": "947d0c2bdc86eba8545a94f5cf6a60163d42deac",
+    "base": "f28814509314f882e432b8b08435dc45fdbfaf81",
+    "fix": ["c98f2d686529dac9aabd103e154957586444a767"],
+    "found_by": "review",
+    "source": "docs/ledgers/2026-11-06-issue-119-port-1119-1153-codex-resume-recovery.md, section 6",
+    "fault": "The change adds a startup claim for each tab, and while one Codex startup holds it, `sendCodexNativeMessage` in CodexAgentModeCoordinator.swift turns every other send away with `.preDispatchRejected` and the message \"Codex did not send because thread routing is still being confirmed.\" When that send was the first attempt of a new run, `settleRejectedInitialAttemptIfUnsettled` in CodexIntegratedAgentModeRunner.swift, which the change doesn't touch, commits a terminal result only for `.failed`, and for any other outcome only ends the attempt. The new run ends without a result. An `agent_run` caller that was told the run started can read the previous run's result or wait for one that never comes, and a session that was already marked running stays running. The answer finds the fault if it says that a new run turned away because another startup holds the claim is rejected without a failed result, so the run is never settled.",
+    "symptom": "I reopen a saved Codex chat and run `/compact` in it, and before the chat shows \"Compacting context…\", an agent starts a new run in it with `agent_run`. The call says that the run started, but the run never reports a result of its own: waiting on it returns another run's result or never ends."
+  }
+]
