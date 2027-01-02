@@ -792,6 +792,14 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                     callerInstructions: instructions
                 )
                 var resultPrompt = effectivePrompt
+                if let message = Self.replyFailure(
+                    terminalDisposition: snapshot.terminalDisposition,
+                    responseDisposition: responseDisposition
+                ) {
+                    await contextBuilderVM.noteReplyFailure(
+                        forTabID: tabIDForCleanup, controlToken: mcpControlToken, message: message
+                    )
+                }
 
                 switch responseDisposition {
                 case .contextOnly:
@@ -1006,6 +1014,21 @@ final class MCPContextBuilderToolProvider: MCPAppToolProviding {
                 admittedCall
             )
         }
+    }
+
+    /// The two failures of a call that end in a reply instead of an error: a failed discovery, and an empty selection
+    /// where a plan or an answer was asked for.
+    nonisolated static func replyFailure(
+        terminalDisposition: ContextBuilderRunTerminalOutcome,
+        responseDisposition: ContextBuilderResponseDisposition
+    ) -> String? {
+        if case let .failed(message) = terminalDisposition {
+            return message
+        }
+        if case let .contextOnlyFailed(reason) = responseDisposition {
+            return reason
+        }
+        return nil
     }
 
     nonisolated static func responseDisposition(

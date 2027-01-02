@@ -1695,7 +1695,12 @@ class WorkspaceManagerViewModel: ObservableObject {
     }
 
     @Published var isChatBusy: Bool = false
-    @Published private(set) var tabsWithActiveChat: Set<UUID> = []
+    /// What Context Builder and the Oracle do in this window's tabs.
+    let tabActivity = TabActivityStore()
+    var tabsWithActiveChat: Set<UUID> {
+        tabActivity.tabsWithQuestions
+    }
+
     @Published private(set) var pendingSwitchConfirmation: WorkspaceSwitchConfirmation?
     @Published private(set) var workspaceSwitchOverlayState: WorkspaceSwitchOverlayState?
     @Published private(set) var isWorkspaceSwitchOverlayVisible: Bool = false
@@ -1829,10 +1834,19 @@ class WorkspaceManagerViewModel: ObservableObject {
         }
     }
 
-    @MainActor
-    func setActiveChatTabs(_ tabIDs: Set<UUID>) {
-        guard tabsWithActiveChat != tabIDs else { return }
-        tabsWithActiveChat = tabIDs
+    /// Records a Context Builder or Oracle failure in a tab that still exists. It is unseen unless the tab is on screen.
+    /// The workspace's own record of its open tab changes first when a tab opens, so a failure recorded during the
+    /// change doesn't stay unseen in the tab that has just opened.
+    func recordTabActivityFailure(
+        _ kind: TabActivity.Kind,
+        in key: WorkspaceSelectionIdentity,
+        id: UUID,
+        message: String,
+        chatID: String?
+    ) {
+        guard composeTab(for: key) != nil else { return }
+        let isShown = key.workspaceID == activeWorkspaceID && activeWorkspace?.activeComposeTabID == key.tabID
+        tabActivity.recordFailure(kind, for: key, id: id, message: message, chatID: chatID, isUnseen: !isShown)
     }
 
     var hasPendingSwitchConfirmation: Bool {

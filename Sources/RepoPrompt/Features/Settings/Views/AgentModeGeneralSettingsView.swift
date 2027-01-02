@@ -205,7 +205,7 @@ struct AgentModeGeneralSettingsView: View {
                 Toggle("Show chats created by MCP tools", isOn: $showComposeTabsWithoutAgentSessions)
                     .toggleStyle(.switch)
 
-                Text("Lists chats created by MCP tools before an agent has run in them, so you can observe and iterate on their selections, prompts, and Context Builder runs in Compose.")
+                Text("Lists chats created by MCP tools before an agent has run in them, so you can observe and iterate on their selections, prompts, and Context Builder runs in Compose. With this off, such a chat is listed only while Context Builder or an Oracle works in it, while it has a failure you haven't seen, and while it is open if either has worked in it.")
                     .font(fontPreset.swiftUIFont(sizeAtNormal: 12))
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)

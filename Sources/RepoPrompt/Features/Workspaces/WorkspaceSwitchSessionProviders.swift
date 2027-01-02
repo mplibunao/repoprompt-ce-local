@@ -26,7 +26,6 @@ final class ChatWorkspaceSwitchSessionProvider: WorkspaceSwitchSessionProvider {
 
         await oracleViewModel.cancelAllActiveSessionStreams()
         guard !oracleViewModel.isAnySessionStreaming else { return }
-        workspaceManager.setActiveChatTabs([])
         workspaceManager.isChatBusy = false
     }
 

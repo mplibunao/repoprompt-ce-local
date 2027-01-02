@@ -3110,16 +3110,32 @@ import XCTest
             XCTAssertEqual(result.oracleResults.map(\.response), ["Slow", "Fast"])
         }
 
-        func testGroupWithoutAnswersSkipsTheCompletionNotification() async throws {
+        func testGroupWithoutAnswersSkipsTheNotificationAndFailsOnlyWhenNoOracleWasStopped() async throws {
             let fixture = try await MCPOracleCompletionPolicyFixture.make(name: "group-notify")
             addTeardownBlock { await fixture.cleanup() }
             let turns = makeTurnDriver(for: fixture)
+            let key = WorkspaceSelectionIdentity(workspaceID: fixture.workspaceID, tabID: fixture.tabID)
+            var notifications: [String?] = []
+            let stoppedGroup = await turns.newGroup()
+            let call = turns.run(stoppedGroup)
+            try await turns.answer(stoppedGroup.members[0].chatID, "Unfinished", terminal: .incomplete(reason: "limit"))
+            try await turns.answer(stoppedGroup.members[1].chatID, "Stopped", terminal: nil)
+            await fixture.window.oracleViewModel.cancelStreaming(in: stoppedGroup.members[1].chatID)
+            let stopped = try await fixture.window.oracleViewModel.settleOracleGroup(call.value, notify: { notifications.append($0) })
+            XCTAssertEqual(stopped.oracleResults.map(\.status), [.failed, .cancelled])
+            XCTAssertNil(
+                fixture.window.workspaceManager.tabActivity.activity(for: key)?.oracleFailure,
+                "A group that a person stopped shows as failed"
+            )
+
             let group = await turns.newGroup(models: ["codex_cli_unknown", "codex_cli_unknown"])
             let turn = try await turns.run(group).value
-            var notifications: [String?] = []
             let result = await fixture.window.oracleViewModel.settleOracleGroup(turn, notify: { notifications.append($0) })
             XCTAssertEqual(result.oracleResults.map(\.status), [.failed, .failed])
             XCTAssertTrue(notifications.isEmpty)
+            let failure = fixture.window.workspaceManager.tabActivity.activity(for: key)?.oracleFailure
+            let firstLane = fixture.window.oracleViewModel.sessions.first { $0.id == group.members[0].chatID }
+            XCTAssertEqual(failure?.chatID, try XCTUnwrap(firstLane).shortID, "A group without any answer didn't fail")
         }
 
         func testUnnamedGroupListsBothLanesUnderTheSuggestedTitle() async throws {
@@ -3164,6 +3180,11 @@ import XCTest
             let result = try await oracle.settleOracleGroup(call.value)
             XCTAssertEqual(result.oracleResults.map(\.status), [.completed, .cancelled, .failed, .failed])
             XCTAssertEqual(result.primary.response, "Complete")
+            let key = WorkspaceSelectionIdentity(workspaceID: fixture.workspaceID, tabID: fixture.tabID)
+            XCTAssertNil(
+                fixture.window.workspaceManager.tabActivity.activity(for: key)?.oracleFailure,
+                "A group with an answer shows as failed"
+            )
             XCTAssertEqual(result.oracleResults[2].error?.partialResponse, "Unfinished")
             XCTAssertEqual(result.oracleResults[3].error?.code, .emptyResponse)
             let failed = try await turns.readChat(ids[2])
@@ -4232,11 +4253,18 @@ import XCTest
             let newID = await oracle.startNewChatSession(name: "Another chat")
             let chatID = try XCTUnwrap(newID)
             let next = try await turns.start("Another question", in: chatID)
+            let key = WorkspaceSelectionIdentity(workspaceID: fixture.workspaceID, tabID: fixture.tabID)
+            let questions = try XCTUnwrap(workspace.tabActivity.activity(for: key)?.questions)
+            XCTAssertEqual(Set(questions.keys), [first.queryID, next.queryID], "Each chat answering in the tab is its own entry")
             turns.release(first.queryID)
             await stop.value
             XCTAssertTrue(oracle.isSessionStreaming(chatID))
             XCTAssertTrue(workspace.isChatBusy)
             XCTAssertTrue(workspace.tabsWithActiveChat.contains(fixture.tabID))
+            XCTAssertEqual(
+                workspace.tabActivity.activity(for: key)?.signal, questions[next.queryID].map { .oracle(since: $0) },
+                "One chat's end stopped the other's wheel"
+            )
             await oracle.cancelAIResponse(in: chatID)
             turns.release(next.queryID)
         }

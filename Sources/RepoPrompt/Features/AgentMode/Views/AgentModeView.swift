@@ -70,6 +70,7 @@ struct AgentModeView: View {
                     rootsStore: rootsSidebarStore,
                     agentModeVM: agentModeVM,
                     sidebarUI: agentModeVM.ui.sessionSidebar,
+                    tabActivity: windowState.workspaceManager.tabActivity,
                     promptManager: promptManager,
                     apiSettingsVM: windowState.apiSettingsViewModel,
                     currentTabID: currentTabID,

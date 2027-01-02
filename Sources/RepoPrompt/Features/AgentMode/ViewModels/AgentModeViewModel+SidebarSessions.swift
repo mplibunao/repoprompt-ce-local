@@ -452,7 +452,8 @@ extension AgentModeViewModel {
         buildSidebarSessions(
             for: tabs,
             workspaceID: workspaceManager?.activeWorkspaceID,
-            includeComposeTabsWithoutAgentSessions: false
+            includingTabsWithoutAgentSessions: [],
+            isListed: false
         )
     }
 
@@ -461,21 +462,83 @@ extension AgentModeViewModel {
         buildSidebarSessions(
             for: tabs,
             workspaceID: workspaceManager?.activeWorkspaceID,
-            includeComposeTabsWithoutAgentSessions: true
+            includingTabsWithoutAgentSessions: Set(tabs.map(\.id)),
+            isListed: true
         )
     }
 
+    /// The rows the list shows, which the shortcuts for the next, previous, numbered and parent tab follow.
+    func listedSidebarSessions(for tabs: [ComposeTabState], currentTabID: UUID?) -> [SidebarSession] {
+        let workspaceID = workspaceManager?.activeWorkspaceID
+        return buildSidebarSessions(
+            for: tabs,
+            workspaceID: workspaceID,
+            includingTabsWithoutAgentSessions: listedTabIDsWithoutAgentSessions(
+                for: tabs,
+                workspaceID: workspaceID,
+                currentTabID: currentTabID,
+                showAll: UserDefaults.standard.bool(forKey: SettingKeys.agentModeShowComposeTabsWithoutAgentSessions)
+            ),
+            isListed: true
+        )
+    }
+
+    /// The switcher's rows: the tabs with an agent session, and the others while they have a signal or an unseen
+    /// failure, whatever the list's setting says.
+    func switcherSidebarSessions(for tabs: [ComposeTabState]) -> [SidebarSession] {
+        let workspaceID = workspaceManager?.activeWorkspaceID
+        return buildSidebarSessions(
+            for: tabs,
+            workspaceID: workspaceID,
+            includingTabsWithoutAgentSessions: listedTabIDsWithoutAgentSessions(
+                for: tabs,
+                workspaceID: workspaceID,
+                currentTabID: nil,
+                showAll: false
+            ),
+            isListed: false
+        )
+    }
+
+    /// A tab without an agent session is listed while Context Builder or an Oracle works in it or its failure is
+    /// unseen, and always with "Show chats created by MCP tools" on. The open tab, `currentTabID`, also stays listed
+    /// once one of them has worked in it, so its row doesn't vanish when opening it marks the failure as seen or when
+    /// the run ends.
+    private func listedTabIDsWithoutAgentSessions(
+        for tabs: [ComposeTabState],
+        workspaceID: UUID?,
+        currentTabID: UUID?,
+        showAll: Bool
+    ) -> Set<UUID> {
+        let tabIDs = Set(tabs.map(\.id))
+        guard !showAll else { return tabIDs }
+        guard let workspaceID, let store = workspaceManager?.tabActivity else { return [] }
+        var listed = store.tabsWithSignalOrUnseenFailure(in: workspaceID)
+        if let currentTabID, store.activity(for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: currentTabID)) != nil {
+            listed.insert(currentTabID)
+        }
+        return listed.intersection(tabIDs)
+    }
+
+    private func unseenTabActivityFailureTabIDs(in workspaceID: UUID?) -> Set<UUID> {
+        workspaceManager?.tabActivity.tabsWithUnseenFailure(in: workspaceID) ?? []
+    }
+
+    /// The listed rows and `sidebarSessions(for:)` keep one cache slot each, so that auto-archive and the switcher
+    /// don't push out the list's rows.
     private func buildSidebarSessions(
         for tabs: [ComposeTabState],
         workspaceID: UUID?,
-        includeComposeTabsWithoutAgentSessions: Bool
+        includingTabsWithoutAgentSessions includedTabIDs: Set<UUID>,
+        isListed: Bool
     ) -> [SidebarSession] {
         let cacheKey = SidebarSessionRowsCacheKey(
             workspaceID: workspaceID,
             rowContentRevision: ui.sessionSidebar.snapshot.rowContentRevision,
-            tabMetadataSignatures: makeSessionSidebarTabMetadataSignatures(for: tabs)
+            tabMetadataSignatures: makeSessionSidebarTabMetadataSignatures(for: tabs),
+            includedTabIDsWithoutAgentSessions: includedTabIDs
         )
-        let cachedRows = includeComposeTabsWithoutAgentSessions
+        let cachedRows = isListed
             ? agentChatsSidebarRowsCache
             : sidebarSessionRowsCache
         if let cachedRows, cachedRows.key == cacheKey {
@@ -489,7 +552,7 @@ extension AgentModeViewModel {
             }
         )
         let rowTabs: [ComposeTabState]
-        if includeComposeTabsWithoutAgentSessions {
+        if tabs.allSatisfy({ includedTabIDs.contains($0.id) }) {
             rowTabs = tabs
         } else {
             let indexEntriesByTabID = Dictionary(grouping: currentIndex.values, by: \.tabID)
@@ -498,7 +561,7 @@ extension AgentModeViewModel {
                 uniquingKeysWith: { _, latest in latest }
             )
             rowTabs = tabs.filter { tab in
-                if authoritativeSessionIDByTabID[tab.id] != nil {
+                if includedTabIDs.contains(tab.id) || authoritativeSessionIDByTabID[tab.id] != nil {
                     return true
                 }
                 let candidateEntries = (indexEntriesByTabID[tab.id] ?? []).filter { entry in
@@ -524,7 +587,7 @@ extension AgentModeViewModel {
             sidebarRestoreFrozenOrderByTabID: ownerValidatedSidebarRestoreFrozenOrderByTabID,
             mcpControlledTabIDs: mcpControlledTabIDs
         ).build()
-        if includeComposeTabsWithoutAgentSessions {
+        if isListed {
             agentChatsSidebarRowsCache = (cacheKey, rows)
         } else {
             sidebarSessionRowsCache = (cacheKey, rows)
@@ -605,6 +668,12 @@ extension AgentModeViewModel {
         archivedSessionsExpanded: Bool,
         showComposeTabsWithoutAgentSessions: Bool
     ) -> SidebarListProjection {
+        let includedTabIDs = listedTabIDsWithoutAgentSessions(
+            for: composeTabs,
+            workspaceID: workspaceID,
+            currentTabID: currentTabID,
+            showAll: showComposeTabsWithoutAgentSessions
+        )
         let key = SidebarListProjectionCacheKey(
             workspaceID: workspaceID,
             sidebarSnapshot: sidebarSnapshot,
@@ -612,7 +681,8 @@ extension AgentModeViewModel {
             composeTabMetadataSignatures: makeSessionSidebarTabMetadataSignatures(for: composeTabs),
             stashedTabSignatures: makeSessionSidebarStashedTabSignatures(for: stashedTabs),
             archivedSessionsExpanded: archivedSessionsExpanded,
-            showComposeTabsWithoutAgentSessions: showComposeTabsWithoutAgentSessions
+            includedTabIDsWithoutAgentSessions: includedTabIDs,
+            unseenTabActivityFailureTabIDs: unseenTabActivityFailureTabIDs(in: workspaceID)
         )
         if let cached = sidebarListProjectionCache, cached.key == key {
             return cached.projection
@@ -627,7 +697,8 @@ extension AgentModeViewModel {
         let canonicalRows = buildSidebarSessions(
             for: composeTabs,
             workspaceID: workspaceID,
-            includeComposeTabsWithoutAgentSessions: showComposeTabsWithoutAgentSessions
+            includingTabsWithoutAgentSessions: includedTabIDs,
+            isListed: true
         )
         let filteredSessions = filteredSidebarSessions(
             canonicalRows,
@@ -790,7 +861,7 @@ extension AgentModeViewModel {
         diagnosticSource: String? = nil
     ) -> [SidebarSession] {
         filteredSidebarSessions(
-            sidebarSessions(for: tabs),
+            listedSidebarSessions(for: tabs, currentTabID: currentTabID),
             inputTabCount: tabs.count,
             currentTabID: currentTabID,
             searchText: searchText ?? sessionSidebarSearchText,
@@ -930,9 +1001,11 @@ extension AgentModeViewModel {
         // that needs attention, we surface that on the parent's collapsed-
         // count chip.
         let attentionByTabID = ui.sessionSidebar.snapshot.attentionRunStateByTabID
-        var subtreeAttentionCounts = rows.map { row in
-            attentionByTabID[row.tabID] != nil ? 1 : 0
+        let unseenFailureTabIDs = unseenTabActivityFailureTabIDs(in: workspaceManager?.activeWorkspaceID)
+        func hasUnseenAttention(_ row: SidebarSession) -> Bool {
+            attentionByTabID[row.tabID] != nil || unseenFailureTabIDs.contains(row.tabID)
         }
+        var subtreeAttentionCounts = rows.map { hasUnseenAttention($0) ? 1 : 0 }
         for index in rows.indices.reversed() {
             guard let parentIndex = parentIndexByIndex[index] else { continue }
             subtreeSizes[parentIndex] += subtreeSizes[index]
@@ -967,7 +1040,7 @@ extension AgentModeViewModel {
             // Subtract the parent's own attention (if any) — the parent row
             // keeps its own indicator and we only want to report attention
             // hidden *beneath* the collapsed chevron.
-            let selfAttention = attentionByTabID[rows[index].tabID] != nil ? 1 : 0
+            let selfAttention = hasUnseenAttention(rows[index]) ? 1 : 0
             let hiddenAttentionCount = shouldCollapse
                 ? max(0, subtreeAttentionCounts[index] - selfAttention)
                 : 0
@@ -1196,7 +1269,7 @@ extension AgentModeViewModel {
         Self.adjacentParentSidebarSessionTabID(
             from: activeTabID,
             forward: forward,
-            rows: sidebarSessions(for: tabs)
+            rows: listedSidebarSessions(for: tabs, currentTabID: activeTabID)
         )
     }
 

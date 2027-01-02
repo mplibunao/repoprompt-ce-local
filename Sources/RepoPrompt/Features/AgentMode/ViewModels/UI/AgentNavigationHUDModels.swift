@@ -62,6 +62,8 @@ struct AgentNavigationHUDItem: Identifiable, Equatable {
     let isActiveTab: Bool
     let runState: AgentSessionRunState?
     let attentionState: AgentSessionRunState?
+    /// Context Builder or an Oracle works in the tab. `runState` is then `.running`.
+    var activitySignal: TabActivity.Signal?
     let attentionMarkedAt: Date?
     let activityDate: Date
     let worktree: AgentWorktreeIndicator?
@@ -108,12 +110,10 @@ struct AgentNavigationHUDItem: Identifiable, Equatable {
         return Self.isAttentionEligible(attentionState)
     }
 
+    /// Follows the plate, so a tab that Context Builder or an Oracle works in reads as running, not as its attention.
     var statusLabel: String? {
-        if let attentionState {
-            return Self.label(for: attentionState)
-        }
-        guard let runState, runState != .idle else { return nil }
-        return Self.label(for: runState)
+        guard let state = effectiveStatusState, state != .idle else { return nil }
+        return Self.label(for: state)
     }
 
     var accessibilityStatusText: String {
@@ -214,6 +214,7 @@ enum AgentNavigationHUDSnapshotBuilder {
         windowTitle: String,
         runStateByTabID: [UUID: AgentSessionRunState] = [:],
         attentionRunStateByTabID: [UUID: AgentSessionRunState] = [:],
+        activitySignalByTabID: [UUID: TabActivity.Signal] = [:],
         attentionMarkedAtByTabID: [UUID: Date] = [:]
     ) -> [AgentNavigationHUDItem] {
         let rootDescendantCounts = descendantCountsByRootTabID(
@@ -250,6 +251,7 @@ enum AgentNavigationHUDSnapshotBuilder {
                 isActiveTab: row.tabID == currentTabID,
                 runState: runState,
                 attentionState: attentionState,
+                activitySignal: activitySignalByTabID[row.tabID],
                 attentionMarkedAt: attentionMarkedAtByTabID[row.tabID],
                 activityDate: row.threadActivityDate ?? row.lastUserMessageAt ?? row.activityDate,
                 worktree: row.worktree,
@@ -385,8 +387,30 @@ enum AgentNavigationHUDSnapshotBuilder {
         let agentModeVM = windowState.agentModeViewModel
         let tabs = windowState.promptManager.currentComposeTabs
         let currentTabID = windowState.promptManager.activeComposeTabID
-        let rows = agentModeVM.sidebarSessions(for: tabs)
+        let rows = agentModeVM.switcherSidebarSessions(for: tabs)
         let attentionSnapshot = agentModeVM.ui.sessionSidebar.snapshot
+        var runStateByTabID: [UUID: AgentSessionRunState] = [:]
+        var attentionRunStateByTabID: [UUID: AgentSessionRunState] = [:]
+        var activitySignalByTabID: [UUID: TabActivity.Signal] = [:]
+        var attentionMarkedAtByTabID = attentionSnapshot.attentionMarkedAtByTabID
+        for row in rows {
+            // A tab whose attention is an unseen failure sorts by the time of that failure.
+            let activity = windowState.workspaceManager.tabActivity.activity(
+                for: WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: row.tabID)
+            )
+            if let failedAt = activity?.unseenFailureAt {
+                attentionMarkedAtByTabID[row.tabID] = max(attentionMarkedAtByTabID[row.tabID] ?? failedAt, failedAt)
+            }
+            let agentRunState = agentModeVM.sessions[row.tabID]?.runState
+            let state = TabActivityRowState.combine(
+                agentRunState: agentRunState ?? .idle,
+                agentAttention: attentionSnapshot.attentionRunStateByTabID[row.tabID],
+                activity: activity
+            )
+            runStateByTabID[row.tabID] = state.signal == nil ? agentRunState : state.runState
+            attentionRunStateByTabID[row.tabID] = state.attention
+            activitySignalByTabID[row.tabID] = state.signal
+        }
         return currentWindowItems(
             rows: rows,
             currentTabID: currentTabID,
@@ -394,18 +418,10 @@ enum AgentNavigationHUDSnapshotBuilder {
             workspaceID: workspace.id,
             workspaceTitle: workspace.name,
             windowTitle: windowState.displayedWindowTitle,
-            runStateByTabID: agentModeVM.agentNavigationHUDRunStateByTabID(for: rows.map(\.tabID)),
-            attentionRunStateByTabID: attentionSnapshot.attentionRunStateByTabID,
-            attentionMarkedAtByTabID: attentionSnapshot.attentionMarkedAtByTabID
+            runStateByTabID: runStateByTabID,
+            attentionRunStateByTabID: attentionRunStateByTabID,
+            activitySignalByTabID: activitySignalByTabID,
+            attentionMarkedAtByTabID: attentionMarkedAtByTabID
         )
-    }
-}
-
-@MainActor
-extension AgentModeViewModel {
-    func agentNavigationHUDRunStateByTabID(for tabIDs: [UUID]) -> [UUID: AgentSessionRunState] {
-        Dictionary(uniqueKeysWithValues: tabIDs.compactMap { tabID in
-            sessions[tabID].map { (tabID, $0.runState) }
-        })
     }
 }

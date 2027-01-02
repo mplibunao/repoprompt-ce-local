@@ -3039,6 +3039,44 @@
             }
         }
 
+        /// A tab without an agent session is in the switcher's "All Agents" while Context Builder works in it, also
+        /// when its last activity is old. It reads as running while the work goes on, whatever its attention is.
+        func testSwitcherListsATabWithoutAnAgentSessionWhileContextBuilderWorksInIt() async throws {
+            try await withSavedTabFixture(selectsTab: true) { fixture in
+                let manager = fixture.window.workspaceManager
+                let index = try XCTUnwrap(manager.workspaces.firstIndex { $0.id == fixture.workspace.id })
+                var working = ComposeTabState(name: "Context Builder run")
+                working.lastModified = Date(timeIntervalSince1970: 0)
+                manager.workspaces[index].composeTabs.append(working)
+                fixture.prompt.setCurrentComposeTabsForAgentAdmissionRecoveryTesting(
+                    manager.workspaces[index].composeTabs,
+                    activeComposeTabID: fixture.tabID
+                )
+                let started = Date()
+                manager.tabActivity.setBuilder(
+                    .init(claimID: UUID(), startedAt: started, answerStartedAt: nil, canStop: true),
+                    workspaceID: fixture.workspace.id,
+                    tabID: working.id
+                )
+                let items = AgentNavigationHUDSnapshotBuilder.allAgentsSnapshot(windows: [fixture.window]).items
+                let item = try XCTUnwrap(items.first { $0.tabID == working.id }, "The switcher leaves out the working tab")
+                XCTAssertEqual(item.activitySignal, .builder(since: started))
+                XCTAssertEqual(item.runState, .running)
+
+                manager.recordTabActivityFailure(
+                    .oracle,
+                    in: WorkspaceSelectionIdentity(workspaceID: fixture.workspace.id, tabID: working.id),
+                    id: UUID(),
+                    message: "An earlier question failed",
+                    chatID: nil
+                )
+                let withFailure = AgentNavigationHUDSnapshotBuilder.allAgentsSnapshot(windows: [fixture.window]).items
+                let failedItem = try XCTUnwrap(withFailure.first { $0.tabID == working.id })
+                XCTAssertEqual(failedItem.attentionState, .failed)
+                XCTAssertEqual(failedItem.statusLabel, "Running", "A working tab reads as its attention")
+            }
+        }
+
         // MARK: - Archiving a tab without a chat
 
         /// The first tab of a workspace has no chat until something is sent, so nothing in the tab is saved.

@@ -513,6 +513,14 @@ extension AgentModeViewModel {
     /// dismissal from incidental selection.
     func dismissSidebarRunAttention(tabID: UUID) {
         _ = ui.sessionSidebar.clearRunStateAttention(tabID: tabID)
+        markTabActivityFailuresSeen(tabID: tabID)
+    }
+
+    /// Context Builder's and the Oracle's failures count as seen once their tab is opened or the row is dismissed.
+    /// `acknowledgeSidebarRunAttention` doesn't do this, because the agent's own next run calls it too.
+    func markTabActivityFailuresSeen(tabID: UUID) {
+        guard let manager = workspaceManager, let workspaceID = manager.activeWorkspaceID else { return }
+        manager.tabActivity.markFailuresSeen(for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID))
     }
 
     /// Remove observed-state entries and pending attention badges for tabs

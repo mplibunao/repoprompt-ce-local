@@ -158,7 +158,7 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
 
     func testInactivityTimeoutSettlementPersistsMarkedResponseAcrossReplyPreviewAndReload() async throws {
         let partialText = "Partial answer"
-        let fixture = try await makeSettlementFixture(partialText: partialText)
+        let fixture = try await makeSettlementFixture(partialText: partialText, claimsTab: true)
         let composition = fixture.composition
         let workspace = fixture.workspace
         let createdSession = fixture.oracleSession
@@ -193,15 +193,22 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             }
         )
 
-        let reply = try await composition.contextBuilderAgentViewModel.settleFollowUpFinalization(
-            finalizationResult,
-            oracleViewModel: composition.oracleViewModel,
-            queryID: queryID,
-            oracleSession: createdSession,
-            originWorkspaceID: workspace.id,
-            modeName: "plan",
-            session: fixture.tabSession
-        )
+        // The settlement runs inside the MCP call that holds the tab, as it does for a real answer.
+        let viewModel = composition.contextBuilderAgentViewModel
+        let reply = try await viewModel.performAdmittedMCPCall(
+            forTabID: fixture.tabSession.tabID,
+            controlToken: XCTUnwrap(fixture.controlToken)
+        ) {
+            try await viewModel.settleFollowUpFinalization(
+                finalizationResult,
+                oracleViewModel: composition.oracleViewModel,
+                queryID: queryID,
+                oracleSession: createdSession,
+                originWorkspaceID: workspace.id,
+                modeName: "plan",
+                session: fixture.tabSession
+            )
+        }
 
         let response = try XCTUnwrap(reply.response)
         let preview = try XCTUnwrap(fixture.tabSession.backgroundPlanResponsePreviewText)
@@ -217,6 +224,16 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         XCTAssertTrue(response.hasSuffix(marker))
         let cancellationCount = await cancellationRecorder.count()
         XCTAssertEqual(cancellationCount, 1)
+
+        // The timeout is the Oracle's failure, and what did arrive can still be opened.
+        guard case let .timedOut(timeout) = finalizationResult else { return XCTFail("Expected a timeout") }
+        let activity = composition.workspaceManager.tabActivity.activity(
+            for: WorkspaceSelectionIdentity(workspaceID: workspace.id, tabID: fixture.tabSession.tabID)
+        )
+        XCTAssertNil(activity?.builderFailure)
+        XCTAssertEqual(activity?.oracleFailure?.message, timeout.errorMessage)
+        XCTAssertEqual(activity?.oracleFailure?.chatID, createdSession.shortID)
+        XCTAssertEqual(activity?.builderAnswer?.chatID, createdSession.shortID)
     }
 
     func testReloadKeepsAnAnswerChangedWhileReadingTheChat() async throws {
@@ -580,6 +597,49 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
                     ContextBuilderToolResult.continuationHint(for: reply, mode: "plan", managed: false),
                     (row.reduced ? note : "") + hint, row.name
                 )
+            }
+        }
+
+        /// From the moment the answer's chat exists until the claim ends, the tab shows the Oracle, counted from that
+        /// moment, and the finished answer stays in the tab's activity: for one Oracle, for several, and for a
+        /// workspace that isn't on screen.
+        func testAClaimedAnswerShowsTheOracleFromItsHandoverAndKeepsTheAnswer() async throws {
+            let cases: [(label: String, additional: [AIModel], inactive: Bool)] = [
+                ("one Oracle", [], false),
+                ("several Oracles", [.gpt5, .gpt54], false),
+                ("workspace off screen", [], true)
+            ]
+            for row in cases {
+                var key: WorkspaceSelectionIdentity?
+                var store: TabActivityStore?
+                var signalsAtSend: [TabActivity.Signal?] = []
+                @MainActor func answer(_ model: AIModel) -> AsyncThrowingStream<ChatStreamOutput, Error> {
+                    signalsAtSend.append(key.flatMap { store?.activity(for: $0)?.signal })
+                    return output("Answer from \(model.rawValue)")
+                }
+                let (window, session, _) = try await makeGroup(
+                    additional: row.additional, claimMCP: true, inactive: row.inactive
+                ) { @MainActor _, model in
+                    (UUID(), answer(model))
+                }
+                let oracle = window.oracleViewModel
+                oracle.setOraclePostPackagingTransportOverrideForTesting { @MainActor _, model in
+                    (UUID(), answer(model))
+                }
+                defer { oracle.setOraclePostPackagingTransportOverrideForTesting(nil) }
+                let origin = try XCTUnwrap(session.operationToken?.workspaceID)
+                let tabKey = WorkspaceSelectionIdentity(workspaceID: origin, tabID: session.tabID)
+                key = tabKey
+                store = window.workspaceManager.tabActivity
+
+                let reply = try await runMCP(window, session.tabID, workspaceID: origin)
+                let activity = try XCTUnwrap(window.workspaceManager.tabActivity.activity(for: tabKey), row.label)
+                let handover = try XCTUnwrap(activity.builder?.answerStartedAt, "No handover: \(row.label)")
+                XCTAssertEqual(
+                    signalsAtSend, Array(repeating: .oracle(since: handover), count: 1 + row.additional.count),
+                    "The tab didn't show the Oracle while it answered: \(row.label)"
+                )
+                XCTAssertEqual(activity.builderAnswer?.chatID, reply.shortId, row.label)
             }
         }
 
@@ -1105,7 +1165,11 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         return (composition, workspace, tabID)
     }
 
-    private func makeSettlementFixture(partialText: String) async throws -> ContextBuilderTimeoutSettlementFixture {
+    /// With `claimsTab`, the tab session is the one that holds an MCP claim whose answer has started.
+    private func makeSettlementFixture(
+        partialText: String,
+        claimsTab: Bool = false
+    ) async throws -> ContextBuilderTimeoutSettlementFixture {
         let (composition, workspace, tabID) = try await makeCompositionWithComposeTab(
             workspaceName: "Context Builder timeout settlement"
         )
@@ -1126,7 +1190,20 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
         let queryID = try XCTUnwrap(created.session.messages.first(where: { !$0.isUser })?.id)
         await composition.oracleViewModel.loadChatSession(from: fileURL)
 
-        let tabSession = ContextBuilderAgentViewModel.TabSession(tabID: tabID)
+        let tabSession: ContextBuilderAgentViewModel.TabSession
+        var controlToken: UUID?
+        if claimsTab {
+            let viewModel = composition.contextBuilderAgentViewModel
+            let token = try viewModel.beginMCPControlledRun(
+                forTabID: tabID, workspaceID: workspace.id, responseType: "plan", planModelName: nil
+            )
+            addTeardownBlock { await viewModel.clearMCPControlledRun(forTabID: tabID, controlToken: token) }
+            viewModel.noteAnswerStartedForTesting(tabID: tabID, chatID: created.session.shortID)
+            tabSession = try XCTUnwrap(viewModel.sessions[tabID])
+            controlToken = token
+        } else {
+            tabSession = ContextBuilderAgentViewModel.TabSession(tabID: tabID)
+        }
         tabSession.isBackgroundPlanGenerating = true
         tabSession.followUpQueries[created.session.id] = queryID
         tabSession.backgroundPlanResponseText = partialText
@@ -1142,7 +1219,8 @@ final class ContextBuilderFollowUpFinalizationMonitorTests: XCTestCase {
             oracleSession: created.session,
             fileURL: fileURL,
             queryID: queryID,
-            tabSession: tabSession
+            tabSession: tabSession,
+            controlToken: controlToken
         )
     }
 }
@@ -1154,6 +1232,8 @@ private struct ContextBuilderTimeoutSettlementFixture {
     let fileURL: URL
     let queryID: UUID
     let tabSession: ContextBuilderAgentViewModel.TabSession
+    /// The claim the tab session holds, with `claimsTab`.
+    let controlToken: UUID?
 }
 
 private enum ContextBuilderTimeoutSaveTestError: Error {

@@ -271,6 +271,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             /// True once a UI run's discovery has cleared its routing policy and only its
             /// follow-up still holds the tab. A new UI run may then supersede that follow-up.
             var isHeldByFollowUpOnly = false
+            let claimedAt = Date()
+            /// When the answer's chat came to exist, which hands the tab's activity over to the Oracle.
+            var answerStartedAt: Date?
+            /// A failure that ends the MCP call in a reply instead of an error. `performAdmittedMCPCall` records it
+            /// once the call has returned, because a call cancelled after the failure ends as cancelled.
+            var replyFailure: String?
 
             /// Whether a new UI run may take the tab while this token is held.
             var admitsNewUIRun: Bool {
@@ -613,6 +619,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     /// live session, so a release that reaches a session the tab no longer uses cannot hide the
     /// claim its replacement holds.
     private func publishOperationTokenHold(forTabID tabID: UUID) {
+        publishActivity(forTabID: tabID)
         let isHeld = sessions[tabID]?.operationToken.map { !$0.admitsNewUIRun } ?? false
         guard tabsHeldAgainstNewRun.contains(tabID) != isHeld else { return }
         if isHeld {
@@ -620,6 +627,61 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         } else {
             tabsHeldAgainstNewRun.remove(tabID)
         }
+    }
+
+    /// Copies the claim of the tab's live session, or its absence, to the window's tab activity.
+    private func publishActivity(forTabID tabID: UUID) {
+        let token = sessions[tabID]?.operationToken
+        workspaceManager?.tabActivity.setBuilder(
+            token.map {
+                TabActivity.Builder(
+                    claimID: $0.id, startedAt: $0.claimedAt, answerStartedAt: $0.answerStartedAt, canStop: $0.origin == .mcp
+                )
+            },
+            workspaceID: token?.workspaceID,
+            tabID: tabID
+        )
+    }
+
+    /// The answer's chat exists, so the tab's activity is the Oracle's from here on, and an earlier Oracle failure in
+    /// the tab gives way to this run.
+    private func noteAnswerStarted(in session: TabSession) {
+        guard session.operationToken != nil, session.operationToken?.answerStartedAt == nil else { return }
+        session.operationToken?.answerStartedAt = Date()
+        publishActivity(forTabID: session.tabID)
+    }
+
+    /// Records the failure of the MCP call that holds `tabID` with `controlToken`, and nothing for any other call.
+    /// Before the handover it is Context Builder's failure. After it, it is the Oracle's, unless the Oracle has already
+    /// recorded one for this answer.
+    func noteCallFailure(forTabID tabID: UUID, controlToken: UUID?, message: String) {
+        guard let session = sessions[tabID], let token = session.operationToken, token.id == controlToken,
+              token.origin == .mcp, let workspaceID = token.workspaceID, let manager = workspaceManager
+        else { return }
+        let key = WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID)
+        guard token.answerStartedAt != nil else {
+            manager.recordTabActivityFailure(.builder, in: key, id: token.id, message: message, chatID: nil)
+            return
+        }
+        // The Oracle records its own failure of the answer's chat first. That chat is made at the handover, so a failure
+        // with its ID belongs to this call.
+        if let answerChatID = session.generatedAnswerRoute?.chatID,
+           manager.tabActivity.activity(for: key)?.oracleFailure?.chatID == answerChatID
+        {
+            return
+        }
+        manager.recordTabActivityFailure(
+            .oracle, in: key, id: token.id, message: message, chatID: session.generatedAnswerRoute?.chatID
+        )
+    }
+
+    /// Keeps `message` as the `replyFailure` of the MCP call that holds `tabID` with `controlToken`, and does nothing
+    /// for any other call.
+    func noteReplyFailure(forTabID tabID: UUID, controlToken: UUID?, message: String) {
+        guard let controlToken, let token = sessions[tabID]?.operationToken, token.id == controlToken,
+              token.origin == .mcp
+        else { return }
+        sessions[tabID]?.operationToken?.replyFailure = message
     }
 
     private func workspace(owning tabID: UUID) -> WorkspaceModel? {
@@ -710,6 +772,14 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         func replaceSessionForTesting(tabID: UUID) {
             sessions[tabID] = TabSession(tabID: tabID)
+            publishActivity(forTabID: tabID)
+        }
+
+        /// Stands in for the moment an answer's chat exists, which needs a real Oracle otherwise.
+        func noteAnswerStartedForTesting(tabID: UUID, chatID: String) {
+            guard let session = sessions[tabID], let workspaceID = session.operationToken?.workspaceID else { return }
+            session.generatedAnswerRoute = ContextBuilderGeneratedAnswerRoute(workspaceID: workspaceID, tabID: tabID, chatID: chatID)
+            noteAnswerStarted(in: session)
         }
 
         func retireStaleRunRecordForTesting(
@@ -733,6 +803,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         ) -> Bool {
             if makeCurrent {
                 sessions[record.tabID] = record.session
+                publishActivity(forTabID: record.tabID)
             }
             guard runRegistry.register(record) else { return false }
             if releaseActiveSlot {
@@ -1894,6 +1965,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     }
 
     private func updateRuntimeBindings(from session: TabSession) {
+        // The tab list shows every tab, not only the one the window mirrors.
+        publishActivity(forTabID: session.tabID)
         guard isMirroredByWindow(session) else { return }
         applySessionToBindings(session, startCursorPolling: true)
     }
@@ -1929,6 +2002,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             session.backgroundPlanTask = nil
             stopFollowUpQueries(in: session)
         }
+        let tabIDsBeforeSwitch = Set(sessions.keys)
         var sessionsAfterSwitch = sessions.filter(\.value.isMCPControlledRun)
         // A cancelled UI run still has its tail to run, and that tail is what clears its routing
         // policy. Its claim moves to the session that takes the dropped one's place, so the tab
@@ -1941,6 +2015,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             sessionsAfterSwitch[tabID] = replacement
         }
         sessions = sessionsAfterSwitch
+        for tabID in tabIDsBeforeSwitch.union(sessions.keys) {
+            publishActivity(forTabID: tabID)
+        }
         tabsHeldAgainstNewRun.formIntersection(sessions.keys)
         shownTab = nil
         clearBindings()
@@ -1981,6 +2058,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
     /// and is not waited for.
     @MainActor
     private func handleComposeTabsWillClose(_ tabIDs: Set<UUID>) async {
+        // Read before the wait below, during which the window can switch to a workspace that has tabs with the same IDs.
+        let workspaceID = workspaceManager?.activeWorkspaceID
         // Nothing is admitted to these tabs until their sessions are removed below. A claim made
         // during the wait would lose its session while it ran, and the stored-tab check alone
         // does not refuse one: a stashed tab can be restored before the wait ends.
@@ -2012,6 +2091,9 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         for tabID in tabIDs {
             sessions.removeValue(forKey: tabID)
             tabsWithActiveContextBuilderRun.remove(tabID)
+            if let workspaceID {
+                workspaceManager?.tabActivity.removeEntry(for: WorkspaceSelectionIdentity(workspaceID: workspaceID, tabID: tabID))
+            }
             publishOperationTokenHold(forTabID: tabID)
         }
     }
@@ -5203,6 +5285,17 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         if work.isCancelled {
             throw CancellationError()
         }
+        let replyFailure = sessions[tabID]?.operationToken.flatMap { $0.id == controlToken ? $0.replyFailure : nil }
+        switch result {
+        case let .failure(error) where !(error is CancellationError):
+            noteCallFailure(forTabID: tabID, controlToken: controlToken, message: error.localizedDescription)
+        case .success:
+            if let replyFailure {
+                noteCallFailure(forTabID: tabID, controlToken: controlToken, message: replyFailure)
+            }
+        case .failure:
+            break
+        }
         return try result.get()
     }
 
@@ -5412,6 +5505,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             else {
                 throw CancellationError()
             }
+            // What did arrive is kept as the answer below.
+            noteReplyFailure(forTabID: session.tabID, controlToken: session.operationToken?.id, message: timeout.errorMessage)
         }
 
         let reply = ChatSendReply(
@@ -5424,11 +5519,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
 
         session.isBackgroundPlanGenerating = false
         session.followUpQueries.removeAll()
-        session.generatedAnswerRoute = ContextBuilderGeneratedAnswerRoute(
+        let route = ContextBuilderGeneratedAnswerRoute(
             workspaceID: originWorkspaceID,
             tabID: session.tabID,
             chatID: reply.shortId
         )
+        recordFinishedAnswer(route, in: session)
         if let response = reply.response, !response.isEmpty {
             session.backgroundPlanResponseText = response
         }
@@ -5440,6 +5536,13 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         return reply
     }
 
+    /// Points the session at its finished answer and records the answer in the store, which keeps it after the session
+    /// clears its route for the next run.
+    private func recordFinishedAnswer(_ route: ContextBuilderGeneratedAnswerRoute, in session: TabSession) {
+        session.generatedAnswerRoute = route
+        workspaceManager?.tabActivity.recordBuilderAnswer(route)
+    }
+
     private func publishGroup(
         _ result: OracleGroupResult, membership: OracleGroupMembership,
         session: TabSession, workspaceID: UUID, mode: String
@@ -5447,7 +5550,12 @@ final class ContextBuilderAgentViewModel: ObservableObject {
         let visible = result.oracleResults.first { $0.status == .completed } ?? result.primary
         session.followUpQueries.removeAll()
         session.isBackgroundPlanGenerating = false
-        session.generatedAnswerRoute = .init(workspaceID: workspaceID, tabID: session.tabID, chatID: visible.chatID)
+        let route = ContextBuilderGeneratedAnswerRoute(workspaceID: workspaceID, tabID: session.tabID, chatID: visible.chatID)
+        if visible.status == .completed {
+            recordFinishedAnswer(route, in: session)
+        } else {
+            session.generatedAnswerRoute = route
+        }
         session.backgroundPlanResponseText = visible.response
         session.backgroundPlanError = visible.error?.message
         if result.primary.status != .completed {
@@ -5659,6 +5767,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                     session.generatedAnswerRoute = oracleViewModel.sessions.first { $0.id == primaryID }.map {
                         .init(workspaceID: originWorkspaceID, tabID: tabID, chatID: $0.shortID)
                     }
+                    noteAnswerStarted(in: session)
                     updateRuntimeBindings(from: session)
                     await progressReporter?(.messageSend)
                 }
@@ -5724,6 +5833,7 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 tabID: tabID,
                 chatID: createdSession.shortID
             )
+            noteAnswerStarted(in: session)
             updateRuntimeBindings(from: session)
 
             await progressReporter?(.messageSend)
@@ -5859,6 +5969,8 @@ final class ContextBuilderAgentViewModel: ObservableObject {
             session.backgroundPlanError = nil
             session.backgroundPlanResponseText = nil
             session.backgroundPlanReasoningText = nil
+            // `runHeadless` makes the answer's chat itself, so the handover counts from its start.
+            noteAnswerStarted(in: session)
             updateRuntimeBindings(from: session)
             do {
                 var reply = try await oracleViewModel.runHeadless(
@@ -5886,11 +5998,16 @@ final class ContextBuilderAgentViewModel: ObservableObject {
                 try Task.checkCancellation()
                 guard ownsSession() else { throw CancellationError() }
                 session.isBackgroundPlanGenerating = false
-                session.generatedAnswerRoute = ContextBuilderGeneratedAnswerRoute(
+                let route = ContextBuilderGeneratedAnswerRoute(
                     workspaceID: identity.workspaceID,
                     tabID: tabID,
                     chatID: reply.shortId
                 )
+                recordFinishedAnswer(route, in: session)
+                // An answer that timed out comes back as a reply with its error and the text that did arrive.
+                if let message = reply.errors?.first {
+                    noteReplyFailure(forTabID: tabID, controlToken: session.operationToken?.id, message: message)
+                }
                 reply.reducedToPrimaryForInactiveWorkspace = reduced
                 session.backgroundPlanResponseText = reply.response
                 workspaceManager?.setActiveChatSessionID(reply.chatId, for: identity)

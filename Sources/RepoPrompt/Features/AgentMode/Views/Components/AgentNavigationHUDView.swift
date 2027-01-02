@@ -384,7 +384,7 @@ private extension View {
     }
 }
 
-private struct AgentNavigationHUDRow: View {
+struct AgentNavigationHUDRow: View {
     let item: AgentNavigationHUDItem
     let isSelected: Bool
     let fontPreset: FontScalePreset
@@ -416,6 +416,10 @@ private struct AgentNavigationHUDRow: View {
                             .lineLimit(1)
                         if let status = item.statusLabel, status != "Idle" {
                             AgentNavigationHUDChip(text: status, tone: tone(for: item), selected: isSelected)
+                        }
+                        if let signal = item.activitySignal {
+                            TabActivityMark(signal: signal)
+                                .foregroundStyle(isSelected ? Color.white : Color.secondary)
                         }
                         if showsSubagentRollup, let label = item.subagentChipLabel {
                             AgentNavigationHUDSubagentChip(
@@ -518,6 +522,9 @@ private struct AgentNavigationHUDRow: View {
         }
         if !item.accessibilityStatusText.isEmpty {
             parts.append(item.accessibilityStatusText)
+        }
+        if let signal = item.activitySignal {
+            parts.append(RunMinutesText.description(of: signal, now: now))
         }
         parts.append("workspace \(item.workspaceTitle)")
         if item.windowTitle != item.workspaceTitle {

@@ -697,6 +697,9 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
         ))
         addTeardownBlock { await execution.open() }
         let call = try await startRun(window, tabID: tabIDs[0])
+        let activity = window.workspaceManager.tabActivity
+        let key = try activityKey(window, tabID: tabIDs[0])
+        let first = try XCTUnwrap(activity.activity(for: key)?.builder, "The call's claim shows nothing")
         let executionHeld = await waitUntil { await execution.entered }
         XCTAssertTrue(executionHeld, "The run never reached its provider's event")
 
@@ -718,9 +721,13 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError, "\(error)")
         }
+        XCTAssertNil(activity.activity(for: key)?.builder, "The released claim still shows")
         let successor = try viewModel.beginMCPControlledRun(
             forTabID: tabIDs[0], responseType: nil, planModelName: nil
         )
+        let second = try XCTUnwrap(activity.activity(for: key)?.builder)
+        XCTAssertEqual(second.claimID, successor)
+        XCTAssertGreaterThan(second.startedAt, first.startedAt, "The second claim shows the first one's start")
         await viewModel.clearMCPControlledRun(forTabID: tabIDs[0], controlToken: successor)
     }
 
@@ -734,6 +741,10 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
         addTeardownBlock { await postDiscovery.open() }
         let authority = try makeAuthority(window, tabID: tabID)
         let token = try viewModel.beginMCPControlledRun(forTabID: tabID, responseType: nil, planModelName: nil)
+        let activity = window.workspaceManager.tabActivity
+        let key = try activityKey(window, tabID: tabID)
+        let claimed = try XCTUnwrap(activity.activity(for: key)?.builder, "The claim shows nothing")
+        XCTAssertEqual(claimed.claimID, token)
         let call = Task {
             try await AsyncScope.withCleanup({}, cleanup: {
                 await viewModel.clearMCPControlledRun(forTabID: tabID, controlToken: token)
@@ -752,9 +763,14 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
         await streamGate.open()
         let discoveryEnded = await waitUntil { await postDiscovery.entered }
         XCTAssertTrue(discoveryEnded, "The call never got past its discovery")
+        XCTAssertEqual(
+            activity.activity(for: key)?.signal, .builder(since: claimed.startedAt),
+            "The tab stopped showing its call when discovery ended"
+        )
 
         let report = await window.promptManager.closeComposeTab(tabID)
         XCTAssertEqual(report.removedComposeTabIDs, [tabID])
+        XCTAssertNil(activity.activity(for: key), "The closed tab still shows its call")
         await postDiscovery.open()
         do {
             let reply = try await call.value
@@ -762,6 +778,69 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
         } catch {
             XCTAssertTrue(error is CancellationError, "\(error)")
         }
+    }
+
+    /// Only the call that holds the tab records its failure: before the handover as Context Builder's, after it as
+    /// the Oracle's unless the Oracle already recorded one for the answer's chat. A failure that ends the call in a
+    /// reply counts once the call has returned. A cancelled or stopped call and an old claim record nothing, and an
+    /// older or another chat's Oracle failure in the tab hides none of this.
+    func testOnlyTheCallThatHoldsTheTabRecordsItsFailure() async throws {
+        let (window, tabIDs) = await makeGatedWindow()
+        let viewModel = window.contextBuilderAgentViewModel
+        let manager = window.workspaceManager
+        let key = try activityKey(window, tabID: tabIDs[1])
+        let thrown = NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "The model is unavailable"])
+        enum Step {
+            case handOver, answerChatFails, otherChatFails, endsInAReplyWithAFailure, stop
+        }
+        let cases: [(label: String, steps: [Step], error: Error?, builder: String?, oracle: String?)] = [
+            ("thrown before the handover", [], thrown, "The model is unavailable", "Older"),
+            ("thrown after the handover", [.handOver], thrown, nil, "The model is unavailable"),
+            ("thrown after the Oracle recorded its own", [.handOver, .answerChatFails], thrown, nil, "The Oracle failed"),
+            ("thrown after another chat failed", [.handOver, .otherChatFails], thrown, nil, "The model is unavailable"),
+            ("ended in a reply with a failure", [.endsInAReplyWithAFailure], nil, "Discovery failed", "Older"),
+            ("ended in a reply with a failure, then stopped", [.endsInAReplyWithAFailure, .stop], nil, nil, "Older"),
+            ("cancelled", [], CancellationError(), nil, "Older"),
+            ("stopped while a step fails", [.stop], thrown, nil, "Older")
+        ]
+        for item in cases {
+            manager.recordTabActivityFailure(.oracle, in: key, id: UUID(), message: "Older", chatID: nil)
+            let token = try viewModel.beginMCPControlledRun(
+                forTabID: key.tabID, workspaceID: key.workspaceID, responseType: nil, planModelName: nil
+            )
+            _ = try? await viewModel.performAdmittedMCPCall(forTabID: key.tabID, controlToken: token) { () async throws -> String in
+                for step in item.steps {
+                    switch step {
+                    case .handOver:
+                        viewModel.noteAnswerStartedForTesting(tabID: key.tabID, chatID: "answer-chat")
+                    case .answerChatFails:
+                        manager.recordTabActivityFailure(.oracle, in: key, id: UUID(), message: "The Oracle failed", chatID: "answer-chat")
+                    case .otherChatFails:
+                        manager.recordTabActivityFailure(.oracle, in: key, id: UUID(), message: "Another chat failed", chatID: "other-chat")
+                    case .endsInAReplyWithAFailure:
+                        viewModel.noteReplyFailure(forTabID: key.tabID, controlToken: token, message: "Discovery failed")
+                    case .stop:
+                        viewModel.cancelMCPPreparation(forTabID: key.tabID, controlToken: token)
+                    }
+                }
+                if let error = item.error {
+                    throw error
+                }
+                return "reply"
+            }
+            XCTAssertEqual(manager.tabActivity.activity(for: key)?.builderFailure?.message, item.builder, item.label)
+            XCTAssertEqual(manager.tabActivity.activity(for: key)?.oracleFailure?.message, item.oracle, item.label)
+            await viewModel.clearMCPControlledRun(forTabID: key.tabID, controlToken: token)
+        }
+
+        manager.recordTabActivityFailure(.oracle, in: key, id: UUID(), message: "Older", chatID: nil)
+        let old = try viewModel.beginMCPControlledRun(forTabID: key.tabID, workspaceID: key.workspaceID, responseType: nil, planModelName: nil)
+        await viewModel.clearMCPControlledRun(forTabID: key.tabID, controlToken: old)
+        let current = try viewModel.beginMCPControlledRun(forTabID: key.tabID, workspaceID: key.workspaceID, responseType: nil, planModelName: nil)
+        viewModel.noteCallFailure(forTabID: key.tabID, controlToken: old, message: "Late")
+        XCTAssertNil(manager.tabActivity.activity(for: key)?.builderFailure, "an old claim")
+        XCTAssertEqual(manager.tabActivity.activity(for: key)?.oracleFailure?.message, "Older", "an old claim")
+        await viewModel.clearMCPControlledRun(forTabID: key.tabID, controlToken: current)
     }
 
     /// A call's instructions belong to its run. The tab can be selected and changed while the run goes on.
@@ -886,6 +965,10 @@ final class ContextBuilderWindowAdmissionTests: XCTestCase {
                 authority: authority, instructionsOverride: instructions, mcpControlToken: token
             )
         }
+    }
+
+    private func activityKey(_ window: WindowState, tabID: UUID) throws -> WorkspaceSelectionIdentity {
+        try WorkspaceSelectionIdentity(workspaceID: XCTUnwrap(window.workspaceManager.activeWorkspaceID), tabID: tabID)
     }
 
     private func makeAuthority(
