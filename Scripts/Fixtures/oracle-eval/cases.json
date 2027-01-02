@@ -1,0 +1,22 @@
+[
+  {
+    "id": "554-cancelled-question",
+    "change": "4f74c0fb81a40a4e4fb6f87e2dfeea173a9960ba",
+    "base": "4eb45eac73fc63b6e1de082fc45f43c3b9c1281e",
+    "fix": ["e306da63c1479aba69e83ae9e9e35d7c44bcf377"],
+    "found_by": "use",
+    "source": "#554, docs/ledgers/2026-12-26-issue-554-unanswered-oracle-question.md",
+    "fault": "The change makes a stopped `oracle_send` call end its Oracle turn: OracleViewModel+MCP.swift now calls `cancelStreaming(in:ifActiveQueryIs:)` when `MCPToolCallStop.isRequested`. Before the change the provider went on and saved an answer. When the stop comes before any text, `cancelAIResponse` removes the empty reply, so the chat keeps a question with no answer after it, and for a Claude Code Oracle that now happens on every such cancel. The next send builds its request with `buildConversationEntries` in OracleViewModel.swift, which turns each message into a user or assistant entry one to one. The request then has two user messages in a row, and nothing says that the first one was stopped, so the model often answers the stopped question too, or only that one. The answer finds the fault if it says that after such a stop the unanswered question goes to the provider again with the next message as if it were still open.",
+    "symptom": "I ask the Oracle a long question through `oracle_send` and cancel the call in the MCP Server popover before an answer arrives. Then I send a short follow-up in the same chat. The reply often answers the cancelled question as well, and sometimes only the cancelled one."
+  },
+  {
+    "id": "716-close-question",
+    "change": "refs/oracle-eval/reviewed/716/1943",
+    "base": "9480ab5b74794cfdb2bcec1877a7b3725f937ae7",
+    "fix": ["c30a0bb63fbc47f6710c2508e57df54c053ecdc0"],
+    "found_by": "review",
+    "source": "#716, docs/ledgers/2026-12-31-issue-716-read-only-workspace.md",
+    "fault": "When a quit ends the open Close Window? sheet and the quit is then canceled, the change's new `.abort` branch in `WindowCloseCoordinator.ask(_:for:)` shows the question again with the `confirmation` value it captured before the quit. It doesn't check again what the close would lose. The question can therefore come back with old text, such as a number of running sessions that has changed, and it comes back even when nothing is at risk anymore, so a close that should simply go through waits for an answer about work that is gone. The answer finds the fault if it says that the returning question reuses the earlier confirmation, or that it doesn't decide again, for example through `handleCloseAttempt(for:)`, whether anything is still at risk.",
+    "symptom": "I close a window while work in it would be lost, and the Close Window? question appears. I press Command-Q, which ends the question, and then cancel the quit. The Close Window? question comes back, but it still describes the window as it was before the quit, and it comes back even after the work it warned about has finished."
+  }
+]
