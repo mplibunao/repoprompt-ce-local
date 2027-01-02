@@ -97,9 +97,27 @@ final class DirectHeadlessCompositionTests: XCTestCase {
             ),
             connectionID: connectionID, connectionGeneration: generation, invocationID: UUID(),
             runtimeID: runtime.identity.runtimeID, runtimeGeneration: runtime.identity.lifecycleGeneration,
-            authorizedCanonicalRoots: roots, hasAuthoritativeRoutingContext: true,
+            authorizedCanonicalRoots: roots, routing: .resolved,
             ephemeralGrantedToolNames: [], ephemeralGrantedOperations: granted
         )
+    }
+
+    private func request(_ arguments: [String: Value]) throws -> DomainPhysicalToolRequest {
+        try DomainPhysicalToolRequest(argumentsJSON: JSONEncoder().encode(arguments), securityContext: nil)
+    }
+
+    private func callInstalledTool(
+        _ tool: String, _ arguments: [String: Value], runtime: MCPDomainRuntime, scopeID: DomainStandaloneScopeID,
+        as caller: DomainToolInvocationSecurityContext
+    ) async throws -> Value {
+        let resolution = await runtime.toolRegistry.resolve(
+            toolName: tool,
+            scope: MCPGlobalToolName.orderedToolNames.contains(tool) ? .application : .standalone(id: scopeID)
+        )
+        let binding = try XCTUnwrap(resolution, tool).binding
+        return try await MCPDomainInvocationSecurityContext.$current.withValue(caller) {
+            try await binding(arguments)
+        }
     }
 
     /// Gives `body` a function that calls an installed tool. The client is bound to a workspace whose only folder
@@ -123,18 +141,11 @@ final class DirectHeadlessCompositionTests: XCTestCase {
             let connection = try await runtime.standaloneScopeCoordinator.snapshot(scopeID: scopeID).registration
             let boundFolder = folder.standardizedFileURL.resolvingSymlinksInPath()
             try await body(boundFolder) { tool, arguments in
-                let resolution = await runtime.toolRegistry.resolve(
-                    toolName: tool,
-                    scope: MCPGlobalToolName.orderedToolNames.contains(tool) ? .application : .standalone(id: scopeID)
-                )
-                let binding = try XCTUnwrap(resolution, tool).binding
                 let caller = client(
                     of: runtime, connectionID: connection.connectionID, generation: connection.generation,
                     granted: granted, roots: [boundFolder.path]
                 )
-                return try await MCPDomainInvocationSecurityContext.$current.withValue(caller) {
-                    try await binding(arguments)
-                }
+                return try await callInstalledTool(tool, arguments, runtime: runtime, scopeID: scopeID, as: caller)
             }
             await MCPDomainStandaloneToolInstaller.uninstall(installation, runtime: runtime)
         }
@@ -364,6 +375,99 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         }
     }
 
+    /// A server that starts without a workspace refuses an edit and a workspace change that names no workspace, binds
+    /// itself with `bind_context`, and binds again with `manage_workspaces` after its workspace is deleted. A bind
+    /// while the bound workspace's folder is missing stays refused. Each call gets the context that the server builds
+    /// before it.
+    func testAServerWithoutAWorkspaceBindsItself() async throws {
+        try await withHeadlessRuntime { runtime, scopeID, context, settingsStore in
+            let (global, installation) = try await installTools(
+                runtime: runtime, scopeID: scopeID, context: context, settingsStore: settingsStore
+            )
+            var folders: [URL] = []
+            var tabs: [DomainContextIdentity] = []
+            for name in ["First", "Second", "Third"] {
+                let folder = runtime.configuration.temporaryDirectory.appendingPathComponent(name, isDirectory: true)
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                let created = try await global.manageWorkspaceLifecycle(request([
+                    "action": "create", "name": .string(name), "folder_path": .string(folder.path)
+                ]))
+                let reply = try JSONDecoder().decode(Value.self, from: created.json).objectValue
+                try tabs.append(DomainContextIdentity(
+                    workspaceID: XCTUnwrap(reply?["workspace_id"]?.stringValue.flatMap(UUID.init(uuidString:))),
+                    contextID: XCTUnwrap(reply?["context_id"]?.stringValue.flatMap(UUID.init(uuidString:)))
+                ))
+                folders.append(folder)
+            }
+            let registration = try await runtime.standaloneScopeCoordinator.snapshot(scopeID: scopeID).registration
+            let connection = DirectHeadlessMCPService.ConnectionContext(
+                connectionID: registration.connectionID,
+                connectionGeneration: registration.generation,
+                principal: DomainClientPrincipal(
+                    principalID: UUID(), stableKey: "client:test", displayName: "test client", kind: .runScoped,
+                    assurance: .verifiedProcess, processID: 42, runID: scopeID.rawValue, provider: "test",
+                    verifiedIdentityFingerprint: "client:test"
+                ),
+                policyProfile: .direct,
+                restrictedToolNames: [],
+                additionalToolNames: [],
+                ephemeralGrantedOperations: DirectHeadlessMCPService.topLevelDefaultMutationOperations
+            )
+            func call(_ tool: String, _ arguments: [String: Value]) async throws -> Value {
+                let security = await DirectHeadlessMCPService.securityContext(
+                    domainContext: context, connection: connection, invocationID: UUID()
+                )
+                return try await callInstalledTool(tool, arguments, runtime: runtime, scopeID: scopeID, as: security)
+            }
+            func binding() async throws -> DomainBinding {
+                try await runtime.standaloneScopeCoordinator.snapshot(scopeID: scopeID).binding
+            }
+            func assertRefused<Failure: Error & Equatable>(
+                _ tool: String, _ arguments: [String: Value], with expected: Failure,
+                file: StaticString = #filePath, line: UInt = #line
+            ) async {
+                do {
+                    let reply = try await call(tool, arguments)
+                    XCTFail("\(tool) \(arguments) wasn't refused: \(reply)", file: file, line: line)
+                } catch {
+                    XCTAssertEqual(error as? Failure, expected, "\(tool) \(arguments)", file: file, line: line)
+                }
+            }
+
+            let newFile = folders[0].appendingPathComponent("New.txt")
+            await assertRefused(
+                "apply_edits", ["path": .string(newFile.path), "rewrite": "text", "on_missing": "create"],
+                with: DomainMutationPolicyError.connectionUnbound
+            )
+            XCTAssertFalse(FileManager.default.fileExists(atPath: newFile.path))
+            await assertRefused(
+                "manage_workspaces", ["action": "hide"], with: DomainReadContextResolutionError.unboundConnection
+            )
+
+            _ = try await call("bind_context", ["op": "bind", "context_id": .string(tabs[0].contextID.uuidString)])
+            let first = try await binding()
+            XCTAssertTrue(first.ordinaryContextMatches(tabs[0]), "\(first)")
+
+            _ = try await global.manageWorkspaceLifecycle(request([
+                "action": "delete", "workspace": .string(tabs[0].workspaceID.uuidString)
+            ]))
+            let afterDeletion = try await binding()
+            XCTAssertEqual(afterDeletion, .unbound)
+            _ = try await call("manage_workspaces", ["action": "switch", "workspace": .string(tabs[1].workspaceID.uuidString)])
+            let second = try await binding()
+            XCTAssertTrue(second.ordinaryContextMatches(tabs[1]), "\(second)")
+
+            try FileManager.default.removeItem(at: folders[1])
+            await assertRefused(
+                "bind_context", ["op": "bind", "context_id": .string(tabs[2].contextID.uuidString)],
+                with: DomainMutationPolicyError.routingContextUnavailable
+            )
+            let unchanged = try await binding()
+            XCTAssertTrue(unchanged.ordinaryContextMatches(tabs[1]), "\(unchanged)")
+            await MCPDomainStandaloneToolInstaller.uninstall(installation, runtime: runtime)
+        }
+    }
+
     /// Each switch opens its own workspace action, approving everything opens the four actions, and a trusted client
     /// opens none. An action without a switch stays closed.
     func testEachSwitchOpensOnlyItsWorkspaceOperation() {
@@ -387,11 +491,12 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         }
     }
 
-    /// A refusal without a grant says what opens a workspace operation or the creation of a worktree. Any other
-    /// policy refusal shows only its message.
+    /// A refusal without a grant says what opens a workspace operation or the creation of a worktree. On an unbound
+    /// connection, a workspace operation's refusal names its switch but no grant command, and a tool that finds no bound
+    /// workspace gives the same message. Any other refusal shows only its message.
     func testARefusalSaysWhatOpensTheOperation() {
         func refusal(
-            _ error: DomainMutationPolicyError, _ tool: String, _ arguments: [String: Value],
+            _ error: any Error, _ tool: String, _ arguments: [String: Value],
             fingerprint: String? = "0a1b2c", sharesAppProfile: Bool = true
         ) -> String {
             DirectHeadlessMCPService.refusalText(
@@ -403,7 +508,7 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         }
         let command = "\(MCPFilesystemConstants.identity.pathCLICommandName) policy grant --principal-fingerprint 0a1b2c --operation"
 
-        let folder = refusal(.grantMissing, "manage_workspaces", ["action": "add_folder"])
+        let folder = refusal(DomainMutationPolicyError.grantMissing, "manage_workspaces", ["action": "add_folder"])
         for text in [
             "no active grant covers this operation",
             #"turn on "Add Folder" or "Auto-approve All Operations" under Settings > Workspace Approvals"#,
@@ -412,7 +517,7 @@ final class DirectHeadlessCompositionTests: XCTestCase {
             XCTAssertTrue(folder.contains(text), folder)
         }
 
-        let worktree = refusal(.grantExpired, "manage_worktree", ["op": "create"])
+        let worktree = refusal(DomainMutationPolicyError.grantExpired, "manage_worktree", ["op": "create"])
         for text in [
             "The headless server creates a worktree only inside the bound workspace's folders.",
             "run \(command) manage_worktree.create in a terminal with a --root for each bound workspace folder "
@@ -422,13 +527,28 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         }
         XCTAssertFalse(worktree.contains("Workspace Approvals"), worktree)
 
+        let unbound = DomainMutationPolicyError.connectionUnbound
+        let creation = refusal(unbound, "manage_workspaces", ["action": "create"])
+        for text in [
+            "This call needs a bound workspace, and the connection isn't bound to one.",
+            #"To allow this operation before that, turn on "Create Workspace" or "Auto-approve All Operations" under "#
+                + "Settings > Workspace Approvals",
+            "Once the connection is bound, a stored grant works too."
+        ] {
+            XCTAssertTrue(creation.contains(text), creation)
+        }
+        XCTAssertFalse(creation.contains("policy grant"), creation)
+
         let missing = DomainMutationPolicyError.grantMissing
         let unrouted = DomainMutationPolicyError.routingContextUnavailable
         for (text, error) in [
             (refusal(missing, "manage_workspaces", ["action": "delete"], sharesAppProfile: false), missing),
             (refusal(missing, "manage_workspaces", ["action": "delete"], fingerprint: nil), missing),
             (refusal(missing, "manage_workspaces", ["action": "hide"]), missing),
-            (refusal(unrouted, "manage_workspaces", ["action": "delete"]), unrouted)
+            (refusal(unrouted, "manage_workspaces", ["action": "delete"]), unrouted),
+            (refusal(unbound, "apply_edits", ["path": "New.swift"]), unbound),
+            (refusal(unbound, "manage_workspaces", ["action": "create"], sharesAppProfile: false), unbound),
+            (refusal(DomainReadContextResolutionError.unboundConnection, "manage_workspaces", ["action": "delete"]), unbound)
         ] {
             XCTAssertEqual(text, error.errorDescription)
         }
@@ -576,9 +696,6 @@ final class DirectHeadlessCompositionTests: XCTestCase {
         ))
         XCTAssertEqual(created.disposition, .applied)
 
-        func request(_ arguments: [String: Value]) throws -> DomainPhysicalToolRequest {
-            try DomainPhysicalToolRequest(argumentsJSON: JSONEncoder().encode(arguments), securityContext: nil)
-        }
         func assertScopedRefusal(_ error: Error, file: StaticString = #filePath, line: UInt = #line) {
             guard case .worktreeScopedContext = error as? DirectHeadlessDomainContext.Error else {
                 return XCTFail("Expected the worktree-scope refusal, got \(error)", file: file, line: line)

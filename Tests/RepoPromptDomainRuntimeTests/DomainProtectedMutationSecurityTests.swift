@@ -391,7 +391,7 @@ final class DomainProtectedMutationSecurityTests: XCTestCase {
             kind: .runScoped,
             assurance: .hostLaunchToken,
             authorizedCanonicalRoots: [allowedRoot],
-            hasAuthoritativeRoutingContext: false,
+            routing: .unresolved,
             ephemeralGrantedToolNames: ["manage_workspaces"]
         )
         await XCTAssertThrowsErrorAsync(
@@ -491,11 +491,11 @@ final class DomainProtectedMutationSecurityTests: XCTestCase {
         )
         func assertDeletionIsRefused(
             _ expected: DomainMutationPolicyError, assurance: DomainClientPrincipalAssurance = .verifiedProcess,
-            isRouted: Bool = true
+            routing: DomainToolInvocationSecurityContext.Routing = .resolved
         ) async {
             let context = fixture.context(
                 kind: .runScoped, assurance: assurance, authorizedCanonicalRoots: ["/bound"],
-                hasAuthoritativeRoutingContext: isRouted, ephemeralGrantedToolNames: []
+                routing: routing, ephemeralGrantedToolNames: []
             )
             await XCTAssertThrowsErrorAsync(
                 try await fixture.runtime.mutationPolicyStore.authorize(
@@ -506,7 +506,7 @@ final class DomainProtectedMutationSecurityTests: XCTestCase {
             }
         }
         await assertDeletionIsRefused(.grantMissing, assurance: .hostLaunchToken)
-        await assertDeletionIsRefused(.routingContextUnavailable, isRouted: false)
+        await assertDeletionIsRefused(.routingContextUnavailable, routing: .unresolved)
 
         let configuration = fixture.runtime.configuration
         let policyFile = DomainRuntimeConfiguration.stateFileURL(
@@ -521,6 +521,61 @@ final class DomainProtectedMutationSecurityTests: XCTestCase {
         )
         try Data("damaged".utf8).write(to: policyFile)
         await assertDeletionIsRefused(.policyReadOnly("corrupt_policy"))
+    }
+
+    /// While unbound, the server's own client may choose and manage workspaces through the switches and the operations
+    /// that need no grant. A stored grant doesn't count, every other tool stays closed, a child agent and the app's
+    /// runtime get no exception, and a failed lookup stays refused.
+    func testAnUnboundConnectionOnlyChoosesAndManagesWorkspaces() async throws {
+        let fixture = try RuntimeFixture(mode: .standalone, appApprovesWorkspaceAction: { $0 == "create" })
+        let appFixture = try RuntimeFixture(mode: .app)
+        let grantForAnotherWorkspace = DomainHeadlessMutationGrant(
+            principalKey: "client:test",
+            allowedOperations: ["manage_workspaces.delete", "manage_worktree.create"],
+            workspaceIDs: [UUID()],
+            expiresAt: Date().addingTimeInterval(3600)
+        )
+        _ = try await fixture.runtime.mutationPolicyStore.addGrant(
+            grantForAnotherWorkspace, expectedRevision: 0, administrator: Self.ttyAdministrator()
+        )
+        let defaults: Set<String> = [
+            "bind_context.bind", "manage_workspaces.switch", "manage_workspaces.hide", "apply_edits.rewrite"
+        ]
+        func check(
+            _ fixture: RuntimeFixture, _ tool: String, _ action: String, roots: Set<String> = [],
+            assurance: DomainClientPrincipalAssurance = .verifiedProcess,
+            routing: DomainToolInvocationSecurityContext.Routing = .unbound,
+            refusal: DomainMutationPolicyError? = nil,
+            file: StaticString = #filePath, line: UInt = #line
+        ) async {
+            let label = "\(tool).\(action)"
+            let context = fixture.context(
+                kind: .runScoped, assurance: assurance, routing: routing,
+                ephemeralGrantedToolNames: [], ephemeralGrantedOperations: defaults
+            )
+            do {
+                let authorization = try await fixture.runtime.mutationPolicyStore.authorize(
+                    context: context, toolName: tool, action: action, canonicalRoots: roots
+                )
+                XCTAssertNil(refusal, "\(label) was allowed", file: file, line: line)
+                XCTAssertNil(authorization.grantID, label, file: file, line: line)
+            } catch {
+                guard let refusal else {
+                    return XCTFail("\(label) was refused: \(error)", file: file, line: line)
+                }
+                XCTAssertEqual(error as? DomainMutationPolicyError, refusal, label, file: file, line: line)
+            }
+        }
+        await check(fixture, "bind_context", "bind")
+        await check(fixture, "manage_workspaces", "switch")
+        await check(fixture, "manage_workspaces", "hide")
+        await check(fixture, "manage_workspaces", "create", roots: ["/outside"])
+        await check(fixture, "manage_workspaces", "delete", refusal: .connectionUnbound)
+        await check(fixture, "apply_edits", "rewrite", refusal: .connectionUnbound)
+        await check(fixture, "manage_worktree", "create", refusal: .connectionUnbound)
+        await check(fixture, "bind_context", "bind", assurance: .hostLaunchToken, refusal: .connectionUnbound)
+        await check(appFixture, "bind_context", "bind", refusal: .connectionUnbound)
+        await check(fixture, "bind_context", "bind", routing: .unresolved, refusal: .routingContextUnavailable)
     }
 
     func testPolicyAdministrationRequiresLocalTTYPrincipalAndRejectsStaleRevision() async throws {
@@ -643,7 +698,7 @@ private final class RuntimeFixture: @unchecked Sendable {
         observedProcessID: Int32? = nil,
         verificationFailure: DomainClientPrincipalVerificationFailure? = nil,
         authorizedCanonicalRoots: Set<String> = [],
-        hasAuthoritativeRoutingContext: Bool = true,
+        routing: DomainToolInvocationSecurityContext.Routing = .resolved,
         ephemeralGrantedToolNames: Set<String>,
         ephemeralGrantedOperations: Set<String> = []
     ) -> DomainToolInvocationSecurityContext {
@@ -668,7 +723,7 @@ private final class RuntimeFixture: @unchecked Sendable {
             runtimeID: runtime.identity.runtimeID,
             runtimeGeneration: runtime.identity.lifecycleGeneration,
             authorizedCanonicalRoots: authorizedCanonicalRoots,
-            hasAuthoritativeRoutingContext: hasAuthoritativeRoutingContext,
+            routing: routing,
             ephemeralGrantedToolNames: ephemeralGrantedToolNames,
             ephemeralGrantedOperations: ephemeralGrantedOperations
         )

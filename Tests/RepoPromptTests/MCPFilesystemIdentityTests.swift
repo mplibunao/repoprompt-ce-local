@@ -71,4 +71,18 @@ final class MCPFilesystemIdentityTests: XCTestCase {
 
         XCTAssertEqual(resolved.standardizedFileURL, expected.standardizedFileURL)
     }
+
+    /// The headless server reads the app's switches from the preferences that this identifier names, so it has to be
+    /// the identifier that packaging writes into the app.
+    func testTheAppsBundleIdentifierIsThePackagedOne() throws {
+        let versionFile = try RepoRoot.url().appendingPathComponent("version.env")
+        let packaged = try String(contentsOf: versionFile, encoding: .utf8)
+            .split(whereSeparator: \.isNewline)
+            .filter { $0.hasPrefix("BUNDLE_ID=") }
+            .map { $0.dropFirst("BUNDLE_ID=".count).trimmingCharacters(in: CharacterSet(charactersIn: "\" ")) }
+        XCTAssertEqual(packaged.count, 1, "version.env needs exactly one BUNDLE_ID line: \(packaged)")
+        let bundleID = try XCTUnwrap(packaged.first)
+        XCTAssertEqual(MCPFilesystemIdentity.repoPromptCE(.release).appBundleIdentifier, bundleID)
+        XCTAssertEqual(MCPFilesystemIdentity.repoPromptCE(.debug).appBundleIdentifier, bundleID + ".debug")
+    }
 }

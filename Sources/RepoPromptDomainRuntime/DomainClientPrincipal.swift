@@ -66,6 +66,16 @@ package struct DomainClientPrincipal: Codable, Hashable, Sendable {
 }
 
 package struct DomainToolInvocationSecurityContext: Hashable, Sendable {
+    /// What the runtime found for the connection's workspace and tab before the call.
+    package enum Routing: Hashable, Sendable {
+        /// The bound workspace and tab were found.
+        case resolved
+        /// The connection's live registration has no binding.
+        case unbound
+        /// Anything else: an outdated or missing registration, or a missing workspace, tab or folder.
+        case unresolved
+    }
+
     /// Authoritative server-owned durable request namespace. Public operation_id remains correlation-only.
     package static func durableMutationRequestKey(
         connectionID: UUID,
@@ -91,8 +101,7 @@ package struct DomainToolInvocationSecurityContext: Hashable, Sendable {
     package let workspaceID: UUID?
     package let workspaceRevision: UInt64?
     package let authorizedCanonicalRoots: Set<String>
-    /// False when no authoritative routing registration/context could be resolved.
-    package let hasAuthoritativeRoutingContext: Bool
+    package let routing: Routing
     package let ephemeralGrantedToolNames: Set<String>
     /// Exact `tool.action` grants for invocation classes whose safe defaults are narrower than a whole tool.
     package let ephemeralGrantedOperations: Set<String>
@@ -107,7 +116,7 @@ package struct DomainToolInvocationSecurityContext: Hashable, Sendable {
         workspaceID: UUID? = nil,
         workspaceRevision: UInt64? = nil,
         authorizedCanonicalRoots: Set<String> = [],
-        hasAuthoritativeRoutingContext: Bool = true,
+        routing: Routing = .resolved,
         ephemeralGrantedToolNames: Set<String>,
         ephemeralGrantedOperations: Set<String> = []
     ) {
@@ -125,7 +134,7 @@ package struct DomainToolInvocationSecurityContext: Hashable, Sendable {
         self.workspaceID = workspaceID
         self.workspaceRevision = workspaceRevision
         self.authorizedCanonicalRoots = authorizedCanonicalRoots
-        self.hasAuthoritativeRoutingContext = hasAuthoritativeRoutingContext
+        self.routing = routing
         self.ephemeralGrantedToolNames = ephemeralGrantedToolNames
         self.ephemeralGrantedOperations = ephemeralGrantedOperations
     }

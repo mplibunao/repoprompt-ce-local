@@ -14885,7 +14885,7 @@ actor ServerNetworkManager {
             workspaceID: workspaceID,
             workspaceRevision: workspaceRevision,
             authorizedCanonicalRoots: authorizedCanonicalRoots,
-            hasAuthoritativeRoutingContext: hasAuthoritativeRoutingContext,
+            routing: hasAuthoritativeRoutingContext ? .resolved : .unresolved,
             ephemeralGrantedToolNames: ephemeralGrantedToolNames
         )
     }
