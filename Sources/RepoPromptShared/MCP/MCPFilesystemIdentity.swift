@@ -164,13 +164,14 @@ public struct MCPFilesystemIdentity: Equatable, Sendable {
         }
     }
 
-    /// The bundle identifier of the app this identity belongs to, which names the preferences the app saves.
+    /// The bundle identifier of the app this identity belongs to, which names the preferences the app saves. It equals
+    /// `BUNDLE_ID` in `version.env`, with `.debug` added for a debug build, as packaging writes it.
     public var appBundleIdentifier: String {
         switch (product, buildFlavor) {
         case (.repoPromptCE, .debug):
             "com.pvncher.repoprompt.ce.debug"
         case (.repoPromptCE, .release):
-            "com.repoprompt.ce"
+            "com.pvncher.repoprompt.ce"
         }
     }
 
