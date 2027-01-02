@@ -172,6 +172,64 @@ final class AntigravityACPBridgeTests: XCTestCase {
         XCTAssertTrue(AIModel.modelsForProvider(.antigravity).contains(.antigravityCustom(name: FakeAgy.model)))
     }
 
+    func testAShutdownEndsARunningConnectAndRemovesItsFolder() async throws {
+        // The app sets this when it quits. It shortens the wait between SIGTERM and SIGKILL.
+        ProcessTermination.beginAppTerminationFastPath()
+        defer { ProcessTermination.resetAppTerminationFastPath() }
+        let directory = try makeTestDirectory(name: "AntigravityACPBridgeTests")
+        let agy = try FakeAgy(.neverOpensSession, in: directory)
+        let temporary = directory.appendingPathComponent("temporary", isDirectory: true)
+        try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+        let checks = ACPTaskRunner()
+        let connect = Task {
+            try await AntigravityModelDiscovery.discover(
+                launchResolver: agy.resolver,
+                temporaryDirectory: temporary,
+                checks: checks
+            )
+        }
+        defer { connect.cancel() }
+        try await waitUntil("the session request arrives") { try agy.requests().contains { $0.method == "session/new" } }
+        let pid = try agy.pid()
+        defer { kill(pid, SIGKILL) }
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temporary.path).count, 1)
+
+        await checks.shutdown()
+
+        XCTAssertTrue(kill(pid, 0) == -1 && errno == ESRCH, "The process outlived the shutdown.")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: temporary.path), [])
+    }
+
+    func testASilentAgyEndsItsProcessAndThenTheQuestion() async throws {
+        let agy = try FakeAgy(.neverAnswers, in: makeTestDirectory(name: "AntigravityACPBridgeTests"))
+        let question = Task {
+            do {
+                return try await (text: agy.ask(silenceLimit: 2).text, processHasEnded: false)
+            } catch {
+                return try (text: error.localizedDescription, processHasEnded: kill(agy.pid(), 0) == -1 && errno == ESRCH)
+            }
+        }
+        defer { question.cancel() }
+        try await waitUntil("the prompt arrives") { try agy.requests().contains { $0.method == "session/prompt" } }
+        let pid = try agy.pid()
+        defer { kill(pid, SIGKILL) }
+
+        try await waitUntil("the process ends") { kill(pid, 0) == -1 && errno == ESRCH }
+
+        let result = try await question.value
+        XCTAssertEqual(result.text, "Antigravity sent nothing for 2 seconds, so the question was ended.")
+        XCTAssertTrue(result.processHasEnded, "The question ended before its process.")
+    }
+
+    func testMessagesWithoutAResultKeepTheQuestionRunning() async throws {
+        let agy = try FakeAgy(.listsCommandsFirst, in: makeTestDirectory(name: "AntigravityACPBridgeTests"))
+
+        // The fake lists its commands every half second, for seven seconds in all.
+        let completion = try await agy.ask(silenceLimit: 4)
+
+        XCTAssertEqual(completion.text, "The answer.")
+    }
+
     @MainActor
     func testConnectionChangesAndModelRefreshesReachOtherWindows() async throws {
         let directory = try makeTestDirectory(name: "AntigravityACPBridgeTests")
@@ -202,22 +260,11 @@ final class AntigravityACPBridgeTests: XCTestCase {
         setAntigravityConnected(false)
         let first = try makeIsolatedAPISettingsFixture().apiSettings
         let second = try makeIsolatedAPISettingsFixture().apiSettings
-        let launch = ContextBuilderTestGate()
-        let path = agy.script.deletingLastPathComponent().path
-        let connect = Task {
-            await first.connectAntigravity(launchResolver: AntigravityLaunchResolver(environment: {
-                await launch.wait()
-                return ["PATH": path]
-            }))
-        }
-        await launch.waitUntilEntered()
+        let (launch, connect) = await startHeldConnect(in: first, to: agy)
         XCTAssertTrue(first.isAntigravityConnecting)
-        let stopped = expectation(description: "the disconnect reached the first window")
-        let observer = first.$isAntigravityConnecting.first { !$0 }.sink { _ in stopped.fulfill() }
 
         second.disconnectAntigravity()
-        await fulfillment(of: [stopped], timeout: 20)
-        observer.cancel()
+        XCTAssertFalse(first.isAntigravityConnecting, "The first window hears of the disconnect too late.")
         await launch.open()
         await connect.value
 
@@ -225,6 +272,24 @@ final class AntigravityACPBridgeTests: XCTestCase {
         XCTAssertFalse(first.isAntigravityConnected)
         XCTAssertFalse(first.isAntigravityConnecting)
         XCTAssertFalse(UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey))
+    }
+
+    @MainActor
+    func testADisconnectWinsOverARunningConnectOfAClosedWindow() async throws {
+        let agy = try FakeAgy(.answers, in: makeTestDirectory(name: "AntigravityACPBridgeTests"))
+        setAntigravityConnected(false)
+        let closed = try makeIsolatedAPISettingsFixture().apiSettings
+        let open = try makeIsolatedAPISettingsFixture().apiSettings
+        let (launch, connect) = await startHeldConnect(in: closed, to: agy)
+        closed.prepareForWindowClose()
+
+        open.disconnectAntigravity()
+        await launch.open()
+        await connect.value
+
+        XCTAssertEqual(try agy.requests().map(\.method), ["initialize", "session/new"])
+        XCTAssertFalse(UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey))
+        XCTAssertFalse(open.isAntigravityConnected)
     }
 
     func testRawMessagesOnStderrDoNotReachDiagnostics() async throws {
@@ -243,6 +308,24 @@ final class AntigravityACPBridgeTests: XCTestCase {
         try await waitUntil("the ordinary line arrives") { lines.withLock { $0.contains("An ordinary line.") } }
 
         XCTAssertEqual(lines.withLock { $0 }, ["An ordinary line."])
+    }
+
+    /// Starts a connect and returns once it waits at the gate, before it has started `agy`.
+    @MainActor
+    private func startHeldConnect(
+        in settings: APISettingsViewModel,
+        to agy: FakeAgy
+    ) async -> (launch: ContextBuilderTestGate, connect: Task<Void, Never>) {
+        let launch = ContextBuilderTestGate()
+        let path = agy.script.deletingLastPathComponent().path
+        let connect = Task {
+            await settings.connectAntigravity(launchResolver: AntigravityLaunchResolver(environment: {
+                await launch.wait()
+                return ["PATH": path]
+            }))
+        }
+        await launch.waitUntilEntered()
+        return (launch, connect)
     }
 
     @MainActor
@@ -278,6 +361,8 @@ private struct FakeAgy {
         /// Runs a command before its answer, and offers a lasting approval first.
         case asksForPermission
         case neverAnswers
+        case neverOpensSession
+        case listsCommandsFirst
         /// Refuses to open a session, with the error code that ACP reserves for a missing sign-in.
         case notSignedIn
     }
@@ -311,12 +396,14 @@ private struct FakeAgy {
 
     func ask(
         _ model: String = Self.model,
+        silenceLimit: TimeInterval = 60,
         diagnosticSink: ACPAgentSessionController.DiagnosticSink? = nil
     ) async throws -> AICompletionResult {
         let bridge = AntigravityACPBridge.make(
             model: model,
             workingFolder: folder.path,
             launchResolver: resolver,
+            silenceLimit: silenceLimit,
             diagnosticSink: diagnosticSink
         )
         var collector = OracleAnswerCollector()
@@ -371,7 +458,7 @@ private struct FakeAgy {
 
     private static let source = #"""
     #!/usr/bin/env python3
-    import json, os, signal, sys
+    import json, os, signal, sys, time
 
     BEHAVIOR = "__BEHAVIOR__"
     SESSION = "fake-session"
@@ -449,6 +536,8 @@ private struct FakeAgy {
             send({"id": message["id"], "error": {"code": -32000, "message": "The request was refused."}})
             continue
         elif method == "session/new":
+            while BEHAVIOR == "neverOpensSession":
+                signal.pause()
             result = {"sessionId": SESSION, "configOptions": options(), "models": {
                 "currentModelId": "gemini-4-neon-high", "availableModels": [
                     {"modelId": f"{model}-{level}", "name": f"{model} ({level})"}
@@ -462,6 +551,9 @@ private struct FakeAgy {
         elif method == "session/prompt":
             while BEHAVIOR == "neverAnswers":
                 signal.pause()
+            for _ in range(14 if BEHAVIOR == "listsCommandsFirst" else 0):
+                update(sessionUpdate="available_commands_update", availableCommands=[])
+                time.sleep(0.5)
             # Like the real one, the fake ends the turn without an answer after a refusal.
             if BEHAVIOR != "asksForPermission" or run_command():
                 say("The answer.")

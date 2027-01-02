@@ -272,6 +272,8 @@ final class AppSettingsMCPService: Service {
             availability: .current
         )
 
+        // After a relaunch no window may have loaded the saved model lists yet.
+        await AgentACPModelRegistry.shared.warmStandardStoreIfNeeded()
         let result = try await MainActor.run { () throws -> AppSettingCandidatesResult in
             try candidateProvider(request)
         }

@@ -879,6 +879,8 @@ final class AppSettingsMCPServiceAgentModeSettingsTests: XCTestCase {
             ACPDiscoveredSessionModels(options: [saved], currentModelRaw: nil),
             for: .antigravity
         )
+        // After a relaunch the list is only in the store.
+        registry.test_clearMemoryPreservingStore(providerID: .antigravity)
 
         try await withContextBuilderSettings { _, service, _, _ in
             for (connected, expected) in [(true, ["antigravity_custom_gemini-saved-high"]), (false, [])] {

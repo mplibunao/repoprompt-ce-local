@@ -94,6 +94,14 @@ struct AntigravityACPAgentProvider: ACPAgentProvider {
         if error is ExecutableFileIdentityError {
             return AIProviderError.invalidConfiguration(detail: description)
         }
+        if let seconds = ACPAgentSessionController.promptSilenceSeconds(error) {
+            let period = Duration.seconds(seconds).formatted(
+                .units(allowed: [.minutes, .seconds], width: .wide).locale(Locale(identifier: "en_US"))
+            )
+            return AIProviderError.invalidResponse(
+                detail: "Antigravity sent nothing for \(period), so the question was ended."
+            )
+        }
         // ACP reserves this code for a missing sign-in.
         if ACPAgentSessionController.jsonRPCErrorCode(error) == -32000 {
             return AIProviderError.invalidConfiguration(

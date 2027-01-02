@@ -11,7 +11,7 @@ Base: `main` at `05e4d40f2`. The items were built on `bac1fc876` and `0f6b8bde3`
 | 1. Launch trust, ACP provider and answer collector | done | pair · Orchestrate 1/4: trust, ACP contract, read-only rule; engineer · Refactor: agy part 1 | `fix(process): trust programs in Homebrew's install folders`, `feat(ai): run a question through the Antigravity CLI` |
 | 2. Project folders and oversized messages | done | pair · Orchestrate 2/3: project folders and oversized messages; engineer · Refactor: agy part 2 | `feat(ai): tell an Oracle where the project is` |
 | 3. Oracle provider, models, settings and documents | done | pair · Orchestrate 3/3: Oracle provider, models, settings, documents; engineer · Refactor: agy part 3 | `feat(ai): ask Antigravity's models as an Oracle` |
-| 4. Follow-up after the live checks | done | engineer · Orchestrate 1/1: follow-up after the debug-app round | `fix(chat): drop the blank lines a chat name leaves behind`, `fix(oracle): report a stopped Oracle in plain words`, `feat(ai): say what else an Antigravity Oracle can reach` |
+| 4. Follow-up after the live checks | done | engineer · Orchestrate 1/1: follow-up after the debug-app round | `fix(chat): drop the blank lines a chat name leaves behind`, `fix(oracle): report a stopped Oracle in plain words`, `feat(ai): say what else an Antigravity Oracle can reach`, `fix(ai): end hung Antigravity runs and keep a disconnect` |
 
 ## Before item 1: what `agy` 1.6.4 does
 
@@ -92,3 +92,16 @@ The debug app ran the first three items with the real `agy` 1.6.4, and six check
 - Review: the correctness review found no fault in the app's code and ended with one small change to a test. The refactor review found nothing to restructure. Both asked for a test to keep the saved models that it clears. That was declined, because every test process has a home folder of its own.
 - Deferred: `app_settings` still lists the models of other providers that aren't connected. The partial answer of a stopped or failed Oracle can still hold the chat name tag.
 - Not changed: a link in an answer to a file in the private folder is dead once the answer has arrived, because the folder is removed.
+
+### Second review round
+
+A reviewer with another model read the whole change in the pull request and reported five findings. All five held in the code, and all five are fixed.
+
+- Quitting during Connect or Refresh models left the `agy` process and its temporary folder behind. The quit now ends both, within the same two seconds that the model checks of the other agents get.
+- A question to which `agy` never answers had no end in Built-in Chat and `oracle_send`. Decision: a question ends after 100 minutes without any message from `agy`, and a working agent has no other limit. `agy` sends nothing while a command runs, as the recording shows, so a long build is silent too. 100 minutes is also what Claude Code's Oracle gets for a whole answer. Time in which the Mac sleeps doesn't count. The limit is an option of the shared ACP controller, which sees every message, and no other agent uses it. Source: coordinator for the rule, orchestrator judgment for the period and the place.
+- A Disconnect in one window could be undone by a Connect that was still running in another. One counter for all windows now decides that, so it also holds for a window that was closed in the meantime. A window runs one Connect at a time. Source: the finding, and the refactor review for the closed window.
+- After a relaunch, `app_settings` listed no Antigravity models until a window had loaded the saved lists. It now loads them itself. That brings back the saved models of Cursor, OpenCode and Grok Build a moment earlier too.
+- The mode `default` was checked in one step and the question sent in the next. Both now happen in one step. No test covers the moment between them, because it can't be staged reliably. The existing test for a mode that isn't confirmed covers the check.
+- Evidence: 52 suites with 760 tests passed on `05e4d40f2`. The app, format, lint and guardrails had no findings. With each of these switched off, exactly its own test fails: ending the model check at quit, the limit for silence, ending the process before the question, counting messages that bring no result, the shared counter for a closed window, telling the other windows in the same step, and loading the saved lists. Nobody has tried these fixes in the debug app yet.
+- Review: the correctness review took two rounds. It led to the process ending before the question does, and it ended with one declined point: a reply that arrives just after the 100 minutes can replace the plain sentence with a protocol error. The refactor review left the shared ACP code as it is, and asked for the shared counter's rules and for the quit's own limit in the test.
+- Not changed, older than this run: Context Builder ends a follow-up answer after 10 minutes without activity, so a silent command that runs longer there is cut off.

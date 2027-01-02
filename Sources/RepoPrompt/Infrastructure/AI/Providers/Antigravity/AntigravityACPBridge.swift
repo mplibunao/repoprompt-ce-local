@@ -4,12 +4,15 @@ import Foundation
 enum AntigravityACPBridge {
     /// In this mode `agy` asks before it edits or runs a command, and the app approves each request once.
     private static let sessionMode = "default"
+    /// `agy` sends nothing while a command runs, so a long build or test is silent for as long as it takes.
+    private static let silenceLimit: TimeInterval = 100 * 60
 
     static func make(
         model: String,
         workingFolder: String,
         additionalFolders: [String] = [],
         launchResolver: AntigravityLaunchResolver = AntigravityLaunchResolver(),
+        silenceLimit: TimeInterval = Self.silenceLimit,
         diagnosticSink: ACPAgentSessionController.DiagnosticSink? = nil
     ) -> ACPHeadlessAgentProviderBridge {
         ACPHeadlessAgentProviderBridge(
@@ -36,18 +39,20 @@ enum AntigravityACPBridge {
                 try ACPAgentSessionController(
                     provider: provider,
                     runRequest: request,
-                    diagnosticSink: diagnosticSink
+                    diagnosticSink: diagnosticSink,
+                    requestTimeouts: .init(bootstrapSeconds: 30, promptSilenceSeconds: silenceLimit)
                 )
             },
             beforePrompt: { controller, request in
-                try await confirmModeAndModel(request, on: controller)
+                try await setModeAndModel(request, on: controller)
             },
             requiresSetModel: true,
+            requiredModeID: sessionMode,
             approvalPolicy: .declineUnsupported
         )
     }
 
-    private static func confirmModeAndModel(
+    private static func setModeAndModel(
         _ request: ACPRunRequest,
         on controller: ACPAgentSessionController
     ) async throws {
@@ -59,12 +64,5 @@ enum AntigravityACPBridge {
         try await controller.setSessionMode(sessionMode)
         // `agy` can report a model as current that it hasn't loaded, and then fails the prompt.
         try await controller.setSessionModel(model, forceRPC: true)
-        // Checked last, because the answer to the model change can name another mode, and because setting
-        // "default" does nothing for an agent that reports no modes.
-        guard await controller.currentSessionModeID() == sessionMode else {
-            throw AIProviderError.invalidConfiguration(
-                detail: "Antigravity did not confirm its default permission mode, so nothing was sent."
-            )
-        }
     }
 }

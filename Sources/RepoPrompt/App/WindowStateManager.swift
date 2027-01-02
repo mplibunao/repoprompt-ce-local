@@ -1344,7 +1344,8 @@ class WindowStatesManager: ObservableObject {
         async let openCode: Void = OpenCodeACPModelPollingService.shared.shutdown()
         async let cursor: Void = CursorACPModelPollingService.shared.shutdown()
         async let grokBuild: Void = GrokBuildACPModelPollingService.shared.shutdown()
-        _ = await (openCode, cursor, grokBuild, oracles)
+        async let antigravity: Void = AntigravityModelDiscovery.checks.shutdown()
+        _ = await (openCode, cursor, grokBuild, antigravity, oracles)
     }
 
     private func deduplicatedWindows(_ windows: [WindowState]) -> [WindowState] {

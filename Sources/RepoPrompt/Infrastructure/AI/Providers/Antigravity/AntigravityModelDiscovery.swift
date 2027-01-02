@@ -5,11 +5,24 @@ enum AntigravityModelDiscovery {
     /// The `UserDefaults` flag that Connect sets and Disconnect clears. The saved models stay after a Disconnect.
     static let connectedKey = "AntigravityCLIConnected"
 
+    /// The app's running discoveries. Its quit shuts this down, which ends their processes and removes their folders.
+    static let checks = ACPTaskRunner()
+
     /// Starts `agy acp` in an empty folder of its own, opens a session and ends the process. It sends no prompt and
     /// no authentication call. The controller saves the models that the session lists.
     static func discover(
         launchResolver: AntigravityLaunchResolver = AntigravityLaunchResolver(),
-        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+        checks: ACPTaskRunner = Self.checks
+    ) async throws {
+        try await checks.run {
+            try await readModels(launchResolver: launchResolver, temporaryDirectory: temporaryDirectory)
+        }
+    }
+
+    private static func readModels(
+        launchResolver: AntigravityLaunchResolver,
+        temporaryDirectory: URL
     ) async throws {
         let folder = temporaryDirectory.appendingPathComponent("rp-agy-connect-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(

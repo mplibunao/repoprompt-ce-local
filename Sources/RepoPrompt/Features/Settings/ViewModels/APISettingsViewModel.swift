@@ -315,8 +315,9 @@ public class APISettingsViewModel: ObservableObject {
     @Published private(set) var isAntigravityConnected: Bool = UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey)
     @Published private(set) var antigravityError: String? = nil
     @Published private(set) var isAntigravityConnecting = false
-    /// Counts Connect and Disconnect, so that a connect that ends after a Disconnect changes nothing.
-    private var antigravityConnectGeneration = 0
+    /// Counts the Disconnects of all windows, so that a connect that ends after one changes nothing. A closed window
+    /// hears of no Disconnect, but its connect can still be running.
+    private static var antigravityDisconnectCount = 0
 
     /// CLI connection flags are persisted configuration hints, not proof that the provider is
     /// usable in the current process. Context Builder restoration waits for this validation pass
@@ -692,15 +693,15 @@ public class APISettingsViewModel: ObservableObject {
         }
         .store(in: &cliConnectionCancellables)
 
+        // Runs inside the post, which is on the main actor. In a later turn another window could have connected again,
+        // and this window would miss the Disconnect and stay connecting forever.
         NotificationCenter.default.publisher(for: .antigravityConnectionChanged)
-            .receive(on: DispatchQueue.main)
             .sink { [weak self] notification in
                 guard let self, notification.object as? APISettingsViewModel !== self else { return }
                 isAntigravityConnected = UserDefaults.standard.bool(forKey: AntigravityModelDiscovery.connectedKey)
                 antigravityError = nil
                 if !isAntigravityConnected {
-                    // The other window disconnected, so a connect still running here must not connect again.
-                    antigravityConnectGeneration += 1
+                    // A connect still running here drops its result, and then leaves this state alone.
                     isAntigravityConnecting = false
                 }
                 Task { [weak self] in
@@ -4103,19 +4104,20 @@ public class APISettingsViewModel: ObservableObject {
     /// Connect and Refresh models. Reads the models that the user's `agy` offers and saves them, without sending a
     /// prompt. A failed refresh keeps the saved list and the connected state.
     func connectAntigravity(launchResolver: AntigravityLaunchResolver = AntigravityLaunchResolver()) async {
-        antigravityConnectGeneration += 1
-        let generation = antigravityConnectGeneration
+        // The button turns off only after its task has started, so a second click can still get here.
+        guard !isAntigravityConnecting else { return }
+        let disconnectCount = Self.antigravityDisconnectCount
         isAntigravityConnecting = true
         await CLIEnvironmentCache.shared.invalidate()
         do {
             try await AntigravityModelDiscovery.discover(launchResolver: launchResolver)
-            guard generation == antigravityConnectGeneration else { return }
+            guard disconnectCount == Self.antigravityDisconnectCount else { return }
             isAntigravityConnected = true
             antigravityError = nil
             UserDefaults.standard.set(true, forKey: AntigravityModelDiscovery.connectedKey)
             NotificationCenter.default.post(name: .antigravityConnectionChanged, object: self)
         } catch {
-            guard generation == antigravityConnectGeneration else { return }
+            guard disconnectCount == Self.antigravityDisconnectCount else { return }
             antigravityError = error.localizedDescription
         }
         isAntigravityConnecting = false
@@ -4123,7 +4125,7 @@ public class APISettingsViewModel: ObservableObject {
     }
 
     func disconnectAntigravity() {
-        antigravityConnectGeneration += 1
+        Self.antigravityDisconnectCount += 1
         isAntigravityConnecting = false
         isAntigravityConnected = false
         antigravityError = nil

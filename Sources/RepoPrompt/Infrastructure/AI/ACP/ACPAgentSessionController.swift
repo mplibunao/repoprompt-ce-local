@@ -5,10 +5,17 @@ actor ACPAgentSessionController {
     struct RequestTimeouts {
         let bootstrapSeconds: TimeInterval
         let operationalSeconds: TimeInterval
+        /// Ends a prompt when the agent has sent nothing at all for this long. Nil lets it wait without a limit.
+        let promptSilenceSeconds: TimeInterval?
 
-        init(bootstrapSeconds: TimeInterval, operationalSeconds: TimeInterval = 30) {
+        init(
+            bootstrapSeconds: TimeInterval,
+            operationalSeconds: TimeInterval = 30,
+            promptSilenceSeconds: TimeInterval? = nil
+        ) {
             self.bootstrapSeconds = bootstrapSeconds
             self.operationalSeconds = operationalSeconds
+            self.promptSilenceSeconds = promptSilenceSeconds
         }
 
         static let `default` = RequestTimeouts(
@@ -115,6 +122,12 @@ actor ACPAgentSessionController {
     static func jsonRPCErrorCode(_ error: Error) -> Int? {
         guard case let ControllerError.requestFailed(_, code) = error else { return nil }
         return code
+    }
+
+    /// How long the agent had sent nothing when its prompt was ended for that, or nil for any other error.
+    static func promptSilenceSeconds(_ error: Error) -> TimeInterval? {
+        guard case let ControllerError.requestTimedOut("session/prompt", seconds, _, _) = error else { return nil }
+        return seconds
     }
 
     private enum JSONRPCID: Hashable {
@@ -274,6 +287,8 @@ actor ACPAgentSessionController {
     private var stderrFramer = LineFramer()
     private var launchDescription: String?
     private var stdoutByteCount = 0
+    /// When the agent last sent anything, or when the prompt was sent. The clock stands still while the Mac sleeps.
+    private var lastPromptActivity = SuspendingClock.now
     private var stdoutLineCount = 0
     private var invalidACPLineCount = 0
     private var stderrLineCount = 0
@@ -331,11 +346,6 @@ actor ACPAgentSessionController {
 
     func currentDiscoveredSessionModels() -> ACPDiscoveredSessionModels? {
         discoveredSessionModels
-    }
-
-    /// The mode the agent last confirmed, or nil if it advertises none.
-    func currentSessionModeID() -> String? {
-        sessionModeSnapshot?.currentValue
     }
 
     func cursorAvailableModelCatalog() async throws -> ACPDiscoveredSessionModels {
@@ -628,11 +638,13 @@ actor ACPAgentSessionController {
         providerSessionIdentity
     }
 
-    /// Sends one prompt. With `requiresSetModel`, nothing is sent if the session has left the model set last.
+    /// Sends one prompt. With `requiresSetModel`, nothing is sent if the session has left the model set last. With
+    /// `requiredModeID`, nothing is sent unless the agent has confirmed that mode.
     func prompt(
         _ message: AgentMessage,
         request overrideRunRequest: ACPRunRequest? = nil,
-        requiresSetModel: Bool = false
+        requiresSetModel: Bool = false,
+        requiredModeID: String? = nil
     ) async throws {
         promptWasWritten = false
         guard state == .sessionOpen || state == .promptRunning, let sessionID else {
@@ -670,6 +682,9 @@ actor ACPAgentSessionController {
             try validatePromptModelParameterSelections(promptRequest)
             if requiresSetModel {
                 try confirmLastSetModel()
+            }
+            if let requiredModeID {
+                try confirmMode(requiredModeID)
             }
             response = try await sendRequest(
                 method: "session/prompt",
@@ -710,12 +725,7 @@ actor ACPAgentSessionController {
                 throw error
             }
             let message = displayText(for: provider.normalizeError(error))
-            if case ControllerError.requestTimedOut = error {
-                emit(.stream(AIStreamResult(type: "error", text: message)))
-                log("ACP prompt request timed out; cancelling prompt")
-            } else {
-                log("ACP prompt request failed; cancelling prompt: \(message)")
-            }
+            log("ACP prompt request failed; cancelling prompt: \(message)")
             emitTerminal(state: .failed, errorText: message)
             if state != .closing, state != .closed {
                 state = .failed
@@ -1070,6 +1080,15 @@ actor ACPAgentSessionController {
         if let lastSetModelID, current != lastSetModelID {
             throw ControllerError.requestFailed(
                 "The agent changed the model from '\(lastSetModelID)' to '\(current ?? "unknown")', so nothing was sent. Choose another model and try again."
+            )
+        }
+    }
+
+    /// Fails for an agent that reports no modes too, because `setSessionMode` can do nothing there without an error.
+    private func confirmMode(_ modeID: String) throws {
+        guard sessionModeSnapshot?.currentValue == modeID else {
+            throw AIProviderError.invalidConfiguration(
+                detail: "\(provider.providerID.displayName) did not confirm its permission mode '\(modeID)', so nothing was sent."
             )
         }
     }
@@ -1565,6 +1584,7 @@ actor ACPAgentSessionController {
 
     private func handleStdoutChunk(_ data: Data) {
         stdoutByteCount += data.count
+        lastPromptActivity = .now
         stdoutFramer.feed(data) { lineData in
             handleJSONLine(lineData)
         }
@@ -2093,6 +2113,9 @@ actor ACPAgentSessionController {
         for requestID: JSONRPCID,
         method: String
     ) -> Task<Void, Never>? {
+        if method == "session/prompt" {
+            return requestTimeouts.promptSilenceSeconds.map { makePromptSilenceTask(for: requestID, limit: $0) }
+        }
         guard let timeoutSeconds = requestTimeoutInterval(for: method), timeoutSeconds > 0 else {
             return nil
         }
@@ -2109,6 +2132,27 @@ actor ACPAgentSessionController {
                 timeoutSeconds: timeoutSeconds
             )
         }
+    }
+
+    private func makePromptSilenceTask(for requestID: JSONRPCID, limit: TimeInterval) -> Task<Void, Never> {
+        lastPromptActivity = .now
+        return Task { [weak self] in
+            while let remaining = await self?.endPromptIfSilent(requestID, limit: limit) {
+                do {
+                    try await Task.sleep(for: remaining, clock: .suspending)
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    /// Ends the prompt if the agent has been silent for `limit`. Otherwise returns how much of it remains.
+    private func endPromptIfSilent(_ requestID: JSONRPCID, limit: TimeInterval) -> Duration? {
+        let remaining = .seconds(limit) - lastPromptActivity.duration(to: .now)
+        guard remaining <= .zero else { return remaining }
+        handleRequestTimeout(requestID: requestID, method: "session/prompt", timeoutSeconds: limit)
+        return nil
     }
 
     private func handleRequestTimeout(
