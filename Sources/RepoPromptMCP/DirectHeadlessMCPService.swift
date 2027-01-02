@@ -374,7 +374,7 @@ actor DirectHeadlessMCPService {
                 )
                 let invocationID = UUID()
                 let security = await Self.securityContext(
-                    prepared: prepared,
+                    domainContext: prepared.context,
                     connection: connection,
                     invocationID: invocationID
                 )
@@ -489,26 +489,37 @@ actor DirectHeadlessMCPService {
         )
     }
 
+    /// Only a live registration without a binding counts as unbound. Every other failed lookup stays unresolved.
     static func securityContext(
-        prepared: PreparedRuntime,
+        domainContext: DirectHeadlessDomainContext,
         connection: ConnectionContext,
         invocationID: UUID
     ) async -> DomainToolInvocationSecurityContext {
-        let snapshot = try? await prepared.context.snapshot(
-            connectionID: connection.connectionID,
-            sessionID: connection.principal.runID
-        )
+        var snapshot: DirectHeadlessDomainContext.Snapshot?
+        let routing: DomainToolInvocationSecurityContext.Routing
+        do {
+            snapshot = try await domainContext.snapshot(
+                connectionID: connection.connectionID,
+                sessionID: connection.principal.runID
+            )
+            routing = .resolved
+        } catch DomainReadContextResolutionError.unboundConnection {
+            routing = .unbound
+        } catch {
+            routing = .unresolved
+        }
+        let identity = domainContext.runtime.identity
         return DomainToolInvocationSecurityContext(
             principal: connection.principal,
             connectionID: connection.connectionID,
             connectionGeneration: connection.connectionGeneration,
             invocationID: invocationID,
-            runtimeID: prepared.runtime.identity.runtimeID,
-            runtimeGeneration: prepared.runtime.identity.lifecycleGeneration,
+            runtimeID: identity.runtimeID,
+            runtimeGeneration: identity.lifecycleGeneration,
             workspaceID: snapshot?.identity.workspaceID,
             workspaceRevision: snapshot?.workspace.revisions.workingRevision,
             authorizedCanonicalRoots: Set(snapshot?.roots.map(\.path) ?? []),
-            hasAuthoritativeRoutingContext: snapshot != nil,
+            routing: routing,
             ephemeralGrantedToolNames: connection.additionalToolNames,
             ephemeralGrantedOperations: connection.ephemeralGrantedOperations
         )
@@ -629,28 +640,36 @@ actor DirectHeadlessMCPService {
     }
 
     /// A policy refusal shows its message and, on a server that shares the app's profile, what opens a workspace
-    /// operation or the creation of a worktree. It never repeats a folder the client sent.
+    /// operation or the creation of a worktree. A tool that finds no bound workspace reads like the policy's refusal
+    /// of an unbound connection. The text never repeats a folder the client sent.
     nonisolated static func refusalText(
         for error: Error,
         operation: DomainProtectedMutationOperation?,
         fingerprint: String?,
         sharesAppProfile: Bool
     ) -> String {
+        let unbound = DomainMutationPolicyError.connectionUnbound
+        if error as? DomainReadContextResolutionError == .unboundConnection {
+            return unbound.errorDescription ?? String(describing: unbound)
+        }
         guard let refusal = error as? DomainMutationPolicyError else { return String(describing: error) }
         let message = refusal.errorDescription ?? String(describing: refusal)
-        guard sharesAppProfile,
-              [.grantMissing, .grantExpired, .grantRevoked].contains(refusal),
-              let fingerprint,
-              let operation
-        else { return message }
+        guard sharesAppProfile, let operation else { return message }
+        let turnOnTheSwitch = WorkspaceApprovalOperation(toolName: operation.toolName, action: operation.action).map {
+            "turn on \"\($0.displayName)\" or \"\(WorkspaceApprovalSettings.approveAllLabel)\" under Settings > "
+                + "Workspace Approvals in \(MCPFilesystemConstants.identity.appDisplayName)"
+        }
+        if refusal == unbound, let turnOnTheSwitch {
+            return "\(message) To allow this operation before that, \(turnOnTheSwitch). Once the connection is bound, "
+                + "a stored grant works too."
+        }
+        guard [.grantMissing, .grantExpired, .grantRevoked].contains(refusal), let fingerprint else { return message }
         let command = RuntimePolicyAdministration.grantCommand(
             principalFingerprint: fingerprint,
             operation: "\(operation.toolName).\(operation.action)"
         )
-        if let appSwitch = WorkspaceApprovalOperation(toolName: operation.toolName, action: operation.action) {
-            return "\(message) To allow it, turn on \"\(appSwitch.displayName)\" or "
-                + "\"\(WorkspaceApprovalSettings.approveAllLabel)\" under Settings > Workspace Approvals in "
-                + "\(MCPFilesystemConstants.identity.appDisplayName), or run \(command) in a terminal with a --root for "
+        if let turnOnTheSwitch {
+            return "\(message) To allow it, \(turnOnTheSwitch), or run \(command) in a terminal with a --root for "
                 + "every folder of the bound workspace, plus any folder being added."
         }
         if operation.toolName == "manage_worktree", operation.action == "create" {

@@ -96,6 +96,7 @@ package enum DomainMutationPolicyError: Error, Equatable, LocalizedError, Sendab
     case peerExecutableMissing(processID: Int32)
     case runtimeIdentityMismatch
     case routingContextUnavailable
+    case connectionUnbound
     case grantMissing
     case grantExpired
     case grantRevoked
@@ -116,6 +117,9 @@ package enum DomainMutationPolicyError: Error, Equatable, LocalizedError, Sendab
             "Protected mutation denied because the runtime generation changed."
         case .routingContextUnavailable:
             "Protected mutation denied because the connection has no authoritative routing registration."
+        case .connectionUnbound:
+            "This call needs a bound workspace, and the connection isn't bound to one. Bind one first with "
+                + "bind_context or manage_workspaces switch."
         case .grantMissing:
             "Protected mutation denied because no active grant covers this operation."
         case .grantExpired:
@@ -217,7 +221,20 @@ package actor DomainMutationPolicyStore {
         {
             return allowedWithoutGrant
         }
-        guard context.hasAuthoritativeRoutingContext else {
+        switch context.routing {
+        case .resolved:
+            break
+        case .unbound:
+            // While unbound, the client that started a headless server may choose and manage workspaces under the
+            // rules below. The app reports its unbound connections as unresolved, and the runtime's mode keeps it
+            // out even if that changes.
+            guard identity.mode == .standalone,
+                  context.principal.assurance == .verifiedProcess,
+                  ["bind_context", "manage_workspaces"].contains(toolName)
+            else {
+                throw DomainMutationPolicyError.connectionUnbound
+            }
+        case .unresolved:
             throw DomainMutationPolicyError.routingContextUnavailable
         }
         // Only the server's own client follows the app's switches, read at every check. A switch opens its operation
@@ -238,6 +255,9 @@ package actor DomainMutationPolicyStore {
             return allowedWithoutGrant
         }
 
+        // Stored grants count only on a bound connection: without a workspace and its folders, a grant for one
+        // workspace would cover every other.
+        guard context.routing == .resolved else { throw DomainMutationPolicyError.connectionUnbound }
         guard let principalFingerprint = context.principal.verifiedIdentityFingerprint else {
             throw DomainMutationPolicyError.principalUnverified
         }
